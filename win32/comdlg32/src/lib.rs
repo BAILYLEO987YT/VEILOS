@@ -1,5 +1,6 @@
 //! VEILOS `comdlg32.dll`: the common dialogs (WIN32_DESIGN.md, G4). Open and
-//! Save As (a folder list, the filter, a name box), Find and Replace
+//! Save As (a folder list, file types, a name box; dialog.rs has them as COM
+//! objects), Find and Replace
 //! (modeless, reporting through the registered "commdlg_FindReplace"
 //! message), and a font chooser, all built as in-memory dialog templates
 //! for user32. There are no printers: the print dialogs report
@@ -11,6 +12,9 @@ extern crate alloc;
 
 #[path = "../../dllrt.rs"]
 mod dllrt;
+#[path = "../../dwrite/src/com.rs"]
+mod com;
+mod dialog;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -32,6 +36,12 @@ const LB_GETCURSEL: u32 = 0x0188;
 const LB_GETTEXT: u32 = 0x0189;
 const LB_GETTEXTLEN: u32 = 0x018A;
 const LB_FINDSTRINGEXACT: u32 = 0x01A2;
+const LB_GETSELCOUNT: u32 = 0x0190;
+const LB_GETSELITEMS: u32 = 0x0191;
+const CB_ADDSTRING: u32 = 0x0143;
+const CB_GETCURSEL: u32 = 0x0147;
+const CB_SETCURSEL: u32 = 0x014E;
+const CBN_SELCHANGE: u16 = 1;
 const LBN_SELCHANGE: u16 = 1;
 const LBN_DBLCLK: u16 = 2;
 
@@ -61,6 +71,7 @@ unsafe extern "system" {
     fn GetCurrentDirectoryW(len: u32, buf: *mut u16) -> u32;
     fn GetFileAttributesW(name: *const u16) -> u32;
     fn GetFullPathNameW(name: *const u16, len: u32, buf: *mut u16, part: *mut *mut u16) -> u32;
+    fn OutputDebugStringA(text: *const u8);
     fn MulDiv(a: i32, b: i32, c: i32) -> i32;
 }
 
@@ -97,7 +108,25 @@ static LAST_ERROR: AtomicU32 = AtomicU32::new(0);
 
 /// The folder the last file dialog ended in: where the next one starts
 /// when the program names none.
-static LAST_FOLDER: dllrt::Lock<Vec<u16>> = dllrt::Lock::new(Vec::new());
+/// The folder last used, by a dialog's SetClientGuid (none: all zeros).
+static LAST_FOLDER: dllrt::Lock<Vec<(com::Guid, Vec<u16>)>> = dllrt::Lock::new(Vec::new());
+const NO_ID: com::Guid = com::Guid(0, 0, 0, [0; 8]);
+
+fn last_folder(id: &com::Guid) -> Vec<u16> {
+    LAST_FOLDER.lock().iter().find(|f| f.0 == *id).map_or(Vec::new(), |f| f.1.clone())
+}
+fn set_last_folder(id: &com::Guid, folder: &[u16]) {
+    let mut list = LAST_FOLDER.lock();
+    match list.iter_mut().find(|f| f.0 == *id) {
+        Some(f) => f.1 = folder.to_vec(),
+        None => list.push((*id, folder.to_vec())),
+    }
+}
+fn current_folder() -> Vec<u16> {
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetCurrentDirectoryW(260, buf.as_mut_ptr()) } as usize;
+    buf[..n.min(260)].to_vec()
+}
 
 fn fail(code: u32) -> Bool {
     LAST_ERROR.store(code, Ordering::Relaxed);
@@ -162,9 +191,11 @@ fn name_start(path: &[u16]) -> usize {
 }
 
 fn dlg_text(hwnd: Hwnd, id: i32) -> Vec<u16> {
-    let mut buf = [0u16; 520];
+    // Room for the names of many files.
+    let mut buf = alloc::vec![0u16; 32768];
     let n = unsafe { GetDlgItemTextW(hwnd, id, buf.as_mut_ptr(), buf.len() as i32) } as usize;
-    buf[..n.min(buf.len())].to_vec()
+    buf.truncate(n);
+    buf
 }
 
 fn set_text(hwnd: Hwnd, id: i32, s: &[u16]) {
@@ -242,7 +273,7 @@ impl Template {
     }
 
     /// One control: a predefined class by ordinal (0x80 button, 0x81 edit,
-    /// 0x82 static, 0x83 list box).
+    /// 0x82 static, 0x83 list box, 0x85 combo box).
     fn item(&mut self, class: u16, id: u16, style: u32, rect: [i16; 4], title: &str) -> &mut Self {
         while self.0.len() % 4 != 0 {
             self.0.push(0);
@@ -275,23 +306,41 @@ const ID_FOLDER: i32 = 1091; // stc4
 const ID_LIST: i32 = 1120; // lst1
 const ID_NAME: i32 = 1152; // edt1
 
-const OFN_OVERWRITEPROMPT: u32 = 0x2;
-const OFN_FILEMUSTEXIST: u32 = 0x1000;
+const ID_TYPES: i32 = 1136; // cmb1
 
-/// OPENFILENAME, read into one form for both character sets.
+// IFileDialog's options have the same bits.
+const OFN_OVERWRITEPROMPT: u32 = 0x2;
+const OFN_NOVALIDATE: u32 = 0x100;
+const OFN_ALLOWMULTISELECT: u32 = 0x200;
+const OFN_PATHMUSTEXIST: u32 = 0x800;
+const OFN_FILEMUSTEXIST: u32 = 0x1000;
+const OFN_CREATEPROMPT: u32 = 0x2000;
+const OFN_EXPLORER: u32 = 0x80000;
+
+/// What a file dialog is to be: an OPENFILENAME of either character set, or
+/// an IFileDialog.
 struct FileDialog {
     save: bool,
     owner: Hwnd,
     title: Vec<u16>,
+    /// What to have on the OK button and before the name box, if not the
+    /// usual.
+    ok: Vec<u16>,
+    label: Vec<u16>,
     /// (description, patterns) pairs.
     filters: Vec<(Vec<u16>, Vec<u16>)>,
     filter_index: usize,
     flags: u32,
+    /// For choosing a folder, and for choosing several files.
+    folders: bool,
+    multi: bool,
     def_ext: Vec<u16>,
     folder: Vec<u16>,
     initial_name: Vec<u16>,
-    /// The chosen full path.
-    result: Vec<u16>,
+    /// The chosen full paths.
+    results: Vec<Vec<u16>>,
+    /// The COM object it's for, which hears what happens (null: none).
+    com: *mut dialog::Dialog,
 }
 
 /// Reads a double-NUL-terminated filter list of (description, pattern).
@@ -327,25 +376,94 @@ impl FileDialog {
             folder = file[..start - 1].to_vec();
         }
         if folder.is_empty() {
-            folder = LAST_FOLDER.lock().clone();
+            folder = last_folder(&NO_ID);
         }
         if folder.is_empty() {
-            let mut buf = [0u16; 260];
-            let n = unsafe { GetCurrentDirectoryW(260, buf.as_mut_ptr()) } as usize;
-            folder = buf[..n.min(260)].to_vec();
+            folder = current_folder();
         }
+        let flags = d(96);
         FileDialog {
             save,
             owner: q(8),
             title: s(q(88)),
+            ok: Vec::new(),
+            label: Vec::new(),
             filters: unsafe { read_filters(q(24) as *const u8, unicode) },
             filter_index: d(44) as usize,
-            flags: d(96),
+            flags,
+            folders: false,
+            // The older form, names split by spaces, isn't given.
+            multi: !save && flags & OFN_ALLOWMULTISELECT != 0 && flags & OFN_EXPLORER != 0,
             def_ext: s(q(104)),
             folder: full_path(&folder),
             initial_name: file[start..].to_vec(),
-            result: Vec::new(),
+            results: Vec::new(),
+            com: core::ptr::null_mut(),
         }
+    }
+
+    /// Tell the COM object, if it's for one. False if the program refused.
+    fn tell(&self, hwnd: Hwnd, what: dialog::Event) -> bool {
+        if self.com.is_null() {
+            return true;
+        }
+        let selected = self.selected(hwnd).iter().map(|n| self.resolve(n)).collect();
+        unsafe { dialog::event(self, hwnd, dlg_text(hwnd, ID_NAME), selected, what) }
+    }
+
+    /// The names selected in the list, without a folder's brackets.
+    fn selected(&self, hwnd: Hwnd) -> Vec<Vec<u16>> {
+        let mut at = Vec::new();
+        if self.multi {
+            let n = unsafe { SendDlgItemMessageW(hwnd, ID_LIST, LB_GETSELCOUNT, 0, 0) }.max(0) as usize;
+            at.resize(n, 0i32);
+            unsafe { SendDlgItemMessageW(hwnd, ID_LIST, LB_GETSELITEMS, n, at.as_mut_ptr() as isize) };
+        } else {
+            let sel = unsafe { SendDlgItemMessageW(hwnd, ID_LIST, LB_GETCURSEL, 0, 0) };
+            if sel >= 0 {
+                at.push(sel as i32);
+            }
+        }
+        at.iter().map(|&i| list_text(hwnd, ID_LIST, i as isize)).map(|n| unbracket(&n).map(|n| n.to_vec()).unwrap_or(n)).collect()
+    }
+
+    /// Goes into a folder, if the program lets it.
+    fn enter(&mut self, hwnd: Hwnd, path: Vec<u16>) {
+        if !self.tell(hwnd, dialog::Event::Changing(path.clone())) {
+            return;
+        }
+        self.folder = path;
+        self.fill(hwnd);
+        self.tell(hwnd, dialog::Event::Changed);
+    }
+
+    /// Another file type was chosen: what's listed, and a new file's
+    /// extension.
+    fn retype(&mut self, hwnd: Hwnd) {
+        let i = unsafe { SendDlgItemMessageW(hwnd, ID_TYPES, CB_GETCURSEL, 0, 0) };
+        if i < 0 {
+            return;
+        }
+        self.filter_index = i as usize + 1;
+        if self.save && !self.def_ext.is_empty() {
+            // "*.txt" gives one; "*.*" and "*" don't.
+            let first = self.patterns().swap_remove(0);
+            let wild = |c: &u16| *c == b'*' as u16 || *c == b'?' as u16;
+            if first.starts_with(&[b'*' as u16, b'.' as u16]) && first.len() > 2 && !first[2..].iter().any(wild) {
+                let new = first[2..].to_vec();
+                let mut name = dlg_text(hwnd, ID_NAME);
+                let base = name.len().saturating_sub(self.def_ext.len());
+                let same = |a: &[u16], b: &[u16]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| lower(*a) == lower(*b));
+                if base > 1 && name[base - 1] == b'.' as u16 && same(&name[base..], &self.def_ext) {
+                    name.truncate(base);
+                    name.extend_from_slice(&new);
+                    set_text(hwnd, ID_NAME, &name);
+                }
+                self.def_ext = new;
+            }
+        }
+        self.fill(hwnd);
+        self.tell(hwnd, dialog::Event::Type);
     }
 
     fn patterns(&self) -> Vec<Vec<u16>> {
@@ -377,7 +495,7 @@ impl FileDialog {
                 if name != [b'.' as u16] && name != [b'.' as u16, b'.' as u16] {
                     if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
                         dirs.push(name);
-                    } else if patterns.iter().any(|p| matches(p, &name)) {
+                    } else if !self.folders && patterns.iter().any(|p| matches(p, &name)) {
                         files.push(name);
                     }
                 }
@@ -420,18 +538,40 @@ impl FileDialog {
     }
 
     /// The name box or a list entry was chosen: enter a folder, or accept
-    /// a file. True when the dialog should end.
-    fn choose(&mut self, hwnd: Hwnd, name: &[u16]) -> bool {
+    /// files (or a folder, when that's what is asked for). True when the
+    /// dialog should end.
+    fn choose(&mut self, hwnd: Hwnd, text: &[u16]) -> bool {
+        let quoted = quoted_names(text);
+        if self.multi && !quoted.is_empty() {
+            let paths: Vec<Vec<u16>> = quoted.iter().map(|n| self.resolve(n)).collect();
+            for p in &paths {
+                let attrs = unsafe { GetFileAttributesW(z(p).as_ptr()) };
+                if attrs == INVALID_ATTRIBUTES || attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                    self.complain(hwnd, p, "\nFile not found.\nCheck the file name and try again.");
+                    return false;
+                }
+            }
+            return self.accept(hwnd, paths);
+        }
+        let name = match quoted.first() {
+            Some(one) => &one[..],
+            None => text,
+        };
         if name.is_empty() {
             return false;
         }
-        let name = if name.len() > 2 && name[0] == b'[' as u16 && name[name.len() - 1] == b']' as u16 { &name[1..name.len() - 1] } else { name };
-        let path = self.resolve(name);
+        let mut path = self.resolve(unbracket(name).unwrap_or(name));
         let attrs = unsafe { GetFileAttributesW(z(&path).as_ptr()) };
         if attrs != INVALID_ATTRIBUTES && attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
-            self.folder = path;
-            self.fill(hwnd);
+            if self.folders {
+                return self.accept(hwnd, alloc::vec![path]);
+            }
             set_text(hwnd, ID_NAME, &[]);
+            self.enter(hwnd, path);
+            return false;
+        }
+        if self.folders {
+            self.complain(hwnd, &path, "\nFolder not found.\nCheck the name and try again.");
             return false;
         }
         // Wildcards set the filter.
@@ -441,28 +581,90 @@ impl FileDialog {
             self.fill(hwnd);
             return false;
         }
-        let mut path = path;
         let base = &path[name_start(&path)..];
         if self.save && !self.def_ext.is_empty() && !base.contains(&(b'.' as u16)) {
             path.push(b'.' as u16);
             path.extend_from_slice(&self.def_ext);
         }
+        if self.flags & OFN_NOVALIDATE != 0 {
+            return self.accept(hwnd, alloc::vec![path]);
+        }
         let exists = unsafe { GetFileAttributesW(z(&path).as_ptr()) } != INVALID_ATTRIBUTES;
-        let caption = if self.title.is_empty() { wide(if self.save { "Save As" } else { "Open" }) } else { z(&self.title) };
-        let mut msg = path.clone();
-        if !self.save && !exists && self.flags & OFN_FILEMUSTEXIST != 0 {
-            msg.extend("\nFile not found.\nCheck the file name and try again.".encode_utf16());
-            unsafe { MessageBoxW(hwnd, z(&msg).as_ptr(), caption.as_ptr(), 0x30) };
+        let folder = &path[..name_start(&path)];
+        if !exists && self.flags & (OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST) != 0 && unsafe { GetFileAttributesW(z(folder).as_ptr()) } == INVALID_ATTRIBUTES {
+            self.complain(hwnd, &path, "\nPath does not exist.\nCheck the path and try again.");
             return false;
         }
-        if self.save && exists && self.flags & OFN_OVERWRITEPROMPT != 0 {
-            msg.extend(" already exists.\nDo you want to replace it?".encode_utf16());
-            if unsafe { MessageBoxW(hwnd, z(&msg).as_ptr(), caption.as_ptr(), 0x34) } != 6 {
-                return false;
-            }
+        if !self.save && !exists && self.flags & OFN_FILEMUSTEXIST != 0 {
+            self.complain(hwnd, &path, "\nFile not found.\nCheck the file name and try again.");
+            return false;
         }
-        self.result = path;
-        true
+        if !exists && self.flags & OFN_CREATEPROMPT != 0 && !self.agrees(hwnd, &path, "\nThis file doesn't exist. Do you want to create it?") {
+            return false;
+        }
+        if self.save && exists && self.flags & OFN_OVERWRITEPROMPT != 0 && !self.agrees(hwnd, &path, " already exists.\nDo you want to replace it?") {
+            return false;
+        }
+        self.accept(hwnd, alloc::vec![path])
+    }
+
+    /// These are the answer, unless the program refuses them.
+    fn accept(&mut self, hwnd: Hwnd, paths: Vec<Vec<u16>>) -> bool {
+        self.results = paths;
+        self.tell(hwnd, dialog::Event::Ok)
+    }
+
+    fn message(&self, hwnd: Hwnd, path: &[u16], text: &str, kind: u32) -> i32 {
+        let mut msg = path.to_vec();
+        msg.extend(text.encode_utf16());
+        unsafe { MessageBoxW(hwnd, z(&msg).as_ptr(), z(&self.caption()).as_ptr(), kind) }
+    }
+    fn complain(&self, hwnd: Hwnd, path: &[u16], text: &str) {
+        self.message(hwnd, path, text, 0x30);
+    }
+    fn agrees(&self, hwnd: Hwnd, path: &[u16], text: &str) -> bool {
+        self.message(hwnd, path, text, 0x34) == 6
+    }
+
+    fn caption(&self) -> Vec<u16> {
+        if !self.title.is_empty() {
+            return self.title.clone();
+        }
+        let usual = if self.save { "Save As" } else if self.folders { "Select Folder" } else { "Open" };
+        usual.encode_utf16().collect()
+    }
+}
+
+/// "[name]", as the list has folders.
+fn unbracket(name: &[u16]) -> Option<&[u16]> {
+    match name {
+        [0x5B, inner @ .., 0x5D] if !inner.is_empty() => Some(inner),
+        _ => None,
+    }
+}
+
+/// The names in `"one" "two"`; none if there are no quotes.
+fn quoted_names(text: &[u16]) -> Vec<Vec<u16>> {
+    if !text.contains(&(b'"' as u16)) {
+        return Vec::new();
+    }
+    text.split(|&c| c == b'"' as u16).skip(1).step_by(2).filter(|n| !n.is_empty()).map(|n| n.to_vec()).collect()
+}
+
+fn state<'a>(hwnd: Hwnd) -> Option<&'a mut FileDialog> {
+    let fd = unsafe { GetPropW(hwnd, state_prop().as_ptr()) } as *mut FileDialog;
+    if fd.is_null() { None } else { Some(unsafe { &mut *fd }) }
+}
+/// From a program's handler, on a dialog that's shown.
+fn go_to(hwnd: Hwnd, folder: Vec<u16>) {
+    if let Some(fd) = state(hwnd) {
+        fd.folder = folder;
+        fd.fill(hwnd);
+    }
+}
+fn set_extension(hwnd: Hwnd, ext: Vec<u16>) {
+    if let Some(fd) = state(hwnd) {
+        fd.def_ext = ext;
     }
 }
 
@@ -484,27 +686,28 @@ unsafe extern "system" fn file_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) 
     match msg {
         WM_INITDIALOG => {
             unsafe { SetPropW(hwnd, prop.as_ptr(), lp) };
-            let fd = unsafe { &*(lp as *const FileDialog) };
+            let fd = unsafe { &mut *(lp as *mut FileDialog) };
+            for (what, _) in &fd.filters {
+                unsafe { SendDlgItemMessageW(hwnd, ID_TYPES, CB_ADDSTRING, 0, z(what).as_ptr() as isize) };
+            }
+            unsafe { SendDlgItemMessageW(hwnd, ID_TYPES, CB_SETCURSEL, fd.filter_index.max(1) - 1, 0) };
             fd.fill(hwnd);
             set_text(hwnd, ID_NAME, &fd.initial_name);
             focus_text(hwnd, ID_NAME);
+            fd.tell(hwnd, dialog::Event::Changed);
             0
         }
         WM_COMMAND => {
-            let fd = unsafe { GetPropW(hwnd, prop.as_ptr()) } as *mut FileDialog;
-            if fd.is_null() {
-                return 0;
-            }
-            let fd = unsafe { &mut *fd };
+            let Some(fd) = state(hwnd) else { return 0 };
             let (id, code) = ((wp & 0xFFFF) as u16, (wp >> 16) as u16);
             match (id as i32, code) {
                 (1, _) => {
                     let mut name = dlg_text(hwnd, ID_NAME);
                     if name.is_empty() {
-                        let sel = unsafe { SendDlgItemMessageW(hwnd, ID_LIST, LB_GETCURSEL, 0, 0) };
-                        if sel >= 0 {
-                            name = list_text(hwnd, ID_LIST, sel);
-                        }
+                        name = fd.selected(hwnd).into_iter().next().unwrap_or_default();
+                    }
+                    if name.is_empty() && fd.folders {
+                        name = fd.folder.clone(); // the one that's open
                     }
                     if fd.choose(hwnd, &name) {
                         unsafe { EndDialog(hwnd, 1) };
@@ -513,17 +716,44 @@ unsafe extern "system" fn file_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) 
                 (2, _) => unsafe {
                     EndDialog(hwnd, 0);
                 },
+                (ID_TYPES, CBN_SELCHANGE) => fd.retype(hwnd),
                 (ID_LIST, LBN_SELCHANGE) => {
-                    let sel = unsafe { SendDlgItemMessageW(hwnd, ID_LIST, LB_GETCURSEL, 0, 0) };
-                    let name = list_text(hwnd, ID_LIST, sel);
-                    if !name.is_empty() && name[0] != b'[' as u16 {
-                        set_text(hwnd, ID_NAME, &name);
+                    // Files go in the name box, or folders if that's what is
+                    // being chosen; several in quotes.
+                    let is_folder = |n: &Vec<u16>| {
+                        let a = unsafe { GetFileAttributesW(z(&fd.resolve(n)).as_ptr()) };
+                        a != INVALID_ATTRIBUTES && a & FILE_ATTRIBUTE_DIRECTORY != 0
+                    };
+                    let names: Vec<Vec<u16>> = fd.selected(hwnd).into_iter().filter(|n| is_folder(n) == fd.folders && n != &[0x2E, 0x2E]).collect();
+                    match &names[..] {
+                        [] => {}
+                        [one] => set_text(hwnd, ID_NAME, one),
+                        many => {
+                            let mut all = Vec::new();
+                            for n in many {
+                                if !all.is_empty() {
+                                    all.push(b' ' as u16);
+                                }
+                                all.push(b'"' as u16);
+                                all.extend_from_slice(n);
+                                all.push(b'"' as u16);
+                            }
+                            set_text(hwnd, ID_NAME, &all);
+                        }
                     }
+                    fd.tell(hwnd, dialog::Event::Selection);
                 }
                 (ID_LIST, LBN_DBLCLK) => {
-                    let sel = unsafe { SendDlgItemMessageW(hwnd, ID_LIST, LB_GETCURSEL, 0, 0) };
-                    let name = list_text(hwnd, ID_LIST, sel);
-                    if fd.choose(hwnd, &name) {
+                    let name = fd.selected(hwnd).into_iter().next().unwrap_or_default();
+                    if name.is_empty() {
+                        return 1;
+                    }
+                    if fd.folders {
+                        // Look inside; the button is what chooses.
+                        let path = fd.resolve(&name);
+                        set_text(hwnd, ID_NAME, &[]);
+                        fd.enter(hwnd, path);
+                    } else if fd.choose(hwnd, &name) {
                         unsafe { EndDialog(hwnd, 1) };
                     }
                 }
@@ -543,6 +773,36 @@ unsafe extern "system" fn file_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) 
     }
 }
 
+/// Shows it until it's answered (true: `results` and `folder` say how) or
+/// cancelled.
+fn run_file_dialog(fd: &mut FileDialog) -> bool {
+    let types = !fd.filters.is_empty() && !fd.folders;
+    let text = |s: &[u16], usual: &str| if s.is_empty() { alloc::string::String::from(usual) } else { alloc::string::String::from_utf16_lossy(s) };
+    let mut t = Template::new(&fd.caption(), 280, 170, if types { 9 } else { 7 });
+    label(&mut t, [7, 7, 40, 10], "Look in:");
+    t.item(0x82, ID_FOLDER as u16, 0x80, [50, 7, 223, 10], ""); // SS_NOPREFIX
+    let list = 0x1 | WS_BORDER | WS_VSCROLL | WS_TABSTOP; // LBS_NOTIFY
+    t.item(0x83, ID_LIST as u16, if fd.multi { list | 0x800 } else { list }, [7, 20, 266, 100], ""); // LBS_EXTENDEDSEL
+    label(&mut t, [7, 130, 42, 10], &text(&fd.label, if fd.folders { "Folder:" } else { "File name:" }));
+    t.item(0x81, ID_NAME as u16, 0x80 | WS_BORDER | WS_TABSTOP, [50, 128, 153, 12], ""); // ES_AUTOHSCROLL
+    if types {
+        label(&mut t, [7, 150, 42, 10], if fd.save { "Save as:" } else { "Files of type:" });
+        t.item(0x85, ID_TYPES as u16, 0x3 | WS_VSCROLL | WS_TABSTOP, [50, 147, 153, 90], ""); // CBS_DROPDOWNLIST
+    }
+    let usual = if fd.save { "&Save" } else if fd.folders { "&Select" } else { "&Open" };
+    button(&mut t, IDOK, true, [213, 127, 60, 14], &text(&fd.ok, usual));
+    button(&mut t, IDCANCEL, false, [213, 147, 60, 14], "Cancel");
+    if unsafe { DialogBoxIndirectParamW(0, t.0.as_ptr(), fd.owner, file_proc, fd as *mut FileDialog as isize) } != 1 {
+        return false;
+    }
+    // The chosen file's folder ("C:\" keeps its separator).
+    if let Some(path) = fd.results.first() {
+        let start = name_start(path);
+        fd.folder = if fd.folders { path.clone() } else { path[..if start <= 3 { start } else { start - 1 }].to_vec() };
+    }
+    true
+}
+
 /// Runs the dialog and writes the result back into the OPENFILENAME.
 unsafe fn file_dialog(ofn: *mut u8, unicode: bool, save: bool) -> Bool {
     LAST_ERROR.store(0, Ordering::Relaxed);
@@ -550,27 +810,31 @@ unsafe fn file_dialog(ofn: *mut u8, unicode: bool, save: bool) -> Bool {
         return fail(CDERR_INITIALIZATION);
     }
     let mut fd = unsafe { FileDialog::read(ofn, unicode, save) };
-    let caption = if fd.title.is_empty() { (if save { "Save As" } else { "Open" }).encode_utf16().collect() } else { fd.title.clone() };
-    let mut t = Template::new(&caption, 280, 170, 7);
-    label(&mut t, [7, 7, 40, 10], "Look in:");
-    t.item(0x82, ID_FOLDER as u16, 0x80, [50, 7, 223, 10], ""); // SS_NOPREFIX
-    t.item(0x83, ID_LIST as u16, 0x1 | WS_BORDER | WS_VSCROLL | WS_TABSTOP, [7, 20, 266, 100], ""); // LBS_NOTIFY
-    label(&mut t, [7, 130, 40, 10], "File name:");
-    t.item(0x81, ID_NAME as u16, 0x80 | WS_BORDER | WS_TABSTOP, [50, 128, 153, 12], ""); // ES_AUTOHSCROLL
-    button(&mut t, IDOK, true, [213, 127, 60, 14], if save { "&Save" } else { "&Open" });
-    button(&mut t, IDCANCEL, false, [213, 147, 60, 14], "Cancel");
-    let r = unsafe { DialogBoxIndirectParamW(0, t.0.as_ptr(), fd.owner, file_proc, &mut fd as *mut FileDialog as isize) };
-    if r != 1 {
+    if !run_file_dialog(&mut fd) {
         return 0;
     }
+    set_last_folder(&NO_ID, &fd.folder);
     // lpstrFile and nMaxFile, nFileOffset and nFileExtension, lpstrFileTitle.
     let q = |off: usize| unsafe { core::ptr::read_unaligned(ofn.add(off) as *const u64) };
     let d = |off: usize| unsafe { core::ptr::read_unaligned(ofn.add(off) as *const u32) };
-    let path = &fd.result;
-    let start = name_start(path);
-    // The chosen file's folder ("C:\\" keeps its separator).
-    *LAST_FOLDER.lock() = path[..if start <= 3 { start } else { start - 1 }].to_vec();
-    let ext = path[start..].iter().rposition(|&c| c == b'.' as u16).map_or(0, |i| start + i + 1);
+    // Several: the folder, then each name, split by NULs, with one more at
+    // the end.
+    let several = fd.results.len() > 1;
+    let (joined, path, start, ext);
+    if several {
+        let mut all = fd.folder.clone();
+        for p in &fd.results {
+            all.push(0);
+            all.extend_from_slice(&p[name_start(p)..]);
+        }
+        all.push(0);
+        joined = all;
+        (path, start, ext) = (&joined, fd.folder.len() + 1, 0);
+    } else {
+        path = &fd.results[0];
+        start = name_start(path);
+        ext = path[start..].iter().rposition(|&c| c == b'.' as u16).map_or(0, |i| start + i + 1);
+    }
     let encoded: Vec<u8> = if unicode { Vec::new() } else { alloc::string::String::from_utf16_lossy(path).into_bytes() };
     let need = if unicode { path.len() + 1 } else { encoded.len() + 1 };
     let (file, max) = (q(48), d(56) as usize);
@@ -587,7 +851,7 @@ unsafe fn file_dialog(ofn: *mut u8, unicode: bool, save: bool) -> Bool {
         // The filter index the user ended up with.
         core::ptr::write_unaligned(ofn.add(44) as *mut u32, fd.filter_index as u32);
         let (title, title_max) = (q(64), d(72) as usize);
-        if title != 0 && title_max > path.len() - start {
+        if title != 0 && !several && title_max > path.len() - start {
             write_string(title, &path[start..], unicode);
         }
     }

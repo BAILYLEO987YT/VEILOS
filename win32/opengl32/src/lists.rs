@@ -6,10 +6,11 @@
 //! and then runs it (GL_COMPILE_AND_EXECUTE). While a list plays back, or a
 //! recorded call runs, `replaying` is above 0 and nothing is recorded, so a
 //! call that is made of other calls (glTranslated is glTranslatef) is only
-//! recorded once.
+//! recorded once. The lists themselves are among the objects contexts can
+//! share (obj.rs).
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::{current, outside, with, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE};
@@ -23,7 +24,6 @@ const MAX_NESTING: u32 = 64;
 
 #[derive(Default)]
 pub struct Lists {
-    pub lists: BTreeMap<u32, Vec<Cmd>>,
     /// The list being compiled: its name, mode, and calls so far.
     pub compiling: Option<(u32, u32, Vec<Cmd>)>,
     pub replaying: u32,
@@ -70,6 +70,7 @@ pub(crate) use rec;
 
 #[no_mangle]
 pub extern "system" fn glNewList(list: u32, mode: u32) {
+    legacy!();
     outside(|c| {
         if list == 0 {
             c.err(GL_INVALID_VALUE);
@@ -85,9 +86,10 @@ pub extern "system" fn glNewList(list: u32, mode: u32) {
 
 #[no_mangle]
 pub extern "system" fn glEndList() {
+    legacy!();
     outside(|c| match c.lists.compiling.take() {
         Some((name, _, cmds)) => {
-            c.lists.lists.insert(name, cmds);
+            c.sh().lists.insert(name, Arc::new(cmds));
         }
         None => c.err(GL_INVALID_OPERATION),
     })
@@ -95,6 +97,7 @@ pub extern "system" fn glEndList() {
 
 #[no_mangle]
 pub extern "system" fn glGenLists(range: i32) -> u32 {
+    legacy!();
     outside(|c| {
         if range < 0 {
             c.err(GL_INVALID_VALUE);
@@ -106,13 +109,13 @@ pub extern "system" fn glGenLists(range: i32) -> u32 {
         // The first run of `range` free names.
         let mut first = 1u32;
         loop {
-            match (first..first + range as u32).find(|n| c.lists.lists.contains_key(n)) {
+            match (first..first + range as u32).find(|n| c.sh().lists.contains_key(n)) {
                 Some(used) => first = used + 1,
                 None => break,
             }
         }
         for n in first..first + range as u32 {
-            c.lists.lists.insert(n, Vec::new());
+            c.sh().lists.insert(n, Arc::new(Vec::new()));
         }
         first
     })
@@ -120,56 +123,59 @@ pub extern "system" fn glGenLists(range: i32) -> u32 {
 
 #[no_mangle]
 pub extern "system" fn glDeleteLists(list: u32, range: i32) {
+    legacy!();
     outside(|c| {
         if range < 0 {
             c.err(GL_INVALID_VALUE);
             return;
         }
         for n in list..list.saturating_add(range as u32) {
-            c.lists.lists.remove(&n);
+            c.sh().lists.remove(&n);
         }
     })
 }
 
 #[no_mangle]
 pub extern "system" fn glIsList(list: u32) -> u8 {
-    outside(|c| c.lists.lists.contains_key(&list) as u8)
+    legacy!();
+    outside(|c| c.sh().lists.contains_key(&list) as u8)
 }
 
 #[no_mangle]
 pub extern "system" fn glListBase(base: u32) {
+    legacy!();
     rec!(glListBase(base));
     outside(|c| c.lists.base = base)
 }
 
 /// Play list `n` back.
 fn call(n: u32) {
-    // The list is taken out while it plays (so its calls can reach the
-    // context) and put back after; a list calling itself finds it empty.
     let Some(cmds) = with(|c| {
         if c.lists.replaying >= MAX_NESTING {
             return None;
         }
-        c.lists.replaying += 1;
-        Some(c.lists.lists.remove(&n))
+        let l = c.sh().lists.get(&n).cloned();
+        if l.is_some() {
+            c.lists.replaying += 1;
+        }
+        l
     }) else {
         return;
     };
-    if let Some(cmds) = &cmds {
-        for cmd in cmds {
-            cmd();
-        }
+    for cmd in cmds.iter() {
+        cmd();
     }
-    with(|c| {
-        c.lists.replaying -= 1;
-        if let Some(cmds) = cmds {
-            c.lists.lists.entry(n).or_insert(cmds);
-        }
-    });
+    with(|c| c.lists.replaying -= 1);
+}
+
+/// Whether a call now goes into a display list.
+pub fn recording() -> bool {
+    current().is_some_and(|c| c.lists.compiling.is_some() && c.lists.replaying == 0)
 }
 
 #[no_mangle]
 pub extern "system" fn glCallList(list: u32) {
+    legacy!();
     rec!(glCallList(list));
     call(list);
 }
@@ -211,6 +217,7 @@ pub unsafe extern "system" fn glCallLists(n: i32, kind: u32, lists: *const u8) {
 }
 
 fn call_lists(names: &[u32]) {
+    legacy!();
     let base = with(|c| c.lists.base);
     for &n in names {
         call(base.wrapping_add(n));

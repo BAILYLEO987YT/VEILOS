@@ -7,8 +7,8 @@
 // of its code runs). The answer is a CPU set, the app's placement:
 //
 // - its threads not pinned to a CPU start on the least busy CPU of the set
-//   (Process::placed_cpus, nt::process::start_thread; threads never move
-//   once started, so a new placement applies to threads started after it);
+//   (Process::placed_cpus, nt::process::start_thread; such threads
+//   don't move once started, so a new placement applies to threads started after it);
 // - the CPUs it may pin threads to, and so its crews, are the set
 //   (thread.rs: veil_sys_topology's `allowed`, which veil.dll's crew runtime
 //   builds its workers from; a crew already running keeps its workers until

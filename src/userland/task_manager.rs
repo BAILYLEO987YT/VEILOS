@@ -114,9 +114,7 @@ pub fn open() {
     if live {
         let mut wm = DESKTOP_WM.lock();
         if let Some(w) = wm.windows.iter_mut().find(|w| w.id == existing) {
-            if w.state == crate::gui::desktop::WindowState::Minimized {
-                w.state = crate::gui::desktop::WindowState::Normal;
-            }
+            w.unminimize();
             w.dirty = true;
         }
         wm.focus(existing);

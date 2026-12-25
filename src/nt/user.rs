@@ -30,11 +30,12 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use nt_abi::{status, Msg, NtStatus, WindowParams, WindowPlace};
+use nt_abi::{status, Msg, NtStatus, SurfaceRef, WindowInfo, WindowLook, WindowParams, WindowPlace};
 use spin::Mutex;
 
 use crate::arch::interrupts::syscall_stack_arg as stack;
 use crate::nt::file::ptr_ok;
+use crate::sched::futex::{self, Key};
 
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_TIMER: u32 = 0x0113;
@@ -87,11 +88,53 @@ pub struct UserWindow {
     content: [AtomicI32; 4],
     /// ... and as last reported to user32.
     reported: Mutex<WindowPlace>,
+    /// Whether it was minimized (or hidden) or maximized when user32 was last
+    /// told, and desktop::STATE_CHANGES when that was looked at.
+    state_told: AtomicU32,
+    state_seen: AtomicU32,
     pub alive: AtomicBool,
     /// No desktop frame (WINDOW_POPUP).
     pub popup: bool,
+    /// Made on a desktop that isn't the one on the screen (nt/winsta.rs):
+    /// never shown.
+    off_screen: bool,
     /// A password edit in it has user32's keyboard focus (VEIL_USER_SECURE).
     secure: AtomicBool,
+    /// What user32 says of it (VEIL_USER_LOOK).
+    look: Mutex<WindowLook>,
+    /// The section user32 draws it in, for the programs its own started to
+    /// draw in too, and its layout.
+    shared: Mutex<Option<(Arc<crate::nt::objects::SectionObject>, SurfaceRef)>>,
+    /// How it's blended with what's under it: LAYER_* flags, alpha, and the
+    /// transparent colour.
+    layer: Mutex<(u32, u8, u32)>,
+    /// The parts of it that show and take the mouse, if not all.
+    shape: Mutex<Option<Vec<[i32; 4]>>>,
+}
+
+impl UserWindow {
+    /// Its pixels at (x, y), `cw` x `ch` of them at most, within the clip.
+    fn draw(&self, x: i32, y: i32, cw: u32, ch: u32) {
+        // Wait out a present that's copying: skipping would show what's
+        // behind the window for a frame, and the window would flash.
+        let s = self.surface.lock();
+        let (cw, ch) = (cw.min(s.w), ch.min(s.h));
+        let (flags, alpha, key) = *self.layer.lock();
+        if flags == 0 {
+            crate::gui::ui::draw_pixels_atomic(&s.pixels, s.w, s.h, x, y, cw, ch);
+            return;
+        }
+        let alpha = if flags & (nt_abi::LAYER_ALPHA | nt_abi::LAYER_PIXELS) != 0 { alpha as u32 } else { 255 };
+        crate::gui::ui::draw_pixels_over(&s.pixels, s.w, s.h, x, y, cw, ch, |src, under| {
+            if flags & nt_abi::LAYER_KEY != 0 && src & 0xFF_FFFF == key {
+                return under;
+            }
+            // (Premultiplied where the pixels have their own alpha.)
+            let a = if flags & nt_abi::LAYER_PIXELS != 0 { (src >> 24) * alpha / 255 } else { alpha };
+            let mix = |shift: u32| (((src >> shift & 0xFF) * alpha + (under >> shift & 0xFF) * (255 - a)) / 255).min(255) << shift;
+            mix(16) | mix(8) | mix(0)
+        });
+    }
 }
 
 static WINDOWS: Mutex<Vec<Arc<UserWindow>>> = Mutex::new(Vec::new());
@@ -101,6 +144,16 @@ static NEXT_HWND: AtomicU32 = AtomicU32::new(0x0001_0010);
 pub fn counts() -> (usize, usize) {
     let windows = WINDOWS.lock().len();
     (windows, QUEUES.lock().len())
+}
+
+/// A window handle nobody has had.
+pub fn new_hwnd() -> u32 {
+    NEXT_HWND.fetch_add(4, Ordering::Relaxed)
+}
+
+/// The process and thread of top-level window `hwnd`.
+pub fn owner_of(hwnd: u64) -> Option<(u32, u32)> {
+    by_hwnd(hwnd).filter(|w| w.alive.load(Ordering::Acquire)).map(|w| (w.pid, w.tid))
 }
 
 fn by_hwnd(hwnd: u64) -> Option<Arc<UserWindow>> {
@@ -159,6 +212,11 @@ pub fn has_windows(pid: u32) -> bool {
     WINDOWS.try_lock().map_or(true, |ws| ws.iter().any(|w| w.pid == pid && w.alive.load(Ordering::Acquire)))
 }
 
+/// Has thread `tid` a window?
+pub fn thread_has_windows(tid: u32) -> bool {
+    WINDOWS.lock().iter().any(|w| w.tid == tid && w.alive.load(Ordering::Acquire))
+}
+
 // -----| message queues |-----
 
 struct Timer {
@@ -176,6 +234,10 @@ struct Queue {
     /// with messages waiting and none asked for in 5 s, its windows are
     /// "not responding" (`update_hung`), as Windows has it.
     fetched: u64,
+    /// It's asleep until there's one: however long, it isn't stuck.
+    waiting: bool,
+    /// The pointer over its windows (SetCursor).
+    pointer: crate::gui::pointer::Look,
 }
 
 static QUEUES: Mutex<Vec<Queue>> = Mutex::new(Vec::new());
@@ -193,7 +255,7 @@ static HUNG: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 pub fn update_hung() -> bool {
     let t = now();
     let stuck: Vec<u32> = QUEUES.lock().iter()
-        .filter(|q| !q.messages.is_empty() && t.saturating_sub(q.fetched) >= HUNG_MS)
+        .filter(|q| !q.messages.is_empty() && !q.waiting && t.saturating_sub(q.fetched) >= HUNG_MS)
         .map(|q| q.tid)
         .collect();
     let list: Vec<(u32, u32)> = if stuck.is_empty() {
@@ -234,9 +296,102 @@ fn with_queue<R>(tid: u32, f: impl FnOnce(&mut Queue) -> R) -> R {
     if let Some(q) = queues.iter_mut().find(|q| q.tid == tid) {
         return f(q);
     }
-    queues.push(Queue { tid, messages: VecDeque::new(), timers: Vec::new(), fetched: now() });
+    queues.push(Queue { tid, messages: VecDeque::new(), timers: Vec::new(), fetched: now(), waiting: false, pointer: arrow() });
     let q = queues.last_mut().unwrap();
     f(q)
+}
+
+/// What thread `tid` sleeps on while it waits for a message.
+fn queue_key(tid: u32) -> Key {
+    Key { space: u32::MAX, addr: tid as u64 }
+}
+
+/// There's something new for thread `tid` to look at: a message, a timer, or
+/// a window of its that the desktop moved. (Call holding none of the locks
+/// here.)
+fn notify(tid: u32) {
+    futex::wake(queue_key(tid), u32::MAX);
+}
+
+/// Everything a thread waiting for a message is woken by: its own key, and
+/// the desktop minimizing, maximizing or bringing back some window.
+pub fn message_keys(tid: u32) -> [Key; 2] {
+    [queue_key(tid), crate::nt::io::key_of(&crate::gui::desktop::STATE_CHANGES)]
+}
+
+/// For a thread about to sleep: is anything in its queue, or due? If not,
+/// when the next thing it knows of is.
+pub fn anything(tid: u32) -> (bool, Option<u64>) {
+    let again = report_changes(tid);
+    with_queue(tid, |q| {
+        let t = now();
+        q.waiting = true;
+        let due = q.timers.iter().map(|t| t.due).chain(again.then_some(t + 1)).min();
+        (!q.messages.is_empty() || q.timers.iter().any(|x| t >= x.due), due)
+    })
+}
+
+/// It has stopped waiting.
+pub fn awake(tid: u32) {
+    with_queue(tid, |q| {
+        q.waiting = false;
+        q.fetched = now();
+    });
+}
+
+fn arrow() -> crate::gui::pointer::Look {
+    crate::gui::pointer::Look::Standard(nt_abi::cursors::ARROW_ID)
+}
+
+/// VEIL_USER_CURSOR(id, image*).
+pub fn set_pointer(id: u64, image: u64) -> NtStatus {
+    use crate::gui::pointer::{Image, Look};
+    use nt_abi::cursors::{CursorImage, Picture, MAX_SIDE};
+    let look = if image != 0 {
+        if !ptr_ok(image, core::mem::size_of::<CursorImage>()) {
+            return status::ACCESS_VIOLATION;
+        }
+        let i = unsafe { core::ptr::read_unaligned(image as *const CursorImage) };
+        if i.w == 0 || i.h == 0 || i.w > MAX_SIDE || i.h > MAX_SIDE {
+            return status::INVALID_PARAMETER;
+        }
+        let n = (i.w * i.h) as usize;
+        if !ptr_ok(i.argb, n * 4) {
+            return status::ACCESS_VIOLATION;
+        }
+        let mut argb = Vec::with_capacity(n);
+        for k in 0..n {
+            argb.push(unsafe { core::ptr::read_unaligned((i.argb as *const u32).add(k)) });
+        }
+        let hot = (i.hot_x.clamp(0, i.w as i32 - 1), i.hot_y.clamp(0, i.h as i32 - 1));
+        Look::Image(Arc::new(Image { w: i.w as i32, h: i.h as i32, hot, argb }))
+    } else if id == 0 {
+        Look::Hidden
+    } else if id <= u16::MAX as u64 && Picture::of(id as u16).is_some() {
+        Look::Standard(id as u16)
+    } else {
+        return status::INVALID_PARAMETER;
+    };
+    with_queue(current_tid(), |q| q.pointer = look);
+    crate::gui::pointer::chosen();
+    status::SUCCESS
+}
+
+/// The pointer the program with desktop window `vid` chose; Some(None) if
+/// it isn't a program's, None if that can't be told right now.
+pub fn pointer_over(vid: u32) -> Option<Option<crate::gui::pointer::Look>> {
+    let tid = WINDOWS.try_lock()?.iter().find(|w| w.vid == vid).map(|w| w.tid);
+    let Some(tid) = tid else { return Some(None) };
+    Some(Some(QUEUES.try_lock()?.iter().find(|q| q.tid == tid).map_or_else(arrow, |q| q.pointer.clone())))
+}
+
+/// The same, of the window a mouse button is held down in.
+pub fn pointer_held() -> Option<Option<crate::gui::pointer::Look>> {
+    let held = TRACK.try_lock()?.capture;
+    match held {
+        Some((vid, _)) => pointer_over(vid),
+        None => Some(None),
+    }
 }
 
 fn cursor() -> (i32, i32) {
@@ -244,7 +399,7 @@ fn cursor() -> (i32, i32) {
     (m.x as i32, m.y as i32)
 }
 
-fn post_to(tid: u32, hwnd: u64, message: u32, wparam: u64, lparam: u64) {
+pub fn post_to(tid: u32, hwnd: u64, message: u32, wparam: u64, lparam: u64) {
     let (x, y) = cursor();
     let msg = Msg { hwnd, message, wparam, lparam, time: now() as u32, pt_x: x, pt_y: y, private: 0 };
     with_queue(tid, |q| {
@@ -253,6 +408,7 @@ fn post_to(tid: u32, hwnd: u64, message: u32, wparam: u64, lparam: u64) {
             q.messages.push_back(msg);
         }
     });
+    notify(tid);
 }
 
 // -----| questions the kernel asks (the end of a session) |-----
@@ -297,6 +453,7 @@ pub fn ask(hwnd: u32, message: u32, wparam: u64, lparam: u64) -> Option<u32> {
     let (x, y) = cursor();
     let msg = Msg { hwnd: hwnd as u64, message, wparam, lparam, time: now() as u32, pt_x: x, pt_y: y, private: token };
     with_queue(win.tid, |q| q.messages.push_back(msg));
+    notify(win.tid);
     Some(token)
 }
 
@@ -311,6 +468,7 @@ pub fn ask_at(hwnd: u32, message: u32, wparam: u64, lparam: u64, x: i32, y: i32)
     QUESTIONS.lock().push(Question { token, pid: win.pid, answer: None });
     let msg = Msg { hwnd: hwnd as u64, message, wparam, lparam, time: now() as u32, pt_x: x, pt_y: y, private: token };
     with_queue(win.tid, |q| q.messages.push_back(msg));
+    notify(win.tid);
     Some(token)
 }
 
@@ -429,6 +587,7 @@ pub fn thread_exited(tid: u32) {
 /// The process is gone: close its windows.
 pub fn process_exited(pid: u32) {
     DROPS.lock().retain(|d| d.pid != pid);
+    RAW.lock().retain(|r| r.pid != pid);
     let gone: Vec<Arc<UserWindow>> = {
         let mut windows = WINDOWS.lock();
         let (gone, keep) = core::mem::take(&mut *windows).into_iter().partition(|w| w.pid == pid);
@@ -440,6 +599,7 @@ pub fn process_exited(pid: u32) {
         close_desktop_window(w.vid);
     }
     QUESTIONS.lock().retain(|q| q.pid != pid);
+    crate::nt::sent::process_exited(pid);
 }
 
 fn close_desktop_window(vid: u32) {
@@ -456,8 +616,12 @@ fn close_desktop_window(vid: u32) {
 /// The desktop is painting window `vid`'s content at this rectangle.
 pub fn set_content_rect(vid: u32, x: i32, y: i32, w: u32, h: u32) {
     if let Some(win) = WINDOWS.try_lock().and_then(|ws| ws.iter().find(|w| w.vid == vid).cloned()) {
+        let mut moved = false;
         for (slot, v) in win.content.iter().zip([x, y, w as i32, h as i32]) {
-            slot.store(v, Ordering::Relaxed);
+            moved |= slot.swap(v, Ordering::Relaxed) != v;
+        }
+        if moved {
+            notify(win.tid);
         }
     }
 }
@@ -487,9 +651,13 @@ pub fn deliver(vid: u32, message: u32, wparam: u64, lparam: u64) -> bool {
                 if message == WM_LBUTTONDOWN { (WM_LBUTTONUP, m.left_button) } else { (WM_RBUTTONUP, m.right_button) }
             };
             if message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN {
+                let mut t = TRACK.lock();
+                t.pressed = (sx, sy);
                 if held {
-                    TRACK.lock().capture = Some((vid, up));
+                    t.capture = Some((vid, up));
                 } else {
+                    t.released = t.last;
+                    drop(t);
                     // Released before the click got here.
                     post_to(win.tid, hwnd, up, modifier_keys(), lp);
                 }
@@ -525,12 +693,18 @@ pub fn deliver(vid: u32, message: u32, wparam: u64, lparam: u64) -> bool {
 struct MouseTrack {
     /// A window a button went down in, and the message when it comes up.
     capture: Option<(u32, u32)>,
+    /// Where on the screen it went down.
+    pressed: (i32, i32),
+    /// Where it was let go.
+    released: (i32, i32),
     /// The window under the pointer.
     hover: u32,
     last: (i32, i32),
+    /// The left and right buttons at the last look.
+    buttons: (bool, bool),
 }
 
-static TRACK: Mutex<MouseTrack> = Mutex::new(MouseTrack { capture: None, hover: 0, last: (-1, -1) });
+static TRACK: Mutex<MouseTrack> = Mutex::new(MouseTrack { capture: None, pressed: (0, 0), released: (0, 0), hover: 0, last: (-1, -1), buttons: (false, false) });
 
 const WM_MOUSEWHEEL: u32 = 0x020A;
 /// The pointer left this window.
@@ -546,21 +720,210 @@ fn client_lparam(win: &UserWindow, x: i32, y: i32) -> u64 {
     ((cy as u16 as u64) << 16) | cx as u16 as u64
 }
 
+/// In a waiting message's `private`: it's a move from the desktop, not one a
+/// program posted, which says what that program wants it to. (Others' are
+/// tokens, counted up from 1.)
+const DESKTOPS: u32 = u32::MAX;
+
 /// A mouse move replaces one the program hasn't taken yet: a slow program
 /// sees where the pointer is now, not everywhere it has been.
-fn post_move(win: &UserWindow, wparam: u64, lparam: u64) {
-    let (x, y) = cursor();
-    let msg = Msg { hwnd: win.hwnd as u64, message: WM_MOUSEMOVE, wparam, lparam, time: now() as u32, pt_x: x, pt_y: y, private: 0 };
+fn post_move(win: &UserWindow, wparam: u64, x: i32, y: i32) {
+    let msg = Msg { hwnd: win.hwnd as u64, message: WM_MOUSEMOVE, wparam, lparam: client_lparam(win, x, y), time: now() as u32, pt_x: x, pt_y: y, private: DESKTOPS };
     with_queue(win.tid, |q| match q.messages.back_mut() {
-        Some(last) if last.message == WM_MOUSEMOVE && last.hwnd == msg.hwnd => *last = msg,
+        Some(last) if last.private == DESKTOPS && last.hwnd == msg.hwnd => *last = msg,
         _ => q.messages.push_back(msg),
     });
+    notify(win.tid);
+}
+
+/// The program with the window in front, if that has the keyboard and mouse
+/// (not a menu or question of the desktop's); 0 if none has. None: that
+/// can't be told right now.
+fn in_front() -> Option<u32> {
+    let focused = crate::gui::desktop::DESKTOP_WM.try_lock()?.focused_id;
+    if crate::gui::desktop::dialog_has_keys() {
+        FRONT.store(0, Ordering::Relaxed);
+        return Some(0);
+    }
+    let pid = focused.and_then(by_vid).map_or(0, |w| w.pid);
+    FRONT.store(pid, Ordering::Relaxed);
+    Some(pid)
+}
+
+/// Who it was, last time it could be told.
+static FRONT: AtomicU32 = AtomicU32::new(0);
+
+/// Who keeps the pointer in a rectangle (ClipCursor); 0: nobody.
+static CLIPPER: AtomicU32 = AtomicU32::new(0);
+
+/// Is the pointer kept in by the program of window `vid`, with (x, y) in the
+/// window's content? Then that's the program's to the very edge: its clip
+/// ends there, and the desktop's resize border isn't in its way (on Windows
+/// that's outside the client area).
+pub fn keeps_pointer(vid: u32, x: i32, y: i32) -> bool {
+    let clipper = CLIPPER.load(Ordering::Acquire);
+    clipper != 0
+        && WINDOWS.try_lock().and_then(|ws| ws.iter().find(|w| w.vid == vid).cloned())
+            .is_some_and(|w| w.pid == clipper && in_content(&w, x, y))
+}
+
+fn in_content(win: &UserWindow, x: i32, y: i32) -> bool {
+    let [l, t, w, h] = [0, 1, 2, 3].map(|i| win.content[i].load(Ordering::Relaxed));
+    x >= l && y >= t && x < l + w && y < t + h
+}
+
+/// A mouse message is taken from the queue: the program now knows where the
+/// pointer is. A move says where that is now, as on Windows, not where it was
+/// when the desktop last looked, unless (`old`) other mouse messages follow.
+fn tell_mouse(m: &mut Msg, old: bool) {
+    let desktops = m.private == DESKTOPS;
+    if desktops {
+        m.private = 0;
+    }
+    let Some(win) = by_hwnd(m.hwnd) else { return };
+    let mut mouse = crate::task::mouse::MOUSE_STATE.lock();
+    let (x, y) = (mouse.x, mouse.y);
+    // Held down, it's the window's wherever it goes.
+    if desktops && !old && (m.wparam & 3 != 0 || in_content(&win, x, y)) {
+        (m.pt_x, m.pt_y) = (x, y);
+        m.lparam = client_lparam(&win, x, y);
+    }
+    mouse.tell(win.pid, m.pt_x, m.pt_y);
+    if m.message == WM_MOUSEMOVE {
+        mouse.took_move(current_tid(), m.pt_x, m.pt_y);
+    }
+}
+
+/// VEIL_USER_MOUSE(what, at*).
+pub fn set_mouse(pid: u32, what: u64, at: u64) -> NtStatus {
+    if what > 1 || what == 0 && at == 0 {
+        return status::INVALID_PARAMETER;
+    }
+    let r = if at == 0 {
+        None
+    } else if ptr_ok(at, 16) {
+        Some(unsafe { core::ptr::read_unaligned(at as *const [i32; 4]) })
+    } else {
+        return status::ACCESS_VIOLATION;
+    };
+    if r.is_none() {
+        if CLIPPER.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            crate::task::mouse::set_clip(None);
+        }
+        return status::SUCCESS;
+    }
+    let front = loop {
+        match in_front() {
+            Some(p) => break p,
+            None => crate::nt::syscalls::wait_a_little(),
+        }
+    };
+    if front != pid || crate::security::secure_input::owner().is_some_and(|o| o != pid) {
+        return status::ACCESS_DENIED;
+    }
+    let r = r.unwrap();
+    if what == 0 {
+        crate::task::mouse::move_to(pid, r[0], r[1]);
+    } else {
+        if r[2] <= r[0] || r[3] <= r[1] {
+            return status::INVALID_PARAMETER;
+        }
+        CLIPPER.store(pid, Ordering::Release);
+        crate::task::mouse::set_clip(Some(r));
+    }
+    status::SUCCESS
+}
+
+/// A process that asked for raw input from a device.
+struct Raw {
+    pid: u32,
+    device: u64,
+    how: u64,
+    hwnd: u64,
+}
+
+static RAW: Mutex<Vec<Raw>> = Mutex::new(Vec::new());
+
+/// VEIL_USER_RAW(device, how, hwnd).
+pub fn set_raw(pid: u32, device: u64, how: u64, hwnd: u64) -> NtStatus {
+    use nt_abi::raw::*;
+    if device > KEYBOARD || how > ALWAYS {
+        return status::INVALID_PARAMETER;
+    }
+    if hwnd != 0 && by_hwnd(hwnd).is_none_or(|w| w.pid != pid) {
+        return status::INVALID_HANDLE;
+    }
+    let mut raw = RAW.lock();
+    raw.retain(|r| r.pid != pid || r.device != device);
+    if how != OFF {
+        raw.push(Raw { pid, device, how, hwnd });
+    }
+    status::SUCCESS
+}
+
+/// WM_INPUT for whoever asked: `input` as `nt_abi::raw` packs it.
+fn post_raw(device: u64, input: u64) {
+    const WM_INPUT: u32 = 0x00FF;
+    let front = in_front().unwrap_or_else(|| FRONT.load(Ordering::Relaxed));
+    // While a password is typed only its program hears of it.
+    let secure = crate::security::secure_input::owner();
+    let targets: Vec<(u64, bool)> = RAW.lock().iter()
+        .filter(|r| r.device == device && (r.pid == front || r.how == nt_abi::raw::ALWAYS) && secure.is_none_or(|o| o == r.pid))
+        .map(|r| (r.hwnd, r.pid == front))
+        .collect();
+    for (hwnd, ahead) in targets {
+        let win = if hwnd != 0 {
+            by_hwnd(hwnd)
+        } else {
+            crate::gui::desktop::DESKTOP_WM.try_lock().and_then(|wm| wm.focused_id).and_then(by_vid)
+        };
+        let Some(win) = win else { continue };
+        let input = if ahead { input } else { input | nt_abi::raw::BEHIND };
+        // Movement the program hasn't read yet adds up.
+        let joined = with_queue(win.tid, |q| {
+            use nt_abi::raw::{mouse, unpack, Input};
+            let Some(last) = q.messages.back_mut().filter(|m| m.message == WM_INPUT && m.hwnd == win.hwnd as u64) else { return false };
+            match (unpack(last.lparam), unpack(input)) {
+                (Some(Input::Mouse { dx: a, dy: b, buttons: 0, .. }), Some(Input::Mouse { dx, dy, buttons: 0, .. })) => {
+                    last.lparam = mouse(a + dx, b + dy, 0, 0) | last.lparam & nt_abi::raw::BEHIND;
+                    true
+                }
+                _ => false,
+            }
+        });
+        if !joined {
+            post_to(win.tid, win.hwnd as u64, WM_INPUT, !ahead as u64, input);
+        }
+    }
+}
+
+fn raw_mouse(before: (bool, bool), left: bool, right: bool, wheel: i32) {
+    let (dx, dy) = crate::task::mouse::take_raw();
+    let change = |was: bool, is: bool, down: u16| match (was, is) {
+        (false, true) => down,
+        (true, false) => down << 1,
+        _ => 0,
+    };
+    // RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_WHEEL.
+    let buttons = change(before.0, left, 1) | change(before.1, right, 4) | if wheel != 0 { 0x400 } else { 0 };
+    if (dx, dy, buttons) != (0, 0, 0) && !RAW.lock().is_empty() {
+        post_raw(nt_abi::raw::MOUSE, nt_abi::raw::mouse(dx, dy, buttons, -wheel));
+    }
 }
 
 /// Every desktop poll: movement, button releases and the wheel.
 pub fn mouse_tick(x: i32, y: i32, left: bool, right: bool, wheel: i32) {
+    // Another program came to the front: the pointer isn't kept in.
+    let clipper = CLIPPER.load(Ordering::Acquire);
+    if clipper != 0 && in_front().is_some_and(|p| p != clipper) {
+        CLIPPER.store(0, Ordering::Release);
+        crate::task::mouse::set_clip(None);
+    }
     let Some(mut t) = TRACK.try_lock() else { return };
-    let moved = t.last != (x, y);
+    let before = core::mem::replace(&mut t.buttons, (left, right));
+    raw_mouse(before, left, right, wheel);
+    let stirred = crate::task::mouse::MOUSE_STATE.lock().stirred();
+    let moved = stirred || t.last != (x, y);
     t.last = (x, y);
     let buttons = left as u64 | (right as u64) << 1 | modifier_keys();
     if let Some((vid, up)) = t.capture {
@@ -569,8 +932,9 @@ pub fn mouse_tick(x: i32, y: i32, left: bool, right: bool, wheel: i32) {
             Some(win) if !held => {
                 post_to(win.tid, win.hwnd as u64, up, buttons, client_lparam(&win, x, y));
                 t.capture = None;
+                t.released = (x, y);
             }
-            Some(win) if moved => post_move(&win, buttons, client_lparam(&win, x, y)),
+            Some(win) if moved => post_move(&win, buttons, x, y),
             Some(_) => {}
             None => t.capture = None,
         }
@@ -591,7 +955,7 @@ pub fn mouse_tick(x: i32, y: i32, left: bool, right: bool, wheel: i32) {
     }
     let Some(win) = by_vid(under) else { return };
     if moved && t.capture.is_none() {
-        post_move(&win, buttons, client_lparam(&win, x, y));
+        post_move(&win, buttons, x, y);
     }
     if wheel != 0 {
         // One notch is WHEEL_DELTA (120); forward, away from the user, is
@@ -853,6 +1217,19 @@ pub fn key_event(key: pc_keyboard::KeyCode, state: pc_keyboard::KeyState) -> boo
                 SHOWN[v as usize].store((toggled & 2) | down as u8, Ordering::Relaxed);
             }
         }
+        let message = |alt: bool| {
+            let sys = (alt && !key_down(VK_CONTROL)) || vk == VK_F10 || vk == VK_MENU;
+            match (down, sys) {
+                (true, false) => WM_KEYDOWN,
+                (false, false) => WM_KEYUP,
+                (true, true) => WM_SYSKEYDOWN,
+                (false, true) => WM_SYSKEYUP,
+            }
+        };
+        if !RAW.lock().is_empty() {
+            let flags = !down as u8 | (ext as u8) << 1;
+            post_raw(nt_abi::raw::KEYBOARD, nt_abi::raw::key(vk as u8, scan as u8, flags, message(key_down(VK_MENU)) as u16));
+        }
         let Some(win) = target.as_ref() else { continue };
         if dialog && down {
             continue;
@@ -863,13 +1240,7 @@ pub fn key_event(key: pc_keyboard::KeyCode, state: pc_keyboard::KeyState) -> boo
             continue;
         }
         let alt = key_down(VK_MENU);
-        let sys = (alt && !key_down(VK_CONTROL)) || vk == VK_F10 || vk == VK_MENU;
-        let message = match (down, sys) {
-            (true, false) => WM_KEYDOWN,
-            (false, false) => WM_KEYUP,
-            (true, true) => WM_SYSKEYDOWN,
-            (false, true) => WM_SYSKEYUP,
-        };
+        let message = message(alt);
         // lParam: repeat count, scan code, extended, context (Alt), previous
         // state, transition.
         let lp = 1 | (scan as u64) << 16 | (ext as u64) << 24 | ((alt && vk != VK_MENU) as u64) << 29
@@ -927,10 +1298,16 @@ impl crate::gui::gui_toolkit::Widget for PixelWidget {
         let w = &self.window;
         let (x, y) = (w.content[0].load(Ordering::Relaxed), w.content[1].load(Ordering::Relaxed));
         let (cw, ch) = (w.content[2].load(Ordering::Relaxed).max(0) as u32, w.content[3].load(Ordering::Relaxed).max(0) as u32);
-        // Wait out a present that's copying: skipping would show what's
-        // behind the window for a frame, and the window would flash.
-        let s = w.surface.lock();
-        crate::gui::ui::draw_pixels_atomic(&s.pixels, s.w, s.h, x, y, cw.min(s.w), ch.min(s.h));
+        let shape = w.shape.lock().clone();
+        let Some(shape) = shape else {
+            w.draw(x, y, cw, ch);
+            return;
+        };
+        for r in shape {
+            crate::gui::ui::clip_set(x + r[0], y + r[1], (r[2] - r[0]).max(0) as u32, (r[3] - r[1]).max(0) as u32);
+            w.draw(x, y, cw, ch);
+        }
+        crate::gui::ui::clip_reset();
     }
     fn handle_event(&mut self, _ev: crate::gui::gui_toolkit::WidgetEvent) -> bool {
         false
@@ -967,7 +1344,7 @@ fn read_title(p: u64) -> String {
     s
 }
 
-fn current_tid() -> u32 {
+pub fn current_tid() -> u32 {
     unsafe { (*crate::sched::kthread::current_user()).tid }
 }
 
@@ -990,10 +1367,12 @@ fn refuse_while_secure(pid: u32, win_pid: u32, what: &str) -> bool {
 }
 
 /// VEIL_USER_CREATE_WINDOW(params*, hwnd_out*).
-pub fn create_window(pid: u32, params: u64, out: u64) -> NtStatus {
+pub fn create_window(proc: &crate::sched::process::Process, params: u64, out: u64) -> NtStatus {
     if !ptr_ok(params, core::mem::size_of::<WindowParams>()) || !ptr_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
+    let pid = proc.pid;
+    let off_screen = !crate::nt::winsta::current_desktop(proc).on_screen();
     let p = unsafe { core::ptr::read_unaligned(params as *const WindowParams) };
     let (cw, ch) = (p.client_w.clamp(1, 4096), p.client_h.clamp(1, 4096));
     let title = read_title(p.title);
@@ -1010,16 +1389,21 @@ pub fn create_window(pid: u32, params: u64, out: u64) -> NtStatus {
                 dw.resizable = false;
                 dw.rect = crate::gui::gui_toolkit::Rect::new(p.x, p.y, cw, ch);
             }
+        }
+        // Nor does one that isn't shown take the keyboard: what is typed
+        // would go where nobody sees it. user32 creates every window hidden,
+        // and ShowWindow gives it the focus if it's to have it.
+        if popup || off_screen || p.flags & nt_abi::WINDOW_VISIBLE == 0 {
             wm.focused_id = focused;
         }
-        if p.flags & nt_abi::WINDOW_OWNED != 0 {
+        if p.flags & nt_abi::WINDOW_OWNED != 0 || off_screen {
             if let Some(dw) = wm.windows.iter_mut().find(|w| w.id == vid) {
                 dw.taskbar = false;
             }
         }
         vid
     };
-    let hwnd = NEXT_HWND.fetch_add(4, Ordering::Relaxed);
+    let hwnd = new_hwnd();
     let win = Arc::new(UserWindow {
         hwnd,
         pid,
@@ -1027,10 +1411,17 @@ pub fn create_window(pid: u32, params: u64, out: u64) -> NtStatus {
         vid,
         surface: Mutex::new(Surface::new(cw, ch)),
         content: [AtomicI32::new(p.x + border as i32), AtomicI32::new(p.y + title_h as i32), AtomicI32::new(cw as i32), AtomicI32::new(ch as i32)],
+        state_told: AtomicU32::new(0),
+        state_seen: AtomicU32::new(0),
         reported: Mutex::new(WindowPlace { x: p.x + border as i32, y: p.y + title_h as i32, w: cw, h: ch }),
         alive: AtomicBool::new(true),
         popup,
+        off_screen,
         secure: AtomicBool::new(false),
+        look: Mutex::new(WindowLook::default()),
+        shared: Mutex::new(None),
+        layer: Mutex::new((0, 255, 0)),
+        shape: Mutex::new(None),
     });
     {
         let mut wm = crate::gui::desktop::DESKTOP_WM.lock();
@@ -1041,7 +1432,7 @@ pub fn create_window(pid: u32, params: u64, out: u64) -> NtStatus {
                 flags: crate::gui::gui_toolkit::WidgetFlags::active(),
                 window: win.clone(),
             }));
-            if p.flags & nt_abi::WINDOW_VISIBLE == 0 {
+            if p.flags & nt_abi::WINDOW_VISIBLE == 0 || off_screen {
                 dw.state = crate::gui::desktop::WindowState::Minimized;
             }
         }
@@ -1075,7 +1466,9 @@ pub fn destroy_window(pid: u32, hwnd: u64) -> NtStatus {
 
 pub fn show_window(pid: u32, hwnd: u64, show: u64) -> NtStatus {
     let Some(win) = by_hwnd(hwnd) else { return status::INVALID_HANDLE };
-    use crate::gui::desktop::WindowState;
+    if win.off_screen {
+        return status::SUCCESS; // Shown, where nobody can see it.
+    }
     use crate::security::secure_input;
     // While a password is typed, another program neither hides the window
     // it's typed in nor takes the focus (SetForegroundWindow).
@@ -1095,15 +1488,24 @@ pub fn show_window(pid: u32, hwnd: u64, show: u64) -> NtStatus {
     let mut wm = crate::gui::desktop::DESKTOP_WM.lock();
     if let Some(dw) = wm.windows.iter_mut().find(|w| w.id == win.vid) {
         match show as u32 {
-            0 | 2 => dw.state = WindowState::Minimized,
-            3 => dw.state = WindowState::Maximized,
-            _ => {
-                if dw.state == WindowState::Minimized {
-                    dw.state = WindowState::Normal;
-                }
-            }
+            0 | 2 => dw.minimize(),
+            3 => dw.maximize(),
+            5 => dw.restore(),
+            _ => dw.unminimize(),
         }
         dw.dirty = true;
+        // The caller finds it at its new place already, as after ShowWindow
+        // on Windows; another process's window hears of it (report_changes).
+        let c = dw.content_rect();
+        set_content_rect(win.vid, c.x, c.y, c.w, c.h);
+        if win.pid == pid {
+            let place = WindowPlace { x: c.x, y: c.y, w: c.w.max(1), h: c.h.max(1) };
+            *win.reported.lock() = place;
+            let mut s = win.surface.lock();
+            if s.w != place.w || s.h != place.h {
+                s.resize(place.w, place.h);
+            }
+        }
     }
     if focus {
         wm.focus(win.vid);
@@ -1152,7 +1554,7 @@ pub fn set_pos(pid: u32, hwnd: u64, place: u64, flags: u64) -> NtStatus {
         return status::ACCESS_VIOLATION;
     }
     let p = unsafe { core::ptr::read_unaligned(place as *const WindowPlace) };
-    let (title_h, border) = frame(win.popup);
+    let (title_h, border) = frame(win.popup || win.look.lock().bare != 0);
     if let Some(dw) = crate::gui::desktop::DESKTOP_WM.lock().windows.iter_mut().find(|w| w.id == win.vid) {
         if flags & 1 != 0 {
             dw.rect.x = p.x;
@@ -1190,15 +1592,247 @@ pub fn get_pos(hwnd: u64, out: u64) -> NtStatus {
     status::SUCCESS
 }
 
+/// May process `pid` draw in `win`? A window's pixels are its program's, and
+/// another program painting over them (a fake password prompt in a real
+/// window) is refused; but a program may have others do its drawing, as a
+/// browser has its GPU process, so those it started (and those they did) may.
+/// Not while it takes a password (sec.input).
+fn may_draw(pid: u32, win: &UserWindow) -> bool {
+    if pid == win.pid {
+        return true;
+    }
+    if refuse_while_secure(pid, win.pid, "drawing in a window of the program taking a password") {
+        return false;
+    }
+    let processes = crate::sched::process::PROCESSOR.lock();
+    let mut p = pid;
+    for _ in 0..16 {
+        match processes.find(p).map(|p| p.parent_pid.load(Ordering::Relaxed)) {
+            Some(parent) if parent == win.pid => return true,
+            Some(parent) if parent != 0 => p = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// VEIL_USER_SURFACE(hwnd, surface*).
+pub fn set_surface(proc: &Arc<crate::sched::process::Process>, hwnd: u64, surface: u64) -> NtStatus {
+    let Some(win) = by_hwnd(hwnd).filter(|w| w.pid == proc.pid) else { return status::INVALID_HANDLE };
+    if !ptr_ok(surface, core::mem::size_of::<SurfaceRef>()) {
+        return status::ACCESS_VIOLATION;
+    }
+    let mut r = unsafe { core::ptr::read_unaligned(surface as *const SurfaceRef) };
+    let Some(crate::nt::objects::KernelObjectRef::Section(section)) = crate::nt::process::object(proc, r.section) else {
+        return status::INVALID_HANDLE;
+    };
+    static SERIAL: AtomicU32 = AtomicU32::new(1);
+    r.serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    *win.shared.lock() = Some((section, r));
+    status::SUCCESS
+}
+
+/// VEIL_USER_OPEN_SURFACE(hwnd, surface*).
+pub fn open_surface(proc: &Arc<crate::sched::process::Process>, hwnd: u64, surface: u64) -> NtStatus {
+    let Some(win) = by_hwnd(hwnd) else { return status::INVALID_HANDLE };
+    if !ptr_ok(surface, core::mem::size_of::<SurfaceRef>()) {
+        return status::ACCESS_VIOLATION;
+    }
+    if !may_draw(proc.pid, &win) {
+        return status::ACCESS_DENIED;
+    }
+    let Some((section, mut r)) = win.shared.lock().clone() else { return status::INVALID_HANDLE };
+    let out = surface as *mut SurfaceRef;
+    r.section = 0;
+    if unsafe { (*out).serial } != r.serial {
+        // SECTION_QUERY | SECTION_MAP_WRITE | SECTION_MAP_READ
+        r.section = proc.handles.lock().allocate_ref(crate::nt::objects::KernelObjectRef::Section(section), 7, 0) as u64;
+    }
+    unsafe { *out = r };
+    status::SUCCESS
+}
+
+/// VEIL_USER_LOOK(hwnd, look*): when the window starts or stops drawing its
+/// own frame, its pixels stay where they are and the desktop's comes or goes
+/// around them.
+pub fn set_look(pid: u32, hwnd: u64, look: u64) -> NtStatus {
+    let Some(win) = by_hwnd(hwnd).filter(|w| w.pid == pid) else { return status::INVALID_HANDLE };
+    if !ptr_ok(look, core::mem::size_of::<WindowLook>()) {
+        return status::ACCESS_VIOLATION;
+    }
+    let new = unsafe { core::ptr::read_unaligned(look as *const WindowLook) };
+    let old = core::mem::replace(&mut *win.look.lock(), new);
+    if win.popup || (old.bare != 0) == (new.bare != 0) {
+        return status::SUCCESS;
+    }
+    if let Some(dw) = crate::gui::desktop::DESKTOP_WM.lock().windows.iter_mut().find(|w| w.id == win.vid) {
+        let bare = new.bare != 0;
+        let (title_h, border) = frame(false);
+        let around = |r: crate::gui::gui_toolkit::Rect| {
+            let (x, y) = (border as i32, title_h as i32);
+            if bare {
+                crate::gui::gui_toolkit::Rect::new(r.x + x, r.y + y, r.w.saturating_sub(2 * border), r.h.saturating_sub(title_h))
+            } else {
+                crate::gui::gui_toolkit::Rect::new(r.x - x, r.y - y, r.w + 2 * border, r.h + title_h)
+            }
+        };
+        dw.scripted_frame = bare;
+        dw.saved_rect = around(dw.saved_rect);
+        // A maximized one fills the same room, frame or not.
+        if dw.state != crate::gui::desktop::WindowState::Maximized {
+            dw.rect = around(dw.rect);
+        }
+        dw.dirty = true;
+        let c = dw.content_rect();
+        set_content_rect(win.vid, c.x, c.y, c.w, c.h);
+    }
+    status::SUCCESS
+}
+
+/// VEIL_USER_INFO(hwnd, info*).
+pub fn info(hwnd: u64, out: u64) -> NtStatus {
+    let Some(win) = by_hwnd(hwnd) else { return status::INVALID_HANDLE };
+    if !ptr_ok(out, core::mem::size_of::<WindowInfo>()) {
+        return status::ACCESS_VIOLATION;
+    }
+    use crate::gui::desktop::WindowState;
+    let place = *win.reported.lock();
+    let (state, normal, order) = match crate::gui::desktop::DESKTOP_WM.lock().windows.iter().find(|w| w.id == win.vid) {
+        Some(w) => {
+            let state = match w.state {
+                WindowState::Minimized => 1,
+                WindowState::Maximized => 2,
+                _ => 0,
+            };
+            // Its content's rectangle, at its own place.
+            let (c, n) = (w.content_rect(), w.normal_rect());
+            let normal = WindowPlace {
+                x: n.x + c.x - w.rect.x,
+                y: n.y + c.y - w.rect.y,
+                w: n.w.saturating_sub(w.rect.w.saturating_sub(c.w)),
+                h: n.h.saturating_sub(w.rect.h.saturating_sub(c.h)),
+            };
+            (state, normal, w.z_order)
+        }
+        None => (0, place, 0),
+    };
+    let i = WindowInfo { look: *win.look.lock(), place, normal, pid: win.pid, tid: win.tid, state, order };
+    unsafe { *(out as *mut WindowInfo) = i };
+    status::SUCCESS
+}
+
+/// VEIL_USER_LAYER(hwnd, flags, alpha, key).
+pub fn set_layer(pid: u32, hwnd: u64, flags: u64, alpha: u64, key: u64) -> NtStatus {
+    let Some(win) = by_hwnd(hwnd).filter(|w| w.pid == pid) else { return status::INVALID_HANDLE };
+    *win.layer.lock() = (flags as u32, alpha as u8, key as u32 & 0xFF_FFFF);
+    crate::userland::apps::TERMINAL_OUTPUT.store(true, Ordering::Release);
+    status::SUCCESS
+}
+
+/// VEIL_USER_SHAPE(hwnd, rects*, count).
+pub fn set_shape(pid: u32, hwnd: u64, rects: u64, count: u64) -> NtStatus {
+    let Some(win) = by_hwnd(hwnd).filter(|w| w.pid == pid) else { return status::INVALID_HANDLE };
+    let n = count as u32 as usize;
+    if n > 65536 {
+        return status::INVALID_PARAMETER;
+    }
+    if rects != 0 && n > 0 && !ptr_ok(rects, n * 16) {
+        return status::ACCESS_VIOLATION;
+    }
+    let at = |i: usize| unsafe { core::ptr::read_unaligned((rects as *const [i32; 4]).add(i)) };
+    *win.shape.lock() = (rects != 0).then(|| (0..n).map(at).collect());
+    crate::userland::apps::TERMINAL_OUTPUT.store(true, Ordering::Release);
+    status::SUCCESS
+}
+
+/// Whether desktop window `vid` has a shape (SetWindowRgn).
+pub fn has_shape(vid: u32) -> bool {
+    WINDOWS.try_lock().is_some_and(|ws| ws.iter().any(|w| w.vid == vid && w.shape.lock().is_some()))
+}
+
+/// Whether desktop window `vid` takes the mouse at (x, y) on the screen: not
+/// outside its shape, nor where a layered window can't be seen, nor
+/// anywhere in one that asks for that (WS_EX_TRANSPARENT).
+pub fn takes_mouse(vid: u32, x: i32, y: i32) -> bool {
+    const WS_EX_LAYERED: u32 = 0x0008_0000;
+    const WS_EX_TRANSPARENT: u32 = 0x20;
+    let Some(win) = WINDOWS.try_lock().and_then(|ws| ws.iter().find(|w| w.vid == vid).cloned()) else { return true };
+    let (x, y) = (x - win.content[0].load(Ordering::Relaxed), y - win.content[1].load(Ordering::Relaxed));
+    if win.shape.lock().as_ref().is_some_and(|s| !s.iter().any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])) {
+        return false;
+    }
+    let ex_style = win.look.lock().ex_style;
+    if ex_style & WS_EX_LAYERED == 0 {
+        return true;
+    }
+    if ex_style & WS_EX_TRANSPARENT != 0 {
+        return false;
+    }
+    let (flags, _, key) = *win.layer.lock();
+    let s = win.surface.lock();
+    if x < 0 || y < 0 || x >= s.w as i32 || y >= s.h as i32 {
+        return true;
+    }
+    match s.pixels.get(y as usize * s.w as usize + x as usize) {
+        Some(p) => !(flags & nt_abi::LAYER_PIXELS != 0 && p >> 24 == 0 || flags & nt_abi::LAYER_KEY != 0 && p & 0xFF_FFFF == key),
+        None => true,
+    }
+}
+
+/// VEIL_USER_AT(x, y, hwnd*).
+pub fn at(x: i32, y: i32, out: u64) -> NtStatus {
+    if !ptr_ok(out, 8) {
+        return status::ACCESS_VIOLATION;
+    }
+    let vid = crate::gui::desktop::DESKTOP_WM.lock().top_at(x, y);
+    unsafe { *(out as *mut u64) = vid.and_then(by_vid).map_or(0, |w| w.hwnd as u64) };
+    status::SUCCESS
+}
+
+/// VEIL_USER_DRAG(hwnd, hit).
+pub fn drag(pid: u32, hwnd: u64, hit: u64) -> NtStatus {
+    use crate::gui::desktop::WindowHit;
+    let Some(win) = by_hwnd(hwnd).filter(|w| w.pid == pid) else { return status::INVALID_HANDLE };
+    let mut wm = crate::gui::desktop::DESKTOP_WM.lock();
+    let edge = match hit {
+        0 => return if wm.dragging_id == Some(win.vid) || wm.resizing_id == Some(win.vid) { status::PENDING } else { status::SUCCESS },
+        2 => WindowHit::TitleBar,
+        10 => WindowHit::ResizeLeft,
+        11 => WindowHit::ResizeRight,
+        12 => WindowHit::ResizeTop,
+        13 => WindowHit::ResizeTopLeft,
+        14 => WindowHit::ResizeTopRight,
+        15 => WindowHit::ResizeBottom,
+        16 => WindowHit::ResizeBottomLeft,
+        17 => WindowHit::ResizeBottomRight,
+        _ => return status::INVALID_PARAMETER,
+    };
+    // From where the button went down: the pointer may have moved on since.
+    let ((x, y), released) = {
+        let t = TRACK.lock();
+        (t.pressed, t.capture.is_none().then_some(t.released))
+    };
+    if released == Some((x, y)) {
+        return status::SUCCESS; // Only a click.
+    }
+    if edge == WindowHit::TitleBar { wm.start_drag(win.vid, x, y) } else { wm.start_resize(win.vid, edge, x, y) }
+    // Let go before the program asked: it goes as far as it was dragged.
+    if let Some((x, y)) = released {
+        wm.on_mouse_up(x, y);
+    }
+    drop(wm);
+    // The pointer is the desktop's until then: the program hears no
+    // release for the press that started it, as on Windows.
+    TRACK.lock().capture = None;
+    status::SUCCESS
+}
+
 /// VEIL_USER_PRESENT(hwnd, pixels*, stride, rect*): copy a rectangle of
 /// the program's pixels into the window's surface. Only the caller's own
-/// window: a window's pixels are its program's, and another program
-/// painting over them (a fake password prompt in a real window) is refused.
-/// user32 presents only its own top-level windows.
+/// window, or one of a program that started it (`may_draw`).
 pub fn present(pid: u32, hwnd: u64, pixels: u64, stride: u64, rect: u64) -> NtStatus {
     let Some(win) = by_hwnd(hwnd) else { return status::INVALID_HANDLE };
-    if win.pid != pid {
-        refuse_while_secure(pid, win.pid, "drawing in a window of the program taking a password");
+    if !may_draw(pid, &win) {
         return status::ACCESS_DENIED;
     }
     if !ptr_ok(rect, 16) {
@@ -1272,10 +1906,26 @@ pub fn post(pid: u32, hwnd: u64, message: u64, wparam: u64, lparam: u64) -> NtSt
 const VEIL_GEOMETRY: u32 = 0x7FFF_0002;
 
 /// Compare the thread's windows with what the desktop shows and tell user32
-/// about changes the user made (dragging, resizing).
-fn report_changes(tid: u32) {
+/// about changes the user made (dragging, resizing). True: the desktop
+/// couldn't be asked just now, so look again soon.
+fn report_changes(tid: u32) -> bool {
+    let mut again = false;
     let mine: Vec<Arc<UserWindow>> = WINDOWS.lock().iter().filter(|w| w.tid == tid).cloned().collect();
+    use crate::gui::desktop::{DESKTOP_WM, STATE_CHANGES};
     for w in mine {
+        // Minimized, maximized or brought back by the desktop.
+        let changes = STATE_CHANGES.load(Ordering::Acquire);
+        let mut told = false;
+        if w.state_seen.load(Ordering::Relaxed) != changes {
+            if let Some(wm) = DESKTOP_WM.try_lock() {
+                w.state_seen.store(changes, Ordering::Relaxed);
+                if let Some(st) = wm.windows.iter().find(|d| d.id == w.vid).map(|d| d.state as u32) {
+                    told = w.state_told.swap(st, Ordering::Relaxed) != st;
+                }
+            } else {
+                again = true;
+            }
+        }
         let now = WindowPlace {
             x: w.content[0].load(Ordering::Relaxed),
             y: w.content[1].load(Ordering::Relaxed),
@@ -1284,6 +1934,10 @@ fn report_changes(tid: u32) {
         };
         let mut rep = w.reported.lock();
         if (now.x, now.y, now.w, now.h) == (rep.x, rep.y, rep.w, rep.h) {
+            drop(rep);
+            if told {
+                post_to(tid, w.hwnd as u64, VEIL_GEOMETRY, 0, 0);
+            }
             continue;
         }
         let sized = (now.w, now.h) != (rep.w, rep.h);
@@ -1294,6 +1948,7 @@ fn report_changes(tid: u32) {
         }
         post_to(tid, w.hwnd as u64, VEIL_GEOMETRY, 0, 0);
     }
+    again
 }
 
 /// VEIL_USER_GET_MESSAGE(msg_out*, timeout_ms, flags, hwnd filter, min, max).
@@ -1307,47 +1962,73 @@ pub fn get_message(out: u64, timeout: u64, flags: u64, filter: u64) -> NtStatus 
     let remove = flags & 1 != 0;
     let timers = flags & 2 == 0;
     let tid = current_tid();
+    crate::task::mouse::done_with_move(tid);
     let timeout = timeout as u32;
     let until = if timeout == u32::MAX { None } else { Some(now() + timeout as u64) };
     let wanted = |m: &Msg| (filter == 0 || m.hwnd == filter) && (min == 0 && max == 0 || (m.message >= min && m.message <= max));
-    loop {
-        report_changes(tid);
-        let found = with_queue(tid, |q| {
-            // Asking (and waiting) for messages: responding.
-            q.fetched = now();
-            if let Some(i) = q.messages.iter().position(|m| wanted(m)) {
-                return Some(if remove { q.messages.remove(i).unwrap() } else { q.messages[i] });
-            }
-            if !timers {
-                return None;
-            }
+    // One it wants, or else when to look again by itself.
+    let look = || {
+        let again = report_changes(tid);
+        with_queue(tid, |q| {
             let t = now();
-            let (x, y) = cursor();
-            for timer in q.timers.iter_mut() {
-                if t >= timer.due {
+            // Asking (and waiting) for messages: responding.
+            q.fetched = t;
+            q.waiting = false;
+            if let Some(i) = q.messages.iter().position(|m| wanted(m)) {
+                let old = q.messages.iter().skip(i + 1).any(is_mouse);
+                return Ok((if remove { q.messages.remove(i).unwrap() } else { q.messages[i] }, old));
+            }
+            let mut next = again.then_some(t + 1);
+            if timers {
+                let (x, y) = cursor();
+                for timer in q.timers.iter_mut() {
                     let m = Msg { hwnd: timer.hwnd, message: WM_TIMER, wparam: timer.id, lparam: 0, time: t as u32, pt_x: x, pt_y: y, private: 0 };
-                    if wanted(&m) {
+                    if !wanted(&m) {
+                        continue;
+                    }
+                    if t >= timer.due {
                         if remove {
                             timer.due = t + timer.interval;
                         }
-                        return Some(m);
+                        return Ok((m, false));
                     }
+                    next = Some(next.map_or(timer.due, |n| n.min(timer.due)));
                 }
             }
-            None
-        });
-        if let Some(m) = found {
-            unsafe { *(out as *mut Msg) = m };
-            return status::SUCCESS;
-        }
+            q.waiting = until.is_none_or(|u| t < u);
+            Err(next)
+        })
+    };
+    let keys = message_keys(tid);
+    let (mut m, old) = loop {
+        let next = match look() {
+            Ok(m) => break m,
+            Err(next) => next,
+        };
         if until.is_some_and(|u| now() >= u) {
+            awake(tid);
             return status::TIMEOUT;
         }
-        if crate::sched::kthread::kill_pending() {
-            return crate::nt::process::STOPPED;
+        let sleep = match (until, next) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        match futex::wait_any(&keys, || look().ok(), sleep) {
+            Ok(m) => break m,
+            Err(futex::Waited::Stopped) => return crate::nt::process::STOPPED,
+            Err(_) => {}
         }
-        crate::nt::syscalls::wait_a_little();
+    };
+    if is_mouse(&m) {
+        tell_mouse(&mut m, old);
     }
+    unsafe { *(out as *mut Msg) = m };
+    status::SUCCESS
+}
+
+/// WM_MOUSEMOVE to WM_MOUSEHWHEEL.
+fn is_mouse(m: &Msg) -> bool {
+    (0x200..=0x20E).contains(&m.message)
 }
 
 /// VEIL_USER_TIMER(hwnd, id, interval_ms): set or reset a timer, or (interval
@@ -1372,6 +2053,9 @@ pub fn timer(pid: u32, hwnd: u64, id: u64, interval: u64) -> NtStatus {
         }
         before != q.timers.len()
     });
+    if interval != 0 {
+        notify(tid); // (It may be asleep until a later one.)
+    }
     if interval == 0 && !found { status::INVALID_PARAMETER } else { status::SUCCESS }
 }
 
@@ -1430,7 +2114,8 @@ pub fn query(pid: u32, what: u64, out: u64) -> NtStatus {
     let v: [i32; 2] = match what as u32 {
         0 => [crate::gui::ui::screen_w() as i32, crate::gui::ui::screen_h() as i32],
         1 => {
-            let (x, y) = cursor();
+            let keeps = CLIPPER.load(Ordering::Acquire) == pid;
+            let (x, y) = crate::task::mouse::MOUSE_STATE.lock().asked(pid, current_tid(), keeps);
             [x, y]
         }
         w if w & 0xFF == 2 => {
@@ -1486,6 +2171,10 @@ pub fn query(pid: u32, what: u64, out: u64) -> NtStatus {
                     }
                 }
                 q::MAP_VK => [kl::map_virtual_key(w >> 16, (w >> 8) & 0xFF) as i32, 0],
+                q::CHAR => {
+                    let on = |bit: u32| w >> 16 & bit != 0;
+                    kl::char_of_vk((w >> 24) as usize, w >> 8 & 0xFF, on(q::SHIFT), on(q::ALTGR), on(q::CAPS))
+                }
                 q::VK_SCAN => [kl::vk_key_scan((w >> 8) as u16) as i32, 0],
                 ri::GRAB => [crate::nt::raw_input::grab(pid, w >> 8) as i32, 0],
                 _ => return status::INVALID_PARAMETER,

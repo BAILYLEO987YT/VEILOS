@@ -3,11 +3,11 @@
 //! -shlwapi-legacy, api-ms-win-shcore-*), hosted here until combase,
 //! shlwapi and shcore exist.
 //!
-//! COM initializes, allocates its task memory and makes GUIDs, but knows
-//! only the classes in CLASSES: for others CoCreateInstance answers
-//! REGDB_E_CLASSNOTREG, and
-//! programs take their fallbacks (a file dialog through GetOpenFileName,
-//! say). WinRT likewise has strings but no activatable classes.
+//! COM's classes are those of VEILOS's DLLs (`CLASSES`) and any in-process
+//! ones programs register; for others CoCreateInstance answers
+//! REGDB_E_CLASSNOTREG. A class is used on the thread that asks: there are no
+//! proxies between apartments, and no classes in other processes. WinRT has
+//! strings but no activatable classes.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -21,76 +21,276 @@ const E_NOTIMPL: HResult = 0x8000_4001u32 as i32;
 const E_INVALIDARG: HResult = 0x8007_0057u32 as i32;
 const E_OUTOFMEMORY: HResult = 0x8007_000Eu32 as i32;
 const E_FAIL: HResult = 0x8000_4005u32 as i32;
+const E_POINTER: HResult = 0x8000_4003u32 as i32;
+const CO_E_ERRORINDLL: HResult = 0x8004_01F9u32 as i32;
 const REGDB_E_CLASSNOTREG: HResult = 0x8004_0154u32 as i32;
 
 // -----| COM |-----
 
+const RPC_E_CHANGED_MODE: HResult = 0x8001_0106u32 as i32;
+const CO_E_NOTINITIALIZED: HResult = 0x8004_01F0u32 as i32;
+const COINIT_APARTMENTTHREADED: u32 = 2;
+
+/// The first thread to have an apartment of its own (0: none yet), and how
+/// many threads share the multithreaded one.
+static MAIN_STA: AtomicU64 = AtomicU64::new(0);
+static IN_MTA: AtomicU64 = AtomicU64::new(0);
+
+/// The calling thread's apartment, in TEB.ReservedForOle: how many times it
+/// has been entered, and (bit 32) that it's the thread's own.
+fn apartment() -> *mut u64 {
+    let teb: u64;
+    unsafe { core::arch::asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly)) };
+    (teb + 0x1758) as *mut u64
+}
+const OWN: u64 = 1 << 32;
+
 #[no_mangle]
-pub extern "system" fn CoInitializeEx(_reserved: usize, _model: u32) -> HResult {
+pub extern "system" fn CoInitializeEx(_reserved: usize, model: u32) -> HResult {
+    let at = apartment();
+    let now = unsafe { *at };
+    let own = model & COINIT_APARTMENTTHREADED != 0;
+    if now != 0 {
+        if (now & OWN != 0) != own {
+            return RPC_E_CHANGED_MODE;
+        }
+        unsafe { *at = now + 1 };
+        return S_FALSE;
+    }
+    unsafe { *at = 1 | if own { OWN } else { 0 } };
+    if own {
+        let _ = MAIN_STA.compare_exchange(0, crate::GetCurrentThreadId() as u64, Ordering::Relaxed, Ordering::Relaxed);
+    } else {
+        IN_MTA.fetch_add(1, Ordering::Relaxed);
+    }
     S_OK
 }
 
 #[no_mangle]
-pub extern "system" fn CoInitialize(_reserved: usize) -> HResult {
-    S_OK
+pub extern "system" fn CoInitialize(reserved: usize) -> HResult {
+    CoInitializeEx(reserved, COINIT_APARTMENTTHREADED)
 }
 
 #[no_mangle]
-pub extern "system" fn OleInitialize(_reserved: usize) -> HResult {
-    S_OK
+pub extern "system" fn OleInitialize(reserved: usize) -> HResult {
+    CoInitialize(reserved)
 }
 
 #[no_mangle]
-pub extern "system" fn CoUninitialize() {}
+pub extern "system" fn CoUninitialize() {
+    let at = apartment();
+    let now = unsafe { *at };
+    match now & (OWN - 1) {
+        0 => {}
+        1 => {
+            unsafe { *at = 0 };
+            if now & OWN == 0 {
+                IN_MTA.fetch_sub(1, Ordering::Relaxed);
+            } else {
+                let _ = MAIN_STA.compare_exchange(crate::GetCurrentThreadId() as u64, 0, Ordering::Relaxed, Ordering::Relaxed);
+            }
+        }
+        _ => unsafe { *at = now - 1 },
+    }
+}
 
 #[no_mangle]
-pub extern "system" fn OleUninitialize() {}
+pub extern "system" fn OleUninitialize() {
+    CoUninitialize();
+}
 
-/// The classes that live in DLLs of their own: CLSID (as in memory), DLL.
-const CLASSES: [([u8; 16], &[u8]); 2] = [
-    // CLSID_DirectInput, CLSID_DirectInput8
-    ([0xE0, 0x09, 0xE6, 0x25, 0x59, 0xB2, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0, 0], b"dinput.dll\0"),
-    ([0xE4, 0x09, 0xE6, 0x25, 0x59, 0xB2, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0, 0], b"dinput8.dll\0"),
-];
-
+/// APTTYPE_STA (0), MTA (1) or MAINSTA (3); a thread with none is in the
+/// multithreaded one if there is one (qualifier 1).
 #[no_mangle]
-pub unsafe extern "system" fn CoCreateInstance(clsid: *const u8, outer: usize, ctx: u32, iid: *const u8, out: *mut usize) -> HResult {
+pub unsafe extern "system" fn CoGetApartmentType(kind: *mut u32, qualifier: *mut u32) -> HResult {
+    if kind.is_null() || qualifier.is_null() {
+        return E_INVALIDARG;
+    }
+    let now = unsafe { *apartment() };
+    let (k, q) = if now & OWN != 0 {
+        (if MAIN_STA.load(Ordering::Relaxed) == crate::GetCurrentThreadId() as u64 { 3 } else { 0 }, 0)
+    } else if now != 0 {
+        (1, 0)
+    } else if IN_MTA.load(Ordering::Relaxed) != 0 {
+        (1, 1)
+    } else {
+        unsafe { (*kind, *qualifier) = (u32::MAX, 0) }; // APTTYPE_CURRENT
+        return CO_E_NOTINITIALIZED;
+    };
+    unsafe { (*kind, *qualifier) = (k, q) };
+    S_OK
+}
+
+/// "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}"; names of programs aren't
+/// registered, so aren't looked up.
+#[no_mangle]
+pub unsafe extern "system" fn CLSIDFromString(s: *const u16, out: *mut [u8; 16]) -> HResult {
+    const CO_E_CLASSSTRING: HResult = 0x8004_01F3u32 as i32;
     if out.is_null() {
         return E_INVALIDARG;
     }
-    unsafe { *out = 0 };
-    // IID_IClassFactory, then its CreateInstance and Release.
-    let factory_iid: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
-    let mut f = 0usize;
-    let r = unsafe { CoGetClassObject(clsid, ctx, 0, factory_iid.as_ptr(), &mut f) };
-    if r < 0 {
-        return r;
+    unsafe { *out = [0; 16] };
+    if s.is_null() {
+        return S_OK;
+    }
+    let s = unsafe { crate::util::wstr(s) };
+    // Which two characters each byte is; the first three fields are numbers.
+    const AT: [usize; 16] = [7, 5, 3, 1, 12, 10, 17, 15, 20, 22, 25, 27, 29, 31, 33, 35];
+    let marks = [(0, b'{'), (9, b'-'), (14, b'-'), (19, b'-'), (24, b'-'), (37, b'}')];
+    if s.len() != 38 || marks.iter().any(|&(i, c)| s[i] != c as u16) {
+        return CO_E_CLASSSTRING;
+    }
+    let digit = |i: usize| char::from_u32(s[i] as u32).and_then(|c| c.to_digit(16));
+    let mut g = [0u8; 16];
+    for (b, &i) in g.iter_mut().zip(&AT) {
+        match (digit(i), digit(i + 1)) {
+            (Some(h), Some(l)) => *b = (h << 4 | l) as u8,
+            _ => return CO_E_CLASSSTRING,
+        }
+    }
+    unsafe { *out = g };
+    S_OK
+}
+
+/// StringFromGUID2, in memory for CoTaskMemFree.
+#[no_mangle]
+pub unsafe extern "system" fn StringFromCLSID(g: *const [u8; 16], out: *mut *mut u16) -> HResult {
+    let s = CoTaskMemAlloc(39 * 2) as *mut u16;
+    if s.is_null() {
+        return 0x8007_000Eu32 as i32;
     }
     unsafe {
-        let vtbl = *(f as *const *const usize);
-        let create: unsafe extern "system" fn(usize, usize, *const u8, *mut usize) -> HResult = core::mem::transmute(*vtbl.add(3));
-        let release: unsafe extern "system" fn(usize) -> u32 = core::mem::transmute(*vtbl.add(2));
-        let r = create(f, outer, iid, out);
-        release(f);
-        r
+        StringFromGUID2(g, s, 39);
+        *out = s;
+    }
+    S_OK
+}
+
+/// Say which class a program wanted, once for each.
+fn no_class(name: alloc::string::String) {
+    /// Hashes (FNV-1a) of those said; once full, every one is.
+    static SAID: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+    let hash = name.bytes().fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3));
+    for slot in &SAID {
+        match slot.compare_exchange(0, hash, Ordering::Relaxed, Ordering::Relaxed) {
+            Err(h) if h == hash => return,
+            Err(_) => {}
+            Ok(_) => break,
+        }
+    }
+    let line = alloc::format!("[COM] there is no class {name}\n\0");
+    unsafe { crate::process::OutputDebugStringA(line.as_ptr()) };
+}
+
+unsafe fn no_clsid(clsid: *const [u8; 16]) {
+    let mut text = [0u16; 39];
+    if !clsid.is_null() && unsafe { StringFromGUID2(clsid, text.as_mut_ptr(), 39) } == 39 {
+        no_class(alloc::string::String::from_utf16_lossy(&text[..38]));
     }
 }
 
+/// The class named by an HSTRING.
+unsafe fn no_winrt_class(name: usize) {
+    let mut n = 0u32;
+    let p = unsafe { WindowsGetStringRawBuffer(name, &mut n) };
+    no_class(alloc::string::String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(p, n as usize) }));
+}
+
+/// The classes VEILOS's own DLLs have.
+const CLASSES: &[([u8; 16], &str)] = &[
+    // MMDeviceEnumerator {BCDE0395-E52F-467C-8E3D-C4579291692E}
+    ([0x95, 0x03, 0xDE, 0xBC, 0x2F, 0xE5, 0x7C, 0x46, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E], "mmdevapi.dll"),
+    // FileOpenDialog {DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}
+    ([0x9C, 0x5A, 0x1C, 0xDC, 0x8A, 0xE8, 0xDE, 0x4D, 0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7], "comdlg32.dll"),
+    // FileSaveDialog {C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}
+    ([0xF3, 0xE2, 0xB4, 0xC0, 0x21, 0xBA, 0x73, 0x47, 0x8D, 0xBA, 0x33, 0x5E, 0xC9, 0x46, 0xEB, 0x8B], "comdlg32.dll"),
+    // FileOperation {3AD05575-8857-4850-9277-11B85BDB8E09}
+    ([0x75, 0x55, 0xD0, 0x3A, 0x57, 0x88, 0x50, 0x48, 0x92, 0x77, 0x11, 0xB8, 0x5B, 0xDB, 0x8E, 0x09], "shell32.dll"),
+    // The Text Services Framework: TF_ThreadMgr {529A9E6B-6587-4F23-AB9E-9C7D683E3C50},
+    // TF_InputProcessorProfiles {33C53A50-F456-4884-B049-85FD643ECFED},
+    // TF_CategoryMgr {A4B544A1-438D-4B41-9325-869523E2D6C7} and
+    // TF_DisplayAttributeMgr {3CE74DE4-53D3-4D74-8B83-431B3828BA53}
+    ([0x6B, 0x9E, 0x9A, 0x52, 0x87, 0x65, 0x23, 0x4F, 0xAB, 0x9E, 0x9C, 0x7D, 0x68, 0x3E, 0x3C, 0x50], "msctf.dll"),
+    ([0x50, 0x3A, 0xC5, 0x33, 0x56, 0xF4, 0x84, 0x48, 0xB0, 0x49, 0x85, 0xFD, 0x64, 0x3E, 0xCF, 0xED], "msctf.dll"),
+    ([0xA1, 0x44, 0xB5, 0xA4, 0x8D, 0x43, 0x41, 0x4B, 0x93, 0x25, 0x86, 0x95, 0x23, 0xE2, 0xD6, 0xC7], "msctf.dll"),
+    ([0xE4, 0x4D, 0xE7, 0x3C, 0xD3, 0x53, 0x74, 0x4D, 0x8B, 0x83, 0x43, 0x1B, 0x38, 0x28, 0xBA, 0x53], "msctf.dll"),
+    // DirectInput {25E609E0-B259-11CF-BFC7-444553540000} and DirectInput8 {25E609E4-...}
+    ([0xE0, 0x09, 0xE6, 0x25, 0x59, 0xB2, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0, 0], "dinput.dll"),
+    ([0xE4, 0x09, 0xE6, 0x25, 0x59, 0xB2, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0, 0], "dinput8.dll"),
+];
+
+/// The DLL with a class: VEILOS's own, or the one a program registered under
+/// HKEY_CLASSES_ROOT\CLSID\{...}\InprocServer32.
+unsafe fn server(clsid: *const [u8; 16]) -> Option<alloc::vec::Vec<u16>> {
+    if let Some((_, dll)) = CLASSES.iter().find(|(id, _)| id == unsafe { &*clsid }) {
+        return Some(dll.encode_utf16().chain([0]).collect());
+    }
+    const HKEY_CLASSES_ROOT: Handle = 0xFFFF_FFFF_8000_0000;
+    const RRF_RT_REG_SZ: u32 = 2; // and REG_EXPAND_SZ, expanded
+    let mut id = [0u16; 39];
+    unsafe { StringFromGUID2(clsid, id.as_mut_ptr(), 39) };
+    let key: alloc::vec::Vec<u16> = "CLSID\\".encode_utf16().chain(id[..38].iter().copied()).chain("\\InprocServer32\0".encode_utf16()).collect();
+    let mut path = alloc::vec![0u16; 1024];
+    let mut size = 2048u32;
+    let r = unsafe { crate::registry::RegGetValueW(HKEY_CLASSES_ROOT, key.as_ptr(), core::ptr::null(), RRF_RT_REG_SZ, core::ptr::null_mut(), path.as_mut_ptr() as *mut u8, &mut size) };
+    (r == 0 && path[0] != 0).then_some(path)
+}
+
+/// Is the thread in an apartment, its own or the one all share?
+fn in_apartment() -> bool {
+    let own = unsafe { *apartment() };
+    own != 0 || IN_MTA.load(Ordering::Relaxed) != 0
+}
+
+const CLSCTX_INPROC_SERVER: u32 = 1;
+const IID_CLASS_FACTORY: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
+
 #[no_mangle]
-pub unsafe extern "system" fn CoGetClassObject(clsid: *const u8, _ctx: u32, _info: usize, iid: *const u8, out: *mut usize) -> HResult {
-    if out.is_null() || clsid.is_null() {
-        return E_INVALIDARG;
+pub unsafe extern "system" fn CoCreateInstance(clsid: *const [u8; 16], outer: usize, ctx: u32, iid: *const u8, out: *mut usize) -> HResult {
+    if out.is_null() {
+        return E_POINTER;
     }
     unsafe { *out = 0 };
-    let id = unsafe { *(clsid as *const [u8; 16]) };
-    let Some((_, dll)) = CLASSES.iter().find(|c| c.0 == id) else { return REGDB_E_CLASSNOTREG };
+    let mut factory = 0usize;
+    let hr = unsafe { CoGetClassObject(clsid, ctx, 0, IID_CLASS_FACTORY.as_ptr(), &mut factory) };
+    if hr < 0 {
+        return hr;
+    }
+    type Create = unsafe extern "system" fn(usize, usize, *const u8, *mut usize) -> HResult;
+    type Release = unsafe extern "system" fn(usize) -> u32;
     unsafe {
-        let p = crate::module::GetProcAddress(crate::module::LoadLibraryA(dll.as_ptr()), b"DllGetClassObject\0".as_ptr());
-        if p == 0 {
-            return REGDB_E_CLASSNOTREG;
+        let vtbl = *(factory as *const *const usize);
+        let hr = core::mem::transmute::<usize, Create>(*vtbl.add(3))(factory, outer, iid, out);
+        core::mem::transmute::<usize, Release>(*vtbl.add(2))(factory);
+        hr
+    }
+}
+
+/// A class's factory, from its DLL's DllGetClassObject. The DLL stays loaded.
+#[no_mangle]
+pub unsafe extern "system" fn CoGetClassObject(clsid: *const [u8; 16], ctx: u32, _info: usize, iid: *const u8, out: *mut usize) -> HResult {
+    if out.is_null() || clsid.is_null() || iid.is_null() {
+        return E_POINTER;
+    }
+    unsafe { *out = 0 };
+    if !in_apartment() {
+        return CO_E_NOTINITIALIZED;
+    }
+    let Some(dll) = (if ctx & CLSCTX_INPROC_SERVER != 0 { unsafe { server(clsid) } } else { None }) else {
+        unsafe { no_clsid(clsid) };
+        return REGDB_E_CLASSNOTREG;
+    };
+    type Get = unsafe extern "system" fn(*const [u8; 16], *const u8, *mut usize) -> HResult;
+    unsafe {
+        let module = crate::module::LoadLibraryW(dll.as_ptr());
+        if module == 0 {
+            return 0x8007_0000u32 as i32 | (crate::GetLastError() & 0xFFFF) as i32;
         }
-        let get: unsafe extern "system" fn(*const u8, *const u8, *mut usize) -> HResult = core::mem::transmute(p);
-        get(clsid, iid, out)
+        let get = crate::module::GetProcAddress(module, c"DllGetClassObject".as_ptr() as *const u8);
+        if get == 0 {
+            return CO_E_ERRORINDLL;
+        }
+        core::mem::transmute::<usize, Get>(get)(clsid, iid, out)
     }
 }
 
@@ -154,6 +354,9 @@ pub unsafe extern "system" fn PropVariantClear(pv: *mut u8) -> HResult {
     if vt == 31 || vt == 30 {
         // VT_LPWSTR, VT_LPSTR
         CoTaskMemFree(unsafe { *(pv.add(8) as *const *mut u8) });
+    } else if vt == 65 {
+        // VT_BLOB: its size, then where it is.
+        CoTaskMemFree(unsafe { *(pv.add(16) as *const *mut u8) });
     }
     unsafe { core::ptr::write_bytes(pv, 0, 24) };
     S_OK
@@ -279,18 +482,20 @@ pub extern "system" fn RoUninitialize() {}
 
 /// No activatable classes.
 #[no_mangle]
-pub unsafe extern "system" fn RoGetActivationFactory(_class: usize, _iid: *const u8, out: *mut usize) -> HResult {
+pub unsafe extern "system" fn RoGetActivationFactory(class: usize, _iid: *const u8, out: *mut usize) -> HResult {
     if !out.is_null() {
         unsafe { *out = 0 };
     }
+    unsafe { no_winrt_class(class) };
     REGDB_E_CLASSNOTREG
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn RoActivateInstance(_class: usize, out: *mut usize) -> HResult {
+pub unsafe extern "system" fn RoActivateInstance(class: usize, out: *mut usize) -> HResult {
     if !out.is_null() {
         unsafe { *out = 0 };
     }
+    unsafe { no_winrt_class(class) };
     REGDB_E_CLASSNOTREG
 }
 
@@ -661,4 +866,37 @@ pub unsafe extern "system" fn PropVariantToStringVectorAlloc(_pv: *const u8, out
         }
     }
     E_NOTIMPL
+}
+
+/// Does the file name fit one of `spec`'s patterns ("*.txt;a?.c")?
+#[no_mangle]
+pub unsafe extern "system" fn PathMatchSpecW(name: *const u16, spec: *const u16) -> Bool {
+    let fold = |c: u16| if (65..=90).contains(&c) { c + 32 } else { c };
+    let (star, any) = (b'*' as u16, b'?' as u16);
+    let fits = |mut s: &[u16], mut p: &[u16]| {
+        // Where to try again from: after the last *, one character further on.
+        let mut retry: Option<(&[u16], &[u16])> = None;
+        loop {
+            match (p.split_first(), s.split_first()) {
+                (Some((&c, rest)), _) if c == star => {
+                    retry = Some((s, rest));
+                    p = rest;
+                }
+                (None, None) => return true,
+                (Some((&c, p2)), Some((&d, s2))) if c == any || fold(c) == fold(d) => (p, s) = (p2, s2),
+                _ => match retry {
+                    Some(([_, more @ ..], after)) => {
+                        (s, p) = (more, after);
+                        retry = Some((more, after));
+                    }
+                    _ => return false,
+                },
+            }
+        }
+    };
+    let (name, spec) = unsafe { (crate::util::wstr(name), crate::util::wstr(spec)) };
+    spec.split(|&c| c == b';' as u16).any(|p| {
+        let start = p.iter().position(|&c| c != b' ' as u16).unwrap_or(p.len());
+        fits(name, &p[start..])
+    }) as Bool
 }

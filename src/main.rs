@@ -540,6 +540,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::drivers::audio::load_settings();
     // The network's settings kept: DHCP or an address given, DNS.
     crate::net::netconfig::load();
+    // The mesh's: this PC's role, and which apps may share work.
+    crate::net::mesh_config::load();
     // The sign-in screen's keyboard layouts (each user's come at sign-in).
     crate::sys::keyboard_layout::load();
     crate::sys::mce::report_previous();
@@ -667,6 +669,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Spawn core kernel tasks
     executor.spawn(task::Task::new(task::mouse::mouse_tick()));
     executor.spawn(task::Task::new(gui_refresh_task()));
+    #[cfg(feature = "autorun")]
+    executor.spawn(task::Task::new(crate::sys::autorun::task()));
     executor.spawn(task::Task::new(crate::sched::scheduler::reaper_task()));
     executor.spawn(task::Task::new(crate::drivers::usb::hotplug_task()));
     executor.spawn(task::Task::new(crate::arch::cpupower::watch_task()));
@@ -1482,7 +1486,7 @@ async fn gui_refresh_task() {
         // The pointer's shape for what is under it (gui::pointer): worked
         // out again when it moves or something was drawn under it; a new
         // shape is drawn as a move would be.
-        let cursor_moved = if cursor_moved || ui_dirty {
+        let cursor_moved = if crate::gui::pointer::take_chosen() || cursor_moved || ui_dirty {
             crate::gui::pointer::update(mx as i32, my as i32) | cursor_moved
         } else {
             cursor_moved

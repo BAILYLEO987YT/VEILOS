@@ -103,8 +103,10 @@ impl<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>> Mem<'_, M, F> {
 
     fn protect(&mut self, va: u64, flags: PageTableFlags) {
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
+        // Whose the page is stays as it was (nt/demand.rs).
+        let owned = memory::translate_with_flags(va).map_or(PageTableFlags::empty(), |(_, f)| f & crate::nt::demand::OWNED);
         unsafe {
-            let _ = self.mapper.update_flags(page, flags).map(|f| f.flush());
+            let _ = self.mapper.update_flags(page, flags | owned).map(|f| f.flush());
         }
     }
 }
@@ -274,6 +276,18 @@ pub fn api_set_host(name: &str) -> Option<&'static str> {
     } else if n.starts_with("ext-ms-win-") {
         // Optional extensions (branding, shell helpers): not provided yet.
         return None;
+    } else if n.starts_with("api-ms-win-mm-time-") {
+        "winmm.dll"
+    } else if n.starts_with("api-ms-win-rtcore-ntuser-") {
+        "user32.dll"
+    } else if let Some(n) = n.strip_prefix("api-ms-win-downlevel-") {
+        // These say whose they are. Chromium gets CommandLineToArgvW from the
+        // shell32 one, and takes a set without it as an empty command line.
+        *["shell32", "shlwapi", "user32", "advapi32", "ole32", "version"]
+            .iter()
+            .zip(&["shell32.dll", "shlwapi.dll", "user32.dll", "advapi32.dll", "ole32.dll", "version.dll"])
+            .find(|(host, _)| n.starts_with(**host))?
+            .1
     } else {
         "kernel32.dll"
     })
@@ -290,11 +304,11 @@ fn api_set_ordinal(dll: &str, ordinal: u16) -> Option<&'static str> {
 }
 
 /// Whether a module's ordinals are Windows' own: a program's own DLLs, and
-/// those of ours numbered to match (comctl32, ws2_32, wsock32, oleaut32,
+/// those of ours numbered to match (comctl32, ws2_32, wsock32, oleaut32, shlwapi, uxtheme, shell32, winspool, d3d12, mmdevapi,
 /// xinput1_4, xinput1_3).
 fn ordinals_are_windows(m: &Module) -> bool {
     !m.path.to_ascii_lowercase().starts_with("/system/")
-        || matches!(m.name.as_str(), "comctl32.dll" | "ws2_32.dll" | "wsock32.dll" | "oleaut32.dll" | "xinput1_4.dll" | "xinput1_3.dll")
+        || matches!(m.name.as_str(), "comctl32.dll" | "ws2_32.dll" | "wsock32.dll" | "oleaut32.dll" | "shlwapi.dll" | "uxtheme.dll" | "shell32.dll" | "winspool.drv" | "d3d12.dll" | "mmdevapi.dll" | "xinput1_4.dll" | "xinput1_3.dll")
 }
 
 /// Lower-case, with ".dll" added when there's no extension.
@@ -325,6 +339,12 @@ pub fn read_headers(file: &SharedFile) -> Result<Vec<u8>, &'static str> {
 }
 
 impl Linker {
+    /// The module an address is in, and how far into it.
+    pub fn module_at(&self, address: u64) -> Option<(&str, u64)> {
+        let m = self.modules.iter().find(|m| (m.base..m.base + m.size as u64).contains(&address))?;
+        Some((&m.name, address - m.base))
+    }
+
     /// Where each of its modules was loaded from (the files it runs, which
     /// must not change under it: the package installer checks).
     pub fn module_paths(&self) -> Vec<String> {
@@ -434,6 +454,11 @@ impl Linker {
     /// The program's own file name ("w1test.exe").
     pub fn exe_name(&self) -> Option<String> {
         self.modules.iter().find(|m| m.is_exe).map(|m| m.name.clone())
+    }
+
+    /// Where the program was loaded from ("/tests/w1test.exe").
+    pub fn exe_path(&self) -> Option<String> {
+        self.modules.iter().find(|m| m.is_exe).map(|m| m.path.clone())
     }
 
     /// Is a module of this (lower-case) name loaded?
@@ -554,7 +579,7 @@ impl Linker {
     /// The DLLs module `idx`'s exports forward to, loaded now as its
     /// dependencies: then they're linked, given TLS indexes and initialized
     /// with it, rather than turning up unprepared when GetProcAddress
-    /// follows a forwarder (crypt32 to secur32, whose Rust runtime uses TLS).
+    /// follows a forwarder (crypt32 to sspicli, whose Rust runtime uses TLS).
     fn load_forward_targets<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, idx: usize) -> Result<(), &'static str> {
         let (image, dir, range) = {
             let m = &self.modules[idx];
@@ -926,6 +951,12 @@ impl Linker {
                 calls += 1;
             }
         }
+        // The loader lock ntdll's DllMain took is let go.
+        if let Some(done) = self.module_export(mem, "ntdll.dll", "LdrVeilStartupDone") {
+            code.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64
+            code.extend_from_slice(&done.to_le_bytes());
+            code.extend_from_slice(&[0xFF, 0xD0]); // call rax
+        }
         // APCs queued during the DllMains run now, before the entry point, as
         // Windows' loader runs them (Cygwin starts its signal thread so).
         // A native app has no kernel32 (and no APCs).
@@ -1246,23 +1277,20 @@ impl Linker {
     }
 }
 
-/// `dll!name` of unresolved stub `id` for the current process, the first time
-/// it is called (later calls return None, so each is logged once).
-/// The "dll!name" behind a missing import's syscall, whether or not it was
-/// called before.
+/// The "dll!name" behind a missing import's syscall in the current process,
+/// from the linker's own list: DLLs loaded while it runs add to it.
 pub fn unresolved_name(id: u64) -> Option<String> {
     let proc = crate::sched::process::PROCESSOR.lock().get_active()?;
-    let names = proc.unresolved_imports.lock();
-    names.get((id - UNRESOLVED_SYSCALL_BASE) as usize).map(|e| e.0.clone())
+    let linker = proc.linker.lock();
+    linker.as_ref()?.unresolved.get((id - UNRESOLVED_SYSCALL_BASE) as usize).cloned()
 }
 
+/// The same the first time it's called; later calls return None, so each is
+/// logged once.
 pub fn unresolved_call(id: u64) -> Option<String> {
     let proc = crate::sched::process::PROCESSOR.lock().get_active()?;
-    let mut names = proc.unresolved_imports.lock();
-    let entry = names.get_mut((id - UNRESOLVED_SYSCALL_BASE) as usize)?;
-    if entry.1 {
+    if !proc.missing_calls_seen.lock().insert(id) {
         return None;
     }
-    entry.1 = true;
-    Some(entry.0.clone())
+    unresolved_name(id)
 }

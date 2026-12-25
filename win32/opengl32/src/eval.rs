@@ -138,6 +138,7 @@ fn set_map(dims: usize, target: u32, m: Map) {
 
 /// glMap*: read the points now (a display list keeps them), then set.
 fn map_and_record(dims: usize, target: u32, u: [f32; 2], v: [f32; 2], ustride: usize, uorder: usize, vstride: usize, vorder: usize, get: &dyn Fn(usize) -> f32) {
+    legacy!();
     map(dims, target, u, v, ustride, uorder, vstride, vorder, get);
     let base = if dims == 1 { MAP1 } else { MAP2 };
     if !(base..base + 9).contains(&target) {
@@ -171,6 +172,7 @@ pub unsafe extern "system" fn glMap2d(target: u32, u1: f64, u2: f64, us: i32, uo
 
 /// Evaluate the enabled 1D maps at u, and make the vertex.
 fn eval_coord1(u: f32) {
+    legacy!();
     rec!(eval_coord1(u));
     with(|c| {
         let saved = (c.color, c.normal, c.tc);
@@ -198,7 +200,7 @@ fn eval_coord1(u: f32) {
         }
         let pos = if on(8) { get(8) } else { None }.or_else(|| if on(7) { get(7).map(|v| [v[0], v[1], v[2], 1.0]) } else { None });
         if let (Some(p), Some(_)) = (pos, c.prim) {
-            c.vertex(p);
+            c.vertex_in(p);
         }
         (c.color, c.normal, c.tc) = saved;
     })
@@ -206,6 +208,7 @@ fn eval_coord1(u: f32) {
 
 /// Evaluate the enabled 2D maps at (u, v), and make the vertex.
 fn eval_coord2(u: f32, v: f32) {
+    legacy!();
     rec!(eval_coord2(u, v));
     with(|c| {
         let saved = (c.color, c.normal, c.tc);
@@ -239,7 +242,7 @@ fn eval_coord2(u: f32, v: f32) {
                 c.normal = light::normalize([pu[1] * pv[2] - pu[2] * pv[1], pu[2] * pv[0] - pu[0] * pv[2], pu[0] * pv[1] - pu[1] * pv[0]]);
             }
             if c.prim.is_some() {
-                c.vertex(p);
+                c.vertex_in(p);
             }
         }
         (c.color, c.normal, c.tc) = saved;

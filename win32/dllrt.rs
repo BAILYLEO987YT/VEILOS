@@ -12,6 +12,7 @@ unsafe extern "system" {
     fn HeapAlloc(heap: usize, flags: u32, size: usize) -> *mut u8;
     fn HeapFree(heap: usize, flags: u32, p: *mut u8) -> i32;
     fn ExitProcess(code: u32) -> !;
+    fn SwitchToThread() -> i32;
 }
 
 /// Allocations aligned past 16 bytes keep the heap block's address just
@@ -71,7 +72,9 @@ pub unsafe extern "C" fn __chkstk() {
 #[no_mangle]
 static _fltused: i32 = 0;
 
-/// A spin lock. Never held while calling back into the program.
+/// A spin lock. Never held while calling back into the program. One that has
+/// spun a while gives up its CPU each time: the thread that holds the lock may
+/// be a less urgent one waiting for it.
 pub struct Lock<T> {
     held: AtomicBool,
     value: UnsafeCell<T>,
@@ -86,8 +89,14 @@ impl<T> Lock<T> {
         Lock { held: AtomicBool::new(false), value: UnsafeCell::new(value) }
     }
     pub fn lock(&self) -> Guard<'_, T> {
+        let mut spins = 0u32;
         while self.held.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            core::hint::spin_loop();
+            spins += 1;
+            if spins > 64 {
+                unsafe { SwitchToThread() };
+            } else {
+                core::hint::spin_loop();
+            }
         }
         Guard(self)
     }

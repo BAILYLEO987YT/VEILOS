@@ -1,8 +1,9 @@
 //! VEILOS `shell32.dll`: the shell basics programs reach for (WIN32_DESIGN.md,
 //! G4): the About box, files dropped on a window (WM_DROPFILES), known and
-//! special folders (all under C:\home), ShellExecute for programs,
-//! CommandLineToArgvW, icon extraction, and the shell's COM entry points
-//! (no shell items: they answer E_NOTIMPL, and programs fall back).
+//! special folders (all in the user's home), ShellExecute for programs,
+//! CommandLineToArgvW, icon extraction, and files and folders as shell items
+//! (item.rs), which IFileOperation moves, copies and deletes (operation.rs). ID
+//! lists aren't here.
 
 #![no_std]
 
@@ -11,7 +12,12 @@ extern crate alloc;
 #[path = "../../dllrt.rs"]
 #[allow(dead_code)]
 mod dllrt;
+#[path = "../../dwrite/src/com.rs"]
+mod com;
+mod item;
+mod operation;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 type Hwnd = u64;
@@ -27,7 +33,10 @@ unsafe extern "system" {
     fn CreateProcessW(app: *const u16, cmd: *mut u16, psa: usize, tsa: usize, inherit: Bool, flags: u32, env: usize,
                       dir: *const u16, si: *const u8, pi: *mut u8) -> Bool;
     fn CloseHandle(h: u64) -> Bool;
+    fn OutputDebugStringA(text: *const u8);
+    fn VeilHomeFolder(out: *mut u16) -> u32;
     fn CoTaskMemAlloc(size: usize) -> *mut u8;
+    fn CoTaskMemFree(p: *mut u8);
     fn LocalAlloc(flags: u32, size: usize) -> *mut u8;
     fn GetModuleHandleW(name: *const u16) -> u64;
     fn LoadLibraryExW(name: *const u16, file: u64, flags: u32) -> u64;
@@ -44,6 +53,8 @@ unsafe extern "system" {
     fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, kind: u32) -> i32;
     fn LoadImageW(inst: u64, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32) -> u64;
     fn LoadIconW(inst: u64, name: *const u16) -> u64;
+    fn SystemParametersInfoW(what: u32, param: u32, data: *mut u8, flags: u32) -> i32;
+    fn GetSystemMetrics(index: i32) -> i32;
     fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> i64;
     fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: i64) -> i64;
 }
@@ -218,13 +229,30 @@ pub extern "system" fn DragFinish(drop: u64) {
 
 // -----| folders |-----
 
-/// Every user folder is the home folder; system folders are C:\SYSTEM.
-fn folder_for_csidl(csidl: u32) -> &'static str {
+/// The user's home folder, or one in it, made if it isn't there (as a
+/// Windows profile has them from the start).
+fn home(within: &[&str]) -> String {
+    let mut w = [0u16; 260];
+    let n = unsafe { VeilHomeFolder(w.as_mut_ptr()) } as usize;
+    let mut path = String::from_utf16_lossy(&w[..n]);
+    for part in within {
+        path.push('\\');
+        path.push_str(part);
+        unsafe { CreateDirectoryW(wide(&path).as_ptr(), 0) };
+    }
+    path
+}
+
+/// Programs' own data (and what they download) has its folders in the home
+/// folder; every other user folder is the home folder itself. System folders are C:\SYSTEM.
+fn folder_for_csidl(csidl: u32) -> String {
     match csidl & 0xFF {
-        0x24 | 0x25 | 0x29 | 0x2A => "C:\\system", // Windows, System, SystemX86, Program Files ...
-        0x26 | 0x2B => "C:\\",
-        0x10 | 0x19 => "C:\\desktop",               // Desktop
-        _ => "C:\\home",
+        0x1A => home(&["AppData", "Roaming"]),
+        0x1C => home(&["AppData", "Local"]),
+        0x24 | 0x25 | 0x29 | 0x2A => String::from("C:\\system"), // Windows, System, SystemX86, Program Files ...
+        0x26 | 0x2B => String::from("C:\\"),
+        0x10 | 0x19 => String::from("C:\\desktop"),             // Desktop
+        _ => home(&[]),
     }
 }
 
@@ -241,10 +269,10 @@ pub unsafe extern "system" fn SHGetFolderPathW(_hwnd: Hwnd, csidl: i32, _token: 
     let p = folder_for_csidl(csidl as u32);
     if csidl & 0x8000 != 0 {
         // CSIDL_FLAG_CREATE
-        let w = wide(p);
+        let w = wide(&p);
         unsafe { CreateDirectoryW(w.as_ptr(), 0) };
     }
-    copy_path(p, out);
+    copy_path(&p, out);
     S_OK
 }
 
@@ -266,7 +294,7 @@ pub unsafe extern "system" fn SHGetSpecialFolderPathW(_hwnd: Hwnd, out: *mut u16
     if out.is_null() {
         return 0;
     }
-    copy_path(folder_for_csidl(csidl as u32), out);
+    copy_path(&folder_for_csidl(csidl as u32), out);
     1
 }
 
@@ -280,11 +308,14 @@ pub unsafe extern "system" fn SHGetKnownFolderPath(id: *const [u8; 16], _flags: 
     // with these bytes; the rest are the user's.
     let first = if id.is_null() { 0 } else { unsafe { u32::from_le_bytes([(*id)[0], (*id)[1], (*id)[2], (*id)[3]]) } };
     let p = match first {
-        0xF38BF404 | 0x1AC14E77 | 0x905E63B6 | 0xD65231B0 => "C:\\system",
-        0xB4BFCC3A => "C:\\desktop",
-        _ => "C:\\home",
+        0xF38BF404 | 0x1AC14E77 | 0x905E63B6 | 0xD65231B0 => String::from("C:\\system"),
+        0xB4BFCC3A => String::from("C:\\desktop"),
+        0x3EB685DB => folder_for_csidl(0x1A), // FOLDERID_RoamingAppData
+        0xF1B32785 => folder_for_csidl(0x1C), // FOLDERID_LocalAppData
+        0x374DE290 => home(&["Downloads"]),   // FOLDERID_Downloads
+        _ => home(&[]),
     };
-    let w = wide(p);
+    let w = wide(&p);
     let mem = unsafe { CoTaskMemAlloc(w.len() * 2) } as *mut u16;
     if mem.is_null() {
         return 0x8007_000Eu32 as i32;
@@ -297,14 +328,6 @@ pub unsafe extern "system" fn SHGetKnownFolderPath(id: *const [u8; 16], _flags: 
 }
 
 /// No shell namespace: item IDs and shell items aren't there yet.
-#[no_mangle]
-pub unsafe extern "system" fn SHCreateItemFromParsingName(_path: *const u16, _bc: usize, _iid: *const u8, out: *mut usize) -> HResult {
-    if !out.is_null() {
-        unsafe { *out = 0 };
-    }
-    E_NOTIMPL
-}
-
 #[no_mangle]
 pub unsafe extern "system" fn SHGetSpecialFolderLocation(_hwnd: Hwnd, _csidl: i32, out: *mut usize) -> HResult {
     if !out.is_null() {
@@ -558,4 +581,106 @@ pub extern "system" fn SHGetMalloc(out: *mut usize) -> HResult {
         unsafe { *out = 0 };
     }
     E_NOTIMPL
+}
+
+// -----| what the taskbar and notifications know |-----
+
+/// The ID that groups a program's windows on the taskbar. VEILOS's taskbar
+/// goes by the program; the ID is kept for the program to read back.
+static APP_ID: dllrt::Lock<Vec<u16>> = dllrt::Lock::new(Vec::new());
+
+#[no_mangle]
+pub unsafe extern "system" fn SetCurrentProcessExplicitAppUserModelID(id: *const u16) -> HResult {
+    if id.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut id = unsafe { wstr(id) };
+    id.push(0);
+    *APP_ID.lock() = id;
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn GetCurrentProcessExplicitAppUserModelID(out: *mut *mut u16) -> HResult {
+    let id = APP_ID.lock();
+    if out.is_null() || id.is_empty() {
+        return E_INVALIDARG;
+    }
+    let mem = unsafe { CoTaskMemAlloc(id.len() * 2) } as *mut u16;
+    if mem.is_null() {
+        return 0x8007_000Eu32 as i32; // E_OUTOFMEMORY
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(id.as_ptr(), mem, id.len());
+        *out = mem;
+    }
+    S_OK
+}
+
+/// QUNS_ACCEPTS_NOTIFICATIONS: nothing here keeps them back.
+#[no_mangle]
+pub unsafe extern "system" fn SHQueryUserNotificationState(out: *mut u32) -> HResult {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { *out = 5 };
+    S_OK
+}
+
+/// Whether the program runs with an administrator's rights: programs never
+/// have a raised token (ntdll's TokenElevation).
+#[no_mangle]
+pub extern "system" fn IsUserAnAdmin() -> Bool {
+    0
+}
+
+/// The taskbar: where it is, and whether it (or one of a program's own)
+/// hides. Programs can't add bars of theirs.
+#[no_mangle]
+pub unsafe extern "system" fn SHAppBarMessage(what: u32, data: *mut u8) -> usize {
+    const ABM_GETSTATE: u32 = 4;
+    const ABM_GETTASKBARPOS: u32 = 5;
+    const ABM_GETAUTOHIDEBAR: u32 = 7;
+    const ABM_GETAUTOHIDEBAREX: u32 = 11;
+    match what {
+        // It never hides by itself, and there are no others.
+        ABM_GETSTATE | ABM_GETAUTOHIDEBAR | ABM_GETAUTOHIDEBAREX => 0,
+        // APPBARDATA: uEdge at 20, rc at 24. Along the bottom, below what
+        // SPI_GETWORKAREA leaves.
+        ABM_GETTASKBARPOS if !data.is_null() => {
+            let mut work = [0i32; 4];
+            let (w, h) = unsafe {
+                SystemParametersInfoW(0x30, 0, &mut work as *mut _ as *mut u8, 0);
+                (GetSystemMetrics(0), GetSystemMetrics(1))
+            };
+            unsafe {
+                (data.add(20) as *mut u32).write_unaligned(3);
+                (data.add(24) as *mut [i32; 4]).write_unaligned([0, work[3], w, h]);
+            }
+            1
+        }
+        _ => {
+            let line = alloc::format!("[SHELL32] SHAppBarMessage({what}) isn't implemented yet\n\0");
+            unsafe { OutputDebugStringA(line.as_ptr()) };
+            0
+        }
+    }
+}
+
+macro_rules! missing {
+    ($($name:ident -> $answer:expr),* $(,)?) => {
+        $(
+            #[no_mangle]
+            pub extern "system" fn $name() -> i64 {
+                unsafe { OutputDebugStringA(concat!("[SHELL32] ", stringify!($name), " isn't implemented yet\n\0").as_ptr()) };
+                $answer as i64
+            }
+        )*
+    };
+}
+
+missing! {
+    SHChangeNotifyRegister -> 0, SHChangeNotifyDeregister -> 0, ILCreateFromPathW -> 0,
+    SHCreateAssociationRegistration -> E_NOTIMPL, SHGetDesktopFolder -> E_NOTIMPL, SHGetPropertyStoreForWindow -> E_NOTIMPL, SHGetStockIconInfo -> E_NOTIMPL,
+    SHOpenFolderAndSelectItems -> E_NOTIMPL, SHOpenWithDialog -> E_NOTIMPL, SHParseDisplayName -> E_NOTIMPL,
 }

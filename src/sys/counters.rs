@@ -82,7 +82,7 @@ pub fn read() -> Vec<(&'static str, u64)> {
         ("files", crate::nt::file::open_count() as u64),
         ("vfsfiles", crate::fs::vfs::open_count() as u64),
         ("named", crate::nt::ipc::named_count() as u64),
-        ("pipes", crate::nt::ipc::pipe_count() as u64),
+        ("pipes", crate::nt::pipe::count() as u64),
         ("streams", crate::drivers::audio::stream_count() as u64),
         ("sleepers", crate::arch::interrupts::sleeper_count() as u64),
         ("cached", crate::fs::block::cached_sectors() as u64),

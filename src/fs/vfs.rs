@@ -1,4 +1,5 @@
 use alloc::string::String;
+use crate::nt::watch;
 use alloc::vec::Vec;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -783,6 +784,9 @@ impl VfsManager {
         seals_renamed(&m, &f, &t);
         // Files open at or under it follow it, whoever renamed it.
         crate::nt::file::follow_rename(from, to);
+        if watch::any() {
+            watch::renamed(from, to, self.stat(to).is_some_and(|s| s.is_dir));
+        }
         // Its owner (security::access) goes with it.
         crate::security::access::note_renamed(from, to);
         note_changed(from);
@@ -793,15 +797,25 @@ impl VfsManager {
     /// Create or overwrite a file at `path`. Routes to the mounted filesystem
     /// that owns the path prefix, then delegates to its `write_file` impl.
     pub fn write_file(&self, path: &str, data: &[u8]) -> Result<(), VfsError> {
-        match self.resolve(path) {
-            Some((m, rel)) => m.writable().and_then(|_| path_sealed(&m, &rel)).and_then(|_| m.fs.write_file(&*m.device, &rel, data))
-                .inspect(|_| note_changed(path)),
+        let there = watch::any() && self.stat(path).is_some();
+        let result = match self.resolve(path) {
+            Some((m, rel)) => m.writable().and_then(|_| path_sealed(&m, &rel)).and_then(|_| m.fs.write_file(&*m.device, &rel, data)),
             None => Err(VfsError::FileNotFound),
+        };
+        if result.is_ok() {
+            note_changed(path);
+            if there {
+                watch::modified(path, watch::SIZE | watch::LAST_WRITE);
+            } else {
+                watch::named(watch::ADDED, path, false);
+            }
         }
+        result
     }
 
     /// Delete a file (or empty directory) at `path`. Routes to the mounted filesystem.
     pub fn delete_file(&self, path: &str) -> Result<(), VfsError> {
+        let is_dir = watch::any() && self.stat(path).is_some_and(|s| s.is_dir);
         let result = match self.resolve(path) {
             Some((m, rel)) => m.writable().and_then(|_| path_sealed(&m, &rel)).and_then(|_| m.fs.delete_file(&*m.device, &rel)),
             None => Err(VfsError::FileNotFound),
@@ -810,6 +824,7 @@ impl VfsManager {
         // path belongs to whoever makes it.
         if result.is_ok() {
             crate::security::access::note_deleted(path);
+            watch::named(watch::REMOVED, path, is_dir);
             note_changed(path);
         }
         result
@@ -817,10 +832,18 @@ impl VfsManager {
 
     /// Create a directory at `path` (its parent must exist).
     pub fn create_dir(&self, path: &str) -> Result<(), VfsError> {
-        match self.resolve(path) {
-            Some((m, rel)) => m.writable().and_then(|_| m.fs.create_dir(&*m.device, &rel)).inspect(|_| note_changed(path)),
+        let there = watch::any() && self.stat(path).is_some();
+        let result = match self.resolve(path) {
+            Some((m, rel)) => m.writable().and_then(|_| m.fs.create_dir(&*m.device, &rel)),
             None => Err(VfsError::FileNotFound),
+        };
+        if result.is_ok() {
+            note_changed(path);
+            if !there {
+                watch::named(watch::ADDED, path, true);
+            }
         }
+        result
     }
 }
 

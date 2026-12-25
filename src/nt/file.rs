@@ -15,13 +15,14 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use nt_abi::{file, status, IoStatusBlock, NtStatus, ObjectAttributes, UnicodeString};
 use spin::Mutex;
 
-use crate::security::access::Op;
-use crate::security::mode::require_access;
 use crate::fs::vfs::{FileType, VfsFile, VFS};
+use crate::nt::watch::{self, Watch};
+use crate::security::access::{may_access, process_actor, Actor, Op};
+use crate::security::mode::require_access;
 
 /// A file with at least one handle open, or mapped as an image.
 pub struct SharedFile {
@@ -31,17 +32,223 @@ pub struct SharedFile {
     delete_pending: AtomicBool,
     /// Images running from it: it can't be deleted or emptied meanwhile.
     images: AtomicUsize,
+    /// How many sections there are of it (`MappedFile`).
+    sections: AtomicUsize,
+    /// The pages of it those sections' views have touched, by page number.
+    /// Every view in every process maps these, reads see them and writes go
+    /// to them too, so they all agree.
+    pages: Mutex<BTreeMap<u64, MappedPage>>,
+    /// What each file object open on it does, and lets others do.
+    uses: Mutex<Vec<Use>>,
+    /// Locks on parts of it.
+    locks: crate::nt::locks::Locks,
+}
+
+/// Share modes: the access a file object was opened with that counts
+/// (FILE_SHARE_* bits for reading, writing and deleting), and what it lets
+/// others have.
+struct Use {
+    id: u64,
+    does: u32,
+    shares: u32,
+}
+
+const SHARE_READ: u32 = 1;
+const SHARE_WRITE: u32 = 2;
+const SHARE_DELETE: u32 = 4;
+
+/// The part of `access` share modes are about. (Asking a file's attributes
+/// always goes.)
+fn uses_of(access: u32) -> u32 {
+    let a = specific_access(access);
+    let bit = |rights: u32, b: u32| if a & rights != 0 { b } else { 0 };
+    bit(file::READ_DATA | 0x20, SHARE_READ) | bit(file::WRITE_DATA | file::APPEND_DATA, SHARE_WRITE) | bit(file::DELETE, SHARE_DELETE)
+}
+
+struct MappedPage {
+    phys: u64,
+    /// A view that can write has it: it may differ from the file.
+    writable: bool,
+}
+
+impl MappedPage {
+    #[allow(clippy::mut_from_ref)]
+    fn bytes(&self) -> &mut [u8] {
+        let at = crate::mm::memory::get_phys_mem_offset().as_u64() + self.phys;
+        unsafe { core::slice::from_raw_parts_mut(at as *mut u8, PAGE as usize) }
+    }
+}
+
+const PAGE: u64 = 4096;
+
+/// For each of `pages` that [off, off + len) reaches: the page, where in it
+/// that starts, where in the range, and how many bytes.
+fn overlap(pages: &BTreeMap<u64, MappedPage>, off: u64, len: usize) -> impl Iterator<Item = (&MappedPage, usize, usize, usize)> {
+    let end = off.saturating_add(len as u64);
+    pages.range(off / PAGE..end.div_ceil(PAGE).max(off / PAGE)).map(move |(&n, p)| {
+        let from = off.max(n * PAGE);
+        let to = end.min((n + 1) * PAGE);
+        (p, (from - n * PAGE) as usize, (from - off) as usize, (to - from) as usize)
+    })
+}
+
+/// A section's hold on its file. The last to go writes back what views
+/// changed, and frees the pages.
+pub struct MappedFile(Arc<SharedFile>);
+
+impl MappedFile {
+    pub fn new(file: Arc<SharedFile>) -> Self {
+        {
+            let _pages = file.pages.lock();
+            file.sections.fetch_add(1, Ordering::AcqRel);
+        }
+        Self(file)
+    }
+
+    pub fn file(&self) -> &Arc<SharedFile> {
+        &self.0
+    }
+
+    /// The physical page behind page `index`, brought in if it's the first
+    /// time. `writable`: views of this section may change it.
+    pub fn frame(&self, index: u64, writable: bool) -> Option<u64> {
+        let mut pages = self.0.pages.lock();
+        if let Some(p) = pages.get_mut(&index) {
+            p.writable |= writable;
+            return Some(p.phys);
+        }
+        let page = MappedPage { phys: crate::mm::memory::allocate_frame()?.start_address().as_u64(), writable };
+        page.bytes().fill(0);
+        let _ = self.0.file.read_at(index * PAGE, page.bytes());
+        let phys = page.phys;
+        pages.insert(index, page);
+        Some(phys)
+    }
+
+    /// Write what views changed in [from, to) of the file to it.
+    pub fn write_back(&self, from: u64, to: u64) -> Result<(), crate::fs::vfs::VfsError> {
+        self.0.write_back(&self.0.pages.lock(), from, to)
+    }
+}
+
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        let mut pages = self.0.pages.lock();
+        if self.0.sections.load(Ordering::Acquire) == 1 {
+            if self.0.write_back(&pages, 0, u64::MAX).is_err() {
+                crate::serial_println!("[FILE] {}: could not write back what was changed in a view", self.0.path());
+            }
+            for (_, p) in core::mem::take(&mut *pages) {
+                crate::mm::memory::deallocate_frame(x86_64::structures::paging::PhysFrame::containing_address(x86_64::PhysAddr::new(p.phys)));
+            }
+        }
+        // Last: until then reads and writes wait for the pages.
+        self.0.sections.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl crate::nt::io::Waiting for SharedFile {
+    fn forget(&self, request: &Arc<crate::nt::io::Request>) {
+        self.locks.forget(request);
+    }
 }
 
 impl SharedFile {
-    pub fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<usize, crate::fs::vfs::VfsError> {
-        self.file.read_at(off, buf)
+    /// May it be used so, given who has it open? On success it's noted as
+    /// file object `id`'s, unless that's 0.
+    fn claim(&self, id: u64, does: u32, shares: u32) -> Result<(), NtStatus> {
+        // (Neither is written while it runs.)
+        if does & SHARE_WRITE != 0 && self.images.load(Ordering::Acquire) != 0 {
+            return Err(status::SHARING_VIOLATION);
+        }
+        let mut uses = self.uses.lock();
+        if does != 0 && uses.iter().any(|u| u.does != 0 && (does & !u.shares != 0 || u.does & !shares != 0)) {
+            return Err(status::SHARING_VIOLATION);
+        }
+        if id != 0 {
+            uses.push(Use { id, does, shares });
+        }
+        Ok(())
     }
+
+    pub fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<usize, crate::fs::vfs::VfsError> {
+        if self.sections.load(Ordering::Acquire) == 0 {
+            return self.file.read_at(off, buf);
+        }
+        let pages = self.pages.lock();
+        let n = self.file.read_at(off, buf)?;
+        for (p, in_page, at, len) in overlap(&pages, off, n) {
+            buf[at..at + len].copy_from_slice(&p.bytes()[in_page..in_page + len]);
+        }
+        Ok(n)
+    }
+
+    /// The pages that may differ from the file, where they do.
+    fn write_back(&self, pages: &BTreeMap<u64, MappedPage>, from: u64, to: u64) -> Result<(), crate::fs::vfs::VfsError> {
+        let size = self.file.len();
+        let mut was = alloc::vec![0u8; PAGE as usize];
+        for (&n, p) in pages.range(from / PAGE..).take_while(|(n, _)| **n * PAGE < to.min(size)).filter(|(_, p)| p.writable) {
+            // (Not past the file's end: a view can't make it longer.)
+            let len = (size - n * PAGE).min(PAGE) as usize;
+            if self.file.read_at(n * PAGE, &mut was[..len])? != len || was[..len] != p.bytes()[..len] {
+                self.file.write_at(n * PAGE, &p.bytes()[..len])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Make it `len` long, which an image can't be, nor a mapped file be cut
+    /// shorter.
+    fn set_len(&self, len: u64) -> NtStatus {
+        let pages = self.pages.lock();
+        if self.images.load(Ordering::Acquire) != 0 {
+            return status::ACCESS_DENIED;
+        }
+        if self.sections.load(Ordering::Acquire) != 0 && len < self.file.len() {
+            return status::USER_MAPPED_FILE;
+        }
+        let before = self.file.len();
+        match self.file.set_len(len) {
+            Ok(()) => {
+                drop(pages);
+                if len != before {
+                    watch::modified(&self.path(), watch::SIZE | watch::LAST_WRITE);
+                }
+                status::SUCCESS
+            }
+            Err(crate::fs::vfs::VfsError::InUse) => status::ACCESS_DENIED,
+            Err(_) => status::DISK_FULL,
+        }
+    }
+
+    /// For a section larger than it.
+    pub fn grow(&self, len: u64) -> NtStatus {
+        if len > self.len() { self.set_len(len) } else { status::SUCCESS }
+    }
+
     pub fn len(&self) -> u64 {
         self.file.len()
     }
     pub fn write_at(&self, off: u64, data: &[u8]) -> Result<(), crate::fs::vfs::VfsError> {
-        self.file.write_at(off, data)
+        let before = self.file.len();
+        self.put(off, data)?;
+        if watch::any() {
+            let size = if self.file.len() != before { watch::SIZE } else { 0 };
+            watch::modified(&self.path(), size | watch::LAST_WRITE);
+        }
+        Ok(())
+    }
+
+    fn put(&self, off: u64, data: &[u8]) -> Result<(), crate::fs::vfs::VfsError> {
+        if self.sections.load(Ordering::Acquire) == 0 {
+            return self.file.write_at(off, data);
+        }
+        let pages = self.pages.lock();
+        self.file.write_at(off, data)?;
+        for (p, in_page, at, len) in overlap(&pages, off, data.len()) {
+            p.bytes()[in_page..in_page + len].copy_from_slice(&data[at..at + len]);
+        }
+        Ok(())
     }
     /// Its VFS path now (it follows a rename).
     pub fn path(&self) -> String {
@@ -83,16 +290,23 @@ pub fn native_open(path: &str, create: bool, exclusive: bool, truncate: bool) ->
         VfsError::ReadOnly => NativeOpenError::ReadOnly,
         _ => NativeOpenError::Io,
     };
+    let _name = Naming::new(path);
     match stat(path) {
         Some((true, _)) => Err(NativeOpenError::IsFolder),
         Some((false, _)) if create && exclusive => Err(NativeOpenError::Exists),
         Some((false, _)) => {
             let s = open_shared(path).map_err(vfs_err)?;
+            // A Windows program may have it to itself.
+            let does = SHARE_READ | if truncate { SHARE_WRITE } else { 0 };
+            if s.claim(0, does, 7).is_err() {
+                return Err(NativeOpenError::Busy);
+            }
             if truncate {
-                if s.images.load(Ordering::Acquire) != 0 {
-                    return Err(NativeOpenError::Busy);
+                match s.set_len(0) {
+                    status::SUCCESS => {}
+                    status::DISK_FULL => return Err(NativeOpenError::Io),
+                    _ => return Err(NativeOpenError::Busy),
                 }
-                s.file.set_len(0).map_err(vfs_err)?;
             }
             Ok((s, false))
         }
@@ -128,6 +342,9 @@ impl ImageHold {
         let seal = file.file.seal();
         Self(file, seal)
     }
+    pub fn path(&self) -> String {
+        self.0.path()
+    }
 
     pub fn file(&self) -> &Arc<SharedFile> {
         &self.0
@@ -159,6 +376,7 @@ pub fn open_under(dir: &str) -> Option<String> {
 /// open, its size and directory entry go to the disk first, as `moved`
 /// then reads them again from the entry's new place.
 pub fn before_rename(from: &str) {
+    settle(from.trim_end_matches('/'), true);
     if let Some(s) = find_open(from.trim_end_matches('/')) {
         let _ = s.file.sync();
     }
@@ -189,6 +407,16 @@ pub fn follow_rename(from: &str, to: &str) {
     }
     drop(table);
     drop(held);
+    // Open folders too.
+    let mut folders = OPEN_FOLDERS.lock();
+    folders.retain(|f| f.strong_count() != 0);
+    for f in folders.iter().filter_map(Weak::upgrade) {
+        let mut at = f.lock();
+        let key = open_key(&at);
+        if key == open_key(from) || key.starts_with(&prefix) {
+            *at = alloc::format!("{}{}", to, &at[from.len()..]);
+        }
+    }
 }
 
 /// Open `path` to map it.
@@ -206,7 +434,73 @@ fn open_key(path: &str) -> String {
     path.to_ascii_lowercase()
 }
 
+/// The paths of folders programs have open, which follow a rename.
+static OPEN_FOLDERS: Mutex<Vec<Weak<Mutex<String>>>> = Mutex::new(Vec::new());
+
+/// A file whose last handle is closing is still in the table until it's
+/// written back or deleted: wait for that, or the next to open it would find
+/// it as it was before. `under`: for whatever is in the folder as well.
+/// Call holding no spinlock.
+fn settle(path: &str, under: bool) {
+    let key = open_key(path);
+    let prefix = alloc::format!("{}/", key);
+    loop {
+        {
+            let table = OPEN_FILES.lock();
+            let closing = |w: &Weak<SharedFile>| w.strong_count() == 0;
+            let busy = table.get(&key).is_some_and(closing)
+                || under && table.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).any(|(_, w)| closing(w));
+            if !busy {
+                return;
+            }
+        }
+        crate::sched::kthread::yield_now();
+    }
+}
+
+/// Paths being opened, made, renamed or deleted right now: one at a time
+/// each, so what was found there still holds when it's acted on (two
+/// programs can't both make a file that mustn't exist).
+static NAMING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct Naming(String);
+
+impl Naming {
+    /// Call holding no spinlock.
+    fn new(path: &str) -> Self {
+        let key = open_key(path);
+        loop {
+            {
+                let mut busy = NAMING.lock();
+                if !busy.contains(&key) {
+                    busy.push(key.clone());
+                    return Naming(key);
+                }
+            }
+            crate::sched::kthread::yield_now();
+        }
+    }
+
+    /// Two paths, always in the same order.
+    fn both(a: &str, b: &str) -> (Self, Option<Self>) {
+        let (a, b) = if open_key(a) <= open_key(b) { (a, b) } else { (b, a) };
+        let first = Naming::new(a);
+        let second = (open_key(a) != open_key(b)).then(|| Naming::new(b));
+        (first, second)
+    }
+}
+
+impl Drop for Naming {
+    fn drop(&mut self) {
+        let mut busy = NAMING.lock();
+        if let Some(i) = busy.iter().position(|k| *k == self.0) {
+            busy.swap_remove(i);
+        }
+    }
+}
+
 fn find_open(path: &str) -> Option<Arc<SharedFile>> {
+    settle(path, false);
     OPEN_FILES.lock().get(&open_key(path)).and_then(Weak::upgrade)
 }
 
@@ -219,19 +513,39 @@ fn open_shared(path: &str) -> Result<Arc<SharedFile>, crate::fs::vfs::VfsError> 
         path: Mutex::new(String::from(path)),
         delete_pending: AtomicBool::new(false),
         images: AtomicUsize::new(0),
+        sections: AtomicUsize::new(0),
+        pages: Mutex::new(BTreeMap::new()),
+        uses: Mutex::new(Vec::new()),
+        locks: Default::default(),
     });
-    OPEN_FILES.lock().insert(open_key(path), Arc::downgrade(&shared));
+    let mut table = OPEN_FILES.lock();
+    // Another CPU may have opened it meanwhile: then that one it is.
+    if let Some(first) = table.get(&open_key(path)).and_then(Weak::upgrade) {
+        drop(table);
+        return Ok(first);
+    }
+    table.insert(open_key(path), Arc::downgrade(&shared));
+    drop(table);
     Ok(shared)
 }
 
 impl Drop for SharedFile {
     fn drop(&mut self) {
         let path = self.path.lock().clone();
-        OPEN_FILES.lock().remove(&open_key(&path));
+        let here = self as *const SharedFile;
+        let mine = |w: Option<&Weak<SharedFile>>| w.is_some_and(|w| Weak::as_ptr(w) == here);
+        if !mine(OPEN_FILES.lock().get(&open_key(&path))) {
+            return; // (Another was opened first, `open_shared`.)
+        }
         if self.delete_pending.load(Ordering::Acquire) {
             let _ = VFS.delete_file(&path);
         } else if self.file.sync().is_err() {
             crate::serial_println!("[FILE] {}: could not write back", path);
+        }
+        // Last: who opens it from here on finds it as it is now (`settle`).
+        let mut table = OPEN_FILES.lock();
+        if mine(table.get(&open_key(&path))) {
+            table.remove(&open_key(&path));
         }
     }
 }
@@ -240,18 +554,24 @@ const STATUS_NOT_SAME_DEVICE: NtStatus = 0xC000_00D4u32 as NtStatus;
 const STATUS_IO_DEVICE_ERROR: NtStatus = 0xC000_0185u32 as NtStatus;
 
 pub struct FileObject {
-    /// VFS path ("/dir/file.txt"), as opened.
-    path: Mutex<String>,
+    id: u64,
+    /// VFS path ("/dir/file.txt"), as opened; a folder's follows a rename.
+    path: Arc<Mutex<String>>,
     is_dir: bool,
-    access: u32,
     /// None for a directory.
     shared: Option<Arc<SharedFile>>,
     position: Mutex<u64>,
-    /// FILE_DELETE_ON_CLOSE, or a directory's disposition.
-    delete_on_close: AtomicBool,
+    /// FILE_DELETE_ON_CLOSE, or a directory's disposition: who asked for it.
+    delete_on_close: Mutex<Option<Actor>>,
     /// Directory listing for NtQueryDirectoryFile: entries and next index.
     listing: Mutex<Option<(Vec<ListEntry>, usize)>>,
+    /// Its completion port and whether its calls wait (nt/io.rs).
+    pub io: Arc<crate::nt::io::FileIo>,
+    /// What's watched in the folder (nt/watch.rs), once it is.
+    watch: Mutex<Option<Arc<Watch>>>,
 }
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 struct ListEntry {
@@ -289,13 +609,26 @@ impl FileObject {
 
 impl Drop for FileObject {
     fn drop(&mut self) {
-        if !self.delete_on_close.load(Ordering::Acquire) {
-            return;
+        if let Some(w) = self.watch.lock().take() {
+            w.closed();
         }
+        if let Some(s) = &self.shared {
+            s.uses.lock().retain(|u| u.id != self.id);
+            crate::nt::io::finish_all(s.locks.closed(self.id));
+        }
+        let Some(who) = self.delete_on_close.lock().take() else { return };
         match &self.shared {
             Some(s) => s.delete_pending.store(true, Ordering::Release),
             None => {
-                let _ = VFS.delete_file(&self.path.lock());
+                // (Its watchers look at the path.)
+                let path = self.path.lock().clone();
+                // Nothing keeps an open folder from being deleted meanwhile,
+                // and something else, or someone else's, made in its place.
+                // (Without waiting for a name, `Naming`: a dead program's
+                // handles are dropped under a lock.)
+                if VFS.stat(&path).is_some_and(|s| s.is_dir) && may_access(who, &path, Op::Delete) {
+                    let _ = VFS.delete_file(&path);
+                }
             }
         }
     }
@@ -412,6 +745,7 @@ pub fn create_file(proc: &crate::sched::process::Process, out: u64, access: u64,
         return status::ACCESS_VIOLATION;
     };
     let (disposition, options, access) = (disposition as u32, options as u32, access as u32);
+    let share = crate::arch::interrupts::syscall_stack_arg(6).unwrap_or(0) as u32;
     if !ptr_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
@@ -443,6 +777,8 @@ pub fn create_file(proc: &crate::sched::process::Process, out: u64, access: u64,
             None => return status::OBJECT_NAME_INVALID,
         }
     };
+    let _name = Naming::new(&path);
+    let access = file_access(proc, &path, access);
     let existing = stat(&path);
     let want_dir = options & file::DIRECTORY_FILE != 0;
 
@@ -452,8 +788,8 @@ pub fn create_file(proc: &crate::sched::process::Process, out: u64, access: u64,
         use crate::security::capability::Capability as C;
         let creates = matches!(disposition, file::SUPERSEDE | file::CREATE | file::OVERWRITE | file::OVERWRITE_IF)
             || (disposition == file::OPEN_IF && existing.is_none());
-        // Write data or attributes, append, GENERIC_WRITE, GENERIC_ALL.
-        let writes = access & (file::WRITE_DATA | file::APPEND_DATA | 0x0000_0110 | file::GENERIC_WRITE | 0x1000_0000) != 0;
+        // Write data or attributes, append.
+        let writes = access & (file::WRITE_DATA | file::APPEND_DATA | 0x0000_0110) != 0;
         let deletes = access & file::DELETE != 0 || options & file::DELETE_ON_CLOSE != 0;
         let checks = [
             (true, C::FsRead, "reading files"),
@@ -489,29 +825,57 @@ pub fn create_file(proc: &crate::sched::process::Process, out: u64, access: u64,
     if existing.is_none() && find_open(&path).is_some() && disposition != file::OPEN && disposition != file::OVERWRITE {
         return status::ACCESS_DENIED;
     }
-    let open = |p: &str| open_shared(p).map_err(|_| status::ACCESS_DENIED);
-    let (is_dir, shared, info) = match (existing, disposition) {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let does = uses_of(access) | if options & file::DELETE_ON_CLOSE != 0 { SHARE_DELETE } else { 0 };
+    let object = |is_dir: bool, shared: Option<Arc<SharedFile>>| {
+        let path = Arc::new(Mutex::new(path.clone()));
+        if is_dir {
+            let mut folders = OPEN_FOLDERS.lock();
+            folders.retain(|f| f.strong_count() != 0);
+            folders.push(Arc::downgrade(&path));
+        }
+        FileObject {
+            id,
+            path,
+            is_dir,
+            shared,
+            position: Mutex::new(0),
+            delete_on_close: Mutex::new(None),
+            listing: Mutex::new(None),
+            io: crate::nt::io::FileIo::with_options(options),
+            watch: Mutex::new(None),
+        }
+    };
+    // Share modes, before anything is done to it. (Folders have none here.)
+    let open = |p: &str| {
+        let s = open_shared(p).map_err(|_| status::ACCESS_DENIED)?;
+        s.claim(id, does, share)?;
+        Ok(object(false, Some(s)))
+    };
+    let (obj, info) = match (existing, disposition) {
         (Some(_), file::CREATE) => return status::OBJECT_NAME_COLLISION,
         (None, file::OPEN | file::OVERWRITE) => {
             return if parent_exists(&path) { status::OBJECT_NAME_NOT_FOUND } else { status::OBJECT_PATH_NOT_FOUND };
         }
         (Some((true, _)), _) if options & file::NON_DIRECTORY_FILE != 0 => return status::FILE_IS_A_DIRECTORY,
         (Some((false, _)), _) if want_dir => return status::NOT_A_DIRECTORY,
-        (Some((true, _)), _) => (true, None, file::OPENED),
+        (Some((true, _)), _) => (object(true, None), file::OPENED),
         (Some((false, _)), file::OPEN | file::OPEN_IF) => match open(&path) {
-            Ok(s) => (false, Some(s), file::OPENED),
+            Ok(f) => (f, file::OPENED),
             Err(e) => return e,
         },
         (Some((false, _)), _) => {
             // SUPERSEDE / OVERWRITE / OVERWRITE_IF: start empty.
-            let s = match open(&path) {
-                Ok(s) => s,
+            let f = match open(&path) {
+                Ok(f) => f,
                 Err(e) => return e,
             };
-            if s.images.load(Ordering::Acquire) != 0 || s.file.set_len(0).is_err() {
-                return status::ACCESS_DENIED;
+            match f.file().map_or(status::ACCESS_DENIED, |s| s.set_len(0)) {
+                status::SUCCESS => {}
+                status::USER_MAPPED_FILE => return status::USER_MAPPED_FILE,
+                _ => return status::ACCESS_DENIED,
             }
-            (false, Some(s), if disposition == file::SUPERSEDE { file::SUPERSEDED } else { file::OVERWRITTEN })
+            (f, if disposition == file::SUPERSEDE { file::SUPERSEDED } else { file::OVERWRITTEN })
         }
         (None, _) => {
             if !parent_exists(&path) {
@@ -521,26 +885,21 @@ pub fn create_file(proc: &crate::sched::process::Process, out: u64, access: u64,
             if made.is_err() {
                 return status::ACCESS_DENIED;
             }
-            let shared = if want_dir {
-                None
+            let f = if want_dir {
+                object(true, None)
             } else {
                 match open(&path) {
-                    Ok(s) => Some(s),
+                    Ok(f) => f,
                     Err(e) => return e,
                 }
             };
-            (want_dir, shared, file::CREATED)
+            (f, file::CREATED)
         }
     };
-    let obj = Arc::new(FileObject {
-        path: Mutex::new(path),
-        is_dir,
-        access,
-        shared,
-        position: Mutex::new(0),
-        delete_on_close: AtomicBool::new(options & file::DELETE_ON_CLOSE != 0),
-        listing: Mutex::new(None),
-    });
+    if options & file::DELETE_ON_CLOSE != 0 {
+        *obj.delete_on_close.lock() = Some(process_actor(proc));
+    }
+    let obj = Arc::new(obj);
     let inherit = unsafe { (*(oa as *const ObjectAttributes)).attributes } & 2 != 0; // OBJ_INHERIT
     let kept = if inherit { 0 } else { crate::nt::objects::HANDLE_NO_INHERIT };
     let h = proc.handles.lock().allocate_ref(crate::nt::objects::KernelObjectRef::File(obj), access, kept);
@@ -549,32 +908,45 @@ pub fn create_file(proc: &crate::sched::process::Process, out: u64, access: u64,
     status::SUCCESS
 }
 
-fn can_write(f: &FileObject) -> bool {
-    f.access & (file::WRITE_DATA | file::APPEND_DATA | file::GENERIC_WRITE | 0x1000_0000) != 0
+/// Reading or writing by a handle with `access`. (What a file may be used
+/// for goes by the handle: a duplicate can have less than its source.)
+pub fn can_read(access: u32) -> bool {
+    access & file::READ_DATA != 0
+}
+
+pub fn can_write(access: u32) -> bool {
+    access & (file::WRITE_DATA | file::APPEND_DATA) != 0
 }
 
 /// The offset an I/O starts at: ByteOffset if given (-1 = end of file,
 /// -2 = current position), else the handle's position.
-fn start_offset(f: &FileObject, offset_ptr: u64, len: u64) -> u64 {
+fn start_offset(f: &FileObject, access: u32, offset_ptr: u64, len: u64) -> u64 {
     let given = (offset_ptr != 0 && ptr_ok(offset_ptr, 8)).then(|| unsafe { *(offset_ptr as *const i64) });
     match given {
         Some(-1) => len,
         Some(o) if o >= 0 => o as u64,
-        _ if f.access & file::APPEND_DATA != 0 && f.access & file::WRITE_DATA == 0 => len,
+        _ if access & file::APPEND_DATA != 0 && access & file::WRITE_DATA == 0 => len,
         _ => *f.position.lock(),
     }
 }
 
-pub fn read(f: &FileObject, iosb: u64, buffer: u64, length: usize, offset_ptr: u64) -> NtStatus {
+pub fn read(f: &FileObject, access: u32, iosb: u64, buffer: u64, length: usize, offset_ptr: u64) -> NtStatus {
     let Some(shared) = f.file() else { return status::FILE_IS_A_DIRECTORY };
+    if !can_read(access) {
+        return status::ACCESS_DENIED;
+    }
     let size = shared.file.len();
-    let start = start_offset(f, offset_ptr, size);
+    let start = start_offset(f, access, offset_ptr, size);
+    if !shared.locks.allows(f.id, crate::sched::kthread::current_pid() as u32, start, length, false) {
+        write_iosb(iosb, status::FILE_LOCK_CONFLICT, 0);
+        return status::FILE_LOCK_CONFLICT;
+    }
     if start >= size && length > 0 {
         write_iosb(iosb, status::END_OF_FILE, 0);
         return status::END_OF_FILE;
     }
     let buf = unsafe { core::slice::from_raw_parts_mut(buffer as *mut u8, length) };
-    let Ok(n) = shared.file.read_at(start, buf) else {
+    let Ok(n) = shared.read_at(start, buf) else {
         write_iosb(iosb, status::ACCESS_DENIED, 0);
         return status::ACCESS_DENIED;
     };
@@ -583,14 +955,18 @@ pub fn read(f: &FileObject, iosb: u64, buffer: u64, length: usize, offset_ptr: u
     status::SUCCESS
 }
 
-pub fn write(f: &FileObject, iosb: u64, buffer: u64, length: usize, offset_ptr: u64) -> NtStatus {
+pub fn write(f: &FileObject, access: u32, iosb: u64, buffer: u64, length: usize, offset_ptr: u64) -> NtStatus {
     let Some(shared) = f.file() else { return status::FILE_IS_A_DIRECTORY };
-    if !can_write(f) {
+    if !can_write(access) {
         return status::ACCESS_DENIED;
     }
-    let start = start_offset(f, offset_ptr, shared.file.len());
+    let start = start_offset(f, access, offset_ptr, shared.file.len());
+    if !shared.locks.allows(f.id, crate::sched::kthread::current_pid() as u32, start, length, true) {
+        write_iosb(iosb, status::FILE_LOCK_CONFLICT, 0);
+        return status::FILE_LOCK_CONFLICT;
+    }
     let data = unsafe { core::slice::from_raw_parts(buffer as *const u8, length) };
-    if let Err(e) = shared.file.write_at(start, data) {
+    if let Err(e) = shared.write_at(start, data) {
         // A running program's image is sealed (ImageHold).
         let st = if e == crate::fs::vfs::VfsError::InUse { status::ACCESS_DENIED } else { status::DISK_FULL };
         write_iosb(iosb, st, 0);
@@ -624,7 +1000,7 @@ fn put_basic(out: u64, is_dir: bool, t: i64) {
 
 /// An access mask as Windows keeps it: generic rights mapped to the file
 /// rights they stand for (MSYS2 checks FILE_WRITE_DATA on its std handles).
-fn specific_access(access: u32) -> u32 {
+pub fn specific_access(access: u32) -> u32 {
     let mut a = access & 0x00FF_FFFF;
     if access & 0x8000_0000 != 0 { a |= 0x0012_0089; } // GENERIC_READ
     if access & 0x4000_0000 != 0 { a |= 0x0012_0116; } // GENERIC_WRITE
@@ -633,11 +1009,32 @@ fn specific_access(access: u32) -> u32 {
     a
 }
 
+/// The access asked for of the file at `path`, as Windows keeps it. For
+/// MAXIMUM_ALLOWED that's what `proc` may do to it, and no more: a handle's
+/// access is what writing goes by later.
+fn file_access(proc: &crate::sched::process::Process, path: &str, access: u32) -> u32 {
+    use crate::security::capability::Capability as C;
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    let mut a = specific_access(access & !MAXIMUM_ALLOWED);
+    if access & MAXIMUM_ALLOWED != 0 {
+        a |= specific_access(0xA000_0000); // GENERIC_READ | GENERIC_EXECUTE
+        let who = process_actor(proc);
+        let may = |cap, op| proc.capabilities.lock().has(cap) && may_access(who, path, op);
+        if may(C::FsWrite, Op::Write) {
+            a |= specific_access(file::GENERIC_WRITE);
+        }
+        if may(C::FsModify, Op::Delete) {
+            a |= file::DELETE;
+        }
+    }
+    a
+}
+
 /// NtQueryInformationFile(FileHandle, IoStatusBlock*, FileInformation*, Length, Class).
 /// Basic, standard, internal, EA, access, name, position, mode, alignment,
 /// all of those at once (FileAllInformation), network-open and
 /// attribute-tag information.
-pub fn query_information(f: &FileObject, iosb: u64, out: u64, length: usize, class: u32) -> NtStatus {
+pub fn query_information(f: &FileObject, access: u32, iosb: u64, out: u64, length: usize, class: u32) -> NtStatus {
     const EA: u32 = 7;
     const ACCESS: u32 = 8;
     const MODE: u32 = 16;
@@ -653,7 +1050,7 @@ pub fn query_information(f: &FileObject, iosb: u64, out: u64, length: usize, cla
         Some(_) => now_filetime(),
         None => mtime_of(&f.path.lock()),
     };
-    let pending = f.delete_on_close.load(Ordering::Relaxed) || f.file().is_some_and(|s| s.delete_pending.load(Ordering::Relaxed));
+    let pending = f.delete_on_close.lock().is_some() || f.file().is_some_and(|s| s.delete_pending.load(Ordering::Relaxed));
     // A number for the file: its path, which is what two opens share.
     let id = {
         let mut h = 0xCBF2_9CE4_8422_2325u64;
@@ -678,8 +1075,9 @@ pub fn query_information(f: &FileObject, iosb: u64, out: u64, length: usize, cla
         file::BASIC_INFORMATION => info.extend_from_slice(&basic),
         file::STANDARD_INFORMATION => info.extend_from_slice(&standard),
         file::INTERNAL_INFORMATION => info.extend_from_slice(&id.to_le_bytes()),
-        EA | MODE | ALIGNMENT => info.extend_from_slice(&0u32.to_le_bytes()),
-        ACCESS => info.extend_from_slice(&specific_access(f.access).to_le_bytes()),
+        MODE => info.extend_from_slice(&if f.io.sync { file::SYNCHRONOUS_IO_NONALERT } else { 0 }.to_le_bytes()),
+        EA | ALIGNMENT => info.extend_from_slice(&0u32.to_le_bytes()),
+        ACCESS => info.extend_from_slice(&access.to_le_bytes()),
         file::POSITION_INFORMATION => info.extend_from_slice(&position),
         file::NAME_INFORMATION => with_name = true,
         ALL => {
@@ -687,7 +1085,7 @@ pub fn query_information(f: &FileObject, iosb: u64, out: u64, length: usize, cla
             info.extend_from_slice(&standard);
             info.extend_from_slice(&id.to_le_bytes());
             info.extend_from_slice(&0u32.to_le_bytes()); // EaSize
-            info.extend_from_slice(&specific_access(f.access).to_le_bytes());
+            info.extend_from_slice(&access.to_le_bytes());
             info.extend_from_slice(&position);
             info.extend_from_slice(&0u32.to_le_bytes()); // Mode
             info.extend_from_slice(&0u32.to_le_bytes()); // AlignmentRequirement
@@ -735,23 +1133,29 @@ pub fn query_information(f: &FileObject, iosb: u64, out: u64, length: usize, cla
 
 /// NtSetInformationFile(FileHandle, IoStatusBlock*, FileInformation*, Length, Class).
 ///
-/// Any handle gets here, one opened only to read too: whether the file may be
-/// changed or deleted is decided here, by where it is now.
-pub fn set_information(proc: &crate::sched::process::Process, f: &FileObject, iosb: u64, info: u64, length: usize, class: u32) -> NtStatus {
+/// Two things have to allow it: the handle's `access`, and, for deleting,
+/// renaming and dating, whose file it is, by where it is now. (Its length goes
+/// by the handle, as writing does: opening it to write asked whose it is.)
+pub fn set_information(proc: &crate::sched::process::Process, f: &FileObject, access: u32, iosb: u64, info: u64, length: usize, class: u32) -> NtStatus {
     if !ptr_ok(info, length) || length == 0 {
         return status::ACCESS_VIOLATION;
+    }
+    let needed = match class {
+        file::END_OF_FILE_INFORMATION | file::ALLOCATION_INFORMATION => file::WRITE_DATA,
+        file::DISPOSITION_INFORMATION | file::RENAME_INFORMATION => file::DELETE,
+        file::BASIC_INFORMATION => 0x100, // FILE_WRITE_ATTRIBUTES
+        _ => 0,
+    };
+    if access & needed != needed {
+        return status::ACCESS_DENIED;
     }
     match class {
         file::POSITION_INFORMATION if length >= 8 => *f.position.lock() = unsafe { *(info as *const u64) },
         file::END_OF_FILE_INFORMATION if length >= 8 => {
-            if !can_write(f) {
-                return status::ACCESS_DENIED;
-            }
             let Some(shared) = f.file() else { return status::INVALID_PARAMETER };
-            match shared.file.set_len(unsafe { *(info as *const u64) }) {
-                Ok(()) => {}
-                Err(crate::fs::vfs::VfsError::InUse) => return status::ACCESS_DENIED,
-                Err(_) => return status::DISK_FULL,
+            let s = shared.set_len(unsafe { *(info as *const u64) });
+            if s != status::SUCCESS {
+                return s;
             }
         }
         file::DISPOSITION_INFORMATION => {
@@ -769,7 +1173,7 @@ pub fn set_information(proc: &crate::sched::process::Process, f: &FileObject, io
                     if on && !VFS.list_dir(&path).unwrap_or_default().is_empty() {
                         return status::DIRECTORY_NOT_EMPTY;
                     }
-                    f.delete_on_close.store(on, Ordering::Release);
+                    *f.delete_on_close.lock() = on.then(|| process_actor(proc));
                 }
             }
         }
@@ -811,6 +1215,8 @@ fn rename(proc: &crate::sched::process::Process, f: &FileObject, info: u64, leng
     let name: String = char::decode_utf16(units).map(|c| c.unwrap_or('?')).collect();
     let Some(to) = vfs_path(&name) else { return status::OBJECT_NAME_INVALID };
     let from = f.current_path();
+    // (Asked while nobody else can put another file at either.)
+    let _names = Naming::both(&from, &to);
     for (path, op) in [(&from, Op::Delete), (&to, Op::Write)] {
         if let Err(s) = require_access(proc, path, op) {
             return s;
@@ -858,7 +1264,7 @@ fn wildcard(mask: &[char], name: &[char]) -> bool {
 /// IoStatusBlock*, FileInformation*, Length, FileInformationClass,
 /// ReturnSingleEntry, FileName*, RestartScan): one FILE_DIRECTORY_INFORMATION
 /// entry per call. The mask (default "*") is taken on the first call.
-pub fn query_directory(f: &FileObject) -> NtStatus {
+pub fn query_directory(proc: &crate::sched::process::Process, f: &FileObject) -> NtStatus {
     // Arguments 4-10: IoStatusBlock, FileInformation, Length, Class,
     // ReturnSingleEntry (always treated as TRUE), FileName, RestartScan.
     let args: Vec<u64> = (4..11).map(|i| crate::arch::interrupts::syscall_stack_arg(i).unwrap_or(0)).collect();
@@ -881,6 +1287,10 @@ pub fn query_directory(f: &FileObject) -> NtStatus {
         let mask: Vec<char> = if mask_ptr != 0 { read_unicode(mask_ptr).unwrap_or_default().chars().collect() } else { Vec::new() };
         let mask = if mask.is_empty() { alloc::vec!['*'] } else { mask };
         let path = f.path.lock().clone();
+        // The folder it opened may be gone, and someone else's in its place.
+        if let Err(s) = require_access(proc, &path, Op::Read) {
+            return s;
+        }
         let now = now_filetime();
         let mut entries: Vec<ListEntry> = Vec::new();
         if path != "/" {
@@ -940,11 +1350,20 @@ pub fn query_attributes(oa: u64, out: u64) -> NtStatus {
 pub fn delete(proc: &crate::sched::process::Process, oa: u64) -> NtStatus {
     let Some(name) = read_object_name(oa) else { return status::ACCESS_VIOLATION };
     let Some(path) = vfs_path(&name) else { return status::OBJECT_NAME_INVALID };
+    // (Asked while nobody else can put another file there.)
+    let _name = Naming::new(&path);
     if let Err(s) = require_access(proc, &path, Op::Delete) {
         return s;
     }
-    // Open somewhere: it goes when the last handle closes.
+    // Open somewhere: it goes when the last handle closes, if all of them
+    // let it.
     if let Some(s) = find_open(&path) {
+        if s.delete_pending.load(Ordering::Acquire) {
+            return status::OBJECT_NAME_NOT_FOUND;
+        }
+        if let Err(e) = s.claim(0, SHARE_DELETE, 7) {
+            return e;
+        }
         if s.images.load(Ordering::Acquire) != 0 {
             return status::ACCESS_DENIED;
         }
@@ -967,4 +1386,143 @@ pub fn flush(f: &FileObject, iosb: u64) -> NtStatus {
     let s = if crate::fs::block::flush_all() { s } else { STATUS_IO_DEVICE_ERROR };
     write_iosb(iosb, s, 0);
     s
+}
+
+// -----| locks and watches |-----
+
+/// The range NtLockFile and NtUnlockFile are given: (offset, length).
+fn lock_range(offset: u64, len: u64) -> Result<(u64, u64), NtStatus> {
+    if !ptr_ok(offset, 8) || !ptr_ok(len, 8) {
+        return Err(status::ACCESS_VIOLATION);
+    }
+    let (from, len) = unsafe { (core::ptr::read_unaligned(offset as *const u64), core::ptr::read_unaligned(len as *const u64)) };
+    // It may end at the last byte there can be, not after it.
+    if len != 0 && from.checked_add(len - 1).is_none() {
+        return Err(status::INVALID_LOCK_RANGE);
+    }
+    Ok((from, len))
+}
+
+/// Begin a request on `f` with `begin`, which answers at once (Some) or
+/// leaves it waiting (Some has claimed it); on a file opened for synchronous I/O, wait for it.
+/// What it reads goes to `buffer`.
+fn request(
+    proc: &crate::sched::process::Process,
+    f: Arc<FileObject>,
+    (iosb, event, context): (u64, u64, u64),
+    what: &'static str,
+    buffer: u64,
+    begin: impl FnOnce(&FileObject, &Arc<crate::nt::io::Request>) -> Option<(NtStatus, u64, Option<Vec<u8>>)>,
+) -> NtStatus {
+    let event = match crate::nt::io::begin_event(proc, event) {
+        Ok(e) => e,
+        Err(s) => return s,
+    };
+    let io = f.io.clone();
+    if !io.sync {
+        io.signaled.store(false, Ordering::Release);
+    }
+    let request = crate::nt::io::Request::new(proc, io.clone(), iosb, event.clone(), context);
+    let begun = begin(&f, &request);
+    // (Not kept while waiting: a thread stopped there never lets go of it.)
+    drop(f);
+    let (mut st, n, data) = match begun {
+        Some(r) => {
+            request.ended_in_call();
+            r
+        }
+        None if !io.sync => return status::PENDING,
+        None => request.wait(what),
+    };
+    if let Some(data) = data {
+        if !ptr_ok(buffer, data.len()) || !crate::arch::usercopy::write(buffer, &data) {
+            st = status::ACCESS_VIOLATION;
+        }
+    }
+    write_iosb(iosb, st, n);
+    io.ended_now(event.as_deref(), context, st, n);
+    st
+}
+
+/// NtLockFile(file, event, apc, apc_context, iosb*, offset*, length*, key,
+/// fail_immediately, exclusive).
+pub fn lock(proc: &crate::sched::process::Process, f: Arc<FileObject>, access: u32, event: u64, apc: u64, context: u64) -> NtStatus {
+    use crate::nt::locks::{Owner, Range, Taken};
+    let args: Vec<u64> = (4..10).map(|i| crate::arch::interrupts::syscall_stack_arg(i).unwrap_or(0)).collect();
+    if apc != 0 {
+        return status::NOT_IMPLEMENTED;
+    }
+    if !can_read(access) && !can_write(access) {
+        return status::ACCESS_DENIED;
+    }
+    let Some(shared) = f.shared() else { return status::INVALID_PARAMETER };
+    let (from, len) = match lock_range(args[1], args[2]) {
+        Ok(r) => r,
+        Err(s) => return s,
+    };
+    let owner = Owner { file: f.id, pid: proc.pid as u32, key: args[3] as u32 };
+    let range = Range { owner, from, len, exclusive: args[5] as u8 != 0 };
+    let now = args[4] as u8 != 0;
+    request(proc, f, (args[0], event, context), "a lock on a file", 0, move |_, request| {
+        let place: Weak<dyn crate::nt::io::Waiting> = Arc::downgrade(&shared) as Weak<SharedFile>;
+        request.waits_at(place);
+        match shared.locks.take(range, request, now) {
+            Taken::Granted => Some((status::SUCCESS, 0, None)),
+            Taken::Refused => Some((status::LOCK_NOT_GRANTED, 0, None)),
+            Taken::Waits => None,
+        }
+    })
+}
+
+/// NtUnlockFile(file, iosb*, offset*, length*, key).
+pub fn unlock(proc: &crate::sched::process::Process, f: &FileObject, iosb: u64, offset: u64, len: u64) -> NtStatus {
+    let key = crate::arch::interrupts::syscall_stack_arg(4).unwrap_or(0) as u32;
+    let Some(shared) = f.file() else { return status::INVALID_PARAMETER };
+    let (from, len) = match lock_range(offset, len) {
+        Ok(r) => r,
+        Err(s) => return s,
+    };
+    let s = match shared.locks.release(crate::nt::locks::Owner { file: f.id, pid: proc.pid as u32, key }, from, len) {
+        Ok(ended) => {
+            crate::nt::io::finish_all(ended);
+            status::SUCCESS
+        }
+        Err(s) => s,
+    };
+    write_iosb(iosb, s, 0);
+    s
+}
+
+/// NtNotifyChangeDirectoryFile(file, event, apc, apc_context, iosb*,
+/// buffer*, length, filter, tree).
+pub fn notify_change(proc: &crate::sched::process::Process, f: Arc<FileObject>, access: u32, event: u64, apc: u64, context: u64) -> NtStatus {
+    let args: Vec<u64> = (4..9).map(|i| crate::arch::interrupts::syscall_stack_arg(i).unwrap_or(0)).collect();
+    let (iosb, buffer, len) = (args[0], args[1], args[2] as u32 as usize);
+    if apc != 0 {
+        return status::NOT_IMPLEMENTED;
+    }
+    if !f.is_dir {
+        return status::INVALID_PARAMETER;
+    }
+    if !can_read(access) {
+        return status::ACCESS_DENIED; // FILE_LIST_DIRECTORY
+    }
+    if !ptr_ok(buffer, len) {
+        return status::ACCESS_VIOLATION;
+    }
+    let watch = {
+        let mut at = f.watch.lock();
+        match &*at {
+            Some(w) => w.clone(),
+            None => match Watch::new(f.path.clone(), process_actor(proc), args[4] as u8 != 0, args[3] as u32, len) {
+                Ok(w) => at.insert(w).clone(),
+                Err(s) => return s,
+            },
+        }
+    };
+    request(proc, f, (iosb, event, context), "a change in a folder", buffer, move |_, request| {
+        let place: Weak<dyn crate::nt::io::Waiting> = Arc::downgrade(&watch) as Weak<Watch>;
+        request.waits_at(place);
+        watch.next(request, buffer, len)
+    })
 }

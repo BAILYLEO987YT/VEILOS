@@ -320,7 +320,7 @@ pub struct LogicalNic {
     /// The members' networks changed: the stack takes the new addresses.
     pub changed: bool,
     /// Frames received on any member, oldest first, for smoltcp.
-    pub rx_queue: Vec<PacketBuf>,
+    pub rx_queue: alloc::collections::VecDeque<PacketBuf>,
     scratch: Vec<PacketBuf>,
     pub rx_count: u64,
 }
@@ -328,7 +328,7 @@ pub struct LogicalNic {
 impl LogicalNic {
     fn new(first: alloc::boxed::Box<dyn Nic>) -> Self {
         let mac = first.mac();
-        let mut l = Self { members: Vec::new(), main: 0, mac, changed: false, rx_queue: Vec::new(), scratch: Vec::new(), rx_count: 0 };
+        let mut l = Self { members: Vec::new(), main: 0, mac, changed: false, rx_queue: alloc::collections::VecDeque::new(), scratch: Vec::new(), rx_count: 0 };
         l.push(first);
         l
     }
@@ -468,7 +468,7 @@ impl LogicalNic {
                 if f[..6] == m.mac.0 {
                     f[..6].copy_from_slice(&self.mac.0);
                 }
-                self.rx_queue.push(p);
+                self.rx_queue.push_back(p);
             }
         }
     }
@@ -550,15 +550,8 @@ impl Device for LogicalNic {
         -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)>
     {
         // Pop one packet from the software RX FIFO.
-        if self.rx_queue.is_empty() { return None; }
-        let pkt = self.rx_queue.remove(0);
+        let pkt = self.rx_queue.pop_front()?;
         self.rx_count += 1;
-        // DIAGNOSTIC: proves smoltcp is still actively pulling frames out of
-        // the FIFO that poll_rx() fills. If [NET] RX #N lines keep appearing
-        // in the log (virtio_net.rs) but this line stops, the frames are
-        // stuck between the ring and the smoltcp Interface — i.e. iface.poll()
-        // itself has stopped running, even though the raw device is fine.
-        crate::serial_println!("[NET] smoltcp received {} bytes (fifo depth now {})", pkt.len, self.rx_queue.len());
         let rx = VirtioRxToken(pkt.data[..pkt.len].to_vec());
         let tx = VirtioTxToken(self as *mut _);
         Some((rx, tx))
@@ -842,7 +835,7 @@ impl NetworkStack {
         let copy_len = frame.len().min(pkt.data.len());
         pkt.data[..copy_len].copy_from_slice(&frame[..copy_len]);
         pkt.len = copy_len;
-        self.device.rx_queue.push(pkt);
+        self.device.rx_queue.push_back(pkt);
         self.device.rx_count += 1;
     }
 
@@ -854,7 +847,8 @@ impl NetworkStack {
 
         // The kernel's own (the mesh) are emptied and filled only once per
         // turn of the main loop, so the buffer is what limits their speed.
-        // No more than a NIC's receive ring (64 frames) holds.
+        // About 45 frames each: shared work has eight connections busy at
+        // once, so a NIC's receive ring needs room for several (r8169.rs).
         let size = if pid == 0 { 65535 } else { 8192 };
         let rx_buf = tcp::SocketBuffer::new(vec![0u8; size]);
         let tx_buf = tcp::SocketBuffer::new(vec![0u8; size]);
@@ -1576,6 +1570,34 @@ pub fn poll() {
     if let Some(ref mut stack) = *NETWORK.lock() {
         stack.poll();
     }
+}
+
+/// What Windows programs are told of the logical NIC (GetAdaptersAddresses):
+/// its main member.
+pub fn adapter() -> nt_abi::net::Adapter {
+    let mut a = nt_abi::net::Adapter { mtu: MTU as u32 - 14, ..Default::default() };
+    {
+        let net = NETWORK.lock();
+        let Some(nic) = net.as_ref().map(|s| &s.device) else { return a };
+        // The one whose address NETWORK_CONFIG has.
+        let Some(main) = nic.members.get(nic.main) else { return a };
+        a.present = 1;
+        a.up = main.nic.link_up() as u8;
+        a.wifi = main.nic.wireless() as u8;
+        a.mac.copy_from_slice(main.mac.as_bytes());
+    }
+    let cfg = NETWORK_CONFIG.lock();
+    a.dhcp = (cfg.source != AddrSource::Static) as u8;
+    if cfg.source != AddrSource::None {
+        a.address = cfg.ip.address().octets();
+        a.prefix = cfg.ip.prefix_len();
+        a.gateway = cfg.gateway.map_or([0; 4], |g| g.octets());
+    }
+    for (to, from) in a.dns.iter_mut().zip(&cfg.dns) {
+        *to = from.octets();
+        a.dns_count += 1;
+    }
+    a
 }
 
 /// The logical NIC's members, one line each (terminal `NET STATUS`).

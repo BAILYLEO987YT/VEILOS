@@ -43,15 +43,18 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   `bash tools/boot_test.sh DIR tcg` (CI does this after
   `bash tools/package_release.sh`). This is slow, so run it only when a change
   affects boot or runtime behaviour.
+- To run one Windows program in QEMU and get its output, exit code and a
+  screenshot: `python3 tools/test_rig.py --run /tests/w1test.exe` (a path on the
+  VEILOS disk). With no arguments it runs the browser targets
+  (`BROWSER_DESIGN.md`), which downloads about 720 MB the first time.
 - Building boot images (`sh tools/build.sh`) also needs `nightly-2026-11-01`
   for `tools/mkimage`. See README.md.
-- `win32/build.sh` (the real DLL build) needs Git Bash on Windows with LLVM's
-  `lld-link`/`clang-cl`. The script can't run on Linux, though single
-  Rust DLLs have been rebuilt there with `lld-link` as the linker (commit
-  `dd70140` says how). The prebuilt DLLs in
-  `storage/system/` are committed. If you change `win32/` code and can't
-  rebuild, say so: the committed DLLs will be out of date until someone runs
-  the script on Windows.
+- `sh win32/build.sh` builds the DLLs into `storage/system/`, where the
+  prebuilt ones are committed. It runs on Linux (`clang`, `lld-link`,
+  `llvm-objdump`, `python3`), and on Windows in Git Bash. Without the Windows SDK it
+  keeps the committed `sspicli.dll` (`win32/secur32`: Schannel, certificates);
+  after changing that, run `sh win32/secur32/build_linux.sh`. `VEILOS_SYSTEM=DIR`
+  builds into another folder: then copy only the DLLs you meant to change.
 
 ## Reading the repo efficiently
 
@@ -67,6 +70,7 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   area you're changing:
   - Windows programs, NT syscalls, DLLs, GDI → `WIN32_DESIGN.md`
   - Windows display/kernel drivers, dxgkrnl → `WDDM_DESIGN.md`
+  - running Chromium-based browsers (plan) → `BROWSER_DESIGN.md`
   - accounts, sign-in, permissions, security log → `ACCOUNTS_DESIGN.md`
   - device model, PCI, hot-plug, power → `HAL_DESIGN.md`
   - overall vision, Security/Performance modes → `VEILOS_DESIGN.md`

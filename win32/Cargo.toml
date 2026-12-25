@@ -3,7 +3,7 @@
 # installs them into storage/system.
 [workspace]
 resolver = "2"
-members = ["nt_abi", "veil_abi", "veil", "ntdll", "kernel32", "ucrtbase", "gdi32", "user32", "comctl32", "shell32", "comdlg32", "riched20", "ws2_32", "opengl32", "winmm", "gfx3d", "d3d9", "d3d11", "dinput8", "xinput1_4", "d3d10"]
+members = ["nt_abi", "veil_abi", "veil", "ntdll", "kernel32", "ucrtbase", "gdi32", "user32", "comctl32", "shell32", "comdlg32", "riched20", "ws2_32", "opengl32", "winmm", "mmdevapi", "msctf", "gfx3d", "d3d9", "d3d11", "dwrite", "dinput8", "xinput1_4", "d3d10"]
 
 [profile.dev]
 panic = "abort"
@@ -11,3 +11,11 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 opt-level = "s"
+
+# The shader engine's inner loops (and the rasterizer it shares) are worth
+# their size.
+[profile.release.package.opengl32]
+opt-level = 3
+
+[profile.release.package.gfx3d]
+opt-level = 3

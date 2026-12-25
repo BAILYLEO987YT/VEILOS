@@ -17,12 +17,17 @@
 
 mod apc;
 mod atom;
+extern crate alloc;
+
+mod acl;
 mod bun;
 mod com;
 mod crypt;
 mod cred;
+mod chromium;
 mod console;
 mod env;
+mod job;
 mod legacy;
 mod exception;
 mod fiber;
@@ -32,12 +37,18 @@ mod file;
 mod locale;
 mod mapping;
 mod mem;
+mod netinfo;
 mod module;
 mod pool;
+mod pipe;
+mod priority;
 mod process;
 mod profile;
+mod query;
 mod rare;
 mod registry;
+mod safearray;
+mod sddl;
 mod resource;
 mod sound;
 mod support;
@@ -47,6 +58,7 @@ mod time;
 mod umd;
 mod util;
 mod wait;
+mod watch;
 
 use core::arch::asm;
 use nt_abi::{layout, status, IoStatusBlock, NtStatus, ObjectAttributes, CURRENT_PROCESS};
@@ -70,8 +82,6 @@ unsafe extern "system" {
     pub(crate) fn VeilPipe(op: u64, a: u64, b: u64, c: u64) -> i32;
     pub(crate) fn VeilMutex(op: u64, a: u64, b: u64) -> i32;
     pub(crate) fn VeilSysInfo(op: u64, out: u64, size: u64) -> i32;
-    pub(crate) fn VeilMapView(file: Handle, offset: u64, size: u64, out: *mut u64, flags: u64) -> i32;
-    pub(crate) fn VeilUnmapView(addr: u64) -> i32;
     pub(crate) fn NtTerminateProcess(process: Handle, status: NtStatus) -> NtStatus;
     pub(crate) fn NtWriteFile(file: Handle, event: Handle, apc: usize, apc_context: usize, iosb: *mut IoStatusBlock,
                               buffer: *const u8, length: u32, offset: *const i64, key: *const u32) -> NtStatus;
@@ -93,6 +103,8 @@ unsafe extern "system" {
                                        restart: u8) -> NtStatus;
     pub(crate) fn NtQueryAttributesFile(attrs: *const ObjectAttributes, info: *mut u8) -> NtStatus;
     pub(crate) fn NtDeleteFile(attrs: *const ObjectAttributes) -> NtStatus;
+    pub(crate) fn NtLockFile(file: Handle, event: Handle, apc: usize, context: usize, iosb: *mut IoStatusBlock, from: *const i64, len: *const i64, key: u32, now: u8, exclusive: u8) -> NtStatus;
+    pub(crate) fn NtUnlockFile(file: Handle, iosb: *mut IoStatusBlock, from: *const i64, len: *const i64, key: u32) -> NtStatus;
     pub(crate) fn NtFlushBuffersFile(file: Handle, iosb: *mut IoStatusBlock) -> NtStatus;
     pub(crate) fn NtDeviceIoControlFile(file: Handle, event: Handle, apc: usize, apc_context: usize, iosb: *mut IoStatusBlock,
                                         code: u32, input: usize, in_length: u32, output: usize, out_length: u32) -> NtStatus;
@@ -101,6 +113,8 @@ unsafe extern "system" {
     pub(crate) fn NtResetEvent(event: Handle, previous: *mut i32) -> NtStatus;
     pub(crate) fn NtWaitForSingleObject(handle: Handle, alertable: u8, timeout: *const i64) -> NtStatus;
     pub(crate) fn NtYieldExecution() -> NtStatus;
+    pub(crate) fn LdrLockLoaderLock(flags: u32, disposition: *mut u32, cookie: *mut u64) -> NtStatus;
+    pub(crate) fn LdrUnlockLoaderLock(flags: u32, cookie: u64) -> NtStatus;
     pub(crate) fn LdrVeilTlsBegin();
     pub(crate) fn LdrVeilTlsEnd();
     pub(crate) fn VeilLoadDll(name: *const u16, chars: usize, base: *mut u64, inits: *mut nt_abi::InitCall, capacity: usize, count: *mut u32) -> NtStatus;
@@ -203,20 +217,9 @@ pub extern "system" fn SetStdHandle(which: u32, handle: Handle) -> Bool {
 
 #[no_mangle]
 pub unsafe extern "system" fn WriteFile(file: Handle, buffer: *const u8, length: u32, written: *mut u32, overlapped: usize) -> Bool {
-    if !written.is_null() {
-        unsafe { *written = 0 };
-    }
-    let mut iosb = IoStatusBlock::default();
-    let offset = iocp::offset_of(overlapped);
-    let s = unsafe { NtWriteFile(file, 0, 0, 0, &mut iosb, buffer, length, offset_ptr(&offset), core::ptr::null()) };
-    iocp::complete(file, overlapped, s, iosb.information, true);
-    if !status::is_success(s) {
-        return fail(s);
-    }
-    if !written.is_null() {
-        unsafe { *written = iosb.information as u32 };
-    }
-    1
+    iocp::request(file, overlapped, written, |event, context, iosb, offset| unsafe {
+        NtWriteFile(file, event, 0, context, iosb, buffer, length, offset, core::ptr::null())
+    })
 }
 
 // -----| named objects |-----
@@ -267,44 +270,21 @@ pub(crate) fn open_named(name: *const u16, kind: u64) -> Handle {
     }
 }
 
-fn offset_ptr(offset: &Option<i64>) -> *const i64 {
-    offset.as_ref().map_or(core::ptr::null(), |o| o)
-}
-
 /// Files: from the handle's position. Consoles: waits for a whole typed line
 /// and returns it with its "\r\n" (or the first `length` bytes of it). End of
 /// file or input reads 0 bytes and returns TRUE.
 #[no_mangle]
 pub unsafe extern "system" fn ReadFile(file: Handle, buffer: *mut u8, length: u32, read: *mut u32, overlapped: usize) -> Bool {
-    if !read.is_null() {
-        unsafe { *read = 0 };
+    let r = iocp::request(file, overlapped, read, |event, context, iosb, offset| unsafe {
+        NtReadFile(file, event, 0, context, iosb, buffer, length, offset, core::ptr::null())
+    });
+    // With an OVERLAPPED the end of a file is an error; without, no bytes.
+    if r == 0 && overlapped == 0 && GetLastError() == 38 {
+        SetLastError(0);
+        return 1;
     }
-    // A pipe with nothing to read yet: pending, finished by a worker.
-    if let Some(r) = iocp::read_pending(file, buffer, length, overlapped) {
-        return r;
-    }
-    let mut iosb = IoStatusBlock::default();
-    let offset = iocp::offset_of(overlapped);
-    let s = unsafe { NtReadFile(file, 0, 0, 0, &mut iosb, buffer, length, offset_ptr(&offset), core::ptr::null()) };
-    iocp::complete(file, overlapped, s, iosb.information, true);
-    if s == status::END_OF_FILE {
-        // With an OVERLAPPED the end of a file is an error; without, no bytes.
-        return if overlapped != 0 { fail(s) } else { 1 };
-    }
-    if !status::is_success(s) {
-        return fail(s);
-    }
-    if !read.is_null() {
-        unsafe { *read = iosb.information as u32 };
-    }
-    1
+    r
 }
-
-
-
-
-
-
 
 #[no_mangle]
 pub extern "system" fn GetConsoleCP() -> u32 {
@@ -328,9 +308,6 @@ pub extern "system" fn SetConsoleOutputCP(_cp: u32) -> Bool {
 
 #[no_mangle]
 pub extern "system" fn CloseHandle(handle: Handle) -> Bool {
-    // A file mapping lets go of its file (and contents) too.
-    mapping::closed(handle);
-    iocp::closed(handle);
     check(unsafe { NtClose(handle) })
 }
 
@@ -398,6 +375,25 @@ pub unsafe extern "C" fn __chkstk() {
 /// Normally from the MSVC C runtime: marks that floating point is used.
 #[no_mangle]
 static _fltused: i32 = 0;
+
+/// `alloc`'s collections, from the process heap. Its blocks are 16-byte
+/// aligned; nothing here asks for more.
+struct ProcessHeap;
+
+unsafe impl core::alloc::GlobalAlloc for ProcessHeap {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        if layout.align() > 16 {
+            return core::ptr::null_mut();
+        }
+        unsafe { RtlAllocateHeap(mem::GetProcessHeap() as usize, 0, layout.size()) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, _layout: core::alloc::Layout) {
+        unsafe { RtlFreeHeap(mem::GetProcessHeap() as usize, 0, p) };
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: ProcessHeap = ProcessHeap;
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {

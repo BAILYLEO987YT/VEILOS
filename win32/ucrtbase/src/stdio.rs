@@ -15,6 +15,7 @@ use crate::scan::{self, In, StrIn};
 use crate::string::{len, Ch};
 use crate::{convert, errno_from_win32, heap, invalid_parameter, set_errno, variadic, VaList};
 use crate::{CloseHandle, CreateFileW, FlushFileBuffers, GetFileSizeEx, GetFileType, GetStdHandle, ReadFile, SetEndOfFile, SetFilePointerEx, WriteFile};
+use crate::{LockFile, Sleep, UnlockFile};
 
 const EOF: i32 = -1;
 const INVALID: u64 = u64::MAX;
@@ -229,8 +230,24 @@ pub unsafe extern "C" fn _read(fd: i32, buf: *mut u8, n: u32) -> i32 {
     k as i32
 }
 
+/// _SH_*: what others may do with a file while it's open. Never delete it.
+const SH_DENYNO: i32 = 0x40;
+/// Others may read it if that's all this one does.
+const SH_SECURE: i32 = 0x80;
+
+fn share_mode(share: i32, flags: i32) -> Option<u32> {
+    Some(match share {
+        0x10 => 0,       // _SH_DENYRW
+        0x20 => 1,       // _SH_DENYWR
+        0x30 => 2,       // _SH_DENYRD
+        SH_DENYNO => 3,
+        SH_SECURE => (flags & 3 == 0) as u32,
+        _ => return None,
+    })
+}
+
 /// UTF-16 path to a handle, as _open's flags say.
-unsafe fn open_handle(path: *const u16, flags: i32) -> u64 {
+unsafe fn open_handle(path: *const u16, flags: i32, share: u32) -> u64 {
     let access = match flags & 3 {
         0 => 0x8000_0000,
         1 => 0x4000_0000,
@@ -246,12 +263,21 @@ unsafe fn open_handle(path: *const u16, flags: i32) -> u64 {
     // Inheritable, as the C runtime's files are: a program redirects a child by
     // pointing stdout at one of them.
     let sa: [u64; 3] = [24, 0, 1];
-    unsafe { CreateFileW(path, access, 7, sa.as_ptr() as usize, creation, 0x80, 0) }
+    unsafe { CreateFileW(path, access, share, sa.as_ptr() as usize, creation, 0x80, 0) }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn _wopen(path: *const u16, flags: i32, _mode: i32) -> i32 {
-    let h = unsafe { open_handle(path, flags) };
+pub unsafe extern "C" fn _wopen(path: *const u16, flags: i32, mode: i32) -> i32 {
+    unsafe { open_shared(path, flags, SH_DENYNO, mode) }
+}
+
+/// _wopen, letting others do what `share` (_SH_*) says.
+unsafe fn open_shared(path: *const u16, flags: i32, share: i32, _mode: i32) -> i32 {
+    let Some(share) = share_mode(share, flags) else {
+        invalid_parameter();
+        return -1;
+    };
+    let h = unsafe { open_handle(path, flags, share) };
     if h == INVALID {
         errno_from_win32();
         return -1;
@@ -272,25 +298,28 @@ pub unsafe extern "C" fn _open(path: *const u8, flags: i32, mode: i32) -> i32 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn _sopen(path: *const u8, flags: i32, _share: i32, mode: i32) -> i32 {
-    unsafe { _open(path, flags, mode) }
+pub unsafe extern "C" fn _sopen(path: *const u8, flags: i32, share: i32, mode: i32) -> i32 {
+    let w = convert::to_wide(unsafe { crate::string::slice(path) });
+    let fd = unsafe { open_shared(w, flags, share, mode) };
+    heap::free(w as *mut u8);
+    fd
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn _wsopen(path: *const u16, flags: i32, _share: i32, mode: i32) -> i32 {
-    unsafe { _wopen(path, flags, mode) }
+pub unsafe extern "C" fn _wsopen(path: *const u16, flags: i32, share: i32, mode: i32) -> i32 {
+    unsafe { open_shared(path, flags, share, mode) }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn _sopen_s(fd: *mut i32, path: *const u8, flags: i32, _share: i32, mode: i32) -> i32 {
-    let r = unsafe { _open(path, flags, mode) };
+pub unsafe extern "C" fn _sopen_s(fd: *mut i32, path: *const u8, flags: i32, share: i32, mode: i32) -> i32 {
+    let r = unsafe { _sopen(path, flags, share, mode) };
     unsafe { *fd = r };
     if r < 0 { unsafe { *crate::_errno() } } else { 0 }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn _wsopen_s(fd: *mut i32, path: *const u16, flags: i32, _share: i32, mode: i32) -> i32 {
-    let r = unsafe { _wopen(path, flags, mode) };
+pub unsafe extern "C" fn _wsopen_s(fd: *mut i32, path: *const u16, flags: i32, share: i32, mode: i32) -> i32 {
+    let r = unsafe { open_shared(path, flags, share, mode) };
     unsafe { *fd = r };
     if r < 0 { unsafe { *crate::_errno() } } else { 0 }
 }
@@ -466,9 +495,36 @@ pub extern "C" fn _commit(fd: i32) -> i32 {
     0
 }
 
+/// Lock `n` bytes from the file's position, or let go of them. The two that
+/// wait try ten times, a second apart.
 #[no_mangle]
-pub extern "C" fn _locking(_fd: i32, _mode: i32, _n: i32) -> i32 {
-    0
+pub unsafe extern "C" fn _locking(fd: i32, mode: i32, n: i32) -> i32 {
+    const EACCES: i32 = 13;
+    const EDEADLOCK: i32 = 36;
+    let Some(f) = fd_entry(fd) else { return bad_fd() };
+    let h = f.handle;
+    if n < 0 || !(0..=4).contains(&mode) {
+        set_errno(EINVAL);
+        return -1;
+    }
+    let at = _telli64(fd) as u64;
+    let (lo, hi) = (at as u32, (at >> 32) as u32);
+    let waits = mode == 1 || mode == 3; // _LK_LOCK, _LK_RLCK
+    for i in 0..10 {
+        let ok = unsafe { if mode == 0 { UnlockFile(h, lo, hi, n as u32, 0) } else { LockFile(h, lo, hi, n as u32, 0) } };
+        if ok != 0 {
+            return 0;
+        }
+        if !waits {
+            set_errno(EACCES);
+            return -1;
+        }
+        if i < 9 {
+            unsafe { Sleep(1000) };
+        }
+    }
+    set_errno(EDEADLOCK);
+    -1
 }
 
 // -----| _fmode, _commode |-----
@@ -944,7 +1000,7 @@ fn attach(i: usize, fd: i32, stream_flag: i32) -> *mut File {
     stream(i)
 }
 
-unsafe fn open_stream<T: Ch>(path: *const u16, mode: *const T, slot: Option<usize>) -> *mut File {
+unsafe fn open_stream<T: Ch>(path: *const u16, mode: *const T, share: i32, slot: Option<usize>) -> *mut File {
     let Some((flags, stream_flag)) = (unsafe { parse_mode(mode) }) else {
         invalid_parameter();
         return core::ptr::null_mut();
@@ -953,7 +1009,7 @@ unsafe fn open_stream<T: Ch>(path: *const u16, mode: *const T, slot: Option<usiz
         set_errno(EMFILE);
         return core::ptr::null_mut();
     };
-    let fd = unsafe { _wopen(path, flags, 0o666) };
+    let fd = unsafe { open_shared(path, flags, share, 0o666) };
     if fd < 0 {
         return core::ptr::null_mut();
     }
@@ -962,37 +1018,37 @@ unsafe fn open_stream<T: Ch>(path: *const u16, mode: *const T, slot: Option<usiz
 
 #[no_mangle]
 pub unsafe extern "C" fn _wfopen(path: *const u16, mode: *const u16) -> *mut File {
-    unsafe { open_stream(path, mode, None) }
+    unsafe { _wfsopen(path, mode, SH_DENYNO) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn fopen(path: *const u8, mode: *const u8) -> *mut File {
+    unsafe { _fsopen(path, mode, SH_DENYNO) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn _fsopen(path: *const u8, mode: *const u8, share: i32) -> *mut File {
     let w = convert::to_wide(unsafe { crate::string::slice(path) });
-    let f = unsafe { open_stream(w, mode, None) };
+    let f = unsafe { open_stream(w, mode, share, None) };
     heap::free(w as *mut u8);
     f
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn _fsopen(path: *const u8, mode: *const u8, _share: i32) -> *mut File {
-    unsafe { fopen(path, mode) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn _wfsopen(path: *const u16, mode: *const u16, _share: i32) -> *mut File {
-    unsafe { _wfopen(path, mode) }
+pub unsafe extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> *mut File {
+    unsafe { open_stream(path, mode, share, None) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn fopen_s(out: *mut *mut File, path: *const u8, mode: *const u8) -> i32 {
-    let f = unsafe { fopen(path, mode) };
+    let f = unsafe { _fsopen(path, mode, SH_SECURE) };
     unsafe { *out = f };
     if f.is_null() { unsafe { *crate::_errno() } } else { 0 }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn _wfopen_s(out: *mut *mut File, path: *const u16, mode: *const u16) -> i32 {
-    let f = unsafe { _wfopen(path, mode) };
+    let f = unsafe { _wfsopen(path, mode, SH_SECURE) };
     unsafe { *out = f };
     if f.is_null() { unsafe { *crate::_errno() } } else { 0 }
 }
@@ -1001,7 +1057,7 @@ pub unsafe extern "C" fn _wfopen_s(out: *mut *mut File, path: *const u16, mode: 
 pub unsafe extern "C" fn _wfreopen(path: *const u16, mode: *const u16, f: *mut File) -> *mut File {
     let Some(i) = index(f) else { return core::ptr::null_mut() };
     unsafe { fclose(f) };
-    unsafe { open_stream(path, mode, Some(i)) }
+    unsafe { open_stream(path, mode, SH_DENYNO, Some(i)) }
 }
 
 #[no_mangle]
@@ -1009,7 +1065,7 @@ pub unsafe extern "C" fn freopen(path: *const u8, mode: *const u8, f: *mut File)
     let Some(i) = index(f) else { return core::ptr::null_mut() };
     unsafe { fclose(f) };
     let w = convert::to_wide(unsafe { crate::string::slice(path) });
-    let r = unsafe { open_stream(w, mode, Some(i)) };
+    let r = unsafe { open_stream(w, mode, SH_DENYNO, Some(i)) };
     heap::free(w as *mut u8);
     r
 }

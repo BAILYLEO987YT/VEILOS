@@ -596,12 +596,28 @@ fn version_block(d: &[u8]) -> Option<&[u8]> {
     d.get(off..off + size)
 }
 
+/// The file a version is asked of. A bare name is looked for as LoadLibrary
+/// would: Chromium asks for "kernel32.dll" from its own folder.
+unsafe fn versioned_file(name: *const u16) -> Option<Bytes> {
+    let given = unsafe { wstr(name) };
+    if given.iter().any(|&c| c == b'\\' as u16 || c == b'/' as u16 || c == b':' as u16) {
+        return read_file(name);
+    }
+    let dll = [b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0];
+    let mut path = [0u16; 520];
+    let n = unsafe { crate::system::SearchPathW(core::ptr::null(), name, dll.as_ptr(), path.len() as u32, path.as_mut_ptr(), core::ptr::null_mut()) };
+    if n == 0 || n as usize >= path.len() {
+        return None;
+    }
+    read_file(path.as_ptr())
+}
+
 #[no_mangle]
 pub unsafe extern "system" fn GetFileVersionInfoSizeW(name: *const u16, handle: *mut u32) -> u32 {
     if !handle.is_null() {
         unsafe { *handle = 0 };
     }
-    let Some(f) = read_file(name) else {
+    let Some(f) = versioned_file(name) else {
         crate::SetLastError(ERROR_FILE_NOT_FOUND);
         return 0;
     };
@@ -627,7 +643,7 @@ pub unsafe extern "system" fn GetFileVersionInfoW(name: *const u16, _h: u32, cap
         crate::SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let Some(f) = read_file(name) else {
+    let Some(f) = versioned_file(name) else {
         crate::SetLastError(ERROR_FILE_NOT_FOUND);
         return 0;
     };

@@ -463,23 +463,38 @@ static LOGGED: Mutex<BTreeSet<(u32, u32, String)>> = Mutex::new(BTreeSet::new())
 /// May `who` do `op` to `path`? Admin access to another user's files is
 /// allowed and logged (once per user, owner and top folder a session).
 pub fn may_access(who: Actor, path: &str, op: Op) -> bool {
+    let (ok, as_admin) = decide(who, path, op);
+    if let Some((owner, p)) = as_admin {
+        log_admin_access(who, owner, &p);
+    }
+    ok
+}
+
+/// May `who` see what is in the folder at `path`? Nothing is logged: asked
+/// for each change a program is watching for (nt/watch.rs), those made while
+/// the table or the log is being written too.
+pub fn may_list(who: Actor, path: &str) -> bool {
+    decide(who, path, Op::Read).0
+}
+
+/// The answer, and where only being an admin made it yes: whose it is and its
+/// path, for the log. /etc is answered without the table, which is kept there
+/// (`save` holds its lock).
+fn decide(who: Actor, path: &str, op: Op) -> (bool, Option<(u32, String)>) {
     if who.root {
-        return true;
+        return (true, None);
     }
     if who.uid == u32::MAX && op != Op::Read {
-        return false; // nobody (a mesh command) only reads
+        return (false, None); // nobody (a mesh command) only reads
     }
     let at = Place::of(path);
     let p = &at.path;
     if sensitive(p) {
         let ok = op == Op::Read && who.admin;
-        if ok {
-            log_admin_access(who, u32::MAX, p);
-        }
-        return ok;
+        return (ok, ok.then(|| (u32::MAX, p.clone())));
     }
     if protected(p) {
-        return op == Op::Read;
+        return (op == Op::Read, None);
     }
     let (owner, grants) = {
         let mut o = OWNERS.lock();
@@ -488,20 +503,16 @@ pub fn may_access(who: Actor, path: &str, op: Op) -> bool {
         (owner, grants)
     };
     match owner {
-        Owner::Shared => true,
-        Owner::System => op == Op::Read || who.admin,
-        Owner::User(uid) if uid == who.uid => true,
+        Owner::Shared => (true, None),
+        Owner::System => (op == Op::Read || who.admin, None),
+        Owner::User(uid) if uid == who.uid => (true, None),
         Owner::User(uid) => {
             if let Some(&(_, rw)) = grants.iter().find(|(g, _)| *g == who.uid) {
                 if op == Op::Read || rw {
-                    return true;
+                    return (true, None);
                 }
             }
-            if who.admin {
-                log_admin_access(who, uid, p);
-                return true;
-            }
-            false
+            (who.admin, who.admin.then(|| (uid, p.clone())))
         }
     }
 }

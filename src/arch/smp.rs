@@ -542,6 +542,11 @@ pub fn reset_kernel_gs_base() {
 /// including interrupt handlers that interrupted ring 3.
 #[inline]
 pub fn cpu_index() -> usize {
+    // Reading the APIC's ID is a trip to a device (and in a virtual machine,
+    // out of it), and this is asked several times in every system call.
+    if let Some(cpu) = crate::arch::gdt::loaded_cpu() {
+        return cpu;
+    }
     let id = current_apic_id();
     if id < 256 {
         let idx = APIC_TO_CPU[id as usize].load(Ordering::Relaxed);
@@ -1142,9 +1147,10 @@ fn least_loaded_ap(cpu: usize) -> bool {
 // below), kernel threads asked for it go elsewhere (kthread::spawn_on), its
 // park loop doesn't help with `workers` batches, and device interrupts are
 // moved off it (nt::ntos::pnp; the I/O APIC and the USB controller already
-// go to CPU 0, which is never reserved). Threads never move, so only a CPU
-// nothing else runs on can be reserved: deciding that and starting a thread
-// on a CPU happen under `PLACING`, so neither can slip past the other.
+// go to CPU 0, which is never reserved). Threads move only when
+// another CPU takes them (kthread::take_waiting), so only a CPU nothing else
+// runs on can be reserved: deciding that, and starting a thread on a CPU or moving
+// one there, happen under `PLACING`, so neither can slip past the other.
 
 /// Who each CPU is reserved for (a pid; 0: nobody).
 static RESERVED_BY: [core::sync::atomic::AtomicU32; MAX_CPUS] = [const { core::sync::atomic::AtomicU32::new(0) }; MAX_CPUS];
@@ -1277,9 +1283,9 @@ pub fn least_loaded_in(mask: u64) -> Option<usize> {
 ///
 /// Each pass it helps with any posted `workers::for_each` batch, starts a
 /// queued Windows process on its own kernel thread if this CPU has none,
-/// gives the CPU to that thread if it is waiting, and otherwise halts until
-/// an interrupt: the 1 ms LAPIC tick or a wake IPI from `wake_aps`. A
-/// running process is preempted back to this loop every slice (the AP timer
+/// gives the CPU to that thread if it is waiting, takes over one that waits
+/// for its turn on another CPU, and otherwise halts until an interrupt: the
+/// 1 ms LAPIC tick or a wake IPI from `wake_aps`. A running process is preempted back to this loop every slice (the AP timer
 /// handler calls `kthread::preempt_from_timer`), so batches never wait
 /// behind it for long. APs used to run one process to completion here and
 /// do nothing else.
@@ -1311,6 +1317,11 @@ pub fn park_and_wait_for_work() -> ! {
         if crate::sched::kthread::idle_yield() {
             continue;
         }
+        IDLE_APS.fetch_or(1u64 << cpu, Ordering::AcqRel);
+        if crate::sched::kthread::take_waiting(0) {
+            IDLE_APS.fetch_and(!(1u64 << cpu), Ordering::AcqRel);
+            continue;
+        }
         x86_64::instructions::interrupts::disable();
         if (!reserved && crate::sched::workers::pending()) || (least_loaded_ap(cpu) && !AP_WORK_QUEUE.lock().is_empty()) {
             x86_64::instructions::interrupts::enable();
@@ -1318,6 +1329,22 @@ pub fn park_and_wait_for_work() -> ! {
             let t0 = unsafe { core::arch::x86_64::_rdtsc() };
             crate::arch::cpupower::idle();
             crate::sched::kthread::note_idle(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
+        }
+        IDLE_APS.fetch_and(!(1u64 << cpu), Ordering::AcqRel);
+    }
+}
+
+/// The APs with nothing to do: bit n is CPU n's.
+static IDLE_APS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Wake an AP with nothing to do, if there is one: a thread that it may take
+/// over waits on a busy CPU (kthread::take_waiting). Each is asked once.
+pub fn wake_idle_ap() {
+    let idle = IDLE_APS.load(Ordering::Acquire) & !(1u64 << cpu_index());
+    if idle != 0 {
+        let cpu = idle.trailing_zeros() as usize;
+        if IDLE_APS.fetch_and(!(1u64 << cpu), Ordering::AcqRel) & (1u64 << cpu) != 0 {
+            wake_cpu(cpu);
         }
     }
 }
@@ -1392,101 +1419,6 @@ pub fn topology_bits() -> TopologyBits {
     TopologyBits { smt_bits, package_shift: package_shift.max(smt_bits), guessed: false }
 }
 
-// ── TLB shootdown ──────────────────────────────────────────────────────
-//
-// Each CPU caches translations in its own TLB, and flushing it (invlpg, a
-// CR3 write) only affects that CPU. When a page of an address space other
-// CPUs may be using is unmapped or loses a permission, they must flush it
-// too before the change can be relied on, and before an unmapped page's
-// frame is reused. `tlb_shootdown` asks every other CPU, by IPI, to flush
-// the range if it runs on that address space now (a CPU that switches to it
-// later loads CR3, which flushes everything not global), and waits until all
-// have done it.
-//
-// One shootdown runs at a time. While waiting for its turn a CPU answers
-// the one in progress itself, so two CPUs starting one at once, with
-// interrupts off, can't wait for each other forever. The caller must hold
-// no spinlock another CPU could be spinning on with interrupts off: that
-// CPU couldn't take the IPI.
-
-/// The shootdown IPI. In priority class 15, so a raised IRQL (CR8, Windows
-/// drivers) never holds it back.
-pub const TLB_VECTOR: u8 = 0xFD;
-
-static SHOOTDOWN_BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static SHOOTDOWN_CR3: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static SHOOTDOWN_START: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static SHOOTDOWN_END: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-/// CPUs that haven't flushed yet for the shootdown in progress.
-static SHOOTDOWN_PENDING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// Flush `start .. end` of the current address space from this CPU's TLB:
-/// page by page for a few pages, else all of it.
-fn flush_local(start: u64, end: u64) {
-    let pages = end.saturating_sub(start).div_ceil(4096);
-    if pages > 32 {
-        x86_64::instructions::tlb::flush_all();
-    } else {
-        for i in 0..pages {
-            x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(start + i * 4096));
-        }
-    }
-}
-
-/// This CPU's part of the shootdown in progress, if it has one.
-pub fn tlb_service() {
-    let me = cpu_index();
-    if me >= MAX_CPUS || SHOOTDOWN_PENDING.load(Ordering::Acquire) & (1u64 << me) == 0 {
-        return;
-    }
-    if crate::mm::address_space::active() == SHOOTDOWN_CR3.load(Ordering::Acquire) {
-        flush_local(SHOOTDOWN_START.load(Ordering::Acquire), SHOOTDOWN_END.load(Ordering::Acquire));
-    }
-    SHOOTDOWN_PENDING.fetch_and(!(1u64 << me), Ordering::AcqRel);
-}
-
-/// Make every CPU forget translations of `start .. end` in the address
-/// space at `cr3` (this one included, if it runs on it), and return once
-/// they have. Call holding no spinlock (see above).
-pub fn tlb_shootdown(cr3: u64, start: u64, end: u64) {
-    if crate::mm::address_space::active() == cr3 {
-        flush_local(start, end);
-    }
-    let me = cpu_index();
-    let others = CPU_ONLINE.load(Ordering::Acquire) & !(1u64 << me);
-    if others == 0 || LAPIC_BASE.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    x86_64::instructions::interrupts::without_interrupts(|| {
-        while SHOOTDOWN_BUSY.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            tlb_service();
-            core::hint::spin_loop();
-        }
-        SHOOTDOWN_CR3.store(cr3, Ordering::Release);
-        SHOOTDOWN_START.store(start, Ordering::Release);
-        SHOOTDOWN_END.store(end, Ordering::Release);
-        SHOOTDOWN_PENDING.store(others, Ordering::Release);
-        // "All excluding self", level assert, fixed delivery.
-        unsafe { send_icr(0, 0x000C_4000 | TLB_VECTOR as u32) };
-        let t0 = crate::arch::time::now_ms();
-        let mut warned = false;
-        while SHOOTDOWN_PENDING.load(Ordering::Acquire) & others != 0 {
-            core::hint::spin_loop();
-            // A CPU that went offline (S3) answers nothing: not waited for.
-            let online = CPU_ONLINE.load(Ordering::Acquire);
-            SHOOTDOWN_PENDING.fetch_and(online, Ordering::AcqRel);
-            if !warned && crate::arch::time::now_ms().saturating_sub(t0) > 1000 {
-                warned = true;
-                crate::serial_println!(
-                    "[SMP] TLB shootdown: CPUs {:#x} haven't answered in 1 s (interrupts off?); still waiting",
-                    SHOOTDOWN_PENDING.load(Ordering::Acquire)
-                );
-            }
-        }
-        SHOOTDOWN_BUSY.store(false, Ordering::Release);
-    });
-}
-
 /// At a kernel panic: an NMI to every other CPU, whose handler halts it for
 /// good once `crash::stopping()` (interrupts.rs). Waits a little at most.
 pub fn stop_others() {
@@ -1500,6 +1432,67 @@ pub fn stop_others() {
     // Let them reach the handler before anything they hold is taken.
     for _ in 0..2_000_000 {
         core::hint::spin_loop();
+    }
+}
+
+// -----| pages taken away from a running program |-----
+//
+// The other CPUs a program runs on may still have a page in their TLBs. They
+// are told with an NMI: system calls run with interrupts off, and one could
+// be waiting for a lock the asking CPU holds, so an ordinary interrupt might
+// never be taken. NMIs that arrive together are merged, so each CPU has a
+// count of what it's been asked and one of what it has answered.
+static FLUSH_ASKED: [core::sync::atomic::AtomicU64; MAX_CPUS] = [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
+static FLUSH_DONE: [core::sync::atomic::AtomicU64; MAX_CPUS] = [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
+
+/// Every other CPU on the page tables at `cr3` forgets what it remembers of
+/// them, before this returns. False if one never answered.
+#[must_use]
+pub fn flush_others(cr3: u64) -> bool {
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let online = CPU_ONLINE.load(Ordering::Acquire);
+    if online.count_ones() <= 1 {
+        return true;
+    }
+    let me = cpu_index();
+    let mut waiting = 0u64;
+    let mut ticket = [0u64; MAX_CPUS];
+    for cpu in (0..MAX_CPUS).filter(|&c| c != me && online & (1 << c) != 0) {
+        if crate::mm::address_space::loaded_on(cpu, cr3) {
+            ticket[cpu] = FLUSH_ASKED[cpu].fetch_add(1, Ordering::SeqCst) + 1;
+            waiting |= 1 << cpu;
+            let id = unsafe { (*percpu_ptr(cpu)).apic_id } as u32;
+            // Physical destination, level assert, NMI delivery (100b).
+            x86_64::instructions::interrupts::without_interrupts(|| unsafe { send_icr(id, 0x0000_4400) });
+        }
+    }
+    let start = crate::arch::time::now_ms();
+    for cpu in (0..MAX_CPUS).filter(|&c| waiting & (1 << c) != 0) {
+        let mut spins = 0u64;
+        while FLUSH_DONE[cpu].load(Ordering::Acquire) < ticket[cpu] {
+            core::hint::spin_loop();
+            spins += 1;
+            // A CPU that went offline (S3) answers nothing, and comes back
+            // with nothing remembered.
+            if CPU_ONLINE.load(Ordering::Relaxed) & (1 << cpu) == 0 {
+                break;
+            }
+            if spins % 0x10_0000 == 0 && crate::arch::time::now_ms().saturating_sub(start) > 5000 {
+                crate::serial_println!("[SMP] CPU {} didn't answer a TLB flush", cpu);
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// In the NMI handler: do what `flush_others` asks of this CPU, if anything.
+pub fn answer_flush() {
+    let cpu = cpu_index();
+    let asked = FLUSH_ASKED[cpu].load(Ordering::SeqCst);
+    if FLUSH_DONE[cpu].load(Ordering::Relaxed) != asked {
+        crate::mm::address_space::flush_here();
+        FLUSH_DONE[cpu].store(asked, Ordering::Release);
     }
 }
 

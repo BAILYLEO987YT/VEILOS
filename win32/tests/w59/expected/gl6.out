@@ -1,0 +1,21 @@
+version at least 3.3: yes, profile 1
+glBegin in the core profile: 0x502
+lighting: 0x500
+drawing without a vertex array: 0x502
+quads: 0x500
+a context of version 9.1: refused
+a function that isn't there: none
+time passes: yes
+a fence: signalled
+geometry output vertices 256: yes
+errors left: 0x0
+panel 0 (geometry shader): ok
+panel 1 (adjacency): ok
+panel 2 (layered cube): ok
+panel 3 (samplers and swizzle): ok
+panel 4 (packed and divided attributes): ok
+panel 5 (two blend sources): ok
+panel 6 (multisample texture): ok
+panel 7 (provoking vertices): ok
+panel 8 (lines clipped): ok
+errors at the end: 0x0

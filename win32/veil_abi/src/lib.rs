@@ -1564,6 +1564,13 @@ pub struct MeshJob {
     /// How long it may run on the node, in ms (0: [`mesh::TIMEOUT_DEFAULT`];
     /// at most [`mesh::TIMEOUT_MAX`]).
     pub timeout_ms: u64,
+    /// How long this PC takes one piece with all its CPUs at work, in ns (a
+    /// piece's time over the CPUs), or 0 if not known. Where the user asks
+    /// for a least gain, a piece goes to a node only if that is met.
+    pub here_ns: u64,
+    /// How many pieces the whole job has, those done here included, or 0 if
+    /// not known. A short job gains less from a node than a long one.
+    pub pieces: u64,
 }
 
 /// `state` of a [`MeshResult`].
@@ -2560,6 +2567,8 @@ typedef struct VeilMeshJob {
     const void *input;
     uint64_t input_len;   /* at most VEIL_MESH_INPUT_MAX */
     uint64_t timeout_ms;  /* 0: VEIL_MESH_TIMEOUT_DEFAULT */
+    uint64_t here_ns;     /* one piece here, all CPUs working; 0: not known */
+    uint64_t pieces;      /* in the whole job, those done here too; 0: not known */
 } VeilMeshJob;
 
 /* What veil_mesh_wait writes. Set `size` to sizeof(VeilMeshResult) first. */
@@ -2614,7 +2623,7 @@ const _: () = {
     assert!(size_of::<Image>() == 32);
     assert!(offset_of!(Image, stride) == 16);
     assert!(offset_of!(Image, pixels) == 24);
-    assert!(size_of::<MeshJob>() == 48);
+    assert!(size_of::<MeshJob>() == 64);
     assert!(offset_of!(MeshJob, export) == 8);
     assert!(offset_of!(MeshJob, export_len) == 16);
     assert!(offset_of!(MeshJob, input) == 24);

@@ -355,7 +355,7 @@ fn is_windows_dll(name: &str) -> bool {
         "ntdll.dll", "kernel32.dll", "kernelbase.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "ucrtbase.dll",
         "msvcrt.dll", "vcruntime140.dll", "vcruntime140_1.dll", "shell32.dll", "comctl32.dll", "comdlg32.dll",
         "ws2_32.dll", "opengl32.dll", "d3d9.dll", "d3d11.dll", "dxgi.dll", "winmm.dll", "ole32.dll", "oleaut32.dll",
-        "secur32.dll", "bcrypt.dll", "riched20.dll", "msimg32.dll",
+        "secur32.dll", "sspicli.dll", "bcrypt.dll", "riched20.dll", "msimg32.dll", "dwrite.dll", "dwmapi.dll", "uxtheme.dll",
     ];
     let n = name.to_ascii_lowercase();
     WINDOWS.contains(&n.as_str()) || n.starts_with("api-ms-win-")

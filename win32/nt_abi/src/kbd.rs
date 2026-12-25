@@ -44,6 +44,20 @@ pub fn by_hkl(hkl: u32) -> Option<usize> {
     LAYOUTS.iter().position(|l| l.hkl == hkl)
 }
 
+/// The accented letter a dead key makes with `base`.
+pub fn combine(dead: char, base: char) -> Option<char> {
+    let (from, to) = match dead {
+        '^' => ("aeiouAEIOU", "âêîôûÂÊÎÔÛ"),
+        '´' => ("aeiouyAEIOUY", "áéíóúýÁÉÍÓÚÝ"),
+        '`' => ("aeiouAEIOU", "àèìòùÀÈÌÒÙ"),
+        '¨' => ("aeiouyAEIOUY", "äëïöüÿÄËÏÖÜŸ"),
+        '~' => ("anoANO", "ãñõÃÑÕ"),
+        _ => return None,
+    };
+    let at = from.chars().position(|c| c == base)?;
+    to.chars().nth(at)
+}
+
 /// VEIL_USER_QUERY's keyboard questions (`what`'s low byte):
 pub mod query {
     /// [the layout in use (LAYOUTS index), how many the user has].
@@ -54,4 +68,11 @@ pub mod query {
     pub const MAP_VK: u32 = 5;
     /// `| ch << 8` (a UTF-16 unit): [VkKeyScan(ch), 0].
     pub const VK_SCAN: u32 = 6;
+    /// `| vk << 8 | state << 16 | layout << 24` (LAYOUTS index): [the
+    /// character that types, or 0; 1 if it's a dead key].
+    pub const CHAR: u32 = 13;
+    /// CHAR's state.
+    pub const SHIFT: u32 = 1;
+    pub const ALTGR: u32 = 2;
+    pub const CAPS: u32 = 4;
 }

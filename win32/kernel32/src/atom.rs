@@ -27,8 +27,9 @@ static mut TABLE: [Atom; SLOTS] = [EMPTY; SLOTS];
 static LOCK: AtomicBool = AtomicBool::new(false);
 
 fn with<R>(f: impl FnOnce(&mut [Atom; SLOTS]) -> R) -> R {
+    let mut spins = 0;
     while LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        core::hint::spin_loop();
+        crate::sync::wait_a_turn(&mut spins);
     }
     let r = f(unsafe { &mut *core::ptr::addr_of_mut!(TABLE) });
     LOCK.store(false, Ordering::Release);

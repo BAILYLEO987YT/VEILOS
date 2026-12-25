@@ -5,6 +5,9 @@ edition = "2024"
 authors = ["Baily Hyslop"]
 
 [features]
+# Start the program QEMU names at boot (src/sys/autorun.rs): for
+# tools/test_rig.py only, never for an image anyone else runs.
+autorun = []
 # File churn for the power-cut test (tools/fscrash/qemu.py). Never shipped.
 fs-crash-test = []
 # Who allocated each heap block still in use, for the soak test's --trace

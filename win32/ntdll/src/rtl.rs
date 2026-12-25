@@ -3,7 +3,15 @@
 //! simply (no security tokens yet).
 
 use core::ptr::read_unaligned;
+use nt_abi::pipe as np;
 use nt_abi::{layout, status, NtStatus};
+
+/// A system call stub as the function it is.
+macro_rules! stub {
+    ($name:ident : $ty:ty) => {
+        unsafe { core::mem::transmute::<*const (), $ty>(crate::$name as *const ()) }
+    };
+}
 
 #[repr(C)]
 pub struct UnicodeString {
@@ -57,7 +65,7 @@ pub unsafe extern "system" fn RtlInitAnsiString(s: *mut UnicodeString, text: *co
 }
 
 /// A heap copy of `units` as a UNICODE_STRING (NUL-terminated).
-unsafe fn make(s: *mut UnicodeString, units: impl Iterator<Item = u16> + Clone) -> bool {
+pub(crate) unsafe fn make(s: *mut UnicodeString, units: impl Iterator<Item = u16> + Clone) -> bool {
     let n = units.clone().count();
     let buf = unsafe { crate::RtlAllocateHeap(heap(), 0, (n + 1) * 2) } as *mut u16;
     if buf.is_null() {
@@ -311,7 +319,7 @@ type CreateFile = unsafe extern "system" fn(*mut u64, u32, *const u8, *mut u8, *
 #[no_mangle]
 pub unsafe extern "system" fn NtCreateFile(handle: *mut u64, access: u32, attrs: *const u8, iosb: *mut u8, size: *const i64, file_attrs: u32, share: u32, disposition: u32, options: u32, ea: *const u8, ea_len: u32) -> NtStatus {
     if !attrs.is_null() {
-        if let Some(s) = unsafe { open_pipe(handle, attrs) } {
+        if let Some(s) = unsafe { open_pipe(handle, access, options, attrs) } {
             if s == 0 {
                 unsafe { apply_inherit(handle, attrs) };
             }
@@ -331,7 +339,7 @@ pub unsafe extern "system" fn ZwCreateFile(handle: *mut u64, access: u32, attrs:
 #[no_mangle]
 pub unsafe extern "system" fn NtOpenFile(handle: *mut u64, access: u32, attrs: *const u8, iosb: *mut u8, share: u32, options: u32) -> NtStatus {
     // Opening the named-pipe folder, or a nameless pipe through its server.
-    if let Some(s) = unsafe { open_pipe(handle, attrs) } {
+    if let Some(s) = unsafe { open_pipe(handle, access, options, attrs) } {
         if s == 0 {
             unsafe { apply_inherit(handle, attrs) };
         }
@@ -344,6 +352,82 @@ pub unsafe extern "system" fn NtOpenFile(handle: *mut u64, access: u32, attrs: *
 #[no_mangle]
 pub unsafe extern "system" fn ZwOpenFile(handle: *mut u64, access: u32, attrs: *const u8, iosb: *mut u8, share: u32, options: u32) -> NtStatus {
     unsafe { NtOpenFile(handle, access, attrs, iosb, share, options) }
+}
+
+/// NtQueryFullAttributesFile(attrs*, info*): FILE_NETWORK_OPEN_INFORMATION
+/// (times, sizes and attributes) of a file by name.
+#[no_mangle]
+pub unsafe extern "system" fn NtQueryFullAttributesFile(attrs: *const u8, info: *mut u8) -> NtStatus {
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const SYNCHRONIZE: u32 = 0x10_0000;
+    const SHARE_ALL: u32 = 7;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+    const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
+    let query = stub!(NtQueryInformationFile: unsafe extern "system" fn(u64, *mut u8, *mut u8, u32, u32) -> NtStatus);
+    let close = stub!(NtClose: unsafe extern "system" fn(u64) -> NtStatus);
+    let mut file = 0u64;
+    let mut iosb = [0u64; 2];
+    let iosb = iosb.as_mut_ptr() as *mut u8;
+    unsafe {
+        let s = NtOpenFile(&mut file, FILE_READ_ATTRIBUTES | SYNCHRONIZE, attrs, iosb, SHARE_ALL, FILE_SYNCHRONOUS_IO_NONALERT);
+        if s != status::SUCCESS {
+            return s;
+        }
+        let s = query(file, iosb, info, 56, FILE_NETWORK_OPEN_INFORMATION);
+        close(file);
+        s
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn ZwQueryFullAttributesFile(attrs: *const u8, info: *mut u8) -> NtStatus {
+    unsafe { NtQueryFullAttributesFile(attrs, info) }
+}
+
+/// NtSignalAndWaitForSingleObject(signal, wait, alertable, timeout*): an event
+/// set, a mutex released or a semaphore's count raised by one, then the wait.
+/// Two steps here: another thread can run between them.
+#[no_mangle]
+pub unsafe extern "system" fn NtSignalAndWaitForSingleObject(signal: u64, wait: u64, alertable: u8, timeout: *const i64) -> NtStatus {
+    const RELEASE: u64 = 1;
+    let set = stub!(NtSetEvent: unsafe extern "system" fn(u64, *mut i32) -> NtStatus);
+    let mutex = stub!(VeilMutex: unsafe extern "system" fn(u64, u64, u64) -> NtStatus);
+    let semaphore = stub!(NtReleaseSemaphore: unsafe extern "system" fn(u64, i32, *mut i32) -> NtStatus);
+    let wait_for = stub!(NtWaitForSingleObject: unsafe extern "system" fn(u64, u8, *const i64) -> NtStatus);
+    let not_that = |s: NtStatus| matches!(s, status::INVALID_HANDLE | status::OBJECT_TYPE_MISMATCH);
+    unsafe {
+        let mut s = set(signal, core::ptr::null_mut());
+        if not_that(s) {
+            s = mutex(RELEASE, signal, 0);
+        }
+        if not_that(s) {
+            s = semaphore(signal, 1, core::ptr::null_mut());
+        }
+        if s != status::SUCCESS { s } else { wait_for(wait, alertable, timeout) }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn ZwSignalAndWaitForSingleObject(signal: u64, wait: u64, alertable: u8, timeout: *const i64) -> NtStatus {
+    unsafe { NtSignalAndWaitForSingleObject(signal, wait, alertable, timeout) }
+}
+
+// Threads can't be stopped where they are and started again yet
+// (BROWSER_DESIGN.md, 13), and there are no ALPC ports.
+
+#[no_mangle]
+pub extern "system" fn NtSuspendProcess(_process: u64) -> NtStatus {
+    status::NOT_IMPLEMENTED
+}
+
+#[no_mangle]
+pub extern "system" fn NtResumeProcess(_process: u64) -> NtStatus {
+    status::NOT_IMPLEMENTED
+}
+
+#[no_mangle]
+pub extern "system" fn NtAlpcConnectPort(_port: *mut u64, _name: *const u8, _attrs: *const u8, _port_attrs: *const u8, _flags: u32, _sid: *const u8, _message: *mut u8, _length: *mut usize, _out: *mut u8, _in: *mut u8, _timeout: *const i64) -> NtStatus {
+    status::NOT_IMPLEMENTED
 }
 
 /// OBJECT_ATTRIBUTES: Length, RootDirectory at 8, ObjectName at 16.
@@ -414,11 +498,12 @@ unsafe fn apply_inherit(handle: *mut u64, attrs: *const u8) {
     unsafe { set(*handle, 4, info.as_ptr(), 2) };
 }
 
-unsafe fn open_pipe(handle: *mut u64, attrs: *const u8) -> Option<NtStatus> {
+unsafe fn open_pipe(handle: *mut u64, access: u32, options: u32, attrs: *const u8) -> Option<NtStatus> {
     let (root, name) = unsafe { pipe_attrs(attrs) };
+    let how = access as u64 | (options as u64) << 32;
     const NULL_DEVICE: &[u8] = b"\\Device\\Null";
     if root == 0 && name.len() == NULL_DEVICE.len() && name.iter().zip(NULL_DEVICE).all(|(&u, &b)| u < 0x80 && (u as u8).eq_ignore_ascii_case(&b)) {
-        return Some(unsafe { veil_pipe()(7, handle as u64, 0, 0) });
+        return Some(unsafe { veil_pipe()(np::NUL, handle as u64, 0, 0) });
     }
     if is_pipe_folder(name) {
         // Nothing to open: an event stands for the folder.
@@ -435,10 +520,10 @@ unsafe fn open_pipe(handle: *mut u64, attrs: *const u8) -> Option<NtStatus> {
     }
     // A named pipe's client end.
     if let Some(full) = pipe_full_name(root, name) {
-        return Some(unsafe { veil_pipe()(1, full.as_ptr() as u64, handle as u64, 0) });
+        return Some(unsafe { veil_pipe()(np::OPEN, full.as_ptr() as u64, handle as u64, how) });
     }
     if root != 0 && name.is_empty() {
-        let s = unsafe { veil_pipe()(6, root, handle as u64, 0) };
+        let s = unsafe { veil_pipe()(np::OPEN_CLIENT_OF, root, handle as u64, how) };
         // INVALID_HANDLE: the root wasn't a pipe, so it's an ordinary open.
         if s != nt_abi::status::INVALID_HANDLE {
             return Some(s);
@@ -447,24 +532,35 @@ unsafe fn open_pipe(handle: *mut u64, attrs: *const u8) -> Option<NtStatus> {
     None
 }
 
-/// A nameless pipe, reached through this handle (NtOpenFile with it as root),
-/// as Rust's standard library makes its pipes. Names under the folder aren't
-/// offered here: CreateNamedPipe is how those are made.
+/// Named (under the pipe folder, as the MSYS2 runtime makes its pipes) or
+/// nameless: then reached through this handle (NtOpenFile with it as root),
+/// as Rust's standard library makes its pipes.
 #[no_mangle]
-pub unsafe extern "system" fn NtCreateNamedPipeFile(handle: *mut u64, _access: u32, attrs: *const u8, iosb: *mut u64, _share: u32, _disposition: u32, _options: u32, _pipe_type: u32, _read_mode: u32, _completion: u32, _max: u32, inbound: u32, outbound: u32, _timeout: *const i64) -> NtStatus {
-    // Named (under the pipe folder, as the MSYS2 runtime makes its pipes) or
-    // nameless.
+pub unsafe extern "system" fn NtCreateNamedPipeFile(handle: *mut u64, access: u32, attrs: *const u8, iosb: *mut u64, share: u32, disposition: u32, options: u32, pipe_type: u32, read_mode: u32, completion: u32, max: u32, inbound: u32, outbound: u32, timeout: *const i64) -> NtStatus {
     let (root, name) = if attrs.is_null() { (0, &[][..]) } else { unsafe { pipe_attrs(attrs) } };
     let full = pipe_full_name(root, name);
-    let name_ptr = full.as_ref().map_or(0, |f| f.as_ptr() as u64);
-    let s = unsafe { veil_pipe()(0, name_ptr, handle as u64, inbound.max(outbound) as u64) };
+    let args = np::PipeCreate {
+        name: full.as_ref().map_or(0, |f| f.as_ptr() as u64),
+        access,
+        share,
+        disposition,
+        options,
+        message_type: pipe_type & 1, // (2: no clients from other machines)
+        message_read: read_mode & 1,
+        no_wait: completion & 1,
+        max_instances: max,
+        in_quota: inbound,
+        out_quota: outbound,
+        timeout: if timeout.is_null() { 500_000 } else { unsafe { *timeout }.unsigned_abs() },
+    };
+    let s = unsafe { veil_pipe()(np::CREATE, &args as *const np::PipeCreate as u64, handle as u64, 0) };
     if s == 0 {
         unsafe { apply_inherit(handle, attrs) };
-    }
-    if s == 0 && !iosb.is_null() {
-        unsafe {
-            *iosb = 0;
-            *iosb.add(1) = 2; // FILE_CREATED
+        if !iosb.is_null() {
+            unsafe {
+                *iosb = 0;
+                *iosb.add(1) = 2; // FILE_CREATED
+            }
         }
     }
     s
@@ -477,8 +573,6 @@ pub extern "system" fn RtlGetLastNtStatus() -> NtStatus {
 }
 
 const STATUS_NO_TOKEN: NtStatus = 0xC000_007Cu32 as i32;
-const STATUS_INVALID_DEVICE_REQUEST: NtStatus = 0xC000_0010u32 as i32;
-const STATUS_NOT_FOUND: NtStatus = 0xC000_0225u32 as i32;
 
 /// Threads don't impersonate, so they have no token.
 #[no_mangle]
@@ -496,14 +590,25 @@ pub extern "system" fn NtOpenThreadTokenEx(thread: u64, access: u32, as_self: u8
 
 // -----| the token: one user, the same everywhere |-----
 //
-// The process token is a pseudo handle (-5), as kernel32's OpenProcessToken
-// gives; every token call answers for the one user, S-1-5-21-1000-1000-1000-1001,
-// whose primary group is ...-513, at medium integrity.
+// Every token call answers for the one user, S-1-5-21-1000-1000-1000-1001,
+// whose primary group is ...-513, at medium integrity. A token is a handle
+// from NtOpenProcessToken, or a pseudo handle: the process's (-4), the
+// thread's (-5, which has none of its own) or whichever counts (-6).
 
-const TOKEN: u64 = (-5i64) as u64;
+/// Is it a token?
+fn token_status(token: u64) -> NtStatus {
+    match token as i64 {
+        -4 | -6 => status::SUCCESS,
+        -5 => STATUS_NO_TOKEN,
+        _ => {
+            let check = stub!(VeilToken: unsafe extern "system" fn(u64, u64, *mut u64) -> NtStatus);
+            unsafe { check(1, token, core::ptr::null_mut()) }
+        }
+    }
+}
 const STATUS_BUFFER_TOO_SMALL_: NtStatus = 0xC000_0023u32 as i32;
 
-const USER_SID: [u8; 28] = [1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0xE9, 3, 0, 0];
+use nt_abi::USER_SID;
 const GROUP_SID: [u8; 28] = [1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0x01, 2, 0, 0];
 const EVERYONE_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
 const USERS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 2, 0, 0];
@@ -512,11 +617,8 @@ const MEDIUM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0x20, 0, 0];
 
 #[no_mangle]
 pub extern "system" fn NtOpenProcessToken(_process: u64, _access: u32, token: *mut u64) -> NtStatus {
-    if token.is_null() {
-        return status::ACCESS_VIOLATION;
-    }
-    unsafe { *token = TOKEN };
-    status::SUCCESS
+    let open = stub!(VeilToken: unsafe extern "system" fn(u64, u64, *mut u64) -> NtStatus);
+    unsafe { open(0, 0, token) }
 }
 
 #[no_mangle]
@@ -553,8 +655,9 @@ impl Answer {
 
 #[no_mangle]
 pub unsafe extern "system" fn NtQueryInformationToken(token: u64, class: u32, info: *mut u8, len: u32, ret: *mut u32) -> NtStatus {
-    if token != TOKEN {
-        return status::INVALID_HANDLE;
+    let s = token_status(token);
+    if s != status::SUCCESS {
+        return s;
     }
     let a = match class {
         // TokenUser, TokenIntegrityLevel: a SID_AND_ATTRIBUTES.
@@ -642,20 +745,36 @@ pub unsafe extern "system" fn NtQueryInformationToken(token: u64, class: u32, in
     status::SUCCESS
 }
 
-/// Process settings (priority, error mode, ...) are accepted.
+/// The priority class is the kernel's; the rest (error mode, ...) is accepted.
 #[no_mangle]
-pub extern "system" fn NtSetInformationProcess(_process: u64, _class: u32, _info: *const u8, _len: u32) -> NtStatus {
+pub extern "system" fn NtSetInformationProcess(process: u64, class: u32, info: *const u8, len: u32) -> NtStatus {
+    if class == nt_abi::priority::PROCESS_PRIORITY_CLASS {
+        return crate::sec::veil(crate::VeilSetInformationProcess as *const (), process, class, info, len);
+    }
     status::SUCCESS
 }
 
+/// One packet: NtRemoveIoCompletionEx's, in its older form.
 #[no_mangle]
-pub extern "system" fn NtFsControlFile(_h: u64, _ev: u64, _apc: usize, _ctx: usize, _iosb: *mut u8, _code: u32, _in: usize, _in_len: u32, _out: usize, _out_len: u32) -> NtStatus {
-    STATUS_INVALID_DEVICE_REQUEST
+pub unsafe extern "system" fn NtRemoveIoCompletion(port: u64, key: *mut u64, context: *mut u64, iosb: *mut nt_abi::IoStatusBlock, timeout: *const i64) -> NtStatus {
+    type Remove = unsafe extern "system" fn(u64, *mut nt_abi::CompletionEntry, u32, *mut u32, *const i64, u8) -> NtStatus;
+    let remove: Remove = unsafe { core::mem::transmute(crate::NtRemoveIoCompletionEx as *const ()) };
+    let mut e = nt_abi::CompletionEntry::default();
+    let mut n = 0;
+    let s = unsafe { remove(port, &mut e, 1, &mut n, timeout, 0) };
+    if s == status::SUCCESS {
+        unsafe {
+            *key = e.key;
+            *context = e.context;
+            *iosb = nt_abi::IoStatusBlock { status: e.status, information: e.information };
+        }
+    }
+    s
 }
 
 #[no_mangle]
-pub extern "system" fn NtCancelSynchronousIoFile(_thread: u64, _request: *mut u8, _iosb: *mut u8) -> NtStatus {
-    STATUS_NOT_FOUND
+pub unsafe extern "system" fn ZwRemoveIoCompletion(port: u64, key: *mut u64, context: *mut u64, iosb: *mut nt_abi::IoStatusBlock, timeout: *const i64) -> NtStatus {
+    unsafe { NtRemoveIoCompletion(port, key, context, iosb, timeout) }
 }
 
 // -----| what Bun-built programs (claude.exe) reach for |-----
@@ -671,12 +790,6 @@ fn peb_u32(offset: u64) -> u32 {
 }
 
 /// The address a syscall stub (crate root) is at, as a typed function.
-macro_rules! stub {
-    ($name:ident : $ty:ty) => {
-        unsafe { core::mem::transmute::<*const (), $ty>(crate::$name as *const ()) }
-    };
-}
-
 /// NtQuerySystemInformation: basic information (0) and per-processor times
 /// (8, all zero: no accounting yet). Other classes aren't kept.
 #[no_mangle]

@@ -1256,9 +1256,7 @@ fn run_action(a: OsAction) {
                         Some((id, idx)) => {
                             let mut wm = crate::gui::desktop::DESKTOP_WM.lock();
                             if let Some(w) = wm.windows.iter_mut().find(|w| w.id == id) {
-                                if w.state == crate::gui::desktop::WindowState::Minimized {
-                                    w.state = crate::gui::desktop::WindowState::Normal;
-                                }
+                                w.unminimize();
                             }
                             wm.focus(id);
                             Some(idx)
@@ -1296,9 +1294,7 @@ fn run_action(a: OsAction) {
         OsAction::Focus(id) => {
             let mut wm = crate::gui::desktop::DESKTOP_WM.lock();
             if let Some(w) = wm.windows.iter_mut().find(|w| w.id == id) {
-                if w.state == crate::gui::desktop::WindowState::Minimized {
-                    w.state = crate::gui::desktop::WindowState::Normal;
-                }
+                w.unminimize();
                 wm.focus(id);
             }
         }

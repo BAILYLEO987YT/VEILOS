@@ -381,6 +381,13 @@ pub fn label_for(path: &str) -> Option<String> {
     (r.installed && r.entry.eq_ignore_ascii_case(entry) && !r.name.is_empty()).then_some(r.name)
 }
 
+/// Is `path` the entry program of the app `id`, installed by the signed-in
+/// user?
+pub fn is_entry_of(id: &str, path: &str) -> bool {
+    let Ok(user) = session_user() else { return false };
+    installed(&user, id).is_some_and(|i| path.eq_ignore_ascii_case(&format!("{}/{}", i.folder, i.entry)))
+}
+
 // -----| install |-----
 
 fn read_exact(f: &crate::fs::vfs::VfsFile, mut off: u64, buf: &mut [u8]) -> Result<(), String> {

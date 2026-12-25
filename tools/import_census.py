@@ -114,6 +114,12 @@ class Pe:
             n = self.cstr(struct.unpack_from("<I", self.data, no + 4 * i)[0])
             if n:
                 names.add(n)
+        # Those imported by number ("#N", as _thunks names them).
+        base, count = struct.unpack_from("<II", self.data, o + 16)
+        table = self.off(struct.unpack_from("<I", self.data, o + 28)[0])
+        for i in range(count):
+            if struct.unpack_from("<I", self.data, table + 4 * i)[0]:
+                names.add("#%d" % (base + i))
         return names
 
 
