@@ -14,7 +14,7 @@ use spin::Mutex;
 
 use nt_abi::{status, NtStatus};
 
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::objects::KernelObjectRef;
 use crate::sched::process::Process;
 use crate::gfx::raster3d::*;
@@ -89,7 +89,7 @@ fn read<T>(p: u64) -> Option<T> {
 }
 
 fn new_handle(proc: &Process, o: Gpu3d, out: u64) -> NtStatus {
-    if !ptr_ok(out, 8) {
+    if !out_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
     let h = proc.handles.lock().allocate_ref(KernelObjectRef::Gpu3d(Arc::new(o)), 0x001F_0003, 0);
@@ -187,7 +187,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
                     continue;
                 }
                 let dst = (r.dst as i64 + row * r.stride) as u64 + ((x0 as i64 - r.x as i64) * 4) as u64;
-                if !ptr_ok(dst, (x1 - x0) * 4) {
+                if !out_ok(dst, (x1 - x0) * 4) {
                     return status::ACCESS_VIOLATION;
                 }
                 let src = &t.color[y as usize * t.w + x0..y as usize * t.w + x1];

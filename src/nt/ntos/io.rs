@@ -526,9 +526,11 @@ pub fn kernel_device_control(h: &DeviceHandle, code: u32, input: u64, in_len: us
 /// program's pages; METHOD_NEITHER hands the driver the program's own
 /// pointers, which it reads with SMAP lifted, as Windows drivers expect.
 pub fn program_device_control(h: &DeviceHandle, iosb: u64, code: u32, input: u64, in_len: usize, output: u64, out_len: usize) -> NtStatus {
-    use crate::nt::file::ptr_ok;
+    use crate::nt::file::{out_ok, ptr_ok};
     let (dev, file) = (h.dev as *mut u8, h.file as *mut u8);
-    if (in_len > 0 && !ptr_ok(input, in_len)) || (out_len > 0 && !ptr_ok(output, out_len)) {
+    // (METHOD_IN_DIRECT's second buffer is for the driver to read.)
+    let output_ok = if code & 3 == METHOD_IN_DIRECT { ptr_ok(output, out_len) } else { out_ok(output, out_len) };
+    if !ptr_ok(input, in_len) || !output_ok {
         return STATUS_ACCESS_VIOLATION;
     }
     let (status, info) = match code & 3 {
@@ -609,7 +611,7 @@ pub fn program_device_control(h: &DeviceHandle, iosb: u64, code: u32, input: u64
         }
         _ => (super::STATUS_NOT_IMPLEMENTED, 0),
     };
-    if ptr_ok(iosb, 16) {
+    if out_ok(iosb, 16) {
         crate::arch::smp::user_access(|| unsafe {
             (iosb as *mut u64).write(status as u32 as u64);
             (iosb as *mut u64).add(1).write(info);

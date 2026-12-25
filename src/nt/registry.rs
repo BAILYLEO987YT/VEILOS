@@ -14,7 +14,7 @@ use nt_abi::reg::{self, RegCall};
 use nt_abi::NtStatus;
 use spin::Mutex;
 
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 
 const FILE: &str = "/etc/registry.dat";
 const MAGIC: &[u8; 5] = b"VREG1";
@@ -419,7 +419,7 @@ fn write_name(c: &mut RegCall, name: &[u16]) -> i32 {
     if (c.out_name_cap as usize) <= name.len() {
         return ERROR_MORE_DATA;
     }
-    if !ptr_ok(c.out_name, (name.len() + 1) * 2) {
+    if !out_ok(c.out_name, (name.len() + 1) * 2) {
         return ERROR_NOACCESS;
     }
     unsafe {
@@ -439,7 +439,7 @@ fn write_data(c: &mut RegCall, kind: u32, data: &[u8]) -> i32 {
     if room < data.len() {
         return ERROR_MORE_DATA;
     }
-    if !ptr_ok(c.data, data.len()) {
+    if !out_ok(c.data, data.len()) {
         return ERROR_NOACCESS;
     }
     unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), c.data as *mut u8, data.len()) };
@@ -452,7 +452,7 @@ pub type Allowed<'a> = &'a dyn Fn(bool, bool) -> bool;
 
 /// VEIL_REG(call*): a Win32 error code.
 pub fn call(pid: u32, p: u64, allowed: Allowed) -> NtStatus {
-    if !ptr_ok(p, core::mem::size_of::<RegCall>()) {
+    if !out_ok(p, core::mem::size_of::<RegCall>()) {
         return ERROR_NOACCESS;
     }
     let mut c = unsafe { core::ptr::read_unaligned(p as *const RegCall) };

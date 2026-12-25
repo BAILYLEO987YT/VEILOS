@@ -370,7 +370,7 @@ extern "C" fn deliver(r: &mut Registers) {
     let pid = proc.as_ref().map_or(0, |p| p.pid);
 
     let base = (t.rsp.wrapping_sub(FRAME_SIZE)) & !0xF;
-    if dispatcher == 0 || !crate::mm::memory::user_ptr_ok(base, FRAME_SIZE as usize) {
+    if dispatcher == 0 || !crate::mm::memory::user_ptr_writable(base, FRAME_SIZE as usize) {
         // Why it can't take it: a native app (no ntdll) has no dispatcher.
         let why = if dispatcher == 0 {
             alloc::string::String::from("no exception dispatcher (a native app, or ntdll not started)")
@@ -416,7 +416,7 @@ extern "C" fn deliver(r: &mut Registers) {
 pub fn send(r: &mut Registers, code: u32) -> bool {
     let dispatcher = crate::sched::process::PROCESSOR.lock().get_active().map_or(0, |p| p.exception_dispatcher.load(Ordering::Acquire));
     let base = r.trap.rsp.wrapping_sub(FRAME_SIZE) & !0xF;
-    if dispatcher == 0 || !crate::mm::memory::user_ptr_ok(base, FRAME_SIZE as usize) {
+    if dispatcher == 0 || !crate::mm::memory::user_ptr_writable(base, FRAME_SIZE as usize) {
         return false;
     }
     let Registers { fx, trap } = r;
@@ -537,7 +537,7 @@ fn grow_stack(proc: &alloc::sync::Arc<crate::sched::process::Process>, addr: u64
         .find(|t| t.tid == tid)
         .map(|t| t.teb)
         .unwrap_or_else(|| proc.nt_env.lock().teb_base);
-    if teb == 0 || !crate::mm::memory::user_ptr_ok(teb, 0x1480) {
+    if teb == 0 || !crate::mm::memory::user_ptr_writable(teb, 0x1480) {
         return false;
     }
     let read = |o: u64| unsafe { core::ptr::read_volatile((teb + o) as *const u64) };

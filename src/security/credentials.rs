@@ -30,7 +30,7 @@ use spin::Mutex;
 
 use nt_abi::{status, NtStatus};
 
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::sched::process::Process;
 
 const NO_SUCH_LOGON_SESSION: NtStatus = 0xC000_005Fu32 as i32;
@@ -241,7 +241,7 @@ fn give(ptr: u64, cap: u64, len: &mut u64, data: &[u8]) -> NtStatus {
     if (data.len() as u64) > cap {
         return status::BUFFER_TOO_SMALL;
     }
-    if !ptr_ok(ptr, data.len()) {
+    if !out_ok(ptr, data.len()) {
         return status::ACCESS_VIOLATION;
     }
     unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len()) };
@@ -249,7 +249,7 @@ fn give(ptr: u64, cap: u64, len: &mut u64, data: &[u8]) -> NtStatus {
 }
 
 fn protect(a: u64, seal: bool) -> NtStatus {
-    if !ptr_ok(a, core::mem::size_of::<ProtectArgs>()) {
+    if !out_ok(a, core::mem::size_of::<ProtectArgs>()) {
         return status::ACCESS_VIOLATION;
     }
     let mut args = unsafe { (a as *const ProtectArgs).read_unaligned() };
@@ -341,7 +341,7 @@ pub fn call(_proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
                 Ok(v) => v,
                 Err(s) => return s,
             };
-            if !ptr_ok(b, core::mem::size_of::<CredOut>()) {
+            if !out_ok(b, core::mem::size_of::<CredOut>()) {
                 return status::ACCESS_VIOLATION;
             }
             let mut out = unsafe { (b as *const CredOut).read_unaligned() };
@@ -368,7 +368,7 @@ pub fn call(_proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
         }
         // List: a = CredOut*, every record as [len u32][record].
         5 => {
-            if !ptr_ok(a, core::mem::size_of::<CredOut>()) {
+            if !out_ok(a, core::mem::size_of::<CredOut>()) {
                 return status::ACCESS_VIOLATION;
             }
             let mut out = unsafe { (a as *const CredOut).read_unaligned() };

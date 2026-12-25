@@ -27,7 +27,7 @@ use nt_abi::{winsta as op, NtStatus};
 use spin::Mutex;
 
 use crate::arch::interrupts::syscall_stack_arg as stack;
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::objects::{KernelObjectRef, HANDLE_NO_INHERIT};
 use crate::sched::process::Process;
 use crate::security::token::{Descriptor, Rights, Token};
@@ -246,7 +246,7 @@ fn read_name(p: u64) -> Result<String, i32> {
 }
 
 fn write_u64s(p: u64, v: &[u64]) -> i32 {
-    if !ptr_ok(p, v.len() * 8) {
+    if !out_ok(p, v.len() * 8) {
         return ERROR_NOACCESS;
     }
     for (i, &v) in v.iter().enumerate() {
@@ -258,7 +258,7 @@ fn write_u64s(p: u64, v: &[u64]) -> i32 {
 /// `data` into the caller's buffer, and its size to `needed`.
 fn write_out(data: &[u8], out: u64, size: u64, needed: u64) -> i32 {
     if needed != 0 {
-        if !ptr_ok(needed, 4) {
+        if !out_ok(needed, 4) {
             return ERROR_NOACCESS;
         }
         unsafe { core::ptr::write_unaligned(needed as *mut u32, data.len() as u32) };
@@ -266,7 +266,7 @@ fn write_out(data: &[u8], out: u64, size: u64, needed: u64) -> i32 {
     if (size as usize) < data.len() {
         return ERROR_INSUFFICIENT_BUFFER;
     }
-    if !ptr_ok(out, data.len()) {
+    if !out_ok(out, data.len()) {
         return ERROR_NOACCESS;
     }
     unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), out as *mut u8, data.len()) };
@@ -290,10 +290,10 @@ fn run(proc: &Arc<Process>, what: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -
         _ => Err(ERROR_INVALID_HANDLE),
     };
     // Checked before anything is made: a handle nobody was told of leaks.
-    let out_ok = |p: u64, n: usize| if ptr_ok(p, n * 8) { Ok(()) } else { Err(ERROR_NOACCESS) };
+    let room = |p: u64, n: usize| if out_ok(p, n * 8) { Ok(()) } else { Err(ERROR_NOACCESS) };
     Ok(match what {
         op::PROCESS_STATION => {
-            out_ok(a, 1)?;
+            room(a, 1)?;
             let h = with_place(proc, |p| {
                 let good = station_of(proc, p.station_handle as u64).is_some_and(|s| Arc::ptr_eq(&s, &p.station));
                 if !good {
@@ -312,7 +312,7 @@ fn run(proc: &Arc<Process>, what: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -
             ERROR_SUCCESS
         }
         op::CREATE_STATION => {
-            out_ok(d, 2)?;
+            room(d, 2)?;
             let name = if a == 0 { String::new() } else { crate::nt::ipc::read_name(a).ok_or(ERROR_NOACCESS)? };
             // Unnamed: after the logon session, one for each.
             let name = if name.is_empty() { String::from("Service-0x0-3e9$") } else { name };
@@ -332,7 +332,7 @@ fn run(proc: &Arc<Process>, what: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -
             write_u64s(d, &[h as u64, existed as u64])
         }
         op::OPEN_STATION => {
-            out_ok(c, 1)?;
+            room(c, 1)?;
             let s = find_station(&read_name(a)?).ok_or(ERROR_FILE_NOT_FOUND)?;
             may_open(proc, &s.security, Rights::STATION, Rights::STATION.read, &s.name)?;
             write_u64s(c, &[give(proc, KernelObjectRef::Station(s), b != 0) as u64])
@@ -346,7 +346,7 @@ fn run(proc: &Arc<Process>, what: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -
             ERROR_SUCCESS
         }
         op::CREATE_DESKTOP => {
-            out_ok(c, 2)?;
+            room(c, 2)?;
             let name = read_name(a)?;
             let station = with_place(proc, |p| p.station.clone());
             let (desktop, existed) = match find_desktop(&station, &name) {
@@ -361,7 +361,7 @@ fn run(proc: &Arc<Process>, what: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -
             write_u64s(c, &[give(proc, KernelObjectRef::Desktop(desktop), b != 0) as u64, existed as u64])
         }
         op::OPEN_DESKTOP => {
-            out_ok(c, 1)?;
+            room(c, 1)?;
             let station = with_place(proc, |p| p.station.clone());
             let d = find_desktop(&station, &read_name(a)?).ok_or(ERROR_FILE_NOT_FOUND)?;
             if Arc::ptr_eq(&d, &fixed().winlogon) {
@@ -371,7 +371,7 @@ fn run(proc: &Arc<Process>, what: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -
             write_u64s(c, &[give(proc, KernelObjectRef::Desktop(d), b != 0) as u64])
         }
         op::OPEN_INPUT_DESKTOP => {
-            out_ok(b, 1)?;
+            room(b, 1)?;
             // Only from the station that has the screen.
             if !with_place(proc, |p| Arc::ptr_eq(&p.station, &fixed().station)) {
                 return Err(ERROR_ACCESS_DENIED);
@@ -387,7 +387,7 @@ fn run(proc: &Arc<Process>, what: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -
             ERROR_SUCCESS
         }
         op::THREAD_DESKTOP => {
-            out_ok(b, 1)?;
+            room(b, 1)?;
             // This process's threads: the handle is one it has already.
             let t = proc.threads.lock().iter().find(|t| t.tid as u64 == a).cloned().ok_or(ERROR_INVALID_PARAMETER)?;
             let mut own = t.desktop.lock();

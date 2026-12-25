@@ -138,6 +138,9 @@ TARGETS = {
     "old1": Target(
         "system calls by number: the old ones refused, the others given bad addresses (win32/tests/w69)",
         "/tests/old1.exe", expect=(r"old1: pass",)),
+    "only1": Target(
+        "memory a program may only read, given to system calls to write to (win32/tests/w71)",
+        "/tests/only1.exe", expect=(r"only1: ok",)),
     "node": Target(
         "Node 26: V8, workers, sockets, pipes and child processes, without a browser",
         "/rig/node/node.exe", "C:\\rig\\node.js", needs="node",
