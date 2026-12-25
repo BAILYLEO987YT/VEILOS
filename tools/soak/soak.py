@@ -335,6 +335,12 @@ def sound(vm, i, base):
     run_program(vm, "/tests/snd1.exe quiet")
 
 
+@workload(100)
+def directsound(vm, i, base):
+    """a program playing sound through DirectSound (dsound1)"""
+    run_program(vm, "/tests/dsound1.exe", 120, "dsound1: all passed")
+
+
 @workload(300)
 def clipboard(vm, i, base):
     """the clipboard: text, a picture and a format of its own copied by one
