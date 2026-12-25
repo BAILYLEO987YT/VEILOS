@@ -454,6 +454,13 @@ pub(crate) fn encode_announcement(node_id: &NodeId, node_type: NodeType, caps: u
     out
 }
 
+/// A name another PC gave, safe to show and to write in a file of lines: no
+/// control characters (a line break in one would start a line of its own).
+pub fn plain_name(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    if name.trim().is_empty() { String::from("unknown") } else { name }
+}
+
 /// Parse a NodeAnnouncement from a UDP payload, also capturing source IP.
 /// Also returns where the announcement's own fields end (a signed
 /// trailer, mesh_trust.rs, may follow).
@@ -464,7 +471,7 @@ fn decode_announcement(payload: &[u8], src_ip: Ipv4Address) -> Option<(RemoteNod
     let caps = u32::from_le_bytes(payload[9..13].try_into().ok()?);
     let hn_len = payload[13] as usize;
     if payload.len() < 14 + hn_len { return None; }
-let hostname = String::from(core::str::from_utf8(&payload[14..14 + hn_len]).unwrap_or("unknown"));
+    let hostname = plain_name(core::str::from_utf8(&payload[14..14 + hn_len]).unwrap_or(""));
 
     // mesh_size is a newer field appended at the end. Default to 1 if an
     // older/short payload doesn't carry it, so election logic degrades
