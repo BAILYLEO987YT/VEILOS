@@ -368,6 +368,94 @@ pub extern "system" fn CoTaskMemRealloc(p: *mut u8, size: usize) -> *mut u8 {
     crate::mem::HeapReAlloc(crate::util::process_heap() as Handle, 0, p, size.max(1))
 }
 
+// CoGetMalloc's IMalloc: the task allocator above, as an object. There's one,
+// for good, so its reference counts say nothing.
+
+#[repr(C)]
+struct MallocVtbl {
+    query_interface: unsafe extern "system" fn(*const TaskMalloc, *const [u8; 16], *mut *const TaskMalloc) -> HResult,
+    add_ref: extern "system" fn(*const TaskMalloc) -> u32,
+    release: extern "system" fn(*const TaskMalloc) -> u32,
+    alloc: extern "system" fn(*const TaskMalloc, usize) -> *mut u8,
+    realloc: extern "system" fn(*const TaskMalloc, *mut u8, usize) -> *mut u8,
+    free: extern "system" fn(*const TaskMalloc, *mut u8),
+    get_size: extern "system" fn(*const TaskMalloc, *mut u8) -> usize,
+    did_alloc: extern "system" fn(*const TaskMalloc, *mut u8) -> i32,
+    heap_minimize: extern "system" fn(*const TaskMalloc),
+}
+
+#[repr(C)]
+pub struct TaskMalloc(&'static MallocVtbl);
+
+static TASK_MALLOC: TaskMalloc = TaskMalloc(&MallocVtbl {
+    query_interface: malloc_query_interface,
+    add_ref: malloc_add_ref,
+    release: malloc_release,
+    alloc: malloc_alloc,
+    realloc: malloc_realloc,
+    free: malloc_free,
+    get_size: malloc_get_size,
+    did_alloc: malloc_did_alloc,
+    heap_minimize: malloc_heap_minimize,
+});
+
+unsafe extern "system" fn malloc_query_interface(this: *const TaskMalloc, iid: *const [u8; 16], out: *mut *const TaskMalloc) -> HResult {
+    if iid.is_null() || out.is_null() {
+        return 0x8000_4003u32 as i32; // E_POINTER
+    }
+    // IUnknown and IMalloc: {0000000x-0000-0000-C000-000000000046}, x 0 and 2.
+    let iid = unsafe { *iid };
+    let ours = matches!(iid[0], 0 | 2) && iid[1..] == [0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
+    unsafe { *out = if ours { this } else { core::ptr::null() } };
+    if ours { S_OK } else { 0x8000_4002u32 as i32 } // E_NOINTERFACE
+}
+
+extern "system" fn malloc_add_ref(_this: *const TaskMalloc) -> u32 {
+    2
+}
+
+extern "system" fn malloc_release(_this: *const TaskMalloc) -> u32 {
+    1
+}
+
+extern "system" fn malloc_alloc(_this: *const TaskMalloc, size: usize) -> *mut u8 {
+    CoTaskMemAlloc(size)
+}
+
+/// To no size at all frees it.
+extern "system" fn malloc_realloc(_this: *const TaskMalloc, p: *mut u8, size: usize) -> *mut u8 {
+    if !p.is_null() && size == 0 {
+        CoTaskMemFree(p);
+        return core::ptr::null_mut();
+    }
+    CoTaskMemRealloc(p, size)
+}
+
+extern "system" fn malloc_free(_this: *const TaskMalloc, p: *mut u8) {
+    CoTaskMemFree(p);
+}
+
+extern "system" fn malloc_get_size(_this: *const TaskMalloc, p: *mut u8) -> usize {
+    if p.is_null() { usize::MAX } else { crate::mem::HeapSize(crate::util::process_heap() as Handle, 0, p) }
+}
+
+/// Whether it's this allocator's memory: -1, it can't tell.
+extern "system" fn malloc_did_alloc(_this: *const TaskMalloc, _p: *mut u8) -> i32 {
+    -1
+}
+
+extern "system" fn malloc_heap_minimize(_this: *const TaskMalloc) {}
+
+/// `context` is 1 (MEMCTX_TASK): there are no others any more.
+#[no_mangle]
+pub unsafe extern "system" fn CoGetMalloc(context: u32, out: *mut *const TaskMalloc) -> HResult {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { *out = if context == 1 { &TASK_MALLOC } else { core::ptr::null() } };
+    if context == 1 { S_OK } else { E_INVALIDARG }
+}
+
 static GUID_STATE: AtomicU64 = AtomicU64::new(0);
 
 /// A version-4 GUID from a time-seeded generator.

@@ -312,14 +312,36 @@ pub unsafe extern "C" fn _wsopen(path: *const u16, flags: i32, share: i32, mode:
 
 #[no_mangle]
 pub unsafe extern "C" fn _sopen_s(fd: *mut i32, path: *const u8, flags: i32, share: i32, mode: i32) -> i32 {
-    let r = unsafe { _sopen(path, flags, share, mode) };
-    unsafe { *fd = r };
-    if r < 0 { unsafe { *crate::_errno() } } else { 0 }
+    unsafe { _sopen_dispatch(path, flags, share, mode, fd, 1) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn _wsopen_s(fd: *mut i32, path: *const u16, flags: i32, share: i32, mode: i32) -> i32 {
-    let r = unsafe { open_shared(path, flags, share, mode) };
+    unsafe { _wsopen_dispatch(path, flags, share, mode, fd, 1) }
+}
+
+/// What open() and its kin in the C++ headers call: the errno, 0 for none.
+/// `secure`: as the _s functions do, a `mode` with more than _S_IREAD and
+/// _S_IWRITE is refused.
+#[no_mangle]
+pub unsafe extern "C" fn _wsopen_dispatch(path: *const u16, flags: i32, share: i32, mode: i32, fd: *mut i32, secure: i32) -> i32 {
+    unsafe { dispatch(path.is_null(), mode, fd, secure, || open_shared(path, flags, share, mode)) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn _sopen_dispatch(path: *const u8, flags: i32, share: i32, mode: i32, fd: *mut i32, secure: i32) -> i32 {
+    unsafe { dispatch(path.is_null(), mode, fd, secure, || _sopen(path, flags, share, mode)) }
+}
+
+unsafe fn dispatch(no_path: bool, mode: i32, fd: *mut i32, secure: i32, open: impl FnOnce() -> i32) -> i32 {
+    if !fd.is_null() {
+        unsafe { *fd = -1 };
+    }
+    if fd.is_null() || no_path || secure != 0 && mode & !0x180 != 0 {
+        invalid_parameter();
+        return crate::errno::EINVAL;
+    }
+    let r = open();
     unsafe { *fd = r };
     if r < 0 { unsafe { *crate::_errno() } } else { 0 }
 }

@@ -527,6 +527,29 @@ pub unsafe extern "system" fn VarBstrCmp(a: *const u16, b: *const u16, _locale: 
     text(a).iter().map(fold).cmp(text(b).iter().map(fold)) as i32 + 1
 }
 
+/// `a` and `b` as one new BSTR; NULL is the empty string.
+#[no_mangle]
+pub unsafe extern "system" fn VarBstrCat(a: *const u16, b: *const u16, out: *mut *mut u16) -> i32 {
+    if out.is_null() {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    }
+    unsafe {
+        let (left, right) = (SysStringByteLen(a) as usize, SysStringByteLen(b) as usize);
+        let both = u32::try_from(left + right).map_or(core::ptr::null_mut(), |n| SysAllocStringByteLen(core::ptr::null(), n));
+        *out = both;
+        if both.is_null() {
+            return 0x8007_000Eu32 as i32; // E_OUTOFMEMORY
+        }
+        if left != 0 {
+            core::ptr::copy_nonoverlapping(a as *const u8, both as *mut u8, left);
+        }
+        if right != 0 {
+            core::ptr::copy_nonoverlapping(b as *const u8, (both as *mut u8).add(left), right);
+        }
+    }
+    0
+}
+
 /// No type libraries are registered: TYPE_E_LIBNOTREGISTERED.
 #[no_mangle]
 pub unsafe extern "system" fn LoadRegTypeLib(_id: *const u8, _major: u16, _minor: u16, _locale: u32, out: *mut usize) -> i32 {
