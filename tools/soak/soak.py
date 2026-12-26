@@ -673,11 +673,13 @@ def tidy(row):
     of its sectors at a time, and those and the nodes of its index, one for 6
     sectors, are all blocks of 512 bytes, so blocks of that size are judged by
     themselves (`half_k`), and `heap` and `blocks` are all the others. The
-    third is the bitmaps of the characters drawn so far (font.rs)."""
+    third is the bitmaps of the characters drawn so far (font.rs), and the
+    nodes of their index: blocks of 1024 bytes, about one for 6 characters."""
     half_k, ended = row.pop("b512", 0), row.get("ended", 0)
+    index = row.get("glyphs", 0) // 6
     row["heap"] -= 512 * half_k + 64 * ended + 8 * queue_room(ended)
-    row["blocks"] -= half_k + ended + row.get("glyphs", 0)
-    row["heap"] -= row.get("glyphmem", 0)
+    row["blocks"] -= half_k + ended + row.get("glyphs", 0) + index
+    row["heap"] -= row.get("glyphmem", 0) + 1024 * index
     row["b64"] = row.get("b64", 0) - ended
     row["half_k"] = half_k - row["cached"] - row["cached"] // 6
     # What the heap's blocks take with the gaps between them.
