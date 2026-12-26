@@ -194,7 +194,8 @@ fn read_debug_string(ptr: u64) -> alloc::string::String {
 /// in a program's environment brings that back, for trying new programs.
 fn missing_call(id: u64) -> u64 {
     const STATUS_ENTRYPOINT_NOT_FOUND: i32 = 0xC000_0139u32 as i32;
-    let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() else { return 0 };
+    // Borrowed: this may end the process and not return (nt::syscalls).
+    let Some(proc) = crate::sched::process::syscall_process() else { return 0 };
     if proc.missing_calls_return_zero.load(core::sync::atomic::Ordering::Relaxed) {
         if let Some(name) = crate::exec::modules::unresolved_call(id) {
             crate::serial_println!("[WIN32] called unresolved import {} (returns 0: VEILOS_MISSING_CALLS=zero)", name);
@@ -217,7 +218,8 @@ fn missing_call(id: u64) -> u64 {
         &alloc::format!("It called {}, which VEILOS doesn't have yet.", name),
     );
     crate::serial_println!("[NT] pid {} exits with code {}", proc.pid, STATUS_ENTRYPOINT_NOT_FOUND);
-    crate::nt::process::kill_process(&proc, STATUS_ENTRYPOINT_NOT_FOUND);
+    crate::nt::process::kill_process(proc, STATUS_ENTRYPOINT_NOT_FOUND);
+    drop((name, program)); // the jump runs no Drop
     unsafe { crate::exec::loader::return_from_usermode() }
 }
 

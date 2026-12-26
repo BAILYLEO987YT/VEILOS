@@ -56,6 +56,12 @@ const PENDING_MAX: usize = 4096;
 /// (pid, ability bit) already shown as a notification.
 static NOTIFIED: Mutex<BTreeSet<(u32, u64)>> = Mutex::new(BTreeSet::new());
 
+/// Process `pid` ended (loader::on_process_exit): pids aren't given twice, so
+/// what it was told about is never looked up again.
+pub fn process_exited(pid: u32) {
+    NOTIFIED.lock().retain(|&(p, _)| p != pid);
+}
+
 /// The time now as text: the shell's clock reading (the clock chip isn't read
 /// here, where any CPU may be), or before it has one, the milliseconds since
 /// start.

@@ -971,6 +971,11 @@ pub static LAST_USER_MODE_TICK: AtomicU64 = AtomicU64::new(0);
 static SLEEP_REGISTRY: spin::Mutex<Vec<(u64, Waker)>> =
     spin::Mutex::new(Vec::new());
 
+/// Tasks waiting for a time (sys/counters.rs).
+pub fn sleeper_count() -> usize {
+    x86_64::instructions::interrupts::without_interrupts(|| SLEEP_REGISTRY.lock().len())
+}
+
 pub fn init_pit() {
     use x86_64::instructions::port::Port;
     let mut command_port = Port::<u8>::new(0x43);

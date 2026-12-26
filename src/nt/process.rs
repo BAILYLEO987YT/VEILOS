@@ -426,6 +426,7 @@ pub fn terminate_thread(proc: &Arc<Process>, handle: u64, code: u64) -> NtStatus
     }
     let mine = unsafe { (*crate::sched::kthread::current_user()).tid } == t.tid;
     if mine {
+        drop(t); // the jump runs no Drop
         unsafe { crate::exec::loader::return_from_usermode() }
     }
     if t.suspended.swap(false, Ordering::AcqRel) {
@@ -477,6 +478,15 @@ pub fn object_or_self(proc: &Arc<Process>, handle: u64) -> Option<KernelObjectRe
         h => object(proc, h),
     }
 }
+
+/// What a call answers when its thread is asked to stop while it waits
+/// (STATUS_THREAD_IS_TERMINATING). The program never sees it: the thread
+/// ends as the call returns (interrupts::syscall_dispatch). A wait returns
+/// this rather than ending the thread itself (loader::kill_if_requested),
+/// which leaves the kernel stack by a long jump and runs no Drop: the pipe
+/// end, socket or event waited on stayed open for the rest of the boot, and
+/// whoever was at its other end never heard that it closed.
+pub const STOPPED: NtStatus = 0xC000_004Bu32 as NtStatus;
 
 /// Is `obj` signalled? (Only a look: `take` is what ends a wait.)
 fn signalled(obj: &KernelObjectRef) -> bool {
@@ -639,11 +649,7 @@ fn wait_with(mut objs: Vec<KernelObjectRef>, all: bool, until: Option<u64>, othe
         match crate::sched::futex::wait_any(&keys, || look(&objs).or_else(|| other().0), Some(until)) {
             Ok(r) => return r,
             Err(crate::sched::futex::Waited::Stopped) => {
-                // Let go of them first: a thread stopped here never would,
-                // and a pipe one of them is an end of would stay open.
-                drop((objs, keys));
-                crate::exec::loader::kill_if_requested();
-                return status::TIMEOUT;
+                return STOPPED;
             }
             Err(_) if other_keys.is_empty() => note.tick(),
             Err(_) => {}

@@ -288,6 +288,9 @@ struct Instance {
 }
 
 static PIPES: Mutex<Vec<Arc<Named>>> = Mutex::new(Vec::new());
+
+/// Named pipes there are (sys/counters.rs).
+pub fn count() -> usize { PIPES.lock().len() }
 /// Moves each time an instance starts listening or goes: what WaitNamedPipe
 /// sleeps on.
 static LISTENING: AtomicU32 = AtomicU32::new(0);
@@ -906,7 +909,7 @@ fn wait_for_instance(name: &str, ms: u64) -> NtStatus {
         }
         let same = || Some(LISTENING.load(Ordering::Acquire) == seen);
         if let Ok(Waited::Stopped) = futex::wait(key_of(&LISTENING), same, Some(note.until(until))) {
-            crate::exec::loader::kill_if_requested();
+            return crate::nt::process::STOPPED;
         }
         note.tick();
     }

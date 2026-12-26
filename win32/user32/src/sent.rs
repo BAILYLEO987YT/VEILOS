@@ -136,6 +136,17 @@ pub fn send(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, flags: u32, ms: Option<u32>)
 /// The messages from other programs being handled: (thread, token, answered).
 static HANDLING: crate::dllrt::Lock<Vec<(u32, u64, bool)>> = crate::dllrt::Lock::new(Vec::new());
 
+/// Was `m`, taken (or only looked at) with every other kind of message, one of
+/// these? It came after `handle_all` had looked, and is no message of the
+/// program's: given to it, the sender would wait for its answer for ever.
+pub fn late(m: &Msg, taken: bool) -> bool {
+    let one = matches!(m.message, VEIL_SENT | VEIL_ANSWERED);
+    if one && taken {
+        received(m);
+    }
+    one
+}
+
 /// Handle what other programs have sent this thread.
 pub fn handle_all() {
     let mut m = Msg::default();

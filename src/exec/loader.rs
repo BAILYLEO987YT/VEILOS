@@ -139,6 +139,25 @@ pub struct LaunchOptions {
     pub mitigations: crate::security::mitigation::Wanted,
 }
 
+/// A process on the list whose start isn't finished: taken off again if a
+/// later step fails (a cell with no such export, no memory). It never runs, so nothing
+/// would end it, and the reaper takes only ended ones: it stayed listed for
+/// the rest of the boot, with page tables that had been freed.
+struct Listed(Option<u32>);
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        let Some(pid) = self.0 else { return };
+        let gone = PROCESSOR.lock().take_out(pid);
+        if let Some(p) = &gone {
+            p.terminate(-1);
+        }
+        crate::sched::process::THREAD_MANAGER.lock().remove_threads_for_pid(pid);
+        let tick = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+        crate::sched::scheduler::SCHEDULER.lock().on_process_exit(pid, 0, tick);
+    }
+}
+
 /// Load `path` into a fresh address space with `options` and queue its
 /// first thread to run (unless suspended).
 pub fn load_and_spawn_pe_with(
@@ -498,6 +517,7 @@ fn load_and_spawn_pe_inner(
     // list owns it.
     let process = Arc::new(process_inner);
     PROCESSOR.lock().set_active(process.clone());
+    let mut listed = Listed(Some(pid));
 
     // Register the main Win32 thread with the ThreadManager so the
     // OffloadBroker can enumerate it and evaluate best-effort eligibility.
@@ -1039,6 +1059,7 @@ fn load_and_spawn_pe_inner(
     // The process exists now: its hold ends when it is reaped
     // (native::mode::process_gone).
     hold.0 = None;
+    listed.0 = None;
     Ok(process)
 }
 
@@ -1273,6 +1294,8 @@ pub fn on_process_exit(process: &Arc<Process>) {
 
     crate::nt::user::process_exited(process.pid);
     crate::nt::registry::process_exited(process.pid as u32);
+    crate::native::log::process_exited(process.pid as u32);
+    crate::security::mode::process_exited(process.pid as u32);
     crate::nt::winsta::process_exited(process);
     crate::nt::dxgk::kmt::process_exited(process.pid as u32, process.exit_code.try_lock().and_then(|c| *c));
 
@@ -1392,15 +1415,16 @@ pub fn has_exec_context() -> bool {
 /// locked forever — so we force-release the tracked ones first.  See
 /// `lock_guard`.
 /// End process `pid` from outside: its thread stops the next time a timer
-/// interrupt finds it in user mode (within a tick), when a blocking syscall
-/// it's waiting in checks, or as any syscall returns (`kill_if_requested`). Its exit code must
-/// already be set.
+/// interrupt finds it in user mode (within a tick), or as any syscall returns
+/// (`kill_if_requested`), which one that is waiting then does at once
+/// (nt::process::STOPPED). Its exit code must already be set.
 pub fn request_kill(pid: u32) {
     crate::sched::kthread::kill_pid(pid);
 }
 
-/// Called with the running thread in ring 3 (timer ISRs), waiting in a
-/// syscall, or at the end of any syscall (interrupts::syscall_dispatch):
+/// Called with the running thread in ring 3 (timer ISRs), or at the end of any
+/// syscall (interrupts::syscall_dispatch), never inside one, whose stack would
+/// be left with no Drop run:
 /// carries out a pending `request_kill` the way ExitProcess would.
 /// Returns if nothing is pending.
 pub fn kill_if_requested() {

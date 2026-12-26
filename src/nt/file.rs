@@ -427,6 +427,9 @@ pub fn open_mapped(path: &str) -> Result<Arc<SharedFile>, crate::fs::vfs::VfsErr
 /// Open files by lower-case VFS path.
 static OPEN_FILES: Mutex<BTreeMap<String, Weak<SharedFile>>> = Mutex::new(BTreeMap::new());
 
+/// Files programs have open (sys/counters.rs).
+pub fn open_count() -> usize { OPEN_FILES.lock().len() }
+
 fn open_key(path: &str) -> String {
     path.to_ascii_lowercase()
 }

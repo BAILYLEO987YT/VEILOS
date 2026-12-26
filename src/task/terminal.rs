@@ -929,7 +929,7 @@ pub const COMMANDS: &[&str] = &[
     "CLEAR", "GFXTEST", "FONTS", "WHOAMI", "LOGOUT", "USERADD", "PASSWD", "USERDEL", "UNLOCK",
     "USERMOD", "ELEVATE", "CP", "OWNER", "CHOWN", "GRANT", "SIGNIN", "GUEST", "USERS", "ECHO", "DATE",
     "UPTIME", "TZ", "KEYBOARD", "WORKERS", "KEYS", "VAULT", "SOUND", "RUN", "SLOTS", "IOMMU", "DISPLAYS", "GPUTEST",
-    "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "NET", "PEERS", "DIAG", "PING", "EXEC",
+    "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "COUNTERS", "NET", "PEERS", "DIAG", "PING", "EXEC",
     "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "BATTERY", "BRIGHTNESS", "CRASH", "SYSPROF",
     "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
     "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG", "APPUI", "MESH", "FIREWALL", "ZIP", "UNZIP", "VOLUME", "RECOVERY",
@@ -1499,7 +1499,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Owners:  OWNER <path>  CHOWN <path> <user|SHARED|SYSTEM>  GRANT <path> <user> <R|RW|NONE>"));
             history.push(String::from(" Keys:    KEYS STATUS  KEYS RECOVERY ON|OFF  KEYS ADMINSLOT ON|OFF  KEYS RECOVER  KEYS RELINK"));
             history.push(String::from(" Vaults:  VAULT  VAULT BIND <app id> <exe>  VAULT DELETE <app id> CONFIRM"));
-            history.push(String::from(" Util:    ECHO  DATE [SET]  TZ [LIST|SET|RTC]  KEYBOARD [LIST|SET|NEXT|SIGNIN]  UPTIME  CPU  FREE  NET [STATUS|SET|DNS]  PEERS  DMESG [text]"));
+            history.push(String::from(" Util:    ECHO  DATE [SET]  TZ [LIST|SET|RTC]  KEYBOARD [LIST|SET|NEXT|SIGNIN]  UPTIME  CPU  FREE  COUNTERS  NET [STATUS|SET|DNS]  PEERS  DMESG [text]"));
             history.push(String::from(" Wi-Fi:   WIFI [STATUS|UP|SCAN]"));
             history.push(String::from(" Power:   REBOOT  REBOOT [ACPI|CF9|KBD|TRIPLE]  (one reset method, to check a machine)"));
             history.push(String::from("          SLEEP  (S3; the power button wakes)  SLEEP STATUS  BATTERY  BRIGHTNESS [5-100]"));
@@ -2820,6 +2820,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 history.push(line);
             }
         }
+        "COUNTERS" => history.extend(crate::sys::counters::command(&parts[1..])),
         "FREE" => {
             // Report heap usage via the allocator stats if available.
             // Fallback: report compile-time heap size constant.
@@ -3308,7 +3309,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         }
 
         "OPEN" => {
-            if parts.len() < 2 { history.push(String::from("Usage: OPEN [TERMINAL|EXPLORER|LAUNCHER]")); return; }
+            if parts.len() < 2 { history.push(String::from("Usage: OPEN [TERMINAL|EXPLORER|LAUNCHER|/path/to/file]")); return; }
             match parts[1] {
                 "TERMINAL" => {
                     crate::userland::apps::open_terminal(80, 80, 550, 380, 0);
@@ -3321,6 +3322,13 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 "LAUNCHER" => {
                     crate::userland::apps::open_app_launcher(180, 50, 440, 380, 0);
                     history.push(String::from("Opened the App Launcher"));
+                }
+                // A file, as double-clicking it does.
+                p if p.starts_with('/') => {
+                    let path = normalize_path(typed[1]);
+                    if !may(&path, Op::Read, history) { return; }
+                    let name = String::from(path.rsplit('/').next().unwrap_or(&path));
+                    crate::userland::apps::open_file_absolute(&path, &name);
                 }
                 _ => {
                     history.push(alloc::string::String::from("Error: no app called ") + typed[1]);

@@ -1427,6 +1427,21 @@ impl GlyphCache {
         self.map.len()
     }
 
+    /// The heap blocks the bitmaps are in and their bytes, each rounded up
+    /// to its block (sys/counters.rs).
+    pub fn heap_use(&self) -> (usize, usize) {
+        let mut sum = (0, 0);
+        for g in self.map.values().map(|e| &e.glyph) {
+            for len in [g.data.capacity(), g.colour.as_ref().map_or(0, |c| c.capacity() * 4)] {
+                if len != 0 {
+                    sum.0 += 1;
+                    sum.1 += if len <= 2048 { len.next_power_of_two().max(16) } else { len };
+                }
+            }
+        }
+        sum
+    }
+
     pub fn clear(&mut self) {
         self.map.clear();
         self.bytes = 0;

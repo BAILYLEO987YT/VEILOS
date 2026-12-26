@@ -151,9 +151,7 @@ pub fn remove_completions(proc: &Process, h: u64, entries: u64, count: u64, remo
         }
         let empty = || Some(port.queue.lock().is_empty() && !port.closed.load(Ordering::Acquire));
         if let Ok(Waited::Stopped) = futex::wait(port.key(), empty, Some(note.until(until))) {
-            drop(port);
-            crate::exec::loader::kill_if_requested();
-            return status::CANCELLED;
+            return crate::nt::process::STOPPED;
         }
         note.tick();
     }
@@ -498,16 +496,14 @@ impl Request {
     }
 
     /// Wait for a synchronous request to end. A thread told to stop takes
-    /// its request with it and doesn't return.
+    /// its request with it, and ends as its call returns (process::STOPPED).
     pub fn wait(self: Arc<Self>, what: &'static str) -> Outcome {
         let mut note = crate::nt::syscalls::WaitNote::new(what);
         while !self.done.load(Ordering::Acquire) {
             let waiting = || Some(!self.done.load(Ordering::Acquire));
             if let Ok(Waited::Stopped) = futex::wait(key_of(&self.done), waiting, Some(note.until(None))) {
                 self.cancel();
-                drop(self);
-                crate::exec::loader::kill_if_requested();
-                return (status::CANCELLED, 0, None);
+                return (crate::nt::process::STOPPED, 0, None);
             }
             note.tick();
         }
