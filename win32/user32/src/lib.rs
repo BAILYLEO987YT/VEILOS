@@ -305,6 +305,8 @@ pub(crate) struct Wnd {
     pub layer: Option<(u32, u8, u32)>,
     /// Its pixels have alpha that counts (DwmExtendFrameIntoClientArea).
     pub glass: bool,
+    /// RegisterTouchWindow's flags. (There's no touch screen to hear from.)
+    pub touch: Option<u32>,
     /// SetWindowRgn's region (0: none), this window's to delete.
     pub region: u64,
     /// What the kernel was last told of it (window::publish).

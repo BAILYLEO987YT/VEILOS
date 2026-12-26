@@ -1,6 +1,5 @@
 //! Module handles and names (from PEB.Ldr), LoadLibrary and GetProcAddress
-//! (through the kernel's loader, which also covers DLLs that exist only as
-//! kernel built-ins).
+//! (through the kernel's loader).
 
 use nt_abi::{layout, status, InitCall, UnicodeString};
 

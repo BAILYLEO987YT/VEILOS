@@ -547,7 +547,7 @@ macro_rules! user_recoverable_handler {
             // Longjmp back to the kernel context that launched the process.
             // This skips the faulting instruction entirely and resumes the
             // kernel after launch_into_usermode(). release_all_for_cpu() inside
-            // return_from_usermode() force-releases any lock (WIN32_USER, etc.)
+            // return_from_usermode() force-releases any lock (WINDOWS, etc.)
             // the syscall handler was holding at the moment it faulted.
             unsafe { crate::exec::loader::return_from_usermode() }
         }
@@ -865,7 +865,7 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
 
         // Longjmp back to the kernel context that launched the process.
         // release_all_for_cpu() inside return_from_usermode() force-releases
-        // any lock (WIN32_USER, etc.) the syscall handler was holding when it
+        // any lock (WINDOWS, etc.) the syscall handler was holding when it
         // faulted, which is exactly the case a bad-pointer syscall argument
         // produces.
         unsafe { crate::exec::loader::return_from_usermode() }

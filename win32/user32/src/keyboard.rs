@@ -124,6 +124,71 @@ pub extern "system" fn MapVirtualKeyA(code: u32, kind: u32) -> u32 {
     MapVirtualKeyW(code, kind)
 }
 
+/// Keys with names, by scan code (US English, whatever the layout).
+const NAMES: [(u32, &str); 51] = [
+    (0x01, "Esc"), (0x0E, "Backspace"), (0x0F, "Tab"), (0x1C, "Enter"), (0x1D, "Ctrl"), (0x2A, "Shift"), (0x36, "Right Shift"),
+    (0x37, "Num *"), (0x38, "Alt"), (0x39, "Space"), (0x3A, "Caps Lock"), (0x3B, "F1"), (0x3C, "F2"), (0x3D, "F3"), (0x3E, "F4"),
+    (0x3F, "F5"), (0x40, "F6"), (0x41, "F7"), (0x42, "F8"), (0x43, "F9"), (0x44, "F10"), (0x45, "Pause"), (0x46, "Scroll Lock"),
+    (0x47, "Num 7"), (0x48, "Num 8"), (0x49, "Num 9"), (0x4A, "Num -"), (0x4B, "Num 4"), (0x4C, "Num 5"), (0x4D, "Num 6"),
+    (0x4E, "Num +"), (0x4F, "Num 1"), (0x50, "Num 2"), (0x51, "Num 3"), (0x52, "Num 0"), (0x53, "Num Del"), (0x54, "Sys Req"),
+    (0x57, "F11"), (0x58, "F12"), (0x7C, "F13"), (0x7D, "F14"), (0x7E, "F15"), (0x7F, "F16"), (0x80, "F17"), (0x81, "F18"),
+    (0x82, "F19"), (0x83, "F20"), (0x84, "F21"), (0x85, "F22"), (0x86, "F23"), (0x87, "F24"),
+];
+/// The same, for extended keys.
+const EXTENDED: [(u32, &str); 20] = [
+    (0x1C, "Num Enter"), (0x1D, "Right Ctrl"), (0x35, "Num /"), (0x37, "Prnt Scrn"), (0x38, "Right Alt"), (0x45, "Num Lock"),
+    (0x46, "Break"), (0x47, "Home"), (0x48, "Up"), (0x49, "Page Up"), (0x4B, "Left"), (0x4D, "Right"), (0x4F, "End"), (0x50, "Down"),
+    (0x51, "Page Down"), (0x52, "Insert"), (0x53, "Delete"), (0x5B, "Left Windows"), (0x5C, "Right Windows"), (0x5D, "Application"),
+];
+
+/// The name of the key a WM_KEYDOWN's `lparam` is about.
+fn key_name(lparam: i32) -> Option<alloc::vec::Vec<u16>> {
+    let (mut scan, mut extended) = (lparam as u32 >> 16 & 0xFF, lparam & 1 << 24 != 0);
+    // "Don't care" which of two: Shift, Ctrl and Alt.
+    if lparam & 1 << 25 != 0 {
+        match scan {
+            0x36 => scan = 0x2A,
+            0x1D | 0x38 => extended = false,
+            _ => {}
+        }
+    }
+    if extended {
+        return EXTENDED.iter().find(|k| k.0 == scan).map(|k| k.1.encode_utf16().collect());
+    }
+    if let Some(k) = NAMES.iter().find(|k| k.0 == scan) {
+        return Some(k.1.encode_utf16().collect());
+    }
+    // One that types: what it types, by the layout in use.
+    let vk = MapVirtualKeyW(scan, 1);
+    match if vk == 0 { 0 } else { MapVirtualKeyW(vk, 2) as u16 } {
+        0 => None,
+        c => Some(alloc::vec![c]),
+    }
+}
+
+/// How long it is: cut to what fits in `cap` with its NUL.
+#[no_mangle]
+pub unsafe extern "system" fn GetKeyNameTextW(lparam: i32, out: *mut u16, cap: i32) -> i32 {
+    match key_name(lparam) {
+        Some(name) if !out.is_null() && cap > 0 => unsafe { crate::copy_out(&name, out, cap as usize) as i32 },
+        _ => {
+            crate::set_error(87); // ERROR_INVALID_PARAMETER
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn GetKeyNameTextA(lparam: i32, out: *mut u8, cap: i32) -> i32 {
+    match key_name(lparam) {
+        Some(name) if !out.is_null() && cap > 0 => unsafe { crate::copy_out(&crate::to_ansi(&name), out, cap as usize) as i32 },
+        _ => {
+            crate::set_error(87);
+            0
+        }
+    }
+}
+
 /// The key and shift state that type `ch` in the layout in use: low byte
 /// the virtual key, high byte 1 Shift, 2 Ctrl, 4 Alt (AltGr is 6). -1 if
 /// no key does.

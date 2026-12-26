@@ -3,9 +3,10 @@
 //! initialization, path helpers, and security descriptors (kept as blank
 //! blocks: files have no ACLs).
 
+
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::util::{widen, wstr};
+use crate::util::{narrow_out, wide_out, widen, wstr, WBuf};
 use crate::{Bool, Handle};
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -123,51 +124,94 @@ pub unsafe extern "system" fn GetShortPathNameA(long: *const u8, out: *mut u8, c
     n as u32
 }
 
-static TEMP_NAME: AtomicU64 = AtomicU64::new(0x1000);
+/// `dir\preN.tmp` into `out`: N is `unique` in hexadecimal or, if that's 0, a
+/// number no file there has, whose file is then made. N, or 0 and the error.
+fn temp_file_name(dir: &[u16], prefix: &[u16], unique: u32, out: &mut WBuf) -> u32 {
+    const MAX_PATH: usize = 260;
+    if dir.is_empty() {
+        crate::SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if dir.len() > MAX_PATH - 14 {
+        crate::SetLastError(111); // ERROR_BUFFER_OVERFLOW
+        return 0;
+    }
+    let name = |n: u32| {
+        let mut w = WBuf::new();
+        w.extend(dir);
+        if !matches!(dir.last(), Some(&u) if u == b'\\' as u16 || u == b'/' as u16) {
+            w.push(b'\\' as u16);
+        }
+        w.extend(&prefix[..prefix.len().min(3)]);
+        w.push_str(&alloc::format!("{n:X}.tmp"));
+        w
+    };
+    if unique & 0xFFFF != 0 {
+        *out = name(unique & 0xFFFF);
+        return unique & 0xFFFF;
+    }
+    // From somewhere other programs aren't likely to be, up to all of them.
+    let from = crate::time::GetTickCount64() as u32 ^ crate::GetCurrentProcessId() << 7;
+    for i in 0..=0xFFFFu32 {
+        let n = from.wrapping_add(i) & 0xFFFF;
+        if n == 0 {
+            continue;
+        }
+        let w = name(n);
+        const CREATE_NEW: u32 = 1;
+        let h = unsafe { crate::file::CreateFileW(w.as_ptr(), 0x8000_0000, 0, 0, CREATE_NEW, 0x80, 0) };
+        if h != u64::MAX {
+            crate::CloseHandle(h);
+            *out = w;
+            return n;
+        }
+        const ERROR_FILE_EXISTS: u32 = 80;
+        match crate::GetLastError() {
+            ERROR_FILE_EXISTS | 183 => {}
+            // The folder isn't there, or nothing may be made in it.
+            2 | 3 => {
+                crate::SetLastError(267); // ERROR_DIRECTORY
+                return 0;
+            }
+            _ => return 0,
+        }
+    }
+    0
+}
 
-/// `dir\preXXXX.TMP`, created empty unless `unique` is given.
+/// GetTempFileNameW(folder, prefix, unique, name*): `out` has room for
+/// MAX_PATH characters.
+#[no_mangle]
+pub unsafe extern "system" fn GetTempFileNameW(dir: *const u16, prefix: *const u16, unique: u32, out: *mut u16) -> u32 {
+    if dir.is_null() || out.is_null() {
+        crate::SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut w = WBuf::new();
+    unsafe {
+        let n = temp_file_name(wstr(dir), if prefix.is_null() { &[] } else { wstr(prefix) }, unique, &mut w);
+        if n != 0 {
+            wide_out(w.as_slice(), out, 260);
+        }
+        n
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "system" fn GetTempFileNameA(dir: *const u8, prefix: *const u8, unique: u32, out: *mut u8) -> u32 {
     if dir.is_null() || out.is_null() {
         crate::SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let n = if unique != 0 { unique & 0xFFFF } else { (TEMP_NAME.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as u32 };
-    let mut at = 0;
+    let mut w = WBuf::new();
     unsafe {
-        let mut p = dir;
-        while *p != 0 {
-            *out.add(at) = *p;
-            at += 1;
-            p = p.add(1);
+        let prefix = if prefix.is_null() { WBuf::new() } else { widen(prefix) };
+        let n = temp_file_name(widen(dir).as_slice(), prefix.as_slice(), unique, &mut w);
+        if n != 0 {
+            narrow_out(w.as_slice(), out, 260);
         }
-        if at > 0 && *out.add(at - 1) != b'\\' {
-            *out.add(at) = b'\\';
-            at += 1;
-        }
-        let mut k = 0;
-        while !prefix.is_null() && k < 3 && *prefix.add(k) != 0 {
-            *out.add(at) = *prefix.add(k);
-            at += 1;
-            k += 1;
-        }
-        for shift in [12, 8, 4, 0] {
-            *out.add(at) = b"0123456789ABCDEF"[((n >> shift) & 15) as usize];
-            at += 1;
-        }
-        for &c in b".TMP\0" {
-            *out.add(at) = c;
-            at += 1;
-        }
-        if unique == 0 {
-            let w = widen(out);
-            let h = crate::file::CreateFileW(w.as_ptr(), 0x4000_0000, 0, 0, 2, 0x80, 0);
-            if h != u64::MAX {
-                crate::CloseHandle(h);
-            }
-        }
+        n
     }
-    n
 }
 
 // -----| resources |-----

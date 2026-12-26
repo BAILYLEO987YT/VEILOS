@@ -817,7 +817,7 @@ pub fn scheduler_tick(current_tick: u64) {
 /// Reap dead processes and finished threads once a second.
 ///
 /// This used to run inside the timer ISR, where tearing down a process
-/// (unmapping pages, freeing frames, heap frees, WIN32_USER cleanup) ran with
+/// (unmapping pages, freeing frames, heap frees, window cleanup) ran with
 /// interrupts off on top of whatever kernel code the tick interrupted. As an
 /// executor task it runs in normal kernel context. It doesn't run while a
 /// user process owns the BSP; dead processes simply wait for the next pass.
