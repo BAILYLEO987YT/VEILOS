@@ -266,6 +266,17 @@ for _name in [n for n in TARGETS if n.startswith("brave")]:
     _t = TARGETS[_name]
     TARGETS[_name] = dataclasses.replace(_t, args=_args(_t.args), then=tuple(map(_args, _t.then)), beside=tuple(map(_args, _t.beside)))
 
+# Edge and Brave try Windows' software 3D (WARP) first, which VEILOS doesn't
+# have. The graphics process says so and ends; when the browser's main thread is
+# busy, as it is while it starts, it sees the end first, drops the message unread
+# and starts another: 3 to 74 times, with no page drawn and no click heard
+# meanwhile. So where there's a window they're told not to try. (Those without
+# one still do, and get there.)
+for _name, _t in list(TARGETS.items()):
+    if _name.startswith(("edge", "brave")) and _t.drive:
+        _args = lambda args: args.replace("--disable-gpu ", "--disable-gpu --disable-software-rasterizer ")
+        TARGETS[_name] = dataclasses.replace(_t, args=_args(_t.args), then=tuple(map(_args, _t.then)), beside=tuple(map(_args, _t.beside)))
+
 EXIT_NAMES = {
     0x80000003: "breakpoint: a failed check in the program",
     0xC0000005: "access violation",
@@ -1301,6 +1312,16 @@ def main():
         sys.exit("QEMU isn't installed (qemu-system-x86_64)")
 
     os.makedirs(RIG, exist_ok=True)
+    # The disk is made anew each time: another rig's VMs would find it changed
+    # while they read it, and their programs crash. (Held until this ends.)
+    busy = open(os.path.join(RIG, "busy"), "w")
+    try:
+        import fcntl
+        fcntl.flock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except ImportError:
+        pass  # Windows
+    except OSError:
+        sys.exit("a test rig is running in " + os.path.relpath(RIG) + " already: wait for it, or use another checkout")
     if runs_old_code():
         say("WARNING: this QEMU sometimes runs old code after a program has changed it, which can\n"
             "crash Chrome's pages. That isn't VEILOS's doing. QEMU 8.2.6, 9.0.2, 9.1 and later don't.")
