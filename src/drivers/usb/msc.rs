@@ -12,6 +12,8 @@
 use alloc::{boxed::Box, format, string::String, sync::Arc};
 use spin::Mutex;
 
+use crate::mm::memory::DmaRegion;
+
 use super::xhci::{Controller, MscFound, CC_STALL};
 use super::Endpoint;
 
@@ -42,6 +44,18 @@ pub struct UsbMsc {
     buf: *mut u8,
     /// It answered that it has no SYNCHRONIZE CACHE (see `flush`).
     no_sync: bool,
+    /// What `cmd` and `buf` are in.
+    mem: Option<[DmaRegion; 2]>,
+    /// A transfer never ended: the controller may still use the memory.
+    unfinished: bool,
+}
+
+impl Drop for UsbMsc {
+    fn drop(&mut self) {
+        if self.unfinished {
+            core::mem::forget(self.mem.take());
+        }
+    }
 }
 
 // DMA buffers owned by this device, used under the disk's lock.
@@ -108,9 +122,10 @@ fn attach_named(ctrl: Arc<Mutex<Controller>>, found: MscFound, name: String) {
 
 impl UsbMsc {
     fn new(ctrl: Arc<Mutex<Controller>>, f: MscFound) -> Result<(Self, u64), String> {
-        let (cmd_phys, cmd) = crate::mm::memory::DmaRegion::new(1024).ok_or("no DMA memory")?.leak();
-        let (buf_phys, buf) = crate::mm::memory::DmaRegion::new(CHUNK).ok_or("no DMA memory")?.leak();
-        let mut dev = Self { ctrl, slot: f.slot, generation: f.generation, bulk_in: f.bulk_in, bulk_out: f.bulk_out, path: f.path, model: String::new(), sectors: 0, tag: 1, cmd_phys, cmd, buf_phys, buf, no_sync: false };
+        let cmd_mem = DmaRegion::new(1024).ok_or("no DMA memory")?;
+        let buf_mem = DmaRegion::new(CHUNK).ok_or("no DMA memory")?;
+        let (cmd_phys, cmd, buf_phys, buf) = (cmd_mem.phys(), cmd_mem.as_mut_ptr(), buf_mem.phys(), buf_mem.as_mut_ptr());
+        let mut dev = Self { ctrl, slot: f.slot, generation: f.generation, bulk_in: f.bulk_in, bulk_out: f.bulk_out, path: f.path, model: String::new(), sectors: 0, tag: 1, cmd_phys, cmd, buf_phys, buf, no_sync: false, mem: Some([cmd_mem, buf_mem]), unfinished: false };
 
         let inq = dev.scsi_in(&[0x12, 0, 0, 0, 36, 0], 36)?;
         let text = |r: core::ops::Range<usize>| String::from_utf8_lossy(&inq[r.start.min(inq.len())..r.end.min(inq.len())]).trim().into();
@@ -195,14 +210,22 @@ impl UsbMsc {
         let ctrl = self.ctrl.clone();
         let mut c = ctrl.lock();
         let (slot, bin, bout) = (self.slot, self.bulk_in, self.bulk_out);
-        c.bulk(slot, bout.dci(), self.cmd_phys, 31, 1_000_000).map_err(|cc| format!("CBW failed: code {}", cc))?;
+        // Only a stall is cleaned up after; any other failure may leave the
+        // transfer queued.
+        if let Err(cc) = c.bulk(slot, bout.dci(), self.cmd_phys, 31, 1_000_000) {
+            self.unfinished = true;
+            return Err(format!("CBW failed: code {}", cc));
+        }
         let mut moved = 0;
         if len > 0 {
             let ep = if data_in { bin } else { bout };
             match c.bulk(slot, ep.dci(), self.buf_phys, len, 5_000_000) {
                 Ok(n) => moved = n,
                 Err(CC_STALL) => c.recover_endpoint(slot, &ep), // the CSW still follows
-                Err(cc) => return Err(format!("data stage failed: code {}", cc)),
+                Err(cc) => {
+                    self.unfinished = true;
+                    return Err(format!("data stage failed: code {}", cc));
+                }
             }
         }
         let csw_phys = self.cmd_phys + 512;
@@ -212,7 +235,10 @@ impl UsbMsc {
             status = c.bulk(slot, bin.dci(), csw_phys, 13, 1_000_000);
         }
         drop(c);
-        status.map_err(|cc| format!("CSW failed: code {}", cc))?;
+        if let Err(cc) = status {
+            self.unfinished = true;
+            return Err(format!("CSW failed: code {}", cc));
+        }
         let csw = unsafe { core::slice::from_raw_parts(self.cmd.add(512), 13) };
         let sig = u32::from_le_bytes(csw[0..4].try_into().unwrap());
         let ctag = u32::from_le_bytes(csw[4..8].try_into().unwrap());
