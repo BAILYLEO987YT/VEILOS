@@ -83,6 +83,11 @@ pub fn caps_for_new(parent_pid: u32) -> CapabilitySet {
 
 static DENIED: Mutex<BTreeSet<(u32, u64)>> = Mutex::new(BTreeSet::new());
 
+/// Process `pid` ended (loader::on_process_exit): its denials are over.
+pub fn process_exited(pid: u32) {
+    DENIED.lock().retain(|&(p, _)| p != pid);
+}
+
 /// Ok if `proc` has `cap` (or Performance Mode is on), else ACCESS_DENIED,
 /// logged and shown once per process and capability.
 pub fn require(proc: &Process, cap: Capability, what: &str) -> Result<(), NtStatus> {

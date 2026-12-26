@@ -524,6 +524,11 @@ impl<H: Host> Interp<H> {
         self.resolve(0, &parse_path(path))
     }
 
+    /// The scope a node is in (the root's is itself).
+    pub fn parent(&self, node: NodeId) -> NodeId {
+        self.nodes.get(node).map_or(0, |n| n.parent)
+    }
+
     pub fn child(&self, node: NodeId, name: &str) -> Option<NodeId> {
         self.names.get(&(node, *parse_path(name).segs.first()?)).copied()
     }

@@ -6,6 +6,7 @@ pub mod archive;
 #[cfg(feature = "autorun")]
 pub mod autorun;
 pub mod compression;
+pub mod counters;
 pub mod crash;
 pub mod timezone;
 pub mod keyboard_layout;
@@ -18,6 +19,7 @@ pub mod mce;
 pub mod power;
 pub mod recovery;
 pub mod sleep;
+pub mod sleeptest;
 pub mod wakevga;
 pub mod sampler;
 pub mod stability;

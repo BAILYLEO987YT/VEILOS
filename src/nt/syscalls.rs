@@ -34,10 +34,14 @@ pub fn dispatch(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
 }
 
 fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
-    let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() else {
+    // Borrowed from the thread's record, where the dispatcher holds it for
+    // the call: NtTerminateProcess and NtTerminateThread don't return, and a
+    // reference of this frame's own would keep the ended process in memory
+    // for the rest of the boot (430 KB for each program run).
+    let Some(proc) = crate::sched::process::syscall_process() else {
         return ret(status::INVALID_HANDLE);
     };
-    if let Err(s) = permitted(&proc, id as u32, a0, a1, a2, a3) {
+    if let Err(s) = permitted(proc, id as u32, a0, a1, a2, a3) {
         return ret(s);
     }
     // Said before anything is done: how it went couldn't be, after.
@@ -45,9 +49,9 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         return ret(status::ACCESS_VIOLATION);
     }
     let s = match id as u32 {
-        sys::NT_TERMINATE_PROCESS => terminate_process(&proc, a0, a1 as NtStatus),
-        sys::NT_WRITE_FILE => io(&proc, a0, a1, a2, a3, true),
-        sys::NT_READ_FILE => io(&proc, a0, a1, a2, a3, false),
+        sys::NT_TERMINATE_PROCESS => terminate_process(proc, a0, a1 as NtStatus),
+        sys::NT_WRITE_FILE => io(proc, a0, a1, a2, a3, true),
+        sys::NT_READ_FILE => io(proc, a0, a1, a2, a3, false),
         sys::NT_CREATE_IO_COMPLETION => {
             if out_ok(a0, 8) {
                 let port = KernelObjectRef::Port(Arc::new(crate::nt::io::PortHandle::new()));
@@ -58,85 +62,85 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
                 status::ACCESS_VIOLATION
             }
         }
-        sys::NT_SET_IO_COMPLETION => crate::nt::io::set_completion(&proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
-        sys::NT_REMOVE_IO_COMPLETION_EX => crate::nt::io::remove_completions(&proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
-        sys::NT_CANCEL_IO_FILE => crate::nt::io::cancel_io(&proc, a0, 0, a1, true),
-        sys::NT_CANCEL_IO_FILE_EX => crate::nt::io::cancel_io(&proc, a0, a1, a2, false),
-        sys::NT_CANCEL_SYNCHRONOUS_IO_FILE => crate::nt::io::cancel_synchronous(&proc, a0, a1, a2),
-        sys::NT_FS_CONTROL_FILE => fs_control(&proc, a0, a1, a2, a3),
-        sys::NT_FLUSH_VIRTUAL_MEMORY => crate::nt::section::flush_view(&proc, a0, a1, a2, a3),
-        sys::NT_COMPARE_OBJECTS => crate::nt::objects::compare(&proc, a0, a1),
+        sys::NT_SET_IO_COMPLETION => crate::nt::io::set_completion(proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
+        sys::NT_REMOVE_IO_COMPLETION_EX => crate::nt::io::remove_completions(proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
+        sys::NT_CANCEL_IO_FILE => crate::nt::io::cancel_io(proc, a0, 0, a1, true),
+        sys::NT_CANCEL_IO_FILE_EX => crate::nt::io::cancel_io(proc, a0, a1, a2, false),
+        sys::NT_CANCEL_SYNCHRONOUS_IO_FILE => crate::nt::io::cancel_synchronous(proc, a0, a1, a2),
+        sys::NT_FS_CONTROL_FILE => fs_control(proc, a0, a1, a2, a3),
+        sys::NT_FLUSH_VIRTUAL_MEMORY => crate::nt::section::flush_view(proc, a0, a1, a2, a3),
+        sys::NT_COMPARE_OBJECTS => crate::nt::objects::compare(proc, a0, a1),
         sys::NT_OPEN_PROCESS_TOKEN | sys::NT_OPEN_PROCESS_TOKEN_EX | sys::NT_OPEN_THREAD_TOKEN | sys::NT_OPEN_THREAD_TOKEN_EX
         | sys::NT_DUPLICATE_TOKEN | sys::NT_FILTER_TOKEN | sys::NT_QUERY_INFORMATION_TOKEN | sys::NT_SET_INFORMATION_TOKEN
         | sys::NT_ACCESS_CHECK | sys::NT_CREATE_LOW_BOX_TOKEN
-        | sys::NT_QUERY_SECURITY_OBJECT | sys::NT_SET_SECURITY_OBJECT => crate::security::token::call(&proc, id as u32, a0, a1, a2, a3),
-        sys::VEIL_IO_DONE => crate::nt::io::io_done(&proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
-        sys::NT_CLOSE => close(&proc, a0),
+        | sys::NT_QUERY_SECURITY_OBJECT | sys::NT_SET_SECURITY_OBJECT => crate::security::token::call(proc, id as u32, a0, a1, a2, a3),
+        sys::VEIL_IO_DONE => crate::nt::io::io_done(proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
+        sys::NT_CLOSE => close(proc, a0),
         sys::NT_DELAY_EXECUTION => delay_execution(a1),
-        sys::NT_ALLOCATE_VIRTUAL_MEMORY => allocate_vm(&proc, a0, a1, a3),
-        sys::NT_FREE_VIRTUAL_MEMORY => free_vm(&proc, a0, a1, a2, a3),
-        sys::NT_ALLOCATE_VIRTUAL_MEMORY_EX => allocate_vm_ex(&proc, a0, a1, a2, a3),
-        sys::NT_PROTECT_VIRTUAL_MEMORY => protect_vm(&proc, a0, a1, a2, a3),
-        sys::NT_QUERY_VIRTUAL_MEMORY => query_vm(&proc, a0, a1, a2, a3),
+        sys::NT_ALLOCATE_VIRTUAL_MEMORY => allocate_vm(proc, a0, a1, a3),
+        sys::NT_FREE_VIRTUAL_MEMORY => free_vm(proc, a0, a1, a2, a3),
+        sys::NT_ALLOCATE_VIRTUAL_MEMORY_EX => allocate_vm_ex(proc, a0, a1, a2, a3),
+        sys::NT_PROTECT_VIRTUAL_MEMORY => protect_vm(proc, a0, a1, a2, a3),
+        sys::NT_QUERY_VIRTUAL_MEMORY => query_vm(proc, a0, a1, a2, a3),
         sys::NT_CREATE_FILE => {
-            let r = crate::nt::file::create_file(&proc, a0, a1, a2, a3);
-            trace_name(&proc, "open", a2, r);
+            let r = crate::nt::file::create_file(proc, a0, a1, a2, a3);
+            trace_name(proc, "open", a2, r);
             r
         }
         sys::NT_OPEN_FILE => {
-            let r = crate::nt::file::open_file(&proc, a0, a1, a2, a3);
-            trace_name(&proc, "open", a2, r);
+            let r = crate::nt::file::open_file(proc, a0, a1, a2, a3);
+            trace_name(proc, "open", a2, r);
             r
         }
         sys::NT_QUERY_FULL_ATTRIBUTES_FILE => {
-            let r = crate::nt::file::query_full_attributes(&proc, a0, a1);
-            trace_name(&proc, "full attributes", a0, r);
+            let r = crate::nt::file::query_full_attributes(proc, a0, a1);
+            trace_name(proc, "full attributes", a0, r);
             r
         }
         sys::NT_QUERY_INFORMATION_FILE => {
             let class = stack(4).unwrap_or(0) as u32;
-            let r = match crate::nt::pipe::query(&proc, a0, a1, a2, a3 as u32 as usize, class) {
+            let r = match crate::nt::pipe::query(proc, a0, a1, a2, a3 as u32 as usize, class) {
                 Some(r) => r,
-                None => with_file(&proc, a0, |f| crate::nt::file::query_information(f, access_of(&proc, a0), a1, a2, a3 as u32 as usize, class)),
+                None => with_file(proc, a0, |f| crate::nt::file::query_information(f, access_of(proc, a0), a1, a2, a3 as u32 as usize, class)),
             };
             if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
                 crate::serial_println!("[FILE] pid {}: query {:#x} class {} -> {:#x}", proc.pid, a0, class, r as u32);
             }
             r
         }
-        sys::NT_SET_INFORMATION_FILE => set_file(&proc, a0, a1, a2, a3 as u32 as usize, stack(4).unwrap_or(0) as u32),
-        sys::NT_QUERY_DIRECTORY_FILE => with_file(&proc, a0, |f| crate::nt::file::query_directory(&proc, f)),
+        sys::NT_SET_INFORMATION_FILE => set_file(proc, a0, a1, a2, a3 as u32 as usize, stack(4).unwrap_or(0) as u32),
+        sys::NT_QUERY_DIRECTORY_FILE => with_file(proc, a0, |f| crate::nt::file::query_directory(proc, f)),
         sys::NT_QUERY_ATTRIBUTES_FILE => {
-            let r = crate::nt::file::query_attributes(&proc, a0, a1);
-            trace_name(&proc, "attributes", a0, r);
+            let r = crate::nt::file::query_attributes(proc, a0, a1);
+            trace_name(proc, "attributes", a0, r);
             r
         }
-        sys::NT_DELETE_FILE => crate::nt::file::delete(&proc, a0),
-        sys::NT_CREATE_JOB_OBJECT => crate::nt::job::create(&proc, a0, a1, a2, false),
-        sys::NT_OPEN_JOB_OBJECT => crate::nt::job::create(&proc, a0, a1, a2, true),
-        sys::NT_ASSIGN_PROCESS_TO_JOB_OBJECT => crate::nt::job::assign(&proc, a0, a1),
-        sys::NT_SET_INFORMATION_JOB_OBJECT => crate::nt::job::set(&proc, a0, a1 as u32, a2, a3 as u32 as usize),
-        sys::NT_QUERY_INFORMATION_JOB_OBJECT => crate::nt::job::query(&proc, a0, a1 as u32, a2, a3 as u32 as usize, stack(4).unwrap_or(0)),
-        sys::NT_TERMINATE_JOB_OBJECT => crate::nt::job::terminate(&proc, a0, a1 as i32),
-        sys::NT_SET_INFORMATION_THREAD => crate::nt::priority::set_thread(&proc, a0, a1 as u32, a2, a3 as u32),
-        sys::NT_SET_INFORMATION_PROCESS => crate::nt::priority::set_process(&proc, a0, a1 as u32, a2, a3 as u32),
-        sys::NT_IS_PROCESS_IN_JOB => crate::nt::job::holds(&proc, a0, a1),
-        sys::NT_LOCK_FILE => match object(&proc, a0) {
-            Some(KernelObjectRef::File(f)) => crate::nt::file::lock(&proc, f, access_of(&proc, a0), a1, a2, a3),
+        sys::NT_DELETE_FILE => crate::nt::file::delete(proc, a0),
+        sys::NT_CREATE_JOB_OBJECT => crate::nt::job::create(proc, a0, a1, a2, false),
+        sys::NT_OPEN_JOB_OBJECT => crate::nt::job::create(proc, a0, a1, a2, true),
+        sys::NT_ASSIGN_PROCESS_TO_JOB_OBJECT => crate::nt::job::assign(proc, a0, a1),
+        sys::NT_SET_INFORMATION_JOB_OBJECT => crate::nt::job::set(proc, a0, a1 as u32, a2, a3 as u32 as usize),
+        sys::NT_QUERY_INFORMATION_JOB_OBJECT => crate::nt::job::query(proc, a0, a1 as u32, a2, a3 as u32 as usize, stack(4).unwrap_or(0)),
+        sys::NT_TERMINATE_JOB_OBJECT => crate::nt::job::terminate(proc, a0, a1 as i32),
+        sys::NT_SET_INFORMATION_THREAD => crate::nt::priority::set_thread(proc, a0, a1 as u32, a2, a3 as u32),
+        sys::NT_SET_INFORMATION_PROCESS => crate::nt::priority::set_process(proc, a0, a1 as u32, a2, a3 as u32),
+        sys::NT_IS_PROCESS_IN_JOB => crate::nt::job::holds(proc, a0, a1),
+        sys::NT_LOCK_FILE => match object(proc, a0) {
+            Some(KernelObjectRef::File(f)) => crate::nt::file::lock(proc, f, access_of(proc, a0), a1, a2, a3),
             Some(_) => status::INVALID_DEVICE_REQUEST,
             None => status::INVALID_HANDLE,
         },
-        sys::NT_NOTIFY_CHANGE_DIRECTORY_FILE => match object(&proc, a0) {
-            Some(KernelObjectRef::File(f)) => crate::nt::file::notify_change(&proc, f, access_of(&proc, a0), a1, a2, a3),
+        sys::NT_NOTIFY_CHANGE_DIRECTORY_FILE => match object(proc, a0) {
+            Some(KernelObjectRef::File(f)) => crate::nt::file::notify_change(proc, f, access_of(proc, a0), a1, a2, a3),
             Some(_) => status::INVALID_DEVICE_REQUEST,
             None => status::INVALID_HANDLE,
         },
-        sys::NT_UNLOCK_FILE => with_file(&proc, a0, |f| crate::nt::file::unlock(&proc, f, a1, a2, a3)),
-        sys::NT_FLUSH_BUFFERS_FILE => match object(&proc, a0) {
-            Some(KernelObjectRef::Pipe(end)) => crate::nt::pipe::flush(&proc, end, a1),
-            _ => with_file(&proc, a0, |f| crate::nt::file::flush(f, a1)),
+        sys::NT_UNLOCK_FILE => with_file(proc, a0, |f| crate::nt::file::unlock(proc, f, a1, a2, a3)),
+        sys::NT_FLUSH_BUFFERS_FILE => match object(proc, a0) {
+            Some(KernelObjectRef::Pipe(end)) => crate::nt::pipe::flush(proc, end, a1),
+            _ => with_file(proc, a0, |f| crate::nt::file::flush(f, a1)),
         },
-        sys::NT_DEVICE_IO_CONTROL_FILE => match object(&proc, a0) {
+        sys::NT_DEVICE_IO_CONTROL_FILE => match object(proc, a0) {
             Some(KernelObjectRef::Device(d)) => crate::nt::ntos::io::program_device_control(
                 &d,
                 stack(4).unwrap_or(0),
@@ -149,60 +153,60 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             Some(_) => status::OBJECT_TYPE_MISMATCH,
             None => status::INVALID_HANDLE,
         },
-        sys::NT_CREATE_EVENT => crate::nt::ipc::create_event(&proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
-        sys::NT_SET_EVENT => set_event(&proc, a0, a1, true),
-        sys::NT_RESET_EVENT => set_event(&proc, a0, a1, false),
-        sys::NT_WAIT_FOR_SINGLE_OBJECT => crate::nt::process::wait_single(&proc, a0, a2),
-        sys::NT_WAIT_FOR_MULTIPLE_OBJECTS => crate::nt::process::wait_multiple(&proc, a0, a1, a2),
-        sys::NT_TERMINATE_THREAD => crate::nt::process::terminate_thread(&proc, a0, a1),
-        sys::NT_QUERY_INFORMATION_PROCESS => crate::nt::process::query_process(&proc, a0, a1, a2, a3),
-        sys::NT_READ_VIRTUAL_MEMORY => crate::nt::process::read_memory(&proc, a0, a1, a2, a3),
-        sys::NT_WRITE_VIRTUAL_MEMORY => crate::nt::section::write_memory(&proc, a0, a1, a2, a3),
-        sys::NT_CREATE_SECTION => crate::nt::section::create_section(&proc, a0, a1, a2, a3),
-        sys::NT_MAP_VIEW_OF_SECTION => crate::nt::section::map_view(&proc, a0, a1, a2),
-        sys::NT_UNMAP_VIEW_OF_SECTION => crate::nt::section::unmap_view(&proc, a0, a1),
-        sys::NT_CREATE_MUTANT => crate::nt::ipc::create_mutant(&proc, a0, a1, a2, a3),
-        sys::NT_CREATE_DIRECTORY_OBJECT => crate::nt::ipc::create_directory(&proc, a0, a1, a2),
-        sys::NT_OPEN_EVENT => crate::nt::ipc::open_by_attrs(&proc, a0, a1, a2, crate::nt::ipc::KIND_EVENT),
-        sys::NT_OPEN_MUTANT => crate::nt::ipc::open_by_attrs(&proc, a0, a1, a2, crate::nt::ipc::KIND_MUTEX),
-        sys::NT_OPEN_SEMAPHORE => crate::nt::ipc::open_by_attrs(&proc, a0, a1, a2, crate::nt::ipc::KIND_SEMAPHORE),
-        sys::NT_OPEN_SECTION => crate::nt::ipc::open_by_attrs(&proc, a0, a1, a2, crate::nt::ipc::KIND_SECTION),
-        sys::NT_OPEN_DIRECTORY_OBJECT => crate::nt::ipc::open_by_attrs(&proc, a0, a1, a2, crate::nt::ipc::KIND_DIRECTORY),
-        sys::NT_QUERY_EVENT => crate::nt::ipc::query_event(&proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
-        sys::NT_QUERY_SEMAPHORE => crate::nt::ipc::query_semaphore(&proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
-        sys::NT_CREATE_TIMER => crate::nt::ipc::create_timer(&proc, a0, a1, a2, a3),
-        sys::NT_SET_TIMER => crate::nt::ipc::set_timer(&proc, a0, a1),
-        sys::NT_CANCEL_TIMER => crate::nt::ipc::cancel_timer(&proc, a0, a1),
-        sys::NT_CREATE_SYMBOLIC_LINK_OBJECT => crate::nt::ipc::create_link(&proc, a0, a1, a2, a3),
-        sys::NT_OPEN_SYMBOLIC_LINK_OBJECT => crate::nt::ipc::open_by_attrs(&proc, a0, a1, a2, crate::nt::ipc::KIND_LINK),
-        sys::NT_QUERY_SYMBOLIC_LINK_OBJECT => crate::nt::ipc::query_link(&proc, a0, a1, a2),
+        sys::NT_CREATE_EVENT => crate::nt::ipc::create_event(proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
+        sys::NT_SET_EVENT => set_event(proc, a0, a1, true),
+        sys::NT_RESET_EVENT => set_event(proc, a0, a1, false),
+        sys::NT_WAIT_FOR_SINGLE_OBJECT => crate::nt::process::wait_single(proc, a0, a2),
+        sys::NT_WAIT_FOR_MULTIPLE_OBJECTS => crate::nt::process::wait_multiple(proc, a0, a1, a2),
+        sys::NT_TERMINATE_THREAD => crate::nt::process::terminate_thread(proc, a0, a1),
+        sys::NT_QUERY_INFORMATION_PROCESS => crate::nt::process::query_process(proc, a0, a1, a2, a3),
+        sys::NT_READ_VIRTUAL_MEMORY => crate::nt::process::read_memory(proc, a0, a1, a2, a3),
+        sys::NT_WRITE_VIRTUAL_MEMORY => crate::nt::section::write_memory(proc, a0, a1, a2, a3),
+        sys::NT_CREATE_SECTION => crate::nt::section::create_section(proc, a0, a1, a2, a3),
+        sys::NT_MAP_VIEW_OF_SECTION => crate::nt::section::map_view(proc, a0, a1, a2),
+        sys::NT_UNMAP_VIEW_OF_SECTION => crate::nt::section::unmap_view(proc, a0, a1),
+        sys::NT_CREATE_MUTANT => crate::nt::ipc::create_mutant(proc, a0, a1, a2, a3),
+        sys::NT_CREATE_DIRECTORY_OBJECT => crate::nt::ipc::create_directory(proc, a0, a1, a2),
+        sys::NT_OPEN_EVENT => crate::nt::ipc::open_by_attrs(proc, a0, a1, a2, crate::nt::ipc::KIND_EVENT),
+        sys::NT_OPEN_MUTANT => crate::nt::ipc::open_by_attrs(proc, a0, a1, a2, crate::nt::ipc::KIND_MUTEX),
+        sys::NT_OPEN_SEMAPHORE => crate::nt::ipc::open_by_attrs(proc, a0, a1, a2, crate::nt::ipc::KIND_SEMAPHORE),
+        sys::NT_OPEN_SECTION => crate::nt::ipc::open_by_attrs(proc, a0, a1, a2, crate::nt::ipc::KIND_SECTION),
+        sys::NT_OPEN_DIRECTORY_OBJECT => crate::nt::ipc::open_by_attrs(proc, a0, a1, a2, crate::nt::ipc::KIND_DIRECTORY),
+        sys::NT_QUERY_EVENT => crate::nt::ipc::query_event(proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
+        sys::NT_QUERY_SEMAPHORE => crate::nt::ipc::query_semaphore(proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
+        sys::NT_CREATE_TIMER => crate::nt::ipc::create_timer(proc, a0, a1, a2, a3),
+        sys::NT_SET_TIMER => crate::nt::ipc::set_timer(proc, a0, a1),
+        sys::NT_CANCEL_TIMER => crate::nt::ipc::cancel_timer(proc, a0, a1),
+        sys::NT_CREATE_SYMBOLIC_LINK_OBJECT => crate::nt::ipc::create_link(proc, a0, a1, a2, a3),
+        sys::NT_OPEN_SYMBOLIC_LINK_OBJECT => crate::nt::ipc::open_by_attrs(proc, a0, a1, a2, crate::nt::ipc::KIND_LINK),
+        sys::NT_QUERY_SYMBOLIC_LINK_OBJECT => crate::nt::ipc::query_link(proc, a0, a1, a2),
         sys::NT_QUERY_DIRECTORY_OBJECT => crate::nt::ipc::query_directory(
-            &proc, a0, a1, a2, a3, stack(4).unwrap_or(0), stack(5).unwrap_or(0), stack(6).unwrap_or(0),
+            proc, a0, a1, a2, a3, stack(4).unwrap_or(0), stack(5).unwrap_or(0), stack(6).unwrap_or(0),
         ),
-        sys::NT_QUERY_TIMER => crate::nt::ipc::query_timer(&proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
-        sys::NT_QUERY_INFORMATION_THREAD => crate::nt::process::query_thread(&proc, a0, a1, a2, a3),
-        sys::NT_SUSPEND_THREAD => crate::nt::suspend::suspend_thread(&proc, a0, a1),
-        sys::NT_GET_CONTEXT_THREAD => crate::nt::suspend::get_context(&proc, a0, a1),
-        sys::NT_SET_CONTEXT_THREAD => crate::nt::suspend::set_context(&proc, a0, a1),
-        sys::NT_SUSPEND_PROCESS => crate::nt::suspend::suspend_process(&proc, a0),
-        sys::NT_RESUME_PROCESS => crate::nt::suspend::resume_process(&proc, a0),
-        sys::NT_RESUME_THREAD => crate::nt::process::resume_thread(&proc, a0, a1),
-        sys::NT_DUPLICATE_OBJECT => crate::nt::process::duplicate(&proc, a0, a1, a2, a3),
-        sys::NT_OPEN_PROCESS => crate::nt::process::open_process(&proc, a0, a1 as u32, a2, a3),
-        sys::NT_OPEN_THREAD => crate::nt::process::open_thread(&proc, a0, a1 as u32, a2, a3),
-        sys::NT_QUERY_SECTION => crate::nt::section::query_section(&proc, a0, a1, a2, a3),
-        sys::VEIL_PROCESS_INFO => crate::nt::process::process_info(&proc, a0, a1, a2, a3),
-        sys::VEIL_WINSTA => crate::nt::winsta::call(&proc, a0, a1, a2, a3),
-        sys::VEIL_SOCKET => crate::nt::socket::call(&proc, a0, a1, a2, a3),
-        sys::VEIL_CONSOLE => crate::nt::console_calls::call(&proc, a0, a1, a2, a3),
-        sys::VEIL_GPU3D => crate::nt::gpu3d::call(&proc, a0, a1, a2, a3),
-        sys::VEIL_SOUND => crate::nt::sound::call(&proc, a0, a1, a2, a3),
-        sys::VEIL_CRED => crate::security::credentials::call(&proc, a0, a1, a2, a3),
-        sys::VEIL_D3DKMT => crate::nt::dxgk::kmt::call(&proc, a0, a1),
-        sys::VEIL_CREATE_THREAD => crate::nt::process::create_thread(&proc, a0, a1, a2, a3),
-        sys::VEIL_CREATE_PROCESS => crate::nt::process::create_process(&proc, a0, a1),
-        sys::VEIL_CREATE_PIPE => crate::nt::pipe::create_anonymous(&proc, a0, a1, a2),
-        sys::NT_QUERY_VOLUME_INFORMATION_FILE => crate::nt::process::query_volume(&proc, a0, a1, a2, a3),
+        sys::NT_QUERY_TIMER => crate::nt::ipc::query_timer(proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
+        sys::NT_QUERY_INFORMATION_THREAD => crate::nt::process::query_thread(proc, a0, a1, a2, a3),
+        sys::NT_SUSPEND_THREAD => crate::nt::suspend::suspend_thread(proc, a0, a1),
+        sys::NT_GET_CONTEXT_THREAD => crate::nt::suspend::get_context(proc, a0, a1),
+        sys::NT_SET_CONTEXT_THREAD => crate::nt::suspend::set_context(proc, a0, a1),
+        sys::NT_SUSPEND_PROCESS => crate::nt::suspend::suspend_process(proc, a0),
+        sys::NT_RESUME_PROCESS => crate::nt::suspend::resume_process(proc, a0),
+        sys::NT_RESUME_THREAD => crate::nt::process::resume_thread(proc, a0, a1),
+        sys::NT_DUPLICATE_OBJECT => crate::nt::process::duplicate(proc, a0, a1, a2, a3),
+        sys::NT_OPEN_PROCESS => crate::nt::process::open_process(proc, a0, a1 as u32, a2, a3),
+        sys::NT_OPEN_THREAD => crate::nt::process::open_thread(proc, a0, a1 as u32, a2, a3),
+        sys::NT_QUERY_SECTION => crate::nt::section::query_section(proc, a0, a1, a2, a3),
+        sys::VEIL_PROCESS_INFO => crate::nt::process::process_info(proc, a0, a1, a2, a3),
+        sys::VEIL_WINSTA => crate::nt::winsta::call(proc, a0, a1, a2, a3),
+        sys::VEIL_SOCKET => crate::nt::socket::call(proc, a0, a1, a2, a3),
+        sys::VEIL_CONSOLE => crate::nt::console_calls::call(proc, a0, a1, a2, a3),
+        sys::VEIL_GPU3D => crate::nt::gpu3d::call(proc, a0, a1, a2, a3),
+        sys::VEIL_SOUND => crate::nt::sound::call(proc, a0, a1, a2, a3),
+        sys::VEIL_CRED => crate::security::credentials::call(proc, a0, a1, a2, a3),
+        sys::VEIL_D3DKMT => crate::nt::dxgk::kmt::call(proc, a0, a1),
+        sys::VEIL_CREATE_THREAD => crate::nt::process::create_thread(proc, a0, a1, a2, a3),
+        sys::VEIL_CREATE_PROCESS => crate::nt::process::create_process(proc, a0, a1),
+        sys::VEIL_CREATE_PIPE => crate::nt::pipe::create_anonymous(proc, a0, a1, a2),
+        sys::NT_QUERY_VOLUME_INFORMATION_FILE => crate::nt::process::query_volume(proc, a0, a1, a2, a3),
         sys::NT_SET_INFORMATION_OBJECT => {
             // ObjectHandleFlagInformation { Inherit: u8, ProtectFromClose: u8 }
             if a1 as u32 != 4 || (a3 as u32) < 2 || !ptr_ok(a2, 2) {
@@ -216,9 +220,9 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             }
         }
         sys::NT_CREATE_SEMAPHORE => {
-            crate::nt::ipc::create_semaphore(&proc, a0, a1, a2, a3 as u32 as i32, stack(4).unwrap_or(1) as u32 as i32)
+            crate::nt::ipc::create_semaphore(proc, a0, a1, a2, a3 as u32 as i32, stack(4).unwrap_or(1) as u32 as i32)
         }
-        sys::NT_RELEASE_SEMAPHORE => match object(&proc, a0) {
+        sys::NT_RELEASE_SEMAPHORE => match object(proc, a0) {
             Some(KernelObjectRef::Semaphore(sem)) => match sem.release(a1 as u32 as i32) {
                 Ok(prev) => {
                     if out_ok(a2, 4) {
@@ -231,7 +235,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             },
             _ => status::INVALID_HANDLE,
         },
-        sys::NT_QUERY_OBJECT => crate::nt::objects::query(&proc, a0, a1 as u32, a2, a3 as u32 as usize, stack(4).unwrap_or(0)),
+        sys::NT_QUERY_OBJECT => crate::nt::objects::query(proc, a0, a1 as u32, a2, a3 as u32 as usize, stack(4).unwrap_or(0)),
         sys::VEIL_DEBUG_PRINT => {
             let n = (a1 as usize).min(1024);
             // Not from a program holding secret memory (sec.secret): the
@@ -248,7 +252,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             }
             status::SUCCESS
         }
-        sys::VEIL_USER_CREATE_WINDOW => crate::nt::user::create_window(&proc, a0, a1),
+        sys::VEIL_USER_CREATE_WINDOW => crate::nt::user::create_window(proc, a0, a1),
         sys::VEIL_USER_DESTROY_WINDOW => crate::nt::user::destroy_window(proc.pid as u32, a0),
         sys::VEIL_USER_SHOW_WINDOW => crate::nt::user::show_window(proc.pid as u32, a0, a1),
         sys::VEIL_USER_SET_TEXT => crate::nt::user::set_text(proc.pid as u32, a0, a1),
@@ -262,18 +266,18 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::VEIL_USER_SECURE => crate::nt::user::set_secure(proc.pid as u32, a0, a1),
         sys::VEIL_USER_LOOK => crate::nt::user::set_look(proc.pid as u32, a0, a1),
         sys::VEIL_USER_INFO => crate::nt::user::info(a0, a1),
-        sys::VEIL_USER_SURFACE => crate::nt::user::set_surface(&proc, a0, a1),
-        sys::VEIL_USER_OPEN_SURFACE => crate::nt::user::open_surface(&proc, a0, a1),
+        sys::VEIL_USER_SURFACE => crate::nt::user::set_surface(proc, a0, a1),
+        sys::VEIL_USER_OPEN_SURFACE => crate::nt::user::open_surface(proc, a0, a1),
         sys::VEIL_USER_DRAG => crate::nt::user::drag(proc.pid as u32, a0, a1),
         sys::VEIL_USER_LAYER => crate::nt::user::set_layer(proc.pid as u32, a0, a1, a2, a3),
         sys::VEIL_USER_SHAPE => crate::nt::user::set_shape(proc.pid as u32, a0, a1, a2),
         sys::VEIL_USER_MOUSE => crate::nt::user::set_mouse(proc.pid as u32, a0, a1),
-        sys::VEIL_USER_WAIT => crate::nt::process::wait_or_message(&proc, a0, a1, a2 as u32 != 0, a3 as u32),
+        sys::VEIL_USER_WAIT => crate::nt::process::wait_or_message(proc, a0, a1, a2 as u32 != 0, a3 as u32),
         sys::VEIL_USER_RAW => crate::nt::user::set_raw(proc.pid as u32, a0, a1, a2),
         sys::VEIL_USER_CURSOR => crate::nt::user::set_pointer(a0, a1),
         sys::VEIL_USER_AT => crate::nt::user::at(a0 as i32, a1 as i32, a2),
         sys::VEIL_USER_REPLY => crate::nt::user::reply(proc.pid as u32, a0, a1),
-        sys::VEIL_USER_SENT => crate::nt::sent::call(&proc, a0, a1, a2, a3),
+        sys::VEIL_USER_SENT => crate::nt::sent::call(proc, a0, a1, a2, a3),
         sys::VEIL_USER_DROP => crate::nt::user::take_drop(proc.pid as u32, a0, a1, a2, a3),
         sys::VEIL_CLIP_PUBLISH => crate::nt::clip::publish(proc.pid as u32, a0, a1, a2, a3),
         sys::VEIL_CLIP_FORMATS => crate::nt::clip::formats(proc.pid as u32, a0, a1, a2, a3),
@@ -281,16 +285,16 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::VEIL_DRAG => crate::nt::clip::drag(proc.pid as u32, a0),
         sys::VEIL_CLIP_SET => crate::nt::user::clip_set(proc.pid as u32, a0, a1),
         sys::VEIL_CLIP_GET => crate::nt::user::clip_get(proc.pid as u32, a0, a1, a2),
-        sys::VEIL_REG => crate::nt::registry::call(proc.pid, a0, &|own, write| crate::security::token::may_key(&proc, own, write)),
-        sys::VEIL_NAME_OBJECT => crate::nt::ipc::name_object(&proc, a0, a1, a2, a3),
-        sys::VEIL_OPEN_NAMED => crate::nt::ipc::open_named(&proc, a0, a1, a2, a3 as u32),
-        sys::VEIL_WAIT_ADDRESS => crate::nt::ipc::wait_address(&proc, a0, a1, a2, a3),
-        sys::VEIL_WAKE_ADDRESS => crate::nt::ipc::wake_address(&proc, a0),
-        sys::VEIL_PIPE => crate::nt::pipe::call(&proc, a0, a1, a2, a3),
-        sys::VEIL_MUTEX => crate::nt::ipc::mutex_call(&proc, a0, a1, a2),
+        sys::VEIL_REG => crate::nt::registry::call(proc.pid, a0, &|own, write| crate::security::token::may_key(proc, own, write)),
+        sys::VEIL_NAME_OBJECT => crate::nt::ipc::name_object(proc, a0, a1, a2, a3),
+        sys::VEIL_OPEN_NAMED => crate::nt::ipc::open_named(proc, a0, a1, a2, a3 as u32),
+        sys::VEIL_WAIT_ADDRESS => crate::nt::ipc::wait_address(proc, a0, a1, a2, a3),
+        sys::VEIL_WAKE_ADDRESS => crate::nt::ipc::wake_address(proc, a0),
+        sys::VEIL_PIPE => crate::nt::pipe::call(proc, a0, a1, a2, a3),
+        sys::VEIL_MUTEX => crate::nt::ipc::mutex_call(proc, a0, a1, a2),
         sys::VEIL_SYSINFO => crate::nt::ipc::sys_info(a0, a1, a2),
-        sys::VEIL_LOAD_DLL => load_dll(&proc, a0, a1, a2, a3),
-        sys::VEIL_GET_PROC_ADDRESS => get_proc_address(&proc, a0, a1, a2),
+        sys::VEIL_LOAD_DLL => load_dll(proc, a0, a1, a2, a3),
+        sys::VEIL_GET_PROC_ADDRESS => get_proc_address(proc, a0, a1, a2),
         _ => status::NOT_IMPLEMENTED,
     };
     ret(s)
@@ -432,16 +436,18 @@ fn st(e: u64) -> NtStatus {
 /// threads stop) or another one it has a handle to.
 fn terminate_process(proc: &Arc<Process>, handle: u64, exit_status: NtStatus) -> NtStatus {
     if handle != CURRENT_PROCESS {
-        return match object(proc, handle) {
+        match object(proc, handle) {
             Some(KernelObjectRef::Process(p)) if p.pid != proc.pid => {
                 crate::serial_println!("[NT] pid {} ends pid {} with code {}", proc.pid, p.pid, exit_status);
                 crate::nt::process::kill_process(&p, exit_status);
-                status::SUCCESS
+                return status::SUCCESS;
             }
-            Some(KernelObjectRef::Process(_)) => terminate_process(proc, CURRENT_PROCESS, exit_status),
-            Some(_) => status::OBJECT_TYPE_MISMATCH,
-            None => status::INVALID_HANDLE,
-        };
+            // A real handle to itself: below, once the reference `object`
+            // gave is dropped, as the end doesn't return here to drop it.
+            Some(KernelObjectRef::Process(_)) => {}
+            Some(_) => return status::OBJECT_TYPE_MISMATCH,
+            None => return status::INVALID_HANDLE,
+        }
     }
     crate::serial_println!("[NT] pid {} exits with code {}", proc.pid, exit_status);
     crate::nt::process::kill_process(proc, exit_status);
@@ -597,7 +603,9 @@ fn io_on(proc: &Process, obj: KernelObjectRef, handle: u64, who: crate::nt::pipe
                 if !console.is_live() {
                     return status::END_OF_FILE;
                 }
-                crate::exec::loader::kill_if_requested();
+                if crate::sched::kthread::kill_pending() {
+                    return crate::nt::process::STOPPED;
+                }
                 wait_a_little();
             };
             let data = alloc::string::String::from_utf16_lossy(&units);
@@ -634,7 +642,7 @@ fn delay_execution(interval: u64) -> NtStatus {
         return status::SUCCESS;
     }
     if let Err(crate::sched::futex::Waited::Stopped) = crate::sched::futex::wait_any(&[], || None::<()>, Some(until)) {
-        crate::exec::loader::kill_if_requested();
+        return crate::nt::process::STOPPED;
     }
     status::SUCCESS
 }

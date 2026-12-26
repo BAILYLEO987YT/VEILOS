@@ -585,6 +585,8 @@ impl HandleTable {
         Self { entries }
     }
 
+    /// Handles open in the table.
+    pub fn count(&self) -> usize { self.entries.iter().flatten().count() }
     fn index(handle: Handle) -> usize {
         (handle >> 2) as usize
     }

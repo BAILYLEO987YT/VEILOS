@@ -124,6 +124,8 @@ pub struct Process {
 
     // -----| Lifecycle |-----
     pub exit_code: Mutex<Option<i32>>,
+    /// Counts it while it is in memory (sys/counters.rs).
+    pub counted: crate::sys::counters::Counted,
 
     /// Its window station and first desktop (nt/winsta.rs), once it matters.
     pub place: Mutex<Option<crate::nt::winsta::Place>>,
@@ -210,6 +212,7 @@ impl Process {
             mitigations: Default::default(),
             security:    Mutex::new(crate::security::token::Descriptor::for_user()),
             exit_code:   Mutex::new(None),
+            counted: crate::sys::counters::Counted::new(),
             place:       Mutex::new(None),
             job:         Mutex::new(None),
             ui_limits: core::sync::atomic::AtomicU32::new(0),
@@ -308,6 +311,7 @@ impl ProcessManager {
             mitigations: Default::default(),
             security:    Mutex::new(crate::security::token::Descriptor::for_user()),
             exit_code: Mutex::new(None),
+            counted: crate::sys::counters::Counted::new(),
             place: Mutex::new(None),
             job: Mutex::new(None),
             ui_limits: core::sync::atomic::AtomicU32::new(0),
@@ -346,6 +350,9 @@ impl ProcessManager {
         self.find(pid)
     }
 
+    /// How many process ids have been given out.
+    pub fn pids_given(&self) -> u32 { self.next_pid - 1 }
+
     /// Every process there is (the kernel's too).
     pub fn all(&self) -> alloc::vec::Vec<Arc<Process>> {
         self.processes.clone()
@@ -353,6 +360,15 @@ impl ProcessManager {
 
     pub fn find(&self, pid: u32) -> Option<Arc<Process>> {
         self.processes.iter().find(|p| p.pid == pid).cloned()
+    }
+
+    /// Take a process that never ran off the list (loader::Listed).
+    pub fn take_out(&mut self, pid: u32) -> Option<Arc<Process>> {
+        if self.current_pid == Some(pid) {
+            self.current_pid = None;
+        }
+        let i = self.processes.iter().position(|p| p.pid == pid)?;
+        Some(self.processes.remove(i))
     }
 
     pub fn reap_zombies(&mut self) {

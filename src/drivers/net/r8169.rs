@@ -34,6 +34,11 @@
 // and auto-negotiation restarted at every start. The chip revision (XID) and the
 // PHY's status are logged and shown by NET STATUS.
 //
+// Sleep (S3) and Wake-on-LAN: before sleeping, `suspend` stops the chip but
+// leaves its PHY powered, listening for a magic packet, on which it raises
+// PME (as Linux's __rtl8169_set_wol and rtl_prepare_power_down); `resume`
+// starts everything again as at boot, but for waiting for the link.
+//
 // Under load (found with two real PCs sending each other 8 MiB at once):
 //   * a "frames to send" request (TPPOLL) made while the chip finishes the
 //     last ones can be lost, so it's made again for as long as frames wait;
@@ -79,9 +84,10 @@ const MISC_RXDV_GATED_EN: u32 = 1 << 19;
 const TXCFG_EMPTY: u32 = 1 << 11;
 const ERIDR: u64 = 0x70; // extended registers (8168E-VL+, 8106E): data...
 const ERIAR: u64 = 0x74; // ...and address
-const CONFIG2: u64 = 0x53; // bit 7: PCIe clock request
-const CONFIG3: u64 = 0x54; // bit 1: ready for PCIe L2/L3
-const CONFIG5: u64 = 0x56; // bit 0: ASPM
+const CONFIG1: u64 = 0x52; // bit 0: power management (RTL8169)
+const CONFIG2: u64 = 0x53; // bit 7: PCIe clock request; bit 5: PME signal
+const CONFIG3: u64 = 0x54; // bit 1: ready for PCIe L2/L3; wake on: 4 link up, 5 magic packet
+const CONFIG5: u64 = 0x56; // bit 0: ASPM; bit 1: wake; 4-6: on unicast, broadcast, multicast
 const DLLPR: u64 = 0xD0; // 8106E: bit 6, a PHY power saving mode
 const XID_8106E: u32 = 0x449;
 const OCPDR: u64 = 0xB0; // MAC registers through OCP (8168G+)
@@ -140,20 +146,26 @@ pub const DRIVER: crate::hal::Driver = crate::hal::Driver {
     ),
     probe,
     remove: None,
-    suspend: None,
-    resume: None,
+    suspend: Some(|d| {
+        if registers(d).is_some_and(|(_, base)| crate::net::network::suspend_nic(base)) {
+            crate::hal::wake::arm(d);
+        }
+    }),
+    resume: Some(|d| {
+        link_power_saving_off(d);
+        crate::net::network::resume_nic(registers(d).map_or(0, |r| r.1))
+    }),
 };
 
-fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
-    // The register block: the memory BAR (BAR2 on PCIe chips, BAR1 on the
-    // PCI RTL8169); BAR0 is the same registers in I/O space.
-    let (bar, base) = [2usize, 1]
-        .iter()
-        .find_map(|&i| dev.bar(i).mem_base().filter(|&b| b != 0).map(|b| (i, b)))
-        .ok_or("no memory BAR")?;
-    dev.enable_for_driver();
-    // No PCIe link power saving (ASPM L0s/L1, clock request): these chips
-    // are known to stall with it. (PCI Express capability, Link Control.)
+/// The register block: the memory BAR (BAR2 on PCIe chips, BAR1 on the PCI
+/// RTL8169); BAR0 is the same registers in I/O space.
+fn registers(dev: &crate::hal::pci::PciDevice) -> Option<(usize, u64)> {
+    [2usize, 1].iter().find_map(|&i| dev.bar(i).mem_base().filter(|&b| b != 0).map(|b| (i, b)))
+}
+
+/// No PCIe link power saving (ASPM L0s/L1, clock request): these chips are
+/// known to stall with it. (PCI Express capability, Link Control.)
+fn link_power_saving_off(dev: &crate::hal::pci::PciDevice) {
     if let Some(cap) = dev.find_capability(0x10) {
         let a = dev.address();
         let link = a.read_u16(cap + 0x10);
@@ -162,6 +174,12 @@ fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
             crate::serial_println!("[RTL] PCIe link power saving off (Link Control was {:#06x})", link);
         }
     }
+}
+
+fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
+    let (bar, base) = registers(dev).ok_or("no memory BAR")?;
+    dev.enable_for_driver();
+    link_power_saving_off(dev);
     map_mmio(base, (dev.bar(bar).size as u64).max(0x1000));
     crate::serial_println!("[RTL] {:02x}:{:02x}.{} {:04x}:{:04x} registers at {:#x} (BAR{})",
         dev.bus, dev.device, dev.function, dev.vendor_id, dev.device_id, base, bar);
@@ -222,6 +240,13 @@ pub struct Rtl {
 // MMIO and DMA memory owned by this NIC, used under the network lock.
 unsafe impl Send for Rtl {}
 
+/// Chips whose magic-packet switch is ERI 0xDC bit 16 (Linux's
+/// rtl_is_8168evl_up), not Config3 bit 5: the 8168E-VL, 8168F, 8402 and
+/// everything from the 8168G on.
+fn magic_in_eri(xid: u32) -> bool {
+    is_8168g_or_later(xid) || matches!(xid & 0x7C8, 0x2C8 | 0x480 | 0x488 | 0x440)
+}
+
 /// RTL8168G and later (Linux's MAC version 40 on): PHY through OCP, PLL
 /// power in PMCH. The older chips' XIDs are all below 0x4C0.
 fn is_8168g_or_later(xid: u32) -> bool {
@@ -267,6 +292,22 @@ impl Rtl {
             return Err(format!("no MAC address (chip XID {:#x})", nic.xid));
         }
         nic.mac = EthernetAddress(mac);
+        nic.bring_up()?;
+        // Auto-negotiation takes up to about 3 s at gigabit; allow more.
+        let up = crate::arch::time::spin_until(8_000_000, || nic.r8(PHY_STATUS) & 0x02 != 0);
+        nic.link_was_up = up;
+        let _ = nic.phy_read(BMSR); // link status latches low: read twice
+        crate::serial_println!(
+            "[RTL] MAC {}, link {} (PHY status {:#04x}, BMSR {:04x?}, ANAR {:04x?}, partner ANLPAR {:04x?})",
+            nic.mac, nic.link_text(), nic.r8(PHY_STATUS), nic.phy_read(BMSR), nic.phy_read(ANAR), nic.phy_read(ANLPAR)
+        );
+        Ok(nic)
+    }
+
+    /// The chip and its PHY from whatever state they're in; auto-negotiation
+    /// is left running.
+    fn bring_up(&mut self) -> Result<(), String> {
+        let nic = self;
         let newer = is_8168g_or_later(nic.xid);
         let is_8106e = nic.xid & 0x7CF == XID_8106E;
         if newer {
@@ -307,15 +348,30 @@ impl Rtl {
         }
         let bmcr = nic.phy_read(BMCR).unwrap_or(0);
         nic.phy_write(BMCR, (bmcr & !BMCR_PDOWN) | BMCR_ANENABLE | BMCR_ANRESTART);
-        // Auto-negotiation takes up to about 3 s at gigabit; allow more.
-        let up = crate::arch::time::spin_until(8_000_000, || nic.r8(PHY_STATUS) & 0x02 != 0);
-        nic.link_was_up = up;
-        let _ = nic.phy_read(BMSR); // link status latches low: read twice
-        crate::serial_println!(
-            "[RTL] MAC {}, link {} (PHY status {:#04x}, BMSR {:04x?}, ANAR {:04x?}, partner ANLPAR {:04x?})",
-            nic.mac, nic.link_text(), nic.r8(PHY_STATUS), nic.phy_read(BMSR), nic.phy_read(ANAR), nic.phy_read(ANLPAR)
-        );
-        Ok(nic)
+        Ok(())
+    }
+
+    /// What wakes the PC, in the chip: a magic packet, or nothing.
+    fn set_wake(&self, on: bool) {
+        self.w8(CFG9346, 0xC0); // unlock the config registers
+        let set = |reg: u64, bit: u8, on: bool| self.w8(reg, if on { self.r8(reg) | bit } else { self.r8(reg) & !bit });
+        if magic_in_eri(self.xid) {
+            let v = self.eri_read(0xDC);
+            self.eri_write(0xDC, 0xF, if on { v | 1 << 16 } else { v & !(1 << 16) });
+        } else {
+            set(CONFIG3, 1 << 5, on);
+        }
+        // Not on the link coming up, nor on ordinary frames.
+        set(CONFIG3, 1 << 4, false);
+        self.w8(CONFIG5, self.r8(CONFIG5) & !(7 << 4));
+        set(CONFIG5, 1 << 1, on);
+        let x = self.xid & 0x7C8;
+        if is_8168g_or_later(self.xid) || matches!(x, 0x2C8 | 0x440 | 0x448) {
+            set(CONFIG2, 1 << 5, on);
+        } else if self.xid & 0xFC8 <= 0x180 || self.xid & 0xFC8 == 0x980 {
+            set(CONFIG1, 1, on);
+        }
+        self.w8(CFG9346, 0x00); // lock
     }
 
     /// Reset the chip and start it with empty rings. The PHY, and so the
@@ -328,6 +384,15 @@ impl Rtl {
         self.w8(CHIP_CMD, CMD_RESET);
         if !crate::arch::time::spin_until(100_000, || self.r8(CHIP_CMD) & CMD_RESET == 0) {
             return Err(format!("reset didn't finish (chip XID {:#x})", self.xid));
+        }
+
+        // Its address, if it lost it with the power.
+        if (0..6).any(|i| self.r8(IDR0 + i as u64) != self.mac.0[i]) {
+            let m = self.mac.0;
+            self.w8(CFG9346, 0xC0);
+            self.w32(IDR0 + 4, u16::from_le_bytes([m[4], m[5]]) as u32);
+            self.w32(IDR0, u32::from_le_bytes([m[0], m[1], m[2], m[3]]));
+            self.w8(CFG9346, 0x00);
         }
 
         // Whatever was in the rings is gone.
@@ -705,6 +770,57 @@ impl crate::net::network::Nic for Rtl {
 
     fn kind(&self) -> &'static str {
         "rtl8168"
+    }
+
+    fn can_wake(&self) -> bool {
+        true
+    }
+
+    fn suspend(&mut self, wake: bool) -> bool {
+        let newer = is_8168g_or_later(self.xid);
+        self.w16(IMR, 0);
+        self.w16(ISR, 0xFFFF);
+        // Nothing more in, what's inside drained, then stopped by a reset.
+        if newer {
+            self.w32(MISC, self.r32(MISC) | MISC_RXDV_GATED_EN);
+            crate::arch::time::delay_ms(2);
+            crate::arch::time::spin_until(4_000, || self.r8(MCU) & MCU_RXTX_EMPTY == MCU_RXTX_EMPTY);
+        } else {
+            crate::arch::time::delay_ms(1);
+        }
+        self.w8(CHIP_CMD, CMD_RESET);
+        crate::arch::time::spin_until(100_000, || self.r8(CHIP_CMD) & CMD_RESET == 0);
+        self.set_wake(wake);
+        if wake {
+            // The PHY's PLL stays on, and frames reach the wake filter.
+            self.w8(PMCH, self.r8(PMCH) | 0xC0);
+            // Gigabit takes more power than a sleeping PC may give: 100 Mb/s
+            // (the link drops for a second or two).
+            if self.r8(PHY_STATUS) & 0x10 != 0 {
+                self.phy_write(GBCR, 0);
+                self.phy_write(BMCR, BMCR_ANENABLE | BMCR_ANRESTART);
+            }
+            self.w32(RX_CONFIG, self.r32(RX_CONFIG) | 1 << 3 | 1 << 2 | 1 << 1);
+            if newer {
+                self.w32(MISC, self.r32(MISC) & !MISC_RXDV_GATED_EN);
+            }
+        }
+        crate::serial_println!(
+            "[RTL] stopped for sleep, {} (Config2/3/5 {:#04x}/{:#04x}/{:#04x}, PMCH {:#04x}, link {})",
+            if wake { "a magic packet wakes it" } else { "it won't wake the PC" },
+            self.r8(CONFIG2), self.r8(CONFIG3), self.r8(CONFIG5), self.r8(PMCH), self.link_text()
+        );
+        wake
+    }
+
+    fn resume(&mut self) -> Result<(), String> {
+        if self.r32(TX_CONFIG) == u32::MAX {
+            return Err(String::from("its registers don't answer after waking"));
+        }
+        self.set_wake(false);
+        self.link_was_up = false;
+        self.said_rx = false;
+        self.bring_up()
     }
 
     fn detail(&self) -> String {

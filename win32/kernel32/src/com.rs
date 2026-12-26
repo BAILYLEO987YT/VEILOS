@@ -468,12 +468,18 @@ pub unsafe extern "system" fn StringFromGUID2(g: *const [u8; 16], out: *mut u16,
 // -----| the Windows Runtime |-----
 
 #[no_mangle]
-pub extern "system" fn RoInitialize(_kind: u32) -> HResult {
-    S_OK
+pub extern "system" fn RoInitialize(kind: u32) -> HResult {
+    match kind {
+        0 => CoInitializeEx(0, COINIT_APARTMENTTHREADED),
+        1 => CoInitializeEx(0, 0),
+        _ => E_INVALIDARG,
+    }
 }
 
 #[no_mangle]
-pub extern "system" fn RoUninitialize() {}
+pub extern "system" fn RoUninitialize() {
+    CoUninitialize();
+}
 
 /// No activatable classes.
 #[no_mangle]

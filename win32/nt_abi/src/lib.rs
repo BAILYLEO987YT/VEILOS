@@ -355,11 +355,13 @@ pub mod sys {
     pub const VEIL_USER_DESTROY_WINDOW: u32 = BASE + 37;
     /// VEIL_USER_SHOW_WINDOW(hwnd, show: 0 hide, 1 show, 2 minimize, 3 maximize,
     /// 4 show without focus, 5 back to its own size and place). Shown again
-    /// (1, 4), a window that was maximized still is.
+    /// (1, 4), a window that was maximized still is. 6: a hidden one is
+    /// maximized from now, and stays hidden.
     pub const VEIL_USER_SHOW_WINDOW: u32 = BASE + 38;
     /// VEIL_USER_SET_TEXT(hwnd, title: *const u16).
     pub const VEIL_USER_SET_TEXT: u32 = BASE + 39;
-    /// VEIL_USER_SET_POS(hwnd, place: *const WindowPlace, flags: 1 move, 2 size).
+    /// VEIL_USER_SET_POS(hwnd, place: *const WindowPlace, flags: 1 move,
+    /// 2 size; 4: only its own place, which a maximized one goes back to).
     pub const VEIL_USER_SET_POS: u32 = BASE + 40;
     /// VEIL_USER_GET_POS(hwnd, place_out: *mut WindowPlace): client origin (screen) and size.
     pub const VEIL_USER_GET_POS: u32 = BASE + 41;

@@ -21,6 +21,7 @@ dll() {
         Uuid*|Rpc*) echo rpcrt4 ;;
         Dns*) echo dnsapi ;;
         ChangeWindow*|GetDC|ReleaseDC|WindowFromDC|GetDesktopWindow|CreateWindow*|DestroyWindow|InSend*|IsHung*) echo user32 ;;
+        Ro*) echo api-ms-win-core-winrt-l1-1-0 ;;
         Windows*) echo api-ms-win-core-winrt-string-l1-1-0 ;;
         *) echo kernel32 ;;
     esac

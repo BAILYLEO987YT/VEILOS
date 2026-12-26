@@ -495,7 +495,8 @@ data on another machine needs, before anything else:
     Every remote write is in the security log with the node's fingerprint
     and the size.
   - Remote `EXEC` commands already ran as `Actor::NOBODY`: read-only, shared
-    and system files only.
+    and system files only. Since 2026-12-25 they may also write (not
+    delete) files in `/mesh`, as `DFSPUT` can; it is in the security log.
   - `checkpoint::read_checkpoint_remote` (checkpoints in `/tmp`) can't reach
     them now. Nothing calls it; N6 returns a job's output over the link.
 - *Control messages*: Disconnect, capability, type and role
@@ -569,6 +570,12 @@ kernel*: a function in a native module with a fixed shape,
     `veil_mesh_close(job)` calls a job off.
   - `veil_mesh_output(data, len)` exists only in a kernel's process: it
     appends to the output (up to 8 MiB; past that the job fails TOO_BIG).
+  - `veil_mesh_prepare(timeout_ms, uint32_t *ready)` (ABI 1.14) says work is
+    coming: it wakes the paired PCs asleep that work may wake, and waits for
+    them if asked to. Sharing never waits by itself: the job starts here at
+    once and a PC that wakes takes from what is left, since holding a job up
+    for 10 to 20 s only pays when it is much longer than that, which the app
+    knows and the system doesn't. Rust: `veil::mesh::prepare`.
   - A kernel is an export of the app's exe:
     `int32_t kernel(const uint8_t *input, uint64_t len, VeilMeshSink *sink)`,
     writing its output through `sink->write(sink->ctx, data, len)`. 0 means
@@ -674,6 +681,32 @@ kernel*: a function in a native module with a fixed shape,
   share its cores and the network, so one alone looks too good.
   The gain is for the whole job (`pieces`, optional): work comes back a
   round at a time, so a job of few rounds gains less than a long one.
+- *Sleep* (`net/mesh_sleep.rs`): `MESH SLEEP n` (or the mesh manager) makes a
+  PC sleep (S3) after n minutes with nobody at it, no shared work, commands
+  or file copies for others, no program keeping a CPU busy, and no sound.
+  It's off by default. It warns 30 s before.
+  - It only does so if it can be woken: a cable with a link, in a card that
+    hears magic packets (HAL_DESIGN.md), and a paired PC that is up. So the
+    last PC awake stays awake.
+  - If it wakes within 20 s twice in a row with nothing asking it to, it
+    stays up until `MESH SLEEP n` is given again.
+  - Before any sleep a PC sends a signed `NodeSleep`: an announcement, then
+    whether work may wake it (`MESH SLEEP` is set) and its cards' MACs. The
+    others drop it from the mesh at once (a Tenant may stand in for a
+    Controller) and keep it as asleep, in `mesh.cfg` too, until it's heard.
+  - `mesh_kernel::submit` wakes a sleeper the work would go to (its gain and
+    capabilities are known), if the job takes 10 s or more here, or jobs have
+    kept coming for 4 s. The job starts here meanwhile: the app's side asks
+    again as it goes, so the pieces left when the PC is up are shared.
+  - `MESH WAKE name`, naming it in a command (`EXEC`...) or clicking it in
+    the mesh manager wakes it too. A packet goes out each second, for 45 s at
+    most; then work leaves it alone for 5 minutes.
+  - A magic packet isn't signed: anyone on that cable's network can wake the
+    PC, and nothing more.
+  - On the test PC waking took 17 to 22 s until it was heard, so a short job
+    is over before it can help, unless the app waits (`veil_mesh_prepare`).
+    5 s of that was the other PC asking DHCP again, as its link drops when
+    the sleeping card changes speed; it now keeps the address it had made up.
 - *Policy*: `MESH SHARE ASK|ALL|OFF` (or the mesh manager), kept across
   restarts; until it's set, `MESH_OFFLOAD_POLICY` (default "ask"), whose
   "disabled" always holds. Under "off" nothing leaves. Under "all" every app

@@ -1,6 +1,7 @@
 //! This PC's mesh settings, kept across restarts: the role it starts in,
-//! which apps' work may go to paired nodes, and how much faster sharing has
-//! to make a job before a node is given any of it.
+//! which apps' work may go to paired nodes, how much faster sharing has to
+//! make a job before a node is given any of it, when this PC sleeps by
+//! itself, and which paired PCs are asleep (mesh_sleep.rs).
 //!
 //! Kept in /etc/keys, which only the kernel reaches: an app allowed here may
 //! send work out without anyone being asked.
@@ -46,6 +47,10 @@ static CONFIG: Mutex<Config> = Mutex::new(Config { role: None, rest: NodeType::T
 static DIRTY: AtomicBool = AtomicBool::new(false);
 /// The gain asked for, in per cent; 0: any.
 static GAIN: AtomicU32 = AtomicU32::new(0);
+/// MESH SLEEP: idle minutes before this PC sleeps; 0: it doesn't by itself.
+static SLEEP: AtomicU32 = AtomicU32::new(0);
+/// The most MESH SLEEP takes, in minutes.
+pub const SLEEP_MAX: u32 = 24 * 60;
 
 fn hex(h: &[u8; 32]) -> String {
     h.iter().map(|b| format!("{:02x}", b)).collect()
@@ -87,6 +92,8 @@ pub fn load() {
                 Some(("share", "all")) => c.share = Some(OffloadPolicy::Always),
                 Some(("share", "off")) => c.share = Some(OffloadPolicy::Disabled),
                 Some(("gain", v)) => GAIN.store(v.parse().unwrap_or(0).min(GAIN_MAX), Ordering::Release),
+                Some(("sleep", v)) => SLEEP.store(v.parse().unwrap_or(0).min(SLEEP_MAX), Ordering::Release),
+                Some(("asleep", v)) => crate::net::mesh_sleep::load_line(v),
                 Some(("app", v)) if c.apps.len() < APPS_MAX => {
                     let (exe, id) = v.split_once(' ').unwrap_or(("", v));
                     // One whose exe isn't known yet says "-"; anything else
@@ -127,11 +134,13 @@ pub fn service() {
             });
         }
         t.push_str(&format!("gain={}\n", gain()));
+        t.push_str(&format!("sleep={}\n", sleep_after()));
         for a in c.apps.iter().filter(|a| !a.once) {
             t.push_str(&format!("app={} {}\n", a.exe.as_ref().map(hex).unwrap_or_else(|| String::from("-")), a.id));
         }
         t
     };
+    let text = text + &crate::net::mesh_sleep::config_lines();
     let vfs = &crate::fs::vfs::VFS;
     let _ = vfs.create_dir("/etc");
     let _ = vfs.create_dir("/etc/keys");
@@ -173,6 +182,22 @@ pub fn set_gain(percent: u32) {
     GAIN.store(percent.min(GAIN_MAX), Ordering::Release);
     DIRTY.store(true, Ordering::Release);
     crate::net::distributed::announce_soon();
+}
+
+/// Idle minutes before this PC sleeps by itself; 0: it doesn't.
+pub fn sleep_after() -> u32 {
+    SLEEP.load(Ordering::Acquire)
+}
+
+pub fn set_sleep_after(minutes: u32) {
+    SLEEP.store(minutes.min(SLEEP_MAX), Ordering::Release);
+    DIRTY.store(true, Ordering::Release);
+    crate::net::mesh_sleep::setting_changed();
+}
+
+/// Something else kept in the file changed (mesh_sleep.rs).
+pub fn changed() {
+    DIRTY.store(true, Ordering::Release);
 }
 
 /// MESH SHARE's setting; None: MESH_OFFLOAD_POLICY decides.

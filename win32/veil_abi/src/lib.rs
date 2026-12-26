@@ -59,7 +59,7 @@ pub const fn is_veil_call(id: u64) -> bool {
 /// `veil_ui_field_set`). 1.12: sec.vault (`vault:` paths, [`VAULT_PREFIX`];
 /// `VEIL_DAMAGED`). 1.13: sec.self_check (`veil_self_check`,
 /// `VeilSelfCheck`, `VEIL_SELF_*`).
-pub const ABI_VERSION: u32 = 1 << 16 | 13;
+pub const ABI_VERSION: u32 = 1 << 16 | 14;
 
 /// The PE optional header's `Subsystem` value of a native app. Windows uses
 /// 0 to 17; this is "VE".
@@ -420,6 +420,17 @@ veil_calls! {
     /// VeilMeshSink, never directly; any other process gets
     /// VEIL_INVALID_ARGUMENT.
     MESH_OUTPUT = MESH + 0x04, "veil_mesh_output", "VeilStatus", ("const void *data, uint64_t len", 2);
+    /// Says that work for paired nodes is coming: wakes those asleep that
+    /// work may wake, and waits up to `timeout_ms` (0: don't wait;
+    /// VEIL_WAIT_FOREVER: until each is up or didn't answer, 45 s) for them.
+    /// Writes how many nodes can take work now to `*ready`, which may be
+    /// NULL. Waking takes 10 to 20 s, so call it as soon as the app knows,
+    /// with 0 if it has something to do meanwhile; work that starts before
+    /// they're up still shares what is left with them. VEIL_TIMEOUT, with
+    /// `*ready` written, while some are still waking. Needs the mesh
+    /// ability. VEIL_RUN_LOCALLY when the user doesn't let the app send
+    /// work. Since ABI 1.14.
+    MESH_PREPARE = MESH + 0x05, "veil_mesh_prepare", "VeilStatus", ("uint64_t timeout_ms, uint32_t *ready", 2);
 
     /// Writes the kernel's ABI version (major << 16 | minor) to `*out`.
     SYS_VERSION = SYSTEM + 0x00, "veil_sys_version", "VeilStatus", ("uint32_t *out", 1);

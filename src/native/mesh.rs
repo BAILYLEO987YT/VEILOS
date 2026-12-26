@@ -224,6 +224,27 @@ pub fn read(sub: &VeilSubsystem, handle: Handle, buf: u64, len: u64) -> Result<S
     Ok(status::OK)
 }
 
+/// veil_mesh_prepare(timeout_ms, ready).
+pub fn prepare(sub: &VeilSubsystem, proc: &Process, timeout_ms: u64, ready: u64) -> Result<Status, Status> {
+    if ready != 0 && !crate::mm::memory::user_ptr_writable(ready, 4) {
+        return Err(status::BAD_POINTER);
+    }
+    sub.need(proc, ability::MESH, "waking paired nodes for work")?;
+    // Its pieces run here (as in `submit`), so nothing is woken for them.
+    if sub.windows {
+        return Err(status::RUN_LOCALLY);
+    }
+    let module = sub.module().map_err(|_| status::RUN_LOCALLY)?;
+    let (up, waking) = mesh_kernel::prepare(&sub.app.id, sub.app.name_or_id(), &module.hash, deadline(timeout_ms), || {
+        crate::native::package::is_entry_of(&sub.app.id, &sub.app.exe)
+    })
+    .ok_or(status::RUN_LOCALLY)?;
+    if ready != 0 {
+        put(ready, up as u32)?;
+    }
+    if waking != 0 { Err(status::TIMEOUT) } else { Ok(status::OK) }
+}
+
 /// veil_mesh_close(job).
 pub fn close(sub: &VeilSubsystem, handle: Handle) -> Result<Status, Status> {
     match sub.handles.lock().remove_if(handle, |o| matches!(o, Object::MeshJob(_))) {

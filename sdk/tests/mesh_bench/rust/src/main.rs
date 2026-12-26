@@ -12,6 +12,9 @@
 //! Under MESH_OFFLOAD_POLICY "ask" it needs
 //! MESH ALLOW org.veilos.tests.mesh_bench.
 //!
+//! Paired PCs that are asleep are woken first (`mesh::prepare`), so they are
+//! part of what is timed.
+//!
 //! The exit code is the number of pieces that didn't match.
 #![no_std]
 #![no_main]
@@ -103,6 +106,13 @@ fn main() -> i32 {
 
     let passes = |size: usize, ms: u64| (per_ms * ms / (size as u64 / 8)).max(1);
     let mut wrong = 0;
+    // PCs that sleep until there's work: up before anything is timed.
+    let t0 = sys::clock_ns();
+    if veil::mesh::prepare(0).waking {
+        veil::println!("Waiting for sleeping PCs to wake (up to a minute)");
+    }
+    let ready = veil::mesh::prepare(60_000).ready;
+    veil::println!("{} other PC(s) ready after {} ms", ready, ms_since(t0));
     // One first, so a node has the program before anything is timed.
     crew::for_each_mesh(&pieces(cpus * 4, 4096, passes(4096, 100)), &CHURN);
     wrong += compare("Calculation", &pieces(cpus * 24, 4096, passes(4096, 250)));

@@ -24,6 +24,7 @@
 pub mod hotplug;
 pub mod pci;
 pub mod vtd;
+pub mod wake;
 
 use alloc::{format, string::String, vec::Vec};
 use spin::Mutex;
@@ -427,7 +428,7 @@ pub fn suspend_devices() -> Vec<SavedConfig> {
             f(&d.pci);
         }
     }
-    devices
+    let saved = devices
         .iter()
         .filter(|d| d.state != DeviceState::Removed)
         .map(|d| {
@@ -449,7 +450,9 @@ pub fn suspend_devices() -> Vec<SavedConfig> {
             let pcie = d.pci.find_capability(crate::hal::pci::CAP_ID_PCIE).map(|o| (o, a.read_u16(o + 8), a.read_u16(o + 0x10)));
             SavedConfig { pci: d.pci.clone(), header, msi, msix, pcie }
         })
-        .collect()
+        .collect();
+    wake::before_sleep();
+    saved
 }
 
 /// After S3: configurations back (in bus order, so bridges come before
@@ -458,10 +461,15 @@ pub fn suspend_devices() -> Vec<SavedConfig> {
 pub fn resume_devices(saved: &[SavedConfig]) -> Vec<String> {
     for c in saved {
         let a = c.pci.address();
+        // Behind a bridge that was only just set up, it may take a moment.
+        if c.pci.bus != 0 {
+            crate::arch::time::spin_until(1_000_000, || a.read_u32(0) == c.header[0]);
+        }
         if a.read_u32(0) != c.header[0] {
             crate::serial_println!("[HAL] {:02x}:{:02x}.{}: gone after waking", c.pci.bus, c.pci.device, c.pci.function);
             continue;
         }
+        wake::awake(&c.pci);
         let put = |off: u8, v: u32| {
             if a.read_u32(off) != v {
                 a.write_u32(off, v);

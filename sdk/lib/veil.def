@@ -38,6 +38,7 @@ EXPORTS
     veil_mesh_read
     veil_mesh_close
     veil_mesh_output
+    veil_mesh_prepare
     veil_sys_version
     veil_sys_has
     veil_sys_topology

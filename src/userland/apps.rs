@@ -586,6 +586,47 @@ pub fn open_media_viewer(path: &str, data: Vec<u8>) -> Option<(u32, usize)> {
     pool_full(id, "Viewers")
 }
 
+/// `release_closed`, once a second.
+pub fn release_closed_tick(ms: u64) {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if ms.wrapping_sub(LAST.load(Ordering::Relaxed)) >= 1000 {
+        LAST.store(ms, Ordering::Relaxed);
+        release_closed();
+    }
+}
+
+/// Let go of what closed picture viewers and Text Editors held: a decoded
+/// picture (15 MB for the wallpaper) or a file's text stayed until another
+/// window took the slot, through a sign-out too. From the desktop's loop
+/// (release_closed_tick) and at sign-out. Call holding neither the window
+/// manager's lock nor a slot's.
+pub fn release_closed() {
+    // The slots before the windows: one that opens in between isn't taken
+    // for closed, as its window is made first.
+    let used: alloc::vec::Vec<(bool, usize, u32)> = MEDIA_VIEWER_POOL.iter().enumerate()
+        .filter_map(|(i, s)| Some((true, i, s.try_lock()?.window_id)))
+        .chain(TEXT_EDITOR_POOL.iter().enumerate().filter_map(|(i, s)| Some((false, i, s.try_lock()?.window_id))))
+        .filter(|u| u.2 != 0)
+        .collect();
+    if used.is_empty() {
+        return;
+    }
+    let live: alloc::vec::Vec<u32> = crate::gui::desktop::DESKTOP_WM.lock().windows.iter().map(|w| w.id).collect();
+    for (media, i, id) in used {
+        if live.contains(&id) {
+            continue;
+        }
+        if media {
+            if let Some(mut v) = MEDIA_VIEWER_POOL[i].try_lock().filter(|v| v.window_id == id) {
+                *v = MediaViewer::new();
+            }
+        } else if let Some(mut e) = TEXT_EDITOR_POOL[i].try_lock().filter(|e| e.window_id == id) {
+            *e = TextEditorState::new_const();
+        }
+    }
+}
+
 pub fn media_viewer_slot_for_window(id: u32) -> Option<usize> {
     for (idx, slot) in MEDIA_VIEWER_POOL.iter().enumerate() {
         if let Some(mv) = slot.try_lock() {
@@ -3600,7 +3641,8 @@ pub struct TerminalEmulator {
     recall:           Option<usize>,
     draft:            String,
     /// The first line on show when scrolled back; None follows the output.
-    /// `history` only grows at the end, so a line number keeps its place.
+    /// `history` grows at the end, so a line number keeps its place until
+    /// `trim_history` drops lines, which moves this and the selection too.
     pub scroll_anchor: Option<usize>,
     thumb_grab:       Option<i32>,
     pub cursor_blink: bool,
@@ -3653,6 +3695,11 @@ struct ConsoleGeometry {
     height: usize,
     window_top: usize,
 }
+
+/// Lines of output a terminal keeps, and how many go at once past that
+/// (moving the rest down each time a line came would cost more).
+const TERM_HISTORY: usize = 10_000;
+const TERM_HISTORY_DROP: usize = 1_000;
 
 const TERM_ROW_H: i32 = 16;
 /// A console cell's width: draw_text's pen moves 9 pixels a character.
@@ -4074,6 +4121,30 @@ impl TerminalEmulator {
         moved || scrolled
     }
 
+    /// Drop the oldest lines past TERM_HISTORY: nothing else did, so a
+    /// terminal left open grew with everything run in it.
+    fn trim_history(&mut self) {
+        if self.history.len() <= TERM_HISTORY + TERM_HISTORY_DROP {
+            return;
+        }
+        let n = self.history.len() - TERM_HISTORY;
+        self.history.drain(..n);
+        self.scroll_anchor = self.scroll_anchor.map(|a| a.saturating_sub(n));
+        if self.sel_console {
+            return;
+        }
+        if let (Some(a), Some(b)) = (self.selection_start, self.selection_end) {
+            if a.0 < n || b.0 < n {
+                self.selection_start = None;
+                self.selection_end = None;
+                self.selecting = false;
+            } else {
+                self.selection_start = Some((a.0 - n, a.1));
+                self.selection_end = Some((b.0 - n, b.1));
+            }
+        }
+    }
+
     pub fn tick(&mut self, ms: u64) {
         // A DRIVER LOAD finished in the background (terminal.rs).
         let mut done = crate::task::terminal::take_driver_output();
@@ -4083,6 +4154,7 @@ impl TerminalEmulator {
             self.history.extend(done);
             TERMINAL_OUTPUT.store(true, core::sync::atomic::Ordering::Release);
         }
+        self.trim_history();
         if ms.wrapping_sub(self.blink_tick) > 500 {
             self.cursor_blink = !self.cursor_blink;
             self.blink_tick   = ms;
@@ -4600,6 +4672,7 @@ pub fn clear_session_apps() {
             *f = FileManagerState::new_const();
         }
     }
+    release_closed();
 }
 
 pub static TERMINAL_POOL: [Mutex<TerminalEmulator>; MAX_TERMINALS] = [
@@ -5298,6 +5371,8 @@ enum MeshButton {
     /// This PC's MESH SHARE and MESH GAIN, a step at a time.
     Share,
     Gain,
+    /// MESH SLEEP, a step at a time.
+    Sleep,
 }
 
 impl MeshButton {
@@ -5317,6 +5392,10 @@ impl MeshButton {
                 0 => "Gain: any".into(),
                 g => alloc::format!("Gain: {}%", g),
             },
+            Self::Sleep => match crate::net::mesh_config::sleep_after() {
+                0 => "Sleep: never".into(),
+                m => alloc::format!("Sleep: {} min", m),
+            },
         }
     }
 }
@@ -5333,7 +5412,7 @@ impl MeshManagerState {
     }
 
     /// The sidebar's buttons, for painting and for clicks.
-    fn buttons(cx: i32, cy: i32) -> [(Rect, MeshButton); 10] {
+    fn buttons(cx: i32, cy: i32) -> [(Rect, MeshButton); 11] {
         use crate::net::distributed::NodeType;
         let all = [
             MeshButton::Scan,
@@ -5346,11 +5425,12 @@ impl MeshManagerState {
             MeshButton::Role(NodeType::Controller),
             MeshButton::Share,
             MeshButton::Gain,
+            MeshButton::Sleep,
         ];
         let mut i = 0;
         all.map(|b| {
             i += 1;
-            // (The two settings beside the nodes, so a tiled window's height
+            // (The three settings beside the nodes, so a tiled window's height
             // is enough.)
             if i > 8 {
                 (Rect::new(cx + 380, cy + 36 + (i - 9) * 34, 110, 24), b)
@@ -5363,7 +5443,7 @@ impl MeshManagerState {
     fn press(&mut self, b: MeshButton) {
         use crate::net::distributed::NODE_MESH;
         use crate::sched::scheduler::OffloadPolicy;
-        if matches!(b, MeshButton::Role(_) | MeshButton::Share | MeshButton::Gain) {
+        if matches!(b, MeshButton::Role(_) | MeshButton::Share | MeshButton::Gain | MeshButton::Sleep) {
             if let Err(e) = crate::net::mesh_pair::may_manage() {
                 notify(NotifCategory::Warning, "Mesh", &alloc::format!("Can't change that: {}.", e));
                 return;
@@ -5424,6 +5504,16 @@ impl MeshManagerState {
                     _ => 0,
                 };
                 notify(NotifCategory::Info, "Mesh", &crate::task::terminal::set_mesh_gain(next));
+            }
+            MeshButton::Sleep => {
+                let next = match crate::net::mesh_config::sleep_after() {
+                    0 => 5,
+                    1..=14 => 15,
+                    15..=29 => 30,
+                    30..=59 => 60,
+                    _ => 0,
+                };
+                notify(NotifCategory::Info, "Mesh", &crate::task::terminal::set_mesh_sleep(next));
             }
         }
     }
@@ -5508,6 +5598,19 @@ impl MeshManagerState {
             
             py += 60;
         }
+        drop(mesh);
+
+        // Paired PCs asleep: a click wakes one.
+        for s in crate::net::mesh_sleep::sleepers() {
+            let pr = Rect::new(mc_x + 10, py, 240, 50);
+            r.fill_rect(pr, p.background);
+            r.stroke_rect(pr, p.border);
+            r.draw_text(&s.name, pr.x + 5, pr.y + 5, p.text_secondary);
+            let state = crate::net::mesh_sleep::state_of(&s);
+            r.draw_text(state, pr.x + pr.w as i32 - r.text_width(state) - 5, pr.y + 5, p.text_secondary);
+            r.draw_text("Click to wake it", pr.x + 5, pr.y + 20, p.text_secondary);
+            py += 60;
+        }
     }
 
     pub fn handle_click(&mut self, mx: i32, my: i32) {
@@ -5537,6 +5640,14 @@ impl MeshManagerState {
             let pr = Rect::new(mc_x + 10, py, 240, 50);
             if pr.contains(mx, my) {
                 self.selected_node = Some(*id);
+                return;
+            }
+            py += 60;
+        }
+        drop(mesh);
+        for s in crate::net::mesh_sleep::sleepers() {
+            if Rect::new(mc_x + 10, py, 240, 50).contains(mx, my) {
+                crate::net::mesh_sleep::wake(s.id);
                 return;
             }
             py += 60;

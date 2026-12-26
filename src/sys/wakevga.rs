@@ -625,6 +625,22 @@ pub fn legacy_video_bios() -> bool {
     }
 }
 
+/// The card's legacy image, kept from the first sleep. Once its video BIOS
+/// has run again after a wake, the card may not show its ROM any more (the
+/// GTX 745 then reads ef be 00 00...), and the second wake had no image to run.
+static ROM_KEPT: spin::Mutex<Option<((u8, u8, u8), Vec<u8>)>> = spin::Mutex::new(None);
+
+fn rom_image(gpu: &crate::hal::pci::PciDevice) -> Result<Vec<u8>, String> {
+    let at = (gpu.bus, gpu.device, gpu.function);
+    let mut kept = ROM_KEPT.lock();
+    if let Some((_, img)) = kept.as_ref().filter(|k| k.0 == at) {
+        return Ok(img.clone());
+    }
+    let img = read_rom(gpu)?;
+    *kept = Some((at, img.clone()));
+    Ok(img)
+}
+
 /// The card's legacy (x86) image from its expansion ROM, if it has one.
 fn read_rom(gpu: &crate::hal::pci::PciDevice) -> Result<Vec<u8>, String> {
     let a = gpu.address();
@@ -748,7 +764,11 @@ fn map_identity(phys: u64, bytes: u64) {
 pub fn prepare(page_phys: u64) -> (bool, String) {
     // After a UEFI boot nothing of a BIOS is below 1 MiB: the card's own
     // legacy image runs with the stand-in BIOS (`write_env`) instead.
-    let uefi = !legacy_video_bios();
+    // Looking there isn't enough: the last wake's routine left an interrupt
+    // table and a video BIOS of its own, which made the second sleep take a
+    // UEFI PC for a legacy one and leave out what the video BIOS needs (its
+    // timer tick, and VGA forwarded to the card).
+    let uefi = crate::mm::memory::uefi_boot() || !legacy_video_bios();
     let devices = crate::hal::devices();
     let Some(gpu) = devices.iter().map(|d| d.pci.clone()).find(|p| p.class == 0x03 && p.subclass == 0x00) else {
         return (false, String::from("no VGA-class display device"));
@@ -804,7 +824,7 @@ pub fn prepare(page_phys: u64) -> (bool, String) {
         let pam: u8 = if host_id >> 16 == 0x29C0 { 0x90 } else { 0x80 };
         let v = host.read_u32(pam);
         table.push((cfg_addr(0, 0, 0, pam), v & 0xFF0000FF | 0x0033_3300));
-        match read_rom(&gpu) {
+        match rom_image(&gpu) {
             Err(e) => rom_note = e,
             Ok(img) => {
                 // SAFETY: 0x20000.. below 1 MiB: never handed out by the frame

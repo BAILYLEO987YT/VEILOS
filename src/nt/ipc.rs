@@ -170,6 +170,9 @@ fn rights_of(kind: u32) -> Rights {
     }
 }
 
+/// Named objects there are (sys/counters.rs).
+pub fn named_count() -> usize { NAMED.lock().len() }
+
 fn still_held(o: &KernelObjectRef) -> bool {
     match o {
         KernelObjectRef::Event(a) => Arc::strong_count(a) > 1,
@@ -793,8 +796,7 @@ pub fn wait_address(proc: &Process, addr: u64, compare: u64, size: u64, ms: u64)
             Err(()) => return status::ACCESS_VIOLATION,
             Ok(Waited::Woken | Waited::Changed) => return status::SUCCESS,
             Ok(Waited::Stopped) => {
-                crate::exec::loader::kill_if_requested();
-                return status::SUCCESS;
+                return crate::nt::process::STOPPED;
             }
             Ok(Waited::TimedOut) => {
                 if until.is_some_and(|t| crate::arch::interrupts::TICKS.load(Ordering::Relaxed) >= t) {
