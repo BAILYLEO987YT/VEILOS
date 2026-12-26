@@ -427,8 +427,7 @@ def sleep(vm, i, base):
         if time.monotonic() > end:
             raise Trouble("hang: it didn't wake")
         time.sleep(0.05)
-    # (virtio-net has no way back yet, and says so each time.)
-    lost = [l.split("resume ")[1] for l in said if "[HAL] resume" in l and not l.endswith(": back") and "virtio-net" not in l]
+    lost = [l.split("resume ")[1] for l in said if "[HAL] resume" in l and not l.endswith(": back")]
     if lost:
         missing("after waking: " + "; ".join(lost))
     vm.next_sample()
