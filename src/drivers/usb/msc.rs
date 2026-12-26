@@ -79,6 +79,13 @@ struct Again {
 }
 static AGAIN: Mutex<alloc::vec::Vec<Again>> = Mutex::new(alloc::vec::Vec::new());
 
+/// Forget those that are gone again (another sleep, unplugged) before their
+/// disk was used: their slot may be another device's now. Takes the
+/// controllers' locks, so none may be held.
+fn forget_gone(again: &mut alloc::vec::Vec<Again>) {
+    again.retain(|a| a.ctrl.lock().slot_alive(a.slot, a.generation));
+}
+
 /// After sleep (xhci::resume): a disk where one of ours was, of its size,
 /// is that disk again; anything else is a new one.
 pub fn attach_after_wake(ctrl: Arc<Mutex<Controller>>, found: MscFound) {
@@ -93,7 +100,9 @@ pub fn attach_after_wake(ctrl: Arc<Mutex<Controller>>, found: MscFound) {
     };
     if KNOWN.lock().iter().any(|(p, s)| *p == path && *s == sectors) {
         crate::serial_println!("[USB] disk at port {} is back (slot {})", path, slot);
-        AGAIN.lock().push(Again { path, sectors, ctrl, slot, generation, bulk_in, bulk_out });
+        let mut again = AGAIN.lock();
+        forget_gone(&mut again);
+        again.push(Again { path, sectors, ctrl, slot, generation, bulk_in, bulk_out });
         return;
     }
     let name = format!("usb{}", NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed));
@@ -176,6 +185,7 @@ impl UsbMsc {
     /// one. True if it did.
     fn find_again(&mut self) -> bool {
         let mut again = AGAIN.lock();
+        forget_gone(&mut again);
         let Some(i) = again.iter().position(|a| a.path == self.path && a.sectors == self.sectors) else { return false };
         let a = again.swap_remove(i);
         self.ctrl = a.ctrl;
@@ -209,6 +219,10 @@ impl UsbMsc {
         }
         let ctrl = self.ctrl.clone();
         let mut c = ctrl.lock();
+        // Unplugged since: the slot may be another device's.
+        if !c.slot_alive(self.slot, self.generation) {
+            return Err(String::from("the device was unplugged"));
+        }
         let (slot, bin, bout) = (self.slot, self.bulk_in, self.bulk_out);
         // Only a stall is cleaned up after; any other failure may leave the
         // transfer queued.
@@ -278,7 +292,9 @@ impl UsbMsc {
 
 impl crate::fs::block::Transport for UsbMsc {
     fn present(&mut self) -> bool {
-        self.ctrl.lock().slot_alive(self.slot, self.generation)
+        // Not used since the PC slept: it is there, in another slot.
+        let alive = self.ctrl.lock().slot_alive(self.slot, self.generation);
+        alive || self.find_again()
     }
 
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> bool {
