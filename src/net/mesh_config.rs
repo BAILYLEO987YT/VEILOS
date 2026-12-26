@@ -13,6 +13,7 @@ use alloc::{format, string::String, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use spin::Mutex;
 
+use crate::hal::wake::Input;
 use crate::net::distributed::{NodeType, NODE_MESH};
 use crate::sched::scheduler::OffloadPolicy;
 
@@ -93,6 +94,11 @@ pub fn load() {
                 Some(("share", "off")) => c.share = Some(OffloadPolicy::Disabled),
                 Some(("gain", v)) => GAIN.store(v.parse().unwrap_or(0).min(GAIN_MAX), Ordering::Release),
                 Some(("sleep", v)) => SLEEP.store(v.parse().unwrap_or(0).min(SLEEP_MAX), Ordering::Release),
+                Some(("wakeinput", v)) => WAKE_INPUT.store(match v {
+                    "off" => Input::Off,
+                    "keyboard" => Input::Keyboards,
+                    _ => Input::All,
+                } as u32, Ordering::Release),
                 Some(("asleep", v)) => crate::net::mesh_sleep::load_line(v),
                 Some(("app", v)) if c.apps.len() < APPS_MAX => {
                     let (exe, id) = v.split_once(' ').unwrap_or(("", v));
@@ -135,6 +141,11 @@ pub fn service() {
         }
         t.push_str(&format!("gain={}\n", gain()));
         t.push_str(&format!("sleep={}\n", sleep_after()));
+        t.push_str(match wake_input() {
+            Input::All => "wakeinput=all\n",
+            Input::Keyboards => "wakeinput=keyboard\n",
+            Input::Off => "wakeinput=off\n",
+        });
         for a in c.apps.iter().filter(|a| !a.once) {
             t.push_str(&format!("app={} {}\n", a.exe.as_ref().map(hex).unwrap_or_else(|| String::from("-")), a.id));
         }
@@ -193,6 +204,22 @@ pub fn set_sleep_after(minutes: u32) {
     SLEEP.store(minutes.min(SLEEP_MAX), Ordering::Release);
     DIRTY.store(true, Ordering::Release);
     crate::net::mesh_sleep::setting_changed();
+}
+
+static WAKE_INPUT: AtomicU32 = AtomicU32::new(Input::All as u32);
+
+/// Which USB keyboards and mice wake this PC from sleep (SLEEP INPUT).
+pub fn wake_input() -> Input {
+    match WAKE_INPUT.load(Ordering::Acquire) {
+        x if x == Input::Off as u32 => Input::Off,
+        x if x == Input::Keyboards as u32 => Input::Keyboards,
+        _ => Input::All,
+    }
+}
+
+pub fn set_wake_input(which: Input) {
+    WAKE_INPUT.store(which as u32, Ordering::Release);
+    DIRTY.store(true, Ordering::Release);
 }
 
 /// Something else kept in the file changed (mesh_sleep.rs).

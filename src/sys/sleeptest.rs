@@ -15,7 +15,9 @@ use spin::Mutex;
 pub struct Allow {
     /// The network card listens for a magic packet, and may ask for a wake.
     pub card: bool,
-    /// The chipset's event for that.
+    /// The USB keyboards and mice that SLEEP INPUT allows may ask for one.
+    pub input: bool,
+    /// The chipset's events for those.
     pub event: bool,
     /// PCI Express's wake line.
     pub line: bool,
@@ -28,13 +30,29 @@ struct Round {
     allow: Allow,
 }
 
-const ROUNDS: [Round; 6] = [
-    Round { what: "everything off", allow: Allow { card: false, event: false, line: false, tell: true } },
-    Round { what: "network card on, its signals held off", allow: Allow { card: true, event: false, line: false, tell: true } },
-    Round { what: "network card on, wake line only", allow: Allow { card: true, event: false, line: true, tell: true } },
-    Round { what: "network card on, wake event only", allow: Allow { card: true, event: true, line: false, tell: true } },
-    Round { what: "as in normal use, the mesh not told", allow: Allow { card: true, event: true, line: true, tell: false } },
-    Round { what: "as in normal use", allow: Allow { card: true, event: true, line: true, tell: true } },
+const fn round_of(what: &'static str, card: bool, input: bool, event: bool, line: bool, tell: bool) -> Round {
+    Round { what, allow: Allow { card, input, event, line, tell } }
+}
+
+/// SLEEP TEST: who may wake it.
+static ROUNDS: [Round; 4] = [
+    round_of("everything off", false, false, false, false, true),
+    round_of("keyboard and mouse only", false, true, true, true, true),
+    round_of("network card only", true, false, true, true, true),
+    round_of("as in normal use", true, true, true, true, true),
+];
+
+/// SLEEP TEST ALL: which of the signals does it, too.
+static ALL_ROUNDS: [Round; 9] = [
+    round_of("everything off", false, false, false, false, true),
+    round_of("keyboard and mouse on, their signals held off", false, true, false, false, true),
+    round_of("keyboard and mouse only", false, true, true, true, true),
+    round_of("network card on, its signals held off", true, false, false, false, true),
+    round_of("network card on, wake line only", true, false, false, true, true),
+    round_of("network card on, wake event only", true, false, true, false, true),
+    round_of("network card only", true, false, true, true, true),
+    round_of("as in normal use, the mesh not told", true, true, true, true, false),
+    round_of("as in normal use", true, true, true, true, true),
 ];
 
 /// How long each sleep is, and how long it must last to count as slept.
@@ -48,6 +66,7 @@ const FILE: &str = "/sleeptest.txt";
 const SHARED: &str = "/mesh/sleeptest.txt";
 
 struct Test {
+    rounds: &'static [Round],
     next: usize,
     /// When the last sleep ended (TICKS).
     since: u64,
@@ -76,8 +95,9 @@ pub fn running() -> bool {
     RUNNING.load(Ordering::Relaxed)
 }
 
-/// Start (SLEEP TEST). What to tell the user.
-pub fn start() -> String {
+/// Start (SLEEP TEST; `all`: SLEEP TEST ALL). What to tell the user.
+pub fn start(all: bool) -> String {
+    let rounds: &'static [Round] = if all { &ALL_ROUNDS } else { &ROUNDS };
     if let Some(why) = crate::sys::sleep::unavailable() {
         return format!("Can't sleep: {}", why);
     }
@@ -85,10 +105,10 @@ pub fn start() -> String {
         return String::from("The test is already running.");
     }
     LINES.lock().clear();
-    *TEST.lock() = Some(Test { next: 0, since: now() });
+    *TEST.lock() = Some(Test { rounds, next: 0, since: now() });
     format!(
-        "The PC will now sleep and wake by itself {} times, about {} minutes in all. Leave it alone until it says it's done.",
-        ROUNDS.len(), ROUNDS.len() as u32 * (SLEEP_S + 20) / 60 + 1
+        "The PC will now sleep and wake by itself {} times, about {} minutes in all. Don't touch it until it says it's done.",
+        rounds.len(), rounds.len() as u32 * (SLEEP_S + 20) / 60 + 1
     )
 }
 
@@ -102,13 +122,13 @@ pub fn service() {
     if !running() {
         return;
     }
-    let Some((i, since)) = TEST.lock().as_ref().map(|t| (t.next, t.since)) else { return };
+    let Some((rounds, i, since)) = TEST.lock().as_ref().map(|t| (t.rounds, t.next, t.since)) else { return };
     let waited = now().saturating_sub(since);
     if waited < REST_MS {
         return;
     }
-    let Some(r) = ROUNDS.get(i) else {
-        finish();
+    let Some(r) = rounds.get(i) else {
+        finish(rounds.len());
         return;
     };
     let link = !crate::net::network::wake_macs().is_empty();
@@ -150,15 +170,15 @@ fn save(path: &str) {
     }
 }
 
-fn finish() {
+fn finish(rounds: usize) {
     save(SHARED);
     *TEST.lock() = None;
     RUNNING.store(false, Ordering::Relaxed);
     let bad = LINES.lock().iter().filter(|l| l.contains("WOKE ITSELF")).count();
-    crate::serial_println!("[SLEEPTEST] done: {} of {} woke by themselves", bad, ROUNDS.len());
+    crate::serial_println!("[SLEEPTEST] done: {} of {} woke by themselves", bad, rounds);
     crate::gui::desktop::notify(
         crate::gui::desktop::NotifCategory::Info,
         "Sleep test",
-        &format!("Done: the PC woke itself in {} of {} rounds. Type SLEEP STATUS to see them.", bad, ROUNDS.len()),
+        &format!("Done: the PC woke itself in {} of {} rounds. Type SLEEP STATUS to see them.", bad, rounds),
     );
 }

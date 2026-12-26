@@ -320,8 +320,9 @@ static WARNED: AtomicBool = AtomicBool::new(false);
 /// It couldn't sleep: not tried again until someone changes the setting or
 /// it restarts.
 static FAILED: AtomicBool = AtomicBool::new(false);
-/// Times in a row it woke at once with nothing asking for it. After
-/// BOUNCES_MAX it stays up, rather than going on and off all day.
+/// Times in a row it woke at once with nothing asking for it, or by a
+/// keyboard or mouse (one that jitters does that). After BOUNCES_MAX it
+/// stays up, rather than going on and off all day.
 static BOUNCES: AtomicU32 = AtomicU32::new(0);
 const BOUNCES_MAX: u32 = 2;
 const BOUNCE_S: u64 = 20;
@@ -357,7 +358,7 @@ fn blocked() -> Option<String> {
         return Some(String::from("it couldn't sleep when it last tried (SLEEP says why)"));
     }
     if BOUNCES.load(Ordering::Relaxed) >= BOUNCES_MAX {
-        return Some(String::from("it woke at once each time, with nothing asking it to (MESH SLEEP with the minutes tries again)"));
+        return Some(String::from("it woke at once each time, with no work for it (MESH SLEEP with the minutes tries again)"));
     }
     if let Some(why) = crate::sys::sleep::unavailable() {
         return Some(why);
@@ -419,9 +420,9 @@ pub fn sleep_if_idle() {
     if let Err(e) = crate::sys::sleep::suspend() {
         FAILED.store(true, Ordering::Relaxed);
         notify(NotifCategory::Warning, "Mesh", &format!("This PC can't sleep: {}", e));
-    } else if crate::sys::sleep::slept_s() < BOUNCE_S && crate::hal::wake::unasked() {
+    } else if crate::sys::sleep::slept_s() < BOUNCE_S && (crate::hal::wake::unasked() || crate::hal::wake::by_input()) {
         if BOUNCES.fetch_add(1, Ordering::Relaxed) + 1 == BOUNCES_MAX {
-            crate::serial_println!("[MESH] woke at once {} times with nothing asking for it: staying up", BOUNCES_MAX);
+            crate::serial_println!("[MESH] woke at once {} times with no work for it: staying up", BOUNCES_MAX);
             notify(NotifCategory::Warning, "Mesh", "This PC keeps waking as soon as it sleeps, so it stays on for now.");
         }
     } else {

@@ -7,6 +7,7 @@ pub mod gfx_api;
 pub mod gif_decoder;
 pub mod gpu_driver;
 pub mod graphics;
+pub mod intel_wake;
 pub mod lgpu;
 pub mod png_write;
 pub mod raster3d;
