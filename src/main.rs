@@ -1290,6 +1290,8 @@ async fn gui_refresh_task() {
         // polls the discovery UDP socket, and processes incoming packets.
         let tick_ms = ms / 1000;
         crate::net::distributed::tick();
+        crate::net::mesh_sleep::sleep_if_idle();
+        crate::sys::sleeptest::service();
         // The mesh's peer count, logged when it changes (checked every
         // few seconds) rather than every 5 s whatever it is.
         if tick_ms % 5 == 0 && tick_ms != last_mesh_debug_sec {

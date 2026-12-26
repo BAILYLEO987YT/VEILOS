@@ -485,11 +485,21 @@ fn decide(who: Actor, path: &str, op: Op) -> (bool, Option<(u32, String)>) {
     if who.root {
         return (true, None);
     }
-    if who.uid == u32::MAX && op != Op::Read {
-        return (false, None); // nobody (a mesh command) only reads
-    }
     let at = Place::of(path);
     let p = &at.path;
+    if who.uid == u32::MAX && op != Op::Read {
+        // Nobody only reads, but for a mesh command's files in the shared
+        // folder: a paired node may write those anyway (DistributedFs).
+        let ok = op == Op::Write
+            && REMOTE.load(core::sync::atomic::Ordering::Acquire)
+            && at.inside(MESH_SHARED)
+            && !at.is(MESH_SHARED)
+            && crate::fs::vfs::VFS.same_volume(p, MESH_SHARED);
+        if ok {
+            seclog_as(0, &format!("mesh: a paired PC's command writes {}", p));
+        }
+        return (ok, None);
+    }
     if sensitive(p) {
         let ok = op == Op::Read && who.admin;
         return (ok, ok.then(|| (u32::MAX, p.clone())));
