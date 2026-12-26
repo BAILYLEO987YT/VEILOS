@@ -177,6 +177,8 @@ pub enum MessageType {
     NodeCarried       = 0x06,
     MeshOpen          = 0x07,
     MeshOpened        = 0x08,
+    // This node is going to sleep (net/mesh_sleep.rs)
+    NodeSleep         = 0x09,
 
     // Distributed filesystem
     DfsReadRequest    = 0x10,
@@ -250,6 +252,7 @@ impl MessageType {
             0x06 => Self::NodeCarried,
             0x07 => Self::MeshOpen,
             0x08 => Self::MeshOpened,
+            0x09 => Self::NodeSleep,
             0x10 => Self::DfsReadRequest,
             0x11 => Self::DfsReadResponse,
             0x12 => Self::DfsWriteRequest,
@@ -451,6 +454,13 @@ pub(crate) fn encode_announcement(node_id: &NodeId, node_type: NodeType, caps: u
     out
 }
 
+/// A name another PC gave, safe to show and to write in a file of lines: no
+/// control characters (a line break in one would start a line of its own).
+pub fn plain_name(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    if name.trim().is_empty() { String::from("unknown") } else { name }
+}
+
 /// Parse a NodeAnnouncement from a UDP payload, also capturing source IP.
 /// Also returns where the announcement's own fields end (a signed
 /// trailer, mesh_trust.rs, may follow).
@@ -461,7 +471,7 @@ fn decode_announcement(payload: &[u8], src_ip: Ipv4Address) -> Option<(RemoteNod
     let caps = u32::from_le_bytes(payload[9..13].try_into().ok()?);
     let hn_len = payload[13] as usize;
     if payload.len() < 14 + hn_len { return None; }
-let hostname = String::from(core::str::from_utf8(&payload[14..14 + hn_len]).unwrap_or("unknown"));
+    let hostname = plain_name(core::str::from_utf8(&payload[14..14 + hn_len]).unwrap_or(""));
 
     // mesh_size is a newer field appended at the end. Default to 1 if an
     // older/short payload doesn't carry it, so election logic degrades
@@ -637,6 +647,9 @@ impl NodeMesh {
     fn signed_announcement(&self, t: MessageType) -> Vec<u8> {
         let caps = self.local_caps | crate::net::mesh_config::gain() << CAP_GAIN_SHIFT;
         let mut payload = encode_announcement(&self.local_id, self.local_type, caps, &self.hostname, self.election_size());
+        if t == MessageType::NodeSleep {
+            payload.extend_from_slice(&crate::net::mesh_sleep::encode());
+        }
         crate::net::mesh_trust::sign_announcement(t as u32, &mut payload);
         encode_message(t, &payload)
     }
@@ -646,7 +659,10 @@ impl NodeMesh {
     /// copy of one already seen is dropped; an unsigned or unpaired one
     /// never replaces a paired node's entry (it could be anyone).
     fn accept_announcement(&mut self, t: MessageType, payload: &[u8], src: Ipv4Address) -> Option<RemoteNode> {
-        let (mut node, body) = decode_announcement(payload, src)?;
+        let (mut node, mut body) = decode_announcement(payload, src)?;
+        if t == MessageType::NodeSleep {
+            body += crate::net::mesh_sleep::decode(payload.get(body..)?)?.2;
+        }
         let gain = node.capabilities >> CAP_GAIN_SHIFT;
         node.capabilities &= (1 << CAP_GAIN_SHIFT) - 1;
         if node.id == self.local_id {
@@ -693,6 +709,7 @@ impl NodeMesh {
         }
         self.peers.insert(id, node);
         if paired {
+            crate::net::mesh_sleep::heard(id);
             self.resolve_controller_conflict(id, ty, size);
         }
     }
@@ -719,7 +736,16 @@ impl NodeMesh {
         let named = |paired: bool| self.peers.iter()
             .find(|(_, p)| p.paired == paired && p.hostname.eq_ignore_ascii_case(s))
             .map(|(id, _)| *id);
-        named(true).or_else(|| named(false)).or_else(|| NodeId::from_hex(s))
+        if let Some(id) = named(true) {
+            return Some(id);
+        }
+        // Asleep: whatever was wanted of it can be asked again once it's up.
+        if let Some(name) = crate::net::mesh_sleep::wake_named(s) {
+            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Mesh",
+                &alloc::format!("{} is asleep. Waking it: try again in a few seconds.", name));
+            return None;
+        }
+        named(false).or_else(|| NodeId::from_hex(s))
     }
 
     pub fn find_controller_peer(&self) -> Option<NodeId> {
@@ -1131,9 +1157,18 @@ impl NodeMesh {
     /// message of its own, so a node on two of them hears both (a copy of
     /// one already seen is dropped) and knows both ways here.
     pub fn send_lan_announcement(&mut self) {
+        self.tell_everyone(MessageType::NodeAnnouncement);
+    }
+
+    /// Tell every network this PC is going to sleep (mesh_sleep.rs).
+    pub fn send_going_to_sleep(&mut self) {
+        self.tell_everyone(MessageType::NodeSleep);
+    }
+
+    fn tell_everyone(&mut self, t: MessageType) {
         if !is_ready() { return; }
         let nets = local_nets();
-        let msgs: Vec<Vec<u8>> = nets.iter().map(|_| self.signed_announcement(MessageType::NodeAnnouncement)).collect();
+        let msgs: Vec<Vec<u8>> = nets.iter().map(|_| self.signed_announcement(t)).collect();
 
         // Those heard from last come first, so one that's gone doesn't hold
         // back the others.
@@ -1215,6 +1250,18 @@ impl NodeMesh {
                 }
             }
             MessageType::NodeCarried => self.accept_carried(payload, src),
+            MessageType::NodeSleep => {
+                // Only a paired node's word: it leaves the mesh at once.
+                let Some(node) = self.accept_announcement(msg_type, payload, src).filter(|n| n.paired) else { return };
+                let Some((_, body)) = decode_announcement(payload, src) else { return };
+                let (Some(id), Some((for_work, macs, _))) = (node.identity, crate::net::mesh_sleep::decode(&payload[body..])) else { return };
+                if let Some(old) = self.peers.remove(&node.id) {
+                    if old.via.is_some() {
+                        crate::net::mesh_relay::set_route(id.dh, None);
+                    }
+                }
+                crate::net::mesh_sleep::fell_asleep(node.id, &node.hostname, id.sign, node.capabilities, for_work, macs);
+            }
             MessageType::NodeHello => {
                 if let Some(node) = self.accept_announcement(msg_type, payload, src) {
                     self.record_peer(node);
@@ -2507,6 +2554,10 @@ lazy_static! {
 pub fn service_mesh_once() {
     let pending = NODE_MESH.lock().poll_servers();
     if let Some((which, req)) = pending {
+        // (Keeping /mesh the same goes on all the time and isn't work.)
+        if !matches!(decode_message(&req.frame), Some((MessageType::MeshSyncAsk | MessageType::MeshSyncList | MessageType::MeshSyncNudge, _))) {
+            crate::net::mesh_sleep::touch();
+        }
         let resp = if which == 0 {
             DistributedFs::handle_request(&req.frame, &req.peer)
         } else {
@@ -2574,6 +2625,7 @@ pub fn tick() {
         crate::net::mesh_pair::service();
         crate::net::mesh_link::drive_outbox();
     }
+    crate::net::mesh_sleep::service();
     crate::net::mesh_config::service();
     crate::net::mesh_link::flush_log();
     crate::security::anticheat::KUSD.lock().tick();

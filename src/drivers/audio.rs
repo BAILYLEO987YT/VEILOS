@@ -301,6 +301,12 @@ pub struct Stream {
 /// runs in the timer interrupt and spins on these locks).
 static STREAMS: Mutex<Vec<Arc<Stream>>> = Mutex::new(Vec::new());
 
+/// Is a program playing something? Interrupts are off throughout: the mixer
+/// takes the list's lock in the timer interrupt.
+pub fn playing() -> bool {
+    without_interrupts(|| STREAMS.lock().iter().any(|s| with_stream(s, |st| !st.paused && st.queued() > 0)))
+}
+
 /// Is there a device to play on?
 pub fn present() -> bool {
     PRESENT.load(Ordering::Relaxed) || BLUETOOTH.load(Ordering::Relaxed)

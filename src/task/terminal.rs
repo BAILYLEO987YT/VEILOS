@@ -508,7 +508,12 @@ fn may(path: &str, op: Op, history: &mut Vec<String>) -> bool {
     if crate::security::access::user_may(path, op) {
         return true;
     }
-    history.push(alloc::format!("Error: '{}': permission denied", path));
+    let why = if op != Op::Read && crate::security::access::REMOTE.load(Ordering::Acquire) {
+        " (a command from another PC can only save files in /mesh)"
+    } else {
+        ""
+    };
+    history.push(alloc::format!("Error: '{}': permission denied{}", path, why));
     false
 }
 
@@ -1356,6 +1361,30 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
             }
             history.push(alloc::format!("  {}", set_mesh_gain(g)));
         }
+        "SLEEP" => {
+            let Some(v) = parts.get(2) else {
+                history.extend(crate::net::mesh_sleep::status_lines());
+                return;
+            };
+            let m = if *v == "OFF" { Some(0) } else { v.parse::<u32>().ok().filter(|m| (1..=crate::net::mesh_config::SLEEP_MAX).contains(m)) };
+            let Some(m) = m else {
+                history.push(String::from("Usage: MESH SLEEP [OFF|minutes] (sleep after this long with nothing to do; the mesh's work wakes it)"));
+                return;
+            };
+            if let Err(e) = mesh_pair::may_manage() {
+                history.push(alloc::format!("Error: {}", e));
+                return;
+            }
+            history.push(alloc::format!("  {}", set_mesh_sleep(m)));
+            history.extend(crate::net::mesh_sleep::status_lines().into_iter().skip(1));
+        }
+        "WAKE" => match typed.get(2) {
+            Some(name) => history.push(match crate::net::mesh_sleep::wake_named(name) {
+                Some(n) => alloc::format!("  Waking {}. It takes a few seconds.", n),
+                None => String::from("Error: no paired PC of that name said it was going to sleep (MESH SLEEP lists them)"),
+            }),
+            None => history.push(String::from("Usage: MESH WAKE [name] (MESH SLEEP lists the PCs asleep)")),
+        },
         "ALLOW" | "DENY" => {
             // Someone at this machine, signed in: the app's work leaving it
             // is the user's call (pairing the nodes was an administrator's).
@@ -1388,7 +1417,7 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                 history.push(alloc::format!("  {} wasn't allowed.", id));
             }
         }
-        _ => history.push(String::from("Usage: MESH [STATUS] | MESH PAIR [peerN|ip] | MESH PAIR CONFIRM|CANCEL|STATUS | MESH PAIRED | MESH UNPAIR [fingerprint] | MESH RESET | MESH SYNC [ON|OFF] | MESH ROLE [role] [node] | MESH JOBS | MESH SHARE [ASK|ALL|OFF] | MESH GAIN [ANY|per cent] | MESH ALLOW [app id] [ONCE] | MESH DENY [app id]")),
+        _ => history.push(String::from("Usage: MESH [STATUS] | MESH PAIR [peerN|ip] | MESH PAIR CONFIRM|CANCEL|STATUS | MESH PAIRED | MESH UNPAIR [fingerprint] | MESH RESET | MESH SYNC [ON|OFF] | MESH ROLE [role] [node] | MESH JOBS | MESH SHARE [ASK|ALL|OFF] | MESH GAIN [ANY|per cent] | MESH SLEEP [OFF|minutes] | MESH WAKE [name] | MESH ALLOW [app id] [ONCE] | MESH DENY [app id]")),
     }
 }
 
@@ -1411,6 +1440,15 @@ pub fn set_mesh_gain(percent: u32) -> String {
     match percent {
         0 => String::from("Work is shared whenever that is faster at all."),
         g => alloc::format!("Work this PC gives or takes has to make a job {}% faster.", g),
+    }
+}
+
+/// MESH SLEEP and the mesh manager's button.
+pub fn set_mesh_sleep(minutes: u32) -> String {
+    crate::net::mesh_config::set_sleep_after(minutes);
+    match minutes {
+        0 => String::from("This PC stays awake."),
+        m => alloc::format!("This PC sleeps after {} minute(s) with nothing to do, and wakes for the mesh's work.", m),
     }
 }
 
@@ -2863,8 +2901,12 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         "PEERS" => {
             let mesh = crate::net::distributed::NODE_MESH.lock();
             if mesh.peers.is_empty() {
-                history.push(String::from("  No distributed peers discovered."));
-            } else {
+                history.push(String::from(if crate::net::mesh_sleep::sleepers().is_empty() { "  No distributed peers discovered." } else { "  Every other PC is asleep:" }));
+            }
+            for s in crate::net::mesh_sleep::sleepers() {
+                history.push(alloc::format!("    {}  id:{}  {} (MESH WAKE {})", s.name, s.id.to_hex(), crate::net::mesh_sleep::state_of(&s), s.name));
+            }
+            if !mesh.peers.is_empty() {
                 history.push(alloc::format!("  {} peer(s):", mesh.peers.len()));
                 let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
                 for (i, (id, p)) in mesh.peers.iter().enumerate() {
@@ -3135,6 +3177,10 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             // SLEEP STATUS says whether it can, and how the last went.
             if parts.get(1).copied() == Some("STATUS") {
                 history.push(crate::sys::sleep::summary());
+                history.extend(crate::sys::sleeptest::lines());
+            } else if parts.get(1).copied() == Some("TEST") {
+                // What wakes the PC when it shouldn't (sleeptest.rs).
+                history.push(crate::sys::sleeptest::start());
             } else {
                 match crate::sys::sleep::suspend() {
                     Ok(text) => {

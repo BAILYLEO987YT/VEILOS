@@ -5298,6 +5298,8 @@ enum MeshButton {
     /// This PC's MESH SHARE and MESH GAIN, a step at a time.
     Share,
     Gain,
+    /// MESH SLEEP, a step at a time.
+    Sleep,
 }
 
 impl MeshButton {
@@ -5317,6 +5319,10 @@ impl MeshButton {
                 0 => "Gain: any".into(),
                 g => alloc::format!("Gain: {}%", g),
             },
+            Self::Sleep => match crate::net::mesh_config::sleep_after() {
+                0 => "Sleep: never".into(),
+                m => alloc::format!("Sleep: {} min", m),
+            },
         }
     }
 }
@@ -5333,7 +5339,7 @@ impl MeshManagerState {
     }
 
     /// The sidebar's buttons, for painting and for clicks.
-    fn buttons(cx: i32, cy: i32) -> [(Rect, MeshButton); 10] {
+    fn buttons(cx: i32, cy: i32) -> [(Rect, MeshButton); 11] {
         use crate::net::distributed::NodeType;
         let all = [
             MeshButton::Scan,
@@ -5346,11 +5352,12 @@ impl MeshManagerState {
             MeshButton::Role(NodeType::Controller),
             MeshButton::Share,
             MeshButton::Gain,
+            MeshButton::Sleep,
         ];
         let mut i = 0;
         all.map(|b| {
             i += 1;
-            // (The two settings beside the nodes, so a tiled window's height
+            // (The three settings beside the nodes, so a tiled window's height
             // is enough.)
             if i > 8 {
                 (Rect::new(cx + 380, cy + 36 + (i - 9) * 34, 110, 24), b)
@@ -5363,7 +5370,7 @@ impl MeshManagerState {
     fn press(&mut self, b: MeshButton) {
         use crate::net::distributed::NODE_MESH;
         use crate::sched::scheduler::OffloadPolicy;
-        if matches!(b, MeshButton::Role(_) | MeshButton::Share | MeshButton::Gain) {
+        if matches!(b, MeshButton::Role(_) | MeshButton::Share | MeshButton::Gain | MeshButton::Sleep) {
             if let Err(e) = crate::net::mesh_pair::may_manage() {
                 notify(NotifCategory::Warning, "Mesh", &alloc::format!("Can't change that: {}.", e));
                 return;
@@ -5424,6 +5431,16 @@ impl MeshManagerState {
                     _ => 0,
                 };
                 notify(NotifCategory::Info, "Mesh", &crate::task::terminal::set_mesh_gain(next));
+            }
+            MeshButton::Sleep => {
+                let next = match crate::net::mesh_config::sleep_after() {
+                    0 => 5,
+                    1..=14 => 15,
+                    15..=29 => 30,
+                    30..=59 => 60,
+                    _ => 0,
+                };
+                notify(NotifCategory::Info, "Mesh", &crate::task::terminal::set_mesh_sleep(next));
             }
         }
     }
@@ -5508,6 +5525,19 @@ impl MeshManagerState {
             
             py += 60;
         }
+        drop(mesh);
+
+        // Paired PCs asleep: a click wakes one.
+        for s in crate::net::mesh_sleep::sleepers() {
+            let pr = Rect::new(mc_x + 10, py, 240, 50);
+            r.fill_rect(pr, p.background);
+            r.stroke_rect(pr, p.border);
+            r.draw_text(&s.name, pr.x + 5, pr.y + 5, p.text_secondary);
+            let state = crate::net::mesh_sleep::state_of(&s);
+            r.draw_text(state, pr.x + pr.w as i32 - r.text_width(state) - 5, pr.y + 5, p.text_secondary);
+            r.draw_text("Click to wake it", pr.x + 5, pr.y + 20, p.text_secondary);
+            py += 60;
+        }
     }
 
     pub fn handle_click(&mut self, mx: i32, my: i32) {
@@ -5537,6 +5567,14 @@ impl MeshManagerState {
             let pr = Rect::new(mc_x + 10, py, 240, 50);
             if pr.contains(mx, my) {
                 self.selected_node = Some(*id);
+                return;
+            }
+            py += 60;
+        }
+        drop(mesh);
+        for s in crate::net::mesh_sleep::sleepers() {
+            if Rect::new(mc_x + 10, py, 240, 50).contains(mx, my) {
+                crate::net::mesh_sleep::wake(s.id);
                 return;
             }
             py += 60;
