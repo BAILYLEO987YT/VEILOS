@@ -159,6 +159,9 @@ TARGETS = {
     "wait1": Target(
         "registered waits: unregistering one waits for a running callback, and not for its thread",
         "/tests/wait1.exe", expect=(r"wait1: all passed",)),
+    "begin1": Target(
+        "how soon a new thread runs while others keep the CPUs busy (win32/tests/w77)",
+        "/tests/begin1.exe", expect=(r"begin1: all passed",)),
     "node": Target(
         "Node 26: V8, workers, sockets, pipes and child processes, without a browser",
         "/rig/node/node.exe", "C:\\rig\\node.js", needs="node",
