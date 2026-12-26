@@ -1502,7 +1502,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Util:    ECHO  DATE [SET]  TZ [LIST|SET|RTC]  KEYBOARD [LIST|SET|NEXT|SIGNIN]  UPTIME  CPU  FREE  NET [STATUS|SET|DNS]  PEERS  DMESG [text]"));
             history.push(String::from(" Wi-Fi:   WIFI [STATUS|UP|SCAN]"));
             history.push(String::from(" Power:   REBOOT  REBOOT [ACPI|CF9|KBD|TRIPLE]  (one reset method, to check a machine)"));
-            history.push(String::from("          SLEEP  (S3; the power button wakes)  SLEEP STATUS  BATTERY  BRIGHTNESS [5-100]"));
+            history.push(String::from("          SLEEP  SLEEP STATUS  SLEEP INPUT [ON|KEYBOARD|OFF]  SLEEP TEST  BATTERY  BRIGHTNESS [5-100]"));
             history.push(String::from("          RECOVERY  RECOVERY SAFE  (restart in safe mode)  RECOVERY DRIVERS  RECOVERY DRIVER <name> ON|OFF"));
             history.push(String::from(" Mesh:    PING [ip]  EXEC [id/alias] [cmd] [args]  DFSGET [id/alias] [path] [local]  DFSPUT [local] [id/alias] [path]  (see PEERS for aliases like peer1)"));
             history.push(String::from("          MESH [STATUS]  MESH PAIR [peerN|ip]  MESH PAIR CONFIRM|CANCEL  MESH PAIRED  MESH UNPAIR [fingerprint]  MESH RESET  MESH SYNC [ON|OFF]"));
@@ -3173,16 +3173,41 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(crate::gfx::backlight::describe());
         }
         "SLEEP" | "SUSPEND" => {
-            // ACPI S3 (sleep.rs): the power button wakes the PC.
+            // ACPI S3 (sleep.rs): the power button wakes the PC, and what
+            // hal/wake.rs lets.
             // SLEEP STATUS says whether it can, and how the last went.
             if parts.get(1).copied() == Some("STATUS") {
                 history.push(crate::sys::sleep::summary());
+                history.push(crate::sys::sleep::wake_input_line());
                 history.extend(crate::sys::sleeptest::lines());
             } else if parts.get(1).copied() == Some("TEST") {
                 // What wakes the PC when it shouldn't (sleeptest.rs).
-                history.push(crate::sys::sleeptest::start());
+                history.push(crate::sys::sleeptest::start(parts.get(2).copied() == Some("ALL")));
+            } else if parts.get(1).copied() == Some("INPUT") {
+                // Which USB input devices wake it (hal/wake.rs).
+                use crate::hal::wake::Input;
+                let which = match parts.get(2).copied() {
+                    None => {
+                        history.push(crate::sys::sleep::wake_input_line());
+                        return;
+                    }
+                    Some("ON" | "ALL") => Input::All,
+                    Some("KEYBOARD") => Input::Keyboards,
+                    Some("OFF") => Input::Off,
+                    Some(_) => {
+                        history.push(String::from("Usage: SLEEP INPUT [ON|KEYBOARD|OFF] (what wakes this PC from sleep, besides the power button and the mesh)"));
+                        return;
+                    }
+                };
+                if crate::net::mesh_pair::may_manage().is_err() {
+                    history.push(String::from("Error: only an administrator signed in at this PC can change that"));
+                    return;
+                }
+                crate::net::mesh_config::set_wake_input(which);
+                history.push(crate::sys::sleep::wake_input_line());
             } else {
-                match crate::sys::sleep::suspend() {
+                let anyway = parts.get(1).copied() == Some("ANYWAY");
+                match if anyway { crate::sys::sleep::suspend_anyway() } else { crate::sys::sleep::suspend() } {
                     Ok(text) => {
                         for l in text.lines() {
                             history.push(l.chars().take(110).collect());

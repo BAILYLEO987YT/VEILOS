@@ -29,7 +29,8 @@
 // (power::arm_sleep_smi): without it the test PC's firmware never came back
 // to the wake address. Devices whose driver has no `resume` stay dead until a
 // restart; Wi-Fi is off until WIFI UP. A display the firmware set up (GOP/VBE) comes back
-// only if the firmware sets the GPU up again on wake.
+// through its video BIOS (wakevga.rs) or, on a laptop with Intel graphics,
+// gfx/intel_wake.rs; with neither, `unavailable` says so.
 
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -446,7 +447,22 @@ pub fn unavailable() -> Option<String> {
     if crate::nt::dxgk::adapters_running() {
         return Some(String::from("a Windows display driver is running; it can't be put to sleep yet"));
     }
+    if !ANYWAY.load(Ordering::Relaxed) {
+        if let Some(why) = crate::sys::wakevga::stays_dark() {
+            return Some(format!("the screen would stay dark after waking: {} (SLEEP ANYWAY sleeps all the same)", why));
+        }
+    }
     None
+}
+
+/// Sleep even if the screen won't come back (SLEEP ANYWAY).
+static ANYWAY: AtomicBool = AtomicBool::new(false);
+
+pub fn suspend_anyway() -> Result<String, String> {
+    ANYWAY.store(true, Ordering::Relaxed);
+    let r = suspend();
+    ANYWAY.store(false, Ordering::Relaxed);
+    r
 }
 
 /// Sleep (S3) until the power button, or a device armed for it (a network
@@ -465,6 +481,19 @@ pub fn suspend() -> Result<String, String> {
     crate::serial_println!("[SLEEP] sleep SMI: {}", crate::sys::power::arm_sleep_smi());
     let (repost, note) = crate::sys::wakevga::prepare(crate::arch::smp::TRAMPOLINE_PAGE);
     crate::serial_println!("[SLEEP] screen: {}", note);
+    // No video BIOS to run again: a laptop's own screen is started by
+    // VEILOS (gfx/intel_wake.rs), from what the firmware set up.
+    let panel = !repost
+        && match crate::gfx::intel_wake::save() {
+            Ok(note) => {
+                crate::serial_println!("[SCREEN] {}", note);
+                true
+            }
+            Err(why) => {
+                crate::serial_println!("[SCREEN] {}", why);
+                false
+            }
+        };
     save_log();
     crate::vsh::shell::save_for_power_off();
     if crate::sys::sleeptest::round().map_or(true, |a| a.tell) {
@@ -575,7 +604,21 @@ pub fn suspend() -> Result<String, String> {
         if repost && crate::sys::wakevga::reposted(crate::arch::smp::TRAMPOLINE_PAGE) {
             crate::serial_println!("[SLEEP] screen: {}", crate::sys::wakevga::adopt_mode(crate::arch::smp::TRAMPOLINE_PAGE));
         } else {
-            crate::serial_println!("[SLEEP] screen: {}", crate::gfx::graphics::park_firmware_head());
+            mark(STAGE_SCREEN);
+            let back = panel
+                && match crate::gfx::intel_wake::restore() {
+                    Ok(how) => {
+                        crate::serial_println!("[SLEEP] screen: {}", how);
+                        true
+                    }
+                    Err(why) => {
+                        crate::serial_println!("[SLEEP] screen: not back: {}", why);
+                        false
+                    }
+                };
+            if !back {
+                crate::serial_println!("[SLEEP] screen: {}", crate::gfx::graphics::park_firmware_head());
+            }
         }
     }
 
@@ -685,6 +728,16 @@ pub fn summary() -> String {
     }
 }
 
+/// SLEEP INPUT's setting, in words.
+pub fn wake_input_line() -> String {
+    use crate::hal::wake::Input;
+    String::from(match crate::net::mesh_config::wake_input() {
+        Input::All => "  A USB keyboard or mouse wakes it.",
+        Input::Keyboards => "  A USB keyboard wakes it; a mouse doesn't.",
+        Input::Off => "  No keyboard or mouse wakes it.",
+    })
+}
+
 // -----| wake progress marks |-----
 //
 // How far the last wake got, kept in the RTC's seconds-alarm (stage) and
@@ -718,6 +771,7 @@ const STAGE_TICK: u8 = 9;
 const STAGE_DEVICE: u8 = 0x40;
 const STAGE_CPUS: u8 = 0x10;
 const STAGE_LOG: u8 = 0x11;
+const STAGE_SCREEN: u8 = 0x12;
 
 fn cmos_read(reg: u8) -> u8 {
     use x86_64::instructions::port::Port;
@@ -825,6 +879,7 @@ fn stage_name(stage: u8) -> String {
         STAGE_TICK => String::from("timer tick checked; the devices"),
         STAGE_CPUS => String::from("devices done; starting the other CPUs"),
         STAGE_LOG => String::from("CPUs back; saving the log"),
+        STAGE_SCREEN => String::from("devices done; the laptop's own screen"),
         s if s >= STAGE_DEVICE => {
             let (bus, devfn) = (s & 0x3F, cmos_read(ALARM_HOURS));
             let (dev, func) = (devfn >> 3, devfn & 7);

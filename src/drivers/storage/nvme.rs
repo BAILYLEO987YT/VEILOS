@@ -10,9 +10,15 @@
 // bounce buffer, waited for by polling the completion queue's phase bit.
 // The disk's lock means one command at a time, so one I/O queue is enough.
 //
+// Before S3 the controller is shut down as the specification asks (its cache
+// written out, CC.SHN); after, it is set up again on the same queues, so the
+// block layer's disk carries on. A command that comes in between starts it
+// again by itself.
+//
 // Not yet: namespaces other than 1, 4 KiB-sector formats, interrupts.
 
-use alloc::{boxed::Box, format, string::String};
+use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
+use spin::Mutex;
 
 const CAP: u64 = 0x00;
 const CC: u64 = 0x14;
@@ -39,8 +45,8 @@ pub const DRIVER: crate::hal::Driver = crate::hal::Driver {
     matches: |d| d.class == 0x01 && d.subclass == 0x08 && d.prog_if == 0x02,
     probe,
     remove: None,
-    suspend: None,
-    resume: None,
+    suspend: Some(suspend),
+    resume: Some(resume),
 };
 
 static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -55,9 +61,37 @@ fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
     crate::println!("     - {} {}: {} MiB", name, model, sectors / 2048);
     crate::serial_println!("[NVME] {:02x}:{:02x}.{} {}: {}, {} sectors", dev.bus, dev.device, dev.function, name, model, sectors);
     crate::sys::disk_info::note(&name, &model);
-    crate::fs::block::mount_disk(crate::fs::block::Disk::new(Box::new(nvme), name, sectors));
+    let nvme = Arc::new(Mutex::new(nvme));
+    RUNNING.lock().push(nvme.clone());
+    crate::fs::block::mount_disk(crate::fs::block::Disk::new(Box::new(Shared(nvme)), name, sectors));
     Ok(())
 }
+
+/// Controllers started, for `suspend` and `resume`.
+static RUNNING: Mutex<Vec<Arc<Mutex<Nvme>>>> = Mutex::new(Vec::new());
+
+fn running(dev: &crate::hal::pci::PciDevice) -> Option<Arc<Mutex<Nvme>>> {
+    let base = dev.bar(0).mem_base()?;
+    let all = RUNNING.lock().clone();
+    all.into_iter().find(|n| n.lock().base == base)
+}
+
+/// Before the power goes: everything in its cache to flash, and shut down.
+fn suspend(dev: &crate::hal::pci::PciDevice) {
+    if let Some(n) = running(dev) {
+        n.lock().shut_down();
+    }
+}
+
+/// After S3: the same controller, set up again.
+fn resume(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
+    let n = running(dev).ok_or("not set up")?;
+    let r = n.lock().restart();
+    r
+}
+
+/// The block layer's end of a controller.
+struct Shared(Arc<Mutex<Nvme>>);
 
 fn map_mmio(phys: u64, size: u64) {
     use x86_64::structures::paging::{Mapper, Page, PageTableFlags, PhysFrame, Size4KiB};
@@ -104,6 +138,17 @@ impl QueuePair {
         })
     }
 
+    /// As new, on the same memory.
+    fn reset(&mut self) {
+        unsafe {
+            core::ptr::write_bytes(self.sq as *mut u8, 0, QUEUE * 64);
+            core::ptr::write_bytes(self.cq as *mut u8, 0, QUEUE * 16);
+        }
+        self.sq_tail = 0;
+        self.cq_head = 0;
+        self.phase = true;
+    }
+
     /// Submit a command (dwords 1-15 as given; dword 0 gets the opcode and
     /// an id) and wait for its completion. Returns dword 0 of the result, or
     /// the status code.
@@ -147,7 +192,11 @@ impl QueuePair {
 }
 
 pub struct Nvme {
+    base: u64,
+    admin: QueuePair,
     io: QueuePair,
+    /// Shut down for sleep (or power-off).
+    asleep: bool,
     nsid: u32,
     bounce_phys: u64,
     bounce: *mut u8,
@@ -175,11 +224,95 @@ fn w64(a: u64, v: u64) {
     w32(a + 4, (v >> 32) as u32);
 }
 
+/// How long the controller may take to become ready, or to stop.
+fn ready_us(base: u64) -> u64 {
+    ((r64(base + CAP) >> 24) & 0xFF).max(1) * 500_000
+}
+
+/// Disable the controller, give it the (empty) admin queues, enable it.
+fn enable(base: u64, admin: &QueuePair) -> Result<(), String> {
+    let timeout_us = ready_us(base);
+    if r32(base + CC) & 1 != 0 {
+        w32(base + CC, r32(base + CC) & !1);
+    }
+    if !crate::arch::time::spin_until(timeout_us, || r32(base + CSTS) & 1 == 0) {
+        return Err(String::from("didn't disable"));
+    }
+    w32(base + AQA, ((QUEUE as u32 - 1) << 16) | (QUEUE as u32 - 1));
+    w64(base + ASQ, admin.sq_phys);
+    w64(base + ACQ, admin.cq_phys);
+    // Enable; NVM command set, 4 KiB pages, round robin, 64-byte SQ and
+    // 16-byte CQ entries.
+    w32(base + CC, 1 | 6 << 16 | 4 << 20);
+    if !crate::arch::time::spin_until(timeout_us, || r32(base + CSTS) & 3 != 0) {
+        return Err(String::from("didn't become ready"));
+    }
+    if r32(base + CSTS) & 2 != 0 {
+        return Err(String::from("controller fatal status"));
+    }
+    Ok(())
+}
+
+/// Tell the controller of I/O queue pair 1: completion queue first.
+fn create_io(admin: &mut QueuePair, io: &QueuePair) -> Result<(), String> {
+    let mut dw = [0u32; 15];
+    dw[5] = io.cq_phys as u32;
+    dw[6] = (io.cq_phys >> 32) as u32;
+    dw[9] = (QUEUE as u32 - 1) << 16 | 1;
+    dw[10] = 1; // physically contiguous, no interrupts
+    admin.run(ADMIN_CREATE_CQ, dw, 1_000_000).map_err(|s| format!("Create I/O CQ failed: {:#x}", s))?;
+    let mut dw = [0u32; 15];
+    dw[5] = io.sq_phys as u32;
+    dw[6] = (io.sq_phys >> 32) as u32;
+    dw[9] = (QUEUE as u32 - 1) << 16 | 1;
+    dw[10] = 1 << 16 | 1; // completion queue 1, physically contiguous
+    admin.run(ADMIN_CREATE_SQ, dw, 1_000_000).map_err(|s| format!("Create I/O SQ failed: {:#x}", s))?;
+    Ok(())
+}
+
 impl Nvme {
+    /// Flush, then a normal shutdown (CC.SHN = 1, until CSTS.SHST says done).
+    fn shut_down(&mut self) {
+        if self.asleep {
+            return;
+        }
+        if !self.flush() {
+            crate::serial_println!("[NVME] its cache wasn't written out before sleeping");
+        }
+        let base = self.base;
+        w32(base + CC, r32(base + CC) & !(3 << 14) | 1 << 14);
+        if !crate::arch::time::spin_until(5_000_000, || (r32(base + CSTS) >> 2) & 3 == 2) {
+            crate::serial_println!("[NVME] didn't say it had shut down (CSTS {:#x})", r32(base + CSTS));
+        }
+        self.asleep = true;
+    }
+
+    fn restart(&mut self) -> Result<(), String> {
+        if !self.asleep {
+            return Ok(());
+        }
+        self.admin.reset();
+        self.io.reset();
+        enable(self.base, &self.admin)?;
+        create_io(&mut self.admin, &self.io)?;
+        self.asleep = false;
+        Ok(())
+    }
+
+    /// Ready for a command, starting it again if it was shut down.
+    fn ready(&mut self) -> bool {
+        match self.restart() {
+            Ok(()) => true,
+            Err(e) => {
+                crate::serial_println!("[NVME] didn't start again: {}", e);
+                false
+            }
+        }
+    }
+
     fn start(base: u64) -> Result<(Self, u64, String), String> {
         let cap = r64(base + CAP);
         let stride = 4u64 << ((cap >> 32) & 0xF);
-        let timeout_us = (((cap >> 24) & 0xFF).max(1)) * 500_000;
         let mqes = (cap & 0xFFFF) as usize + 1;
         if mqes < QUEUE {
             return Err(format!("queues of {} entries are too small", mqes));
@@ -188,26 +321,8 @@ impl Nvme {
             return Err(String::from("needs pages larger than 4 KiB"));
         }
 
-        // Disable, then set up the admin queues and enable.
-        if r32(base + CC) & 1 != 0 {
-            w32(base + CC, r32(base + CC) & !1);
-        }
-        if !crate::arch::time::spin_until(timeout_us, || r32(base + CSTS) & 1 == 0) {
-            return Err(String::from("didn't disable"));
-        }
         let mut admin = QueuePair::new(base, 0, stride)?;
-        w32(base + AQA, ((QUEUE as u32 - 1) << 16) | (QUEUE as u32 - 1));
-        w64(base + ASQ, admin.sq_phys);
-        w64(base + ACQ, admin.cq_phys);
-        // Enable; NVM command set, 4 KiB pages, round robin, 64-byte SQ and
-        // 16-byte CQ entries.
-        w32(base + CC, 1 | 6 << 16 | 4 << 20);
-        if !crate::arch::time::spin_until(timeout_us, || r32(base + CSTS) & 3 != 0) {
-            return Err(String::from("didn't become ready"));
-        }
-        if r32(base + CSTS) & 2 != 0 {
-            return Err(String::from("controller fatal status"));
-        }
+        enable(base, &admin)?;
 
         let (id_phys, id) = dma(4096)?;
         let ident = |admin: &mut QueuePair, cns: u32, nsid: u32| -> Result<(), String> {
@@ -239,22 +354,11 @@ impl Nvme {
 
         // I/O queue pair 1: completion queue first.
         let io = QueuePair::new(base, 1, stride)?;
-        let mut dw = [0u32; 15];
-        dw[5] = io.cq_phys as u32;
-        dw[6] = (io.cq_phys >> 32) as u32;
-        dw[9] = (QUEUE as u32 - 1) << 16 | 1;
-        dw[10] = 1; // physically contiguous, no interrupts
-        admin.run(ADMIN_CREATE_CQ, dw, 1_000_000).map_err(|s| format!("Create I/O CQ failed: {:#x}", s))?;
-        let mut dw = [0u32; 15];
-        dw[5] = io.sq_phys as u32;
-        dw[6] = (io.sq_phys >> 32) as u32;
-        dw[9] = (QUEUE as u32 - 1) << 16 | 1;
-        dw[10] = 1 << 16 | 1; // completion queue 1, physically contiguous
-        admin.run(ADMIN_CREATE_SQ, dw, 1_000_000).map_err(|s| format!("Create I/O SQ failed: {:#x}", s))?;
+        create_io(&mut admin, &io)?;
 
         let (bounce_phys, bounce) = dma(BOUNCE)?;
         let (prp_phys, prp) = dma(4096)?;
-        Ok((Self { io, nsid, bounce_phys, bounce, prp_phys, prp: prp as *mut u64, max_bytes }, sectors, model))
+        Ok((Self { base, admin, io, asleep: false, nsid, bounce_phys, bounce, prp_phys, prp: prp as *mut u64, max_bytes }, sectors, model))
     }
 
     /// Read or write `bytes` (a multiple of 512, at most `max_bytes`) at
@@ -291,7 +395,25 @@ impl Nvme {
 
 }
 
-impl crate::fs::block::Transport for Nvme {
+impl crate::fs::block::Transport for Shared {
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> bool {
+        let mut n = self.0.lock();
+        n.ready() && n.read(lba, buf)
+    }
+
+    fn flush(&mut self) -> bool {
+        // Shut down: it was flushed.
+        let mut n = self.0.lock();
+        n.asleep || n.flush()
+    }
+
+    fn write(&mut self, lba: u64, buf: &[u8]) -> bool {
+        let mut n = self.0.lock();
+        n.ready() && n.write(lba, buf)
+    }
+}
+
+impl Nvme {
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> bool {
         let chunk = self.max_bytes;
         for (i, part) in buf.chunks_mut(chunk).enumerate() {

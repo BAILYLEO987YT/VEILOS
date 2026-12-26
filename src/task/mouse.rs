@@ -390,6 +390,85 @@ fn mouse_read_logged(label: &str) -> u8 {
     }
 }
 
+// -----| the PS/2 keyboard's own commands |-----
+//
+// The keyboard's bytes go to its interrupt (interrupts.rs), so both PS/2
+// interrupts are masked while a command waits for its answer.
+
+/// Is a PS/2 keyboard there? It stops being asked once it doesn't answer.
+static PS2_KEYBOARD: AtomicBool = AtomicBool::new(false);
+/// The lights it was last given, as HID has them; 0xFF: none yet.
+static PS2_LIGHTS: AtomicU8 = AtomicU8::new(0xFF);
+
+/// Hand on whatever the controller holds, as its interrupts would.
+fn hand_on_waiting() {
+    for _ in 0..16 {
+        // SAFETY: the 8042's status and data ports.
+        let status = unsafe { Port::<u8>::new(0x64).read() };
+        if status & 1 == 0 || status == 0xFF {
+            return;
+        }
+        let byte = unsafe { Port::<u8>::new(0x60).read() };
+        if status & 0x20 != 0 { add_byte_and_process(byte) } else { crate::task::keyboard::add_scancode(byte) }
+    }
+}
+
+/// Send the keyboard these bytes, each acknowledged (0xFA) before the next.
+fn keyboard_command(bytes: &[u8]) -> bool {
+    crate::arch::interrupts::mask_irq(1);
+    crate::arch::interrupts::mask_irq(12);
+    let ok = bytes.iter().all(|&b| {
+        hand_on_waiting();
+        if !wait_input() {
+            return false;
+        }
+        // SAFETY: the 8042's data port; a plain write goes to the keyboard.
+        unsafe { Port::<u8>::new(0x60).write(b) };
+        let mut acked = false;
+        crate::arch::time::spin_until(25_000, || {
+            let status = unsafe { Port::<u8>::new(0x64).read() };
+            if status & 1 == 0 {
+                return false;
+            }
+            let byte = unsafe { Port::<u8>::new(0x60).read() };
+            match (status & 0x20 != 0, byte) {
+                (true, b) => add_byte_and_process(b),
+                (false, 0xFA) => acked = true,
+                (false, 0xFE) => return true, // "send again": it won't have it
+                (false, b) => crate::task::keyboard::add_scancode(b),
+            }
+            acked
+        });
+        acked
+    });
+    crate::arch::interrupts::unmask_irq(1);
+    crate::arch::interrupts::unmask_irq(12);
+    // What came in while they were masked raises no interrupt of its own.
+    x86_64::instructions::interrupts::without_interrupts(hand_on_waiting);
+    ok
+}
+
+/// After S3 a keyboard that lost its power may not send keys until told to.
+fn wake_keyboard() {
+    let ok = keyboard_command(&[0xF4]);
+    crate::serial_println!("[KEYBOARD] PS/2 keyboard {}", if ok { "is sending keys again" } else { "didn't answer after waking" });
+}
+
+/// Its caps, num and scroll lock lights, when they changed.
+fn keyboard_lights() {
+    let want = crate::drivers::usb::hid::LOCK_LIGHTS.load(Ordering::Relaxed);
+    if !PS2_KEYBOARD.load(Ordering::Relaxed) || PS2_LIGHTS.swap(want, Ordering::Relaxed) == want {
+        return;
+    }
+    // HID: num 1, caps 2, scroll 4. PS/2: scroll 1, num 2, caps 4.
+    let ps2 = (want & 1) << 1 | (want & 2) << 1 | (want & 4) >> 2;
+    let ok = keyboard_command(&[0xED, ps2]);
+    if !ok {
+        PS2_KEYBOARD.store(false, Ordering::Relaxed);
+    }
+    crate::serial_println!("[KEYBOARD] PS/2 lights {:#x}{}", want, if ok { "" } else { ": no answer (no PS/2 keyboard?)" });
+}
+
 // -----| async hardware initialization |-----
 //
 // Previously this was a synchronous `initialize()` called from kernel_main
@@ -549,6 +628,8 @@ async fn hw_init() {
     crate::arch::interrupts::unmask_irq(12);
 
     crate::serial_println!("[MOUSE] PS/2 init complete. IRQ12 unmasked.");
+    PS2_LIGHTS.store(0xFF, Ordering::Relaxed);
+    PS2_KEYBOARD.store(true, Ordering::Relaxed);
 }
 
 // -----| packet processing task |-----
@@ -570,7 +651,11 @@ pub async fn mouse_tick() {
             while MOUSE_BYTE_QUEUE.pop().is_some() {}
             i = 0;
             hw_init().await;
+            if PS2_KEYBOARD.load(Ordering::Relaxed) {
+                wake_keyboard();
+            }
         }
+        keyboard_lights();
         // 1. Drain the entire accumulated packet queue instantly.
         while let Some(byte) = MOUSE_BYTE_QUEUE.pop() {
             // -----| packet synchronisation |-----

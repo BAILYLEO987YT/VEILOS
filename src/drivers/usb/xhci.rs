@@ -40,6 +40,7 @@ const TRB_ADDRESS_DEVICE: u32 = 11;
 const TRB_CONFIGURE_EP: u32 = 12;
 const TRB_EVALUATE_CTX: u32 = 13;
 const TRB_RESET_EP: u32 = 14;
+const TRB_STOP_EP: u32 = 15;
 const TRB_SET_TR_DEQUEUE: u32 = 16;
 const TRB_DISABLE_SLOT: u32 = 10;
 const EV_PORT_STATUS: u32 = 34;
@@ -65,6 +66,12 @@ const PORT_PED: u32 = 1 << 1;
 const PORT_PR: u32 = 1 << 4;
 const PORT_PP: u32 = 1 << 9;
 const PORT_PRC: u32 = 1 << 21;
+const PORT_LWS: u32 = 1 << 16;
+/// The link's state: 0 in use (U0), 3 suspended (U3).
+const PORT_PLS: u32 = 0xF << 5;
+const PORT_CHANGES: u32 = 0x7F << 17;
+/// Wake when something is plugged in or out, or draws too much.
+const PORT_WAKE_ON: u32 = 0b111 << 25;
 /// Write-1-to-clear change bits, PED (writing 1 disables the port), PR and
 /// LWS: what a read-modify-write of PORTSC must not write back.
 const PORT_WRITE_MASK: u32 = !(PORT_PED | PORT_PR | (1 << 16) | (0x7F << 17));
@@ -204,6 +211,8 @@ struct Slot {
     /// endpoint has reported (bit n = port n), for `service_hotplug`.
     hub: Option<(u8, bool)>,
     hub_changes: u32,
+    /// Its configuration says it can wake the PC.
+    can_wake: bool,
 }
 
 /// A mass-storage interface found while enumerating; attached once the
@@ -401,15 +410,46 @@ pub fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
     Ok(())
 }
 
-/// Before S3: stop the controller (no DMA while it is off).
+/// Intel controllers that keep their wake signal on after a wake until told
+/// otherwise, which would end the next sleep at once: Sunrise Point,
+/// Cherryview, Broxton, Apollo Lake, Denverton, Comet Lake. A bit in a
+/// register of Intel's own (PMCTRL) clears it.
+fn clear_wake_signal(dev: &crate::hal::pci::PciDevice, base: u64) {
+    const PMCTRL: u64 = 0x80A4;
+    const STUCK: [u16; 8] = [0xA12F, 0x9D2F, 0x22B5, 0x0AA8, 0x1AA8, 0x5AA8, 0x19D0, 0xA3AF];
+    if dev.vendor_id == 0x8086 && STUCK.contains(&dev.device_id) && dev.bar(0).size as u64 > PMCTRL {
+        w32(base + PMCTRL, r32(base + PMCTRL) | 1 << 28);
+        let _ = r32(base + PMCTRL);
+    }
+}
+
+/// Before S3: stop the controller (no DMA while it is off). If keyboards or
+/// mice may wake the PC, they are told so and every port is suspended first:
+/// one that is touched then signals on its port, and the controller asks for
+/// the wake. Nothing else plugged in may, nor plugging something in or out.
 pub fn suspend(dev: &crate::hal::pci::PciDevice) {
     let name = format!("{:02x}:{:02x}.{}", dev.bus, dev.device, dev.function);
     let list: Vec<Arc<Mutex<Controller>>> = CONTROLLERS.lock().clone();
     for c in list {
-        let c = c.lock();
+        let mut c = c.lock();
         if c.name == name {
-            w32(c.op, r32(c.op) & !1);
+            let wakers = match crate::hal::wake::input_wanted() {
+                crate::hal::wake::Input::Off => Vec::new(),
+                which => c.arm_input(which == crate::hal::wake::Input::All),
+            };
+            w32(c.op, r32(c.op) & !(1 | 1 << 2));
             crate::arch::time::spin_until(100_000, || r32(c.op + 4) & 1 != 0);
+            if wakers.is_empty() {
+                continue;
+            }
+            // Its state saved (CSS), as it must be before its power changes.
+            w32(c.op, r32(c.op) | 1 << 8);
+            if !crate::arch::time::spin_until(100_000, || r32(c.op + 4) & 1 << 8 == 0) {
+                crate::serial_println!("[XHCI] {}: its state wasn't saved for sleep", c.name);
+            }
+            clear_wake_signal(dev, c.base);
+            crate::serial_println!("[XHCI] {}: may wake the PC: {}", c.name, wakers.join(", "));
+            crate::hal::wake::arm(dev);
         }
     }
 }
@@ -423,6 +463,7 @@ pub fn resume(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
     let c = list.into_iter().find(|c| c.lock().name == name).ok_or_else(|| String::from("not set up"))?;
     let found = {
         let mut g = c.lock();
+        clear_wake_signal(dev, g.base);
         g.restart()?;
         if g.irq != "polled" {
             match route_interrupt(dev, dev.bar(0).size as u64) {
@@ -688,6 +729,89 @@ impl Controller {
         Ok(())
     }
 
+    // -----| waking the PC |-----
+
+    /// Let the keyboards (and with `mice` the mice) wake the PC, and suspend
+    /// every port. The devices armed, by name; none: nothing was changed.
+    fn arm_input(&mut self, mice: bool) -> Vec<String> {
+        let mut todo: Vec<(u8, String)> = Vec::new();
+        for (slot, s) in self.slots.iter().enumerate() {
+            let Some(s) = s else { continue };
+            let has = |k: HidKind| s.hid.iter().any(|h| h.kind == k);
+            let what = match (has(HidKind::Keyboard), has(HidKind::Mouse)) {
+                (true, true) => "keyboard and mouse",
+                (true, false) => "keyboard",
+                (false, true) if mice => "mouse",
+                _ => continue,
+            };
+            let name = format!("{} on port {}", what, s.at.path());
+            if s.can_wake {
+                todo.push((slot as u8, name));
+            } else {
+                crate::serial_println!("[XHCI] {}: {} can't wake a PC", self.name, name);
+            }
+        }
+        let mut armed = Vec::new();
+        for (slot, name) in todo {
+            // SET_FEATURE, DEVICE_REMOTE_WAKEUP.
+            match self.control_out(slot, Setup { request_type: 0, request: 3, value: 1, index: 0, length: 0 }) {
+                Ok(()) => {
+                    // GET_STATUS, bit 1: some take the request and ignore it.
+                    let st = self.control_in(slot, Setup { request_type: 0x80, request: 0, value: 0, index: 0, length: 2 });
+                    if !matches!(&st, Ok(s) if s.first().is_some_and(|b| b & 2 != 0)) {
+                        crate::serial_println!("[XHCI] {}: {} was told to wake the PC, but doesn't say it will: {:02x?}", self.name, name, st);
+                    }
+                    armed.push(name)
+                }
+                Err(why) => crate::serial_println!("[XHCI] {}: {} won't wake the PC: {}", self.name, name, why),
+            }
+        }
+        if armed.is_empty() {
+            return armed;
+        }
+        // Every endpoint stopped (SP: for a suspend), so nothing is under way
+        // on a port that goes quiet. One not running refuses: no matter.
+        let eps: Vec<(u8, u8)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.as_ref().map(|s| (i as u8, s)))
+            .flat_map(|(i, s)| (1..32u8).filter(|&d| s.rings[d as usize].is_some()).map(move |d| (i, d)))
+            .collect();
+        for (slot, dci) in eps {
+            let _ = self.ring_command(0, 0, TRB_STOP_EP << 10 | (slot as u32) << 24 | 1 << 23 | (dci as u32) << 16);
+        }
+        let ports: Vec<u64> = (1..=self.max_ports).map(|p| self.portsc(p)).collect();
+        let keep = PORT_WRITE_MASK & !PORT_WAKE_ON;
+        let mut suspended = Vec::new();
+        for &p in &ports {
+            let sc = r32(p);
+            if sc & PORT_PED != 0 && sc & PORT_PLS == 0 {
+                w32(p, sc & keep & !PORT_PLS | PORT_LWS | 3 << 5);
+                suspended.push(p);
+            }
+        }
+        if !crate::arch::time::spin_until(100_000, || suspended.iter().all(|&p| r32(p) & PORT_PLS == 3 << 5)) {
+            let left: Vec<String> = suspended.iter().map(|&p| r32(p)).filter(|sc| sc & PORT_PLS != 3 << 5).map(|sc| format!("{:#x}", sc)).collect();
+            crate::serial_println!("[XHCI] {}: port(s) not suspended: {}", self.name, left.join(" "));
+        }
+        // A device may signal once it has been quiet for 5 ms.
+        crate::arch::time::delay_ms(10);
+        // Changes left standing would ask for a wake at once.
+        for &p in &ports {
+            w32(p, r32(p) & keep | PORT_CHANGES);
+        }
+        self.process_events();
+        w32(self.op + 4, 1 << 4 | 1 << 3); // USBSTS: port change, interrupt
+        // Stopping them wasn't a fault, and `restart` sets everything up.
+        self.root_changes.clear();
+        self.hotplug = false;
+        for h in self.slots.iter_mut().flatten().flat_map(|s| s.hid.iter_mut()) {
+            h.failed = 0;
+        }
+        armed
+    }
+
     // -----| events |-----
 
     /// Interrupter 0 on: an interrupt per batch of events, at most one every
@@ -927,7 +1051,7 @@ impl Controller {
         let mut rings: [Option<Ring>; 32] = Default::default();
         rings[1] = Some(ep0);
         self.slots[slot as usize] = Some(Slot {
-            at, dev_ctx, in_phys, in_ctx, rings, done: [None; 32], hid: Vec::new(), hub: None, hub_changes: 0,
+            at, dev_ctx, in_phys, in_ctx, rings, done: [None; 32], hid: Vec::new(), hub: None, hub_changes: 0, can_wake: false,
         });
 
         // Address Device: slot context and EP0.
@@ -970,6 +1094,9 @@ impl Controller {
         }
         let total = u16::from_le_bytes([c9[2], c9[3]]).min(4096);
         let config_value = c9[5];
+        if let Some(s) = self.slots[slot as usize].as_mut() {
+            s.can_wake = c9[7] & 1 << 5 != 0;
+        }
         let cfg = self.control_in(slot, Setup::get_descriptor(super::DESC_CONFIG, 0, total))?;
         let interfaces = super::parse_config(&cfg);
         crate::serial_println!(
