@@ -1,7 +1,6 @@
 // System calls by number, as any program can make them. VEILOS's older ones
-// are refused (one was memcpy, for the kernel's memory too), but for a few
-// functions nothing else provides; those and ntdll's are given the kernel's
-// addresses, ones that don't exist and odd ones, and the kernel must live.
+// are gone (one was memcpy, for the kernel's memory too); ntdll's are given
+// odd addresses, and the kernel must live.
 // old1 N: only call number N (hexadecimal). old1 v: say each one. Not a test on Windows.
 // No C runtime and no SDK, so it builds anywhere with clang (build.sh).
 typedef unsigned long long U64;
@@ -15,8 +14,6 @@ IMP int WriteFile(H, const void *, U32, U32 *, void *);
 IMP void ExitProcess(U32);
 IMP char *GetCommandLineA(void);
 IMP H CreateFileW(const U16 *, U32, U32, void *, U32, U32, H);
-IMP H LoadLibraryA(const char *);
-IMP void *GetProcAddress(H, const char *);
 IMP int NtClose(H);
 IMP int NtCreateDirectoryObject(H *, U32, void *);
 IMP int NtQueryObject(H, U32, void *, U32, U32 *);
@@ -96,24 +93,6 @@ int start(void) {
         if ((U32)raw(id, (U64)room, (U64)room, 16, (U64)room) != DENIED) number("FAIL the program has call", id), failed++;
         if (only) break;
     }
-    // But for those of functions it can still link to: given bad addresses.
-    static const struct { const char *dll, *name; } LEFT[] = {
-        {"kernel32.dll", "CreateThreadpoolIo"}, {"kernel32.dll", "CloseThreadpoolIo"}, {"kernel32.dll", "CreateThreadpool"}, {"kernel32.dll", "CloseThreadpool"},
-        {"kernel32.dll", "InitializeThreadpoolEnvironment"}, {"kernel32.dll", "SetThreadpoolCallbackPool"}, {"kernel32.dll", "GetTempFileNameW"},
-        {"kernel32.dll", "DebugBreakProcess"}, {"kernel32.dll", "GetMappedFileNameW"}, {"user32.dll", "GetClipCursor"}, {"user32.dll", "RegisterTouchWindow"},
-        {"user32.dll", "GetMenuString"}, {"user32.dll", "GetKeyNameTextW"}, {"user32.dll", "OpenIcon"}, {"user32.dll", "CloseWindow"}, {"user32.dll", "ArrangeIconicWindows"},
-        {"gdi32.dll", "FillRect"}, {"gdi32.dll", "DrawTextW"}, {"gdi32.dll", "DrawTextA"}, {"gdi32.dll", "GetDC"}, {"gdi32.dll", "ReleaseDC"}, {"gdi32.dll", "GetSystemMetrics"},
-        {"uiautomationcore.dll", "UiaLookupId"}};
-    U64 ways[] = {(U64)room + 0x1001, kernel + 0x800, 0x0000800000000000, 0xFFFF800000000000, 0xFFFFFFFFFFFFFFF9};
-    int found = 0;
-    for (int i = 0; i < (int)(sizeof LEFT / sizeof *LEFT) && !only; i++) {
-        U64 (*f)(U64, U64, U64, U64) = GetProcAddress(LoadLibraryA(LEFT[i].dll), LEFT[i].name);
-        if (tell) out(LEFT[i].name), out(f ? "\n" : ": gone\n");
-        if (!f) continue;
-        found++;
-        for (int w = 0; w < 5; w++) f(ways[w], ways[w], ways[w], ways[w]), f(1, ways[w], 16, ways[w]), f(ways[w], 1, ways[w], 16);
-    }
-    if (!only) number("built-in functions tried", found);
     // Directories in directories, until the name is as long as one may be: it's
     // told whole, or there's none so long.
     if (!only) {

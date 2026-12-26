@@ -1358,16 +1358,29 @@ pub extern "system" fn SetCursorPos(x: i32, y: i32) -> Bool {
 
 /// ERROR_ACCESS_DENIED unless this program is the one in front.
 fn mouse(what: u32, at: *const [i32; 4]) -> Bool {
-    let ok = unsafe { crate::VeilUserMouse(what, at) } == 0;
-    if !ok {
-        crate::set_error(5);
-    }
-    ok as Bool
+    let error = match unsafe { crate::VeilUserMouse(what, at) } as u32 {
+        0 => return 1,
+        0xC000_0005 => 998, // ERROR_NOACCESS: not memory for this
+        0xC000_000D => 87,  // ERROR_INVALID_PARAMETER
+        _ => 5,
+    };
+    crate::set_error(error);
+    0
 }
 
 #[no_mangle]
 pub extern "system" fn ClipCursor(r: *const [i32; 4]) -> Bool {
     mouse(1, r)
+}
+
+/// The whole screen, if nothing keeps it in.
+#[no_mangle]
+pub extern "system" fn GetClipCursor(out: *mut [i32; 4]) -> Bool {
+    if out.is_null() {
+        crate::set_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    mouse(2, out)
 }
 
 /// The sound for a message box type, played by winmm (loaded on first use,

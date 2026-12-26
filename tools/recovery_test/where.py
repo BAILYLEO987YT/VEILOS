@@ -2,7 +2,7 @@
 from lib import *
 import statistics as st
 fw=sys.argv[1]; N=int(sys.argv[2])
-MARKS=['SSE enabled','Storage -> ahci',': the VEILOS volume','RECOVERY\\] build','a crash will be saved','time zone','Network -> ','Display -> ','exec::dll','users::init','gui::desktop::init','fonts:','All subsystems','gui_refresh_task started']
+MARKS=['SSE enabled','Storage -> ahci',': the VEILOS volume','RECOVERY\\] build','a crash will be saved','time zone','Network -> ','Display -> ','nt::objects::init','users::init','gui::desktop::init','fonts:','All subsystems','gui_refresh_task started']
 res={}
 for k,kern in (('new','new'),('old','base')):
     img=f'{OUT}/t-{k}-{fw}.img'; good=get(img,fw,'/etc/boot.state'); runs=[]  # timing.py's disks: run it first

@@ -2584,7 +2584,6 @@ const MOVE_GAP_US: u64 = 1_000;
 pub fn tick() {
     // No mesh in safe mode: other machines can't run anything here.
     if crate::sys::recovery::safe_mode() {
-        crate::security::anticheat::KUSD.lock().tick();
         return;
     }
     let current_tick = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
@@ -2628,7 +2627,6 @@ pub fn tick() {
     crate::net::mesh_sleep::service();
     crate::net::mesh_config::service();
     crate::net::mesh_link::flush_log();
-    crate::security::anticheat::KUSD.lock().tick();
 }
 
 // =====================================================================
