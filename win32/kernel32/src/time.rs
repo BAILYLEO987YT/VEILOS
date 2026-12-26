@@ -93,6 +93,21 @@ fn days_1601(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468 + 134_774
 }
 
+/// `seconds` into the day `days` after 1 January 1601 (or before it).
+pub fn from_days(days: i64, seconds: i64) -> SystemTime {
+    let (y, m, d) = civil(days);
+    SystemTime {
+        year: y as u16,
+        month: m,
+        day_of_week: (days + 1).rem_euclid(7) as u16, // 1601-01-01 was a Monday
+        day: d,
+        hour: (seconds / 3600) as u16,
+        minute: (seconds / 60 % 60) as u16,
+        second: (seconds % 60) as u16,
+        milliseconds: 0,
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "system" fn FileTimeToSystemTime(ft: *const u64, st: *mut SystemTime) -> Bool {
     let t = unsafe { core::ptr::read_unaligned(ft) };
@@ -100,21 +115,9 @@ pub unsafe extern "system" fn FileTimeToSystemTime(ft: *const u64, st: *mut Syst
         return crate::fail(nt_abi::status::INVALID_PARAMETER);
     }
     let ms_total = t / 10_000;
-    let days = (ms_total / 86_400_000) as i64;
     let ms = ms_total % 86_400_000;
-    let (y, m, d) = civil(days);
-    unsafe {
-        *st = SystemTime {
-            year: y as u16,
-            month: m,
-            day_of_week: ((days + 1) % 7) as u16, // 1601-01-01 was a Monday
-            day: d,
-            hour: (ms / 3_600_000) as u16,
-            minute: (ms / 60_000 % 60) as u16,
-            second: (ms / 1000 % 60) as u16,
-            milliseconds: (ms % 1000) as u16,
-        }
-    };
+    let t = from_days((ms_total / 86_400_000) as i64, (ms / 1000) as i64);
+    unsafe { *st = SystemTime { milliseconds: (ms % 1000) as u16, ..t } };
     1
 }
 

@@ -34,7 +34,7 @@ use nt_abi::{status, Msg, NtStatus, SurfaceRef, WindowInfo, WindowLook, WindowPa
 use spin::Mutex;
 
 use crate::arch::interrupts::syscall_stack_arg as stack;
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::sched::futex::{self, Key};
 
 pub const WM_CLOSE: u32 = 0x0010;
@@ -556,7 +556,7 @@ pub fn take_drop(pid: u32, token: u64, buf: u64, cap: u64, chars_out: u64) -> Nt
         return status::INVALID_PARAMETER;
     };
     let n = drops[i].files.len();
-    if ptr_ok(chars_out, 4) {
+    if out_ok(chars_out, 4) {
         unsafe { (chars_out as *mut u32).write_unaligned(n as u32) };
     }
     if buf == 0 {
@@ -565,7 +565,7 @@ pub fn take_drop(pid: u32, token: u64, buf: u64, cap: u64, chars_out: u64) -> Nt
     if (cap as usize) < n {
         return status::BUFFER_TOO_SMALL;
     }
-    if !ptr_ok(buf, n * 2) {
+    if !out_ok(buf, n * 2) {
         return status::ACCESS_VIOLATION;
     }
     unsafe { crate::arch::usercopy::put_list(buf, &drops[i].files[..n]) };
@@ -1192,7 +1192,9 @@ pub fn key_event(key: pc_keyboard::KeyCode, state: pc_keyboard::KeyState) -> boo
         KeyState::Up => &[false],
         KeyState::SingleShot => &[true, false],
     };
-    let target = crate::gui::desktop::DESKTOP_WM.try_lock().and_then(|wm| wm.focused_id).and_then(by_vid);
+    // Waits for the window list: passed over, the key would be lost.
+    let focused = crate::gui::desktop::DESKTOP_WM.lock().focused_id;
+    let target = focused.and_then(by_vid);
     // A context menu or a question above the windows has the keyboard: what
     // is pressed there isn't typed into the program behind it too. A release
     // still goes, for a key pressed before the menu opened.
@@ -1253,7 +1255,8 @@ pub fn mask_alt() {
     if !key_down(VK_MENU) {
         return;
     }
-    let target = crate::gui::desktop::DESKTOP_WM.try_lock().and_then(|wm| wm.focused_id).and_then(by_vid);
+    let focused = crate::gui::desktop::DESKTOP_WM.lock().focused_id;
+    let target = focused.and_then(by_vid);
     let Some(win) = target else { return };
     post_to(win.tid, win.hwnd as u64, WM_SYSKEYDOWN, 0xFF, 1 | 1 << 29);
     post_to(win.tid, win.hwnd as u64, WM_SYSKEYUP, 0xFF, 1 | 1 << 29 | 1 << 30 | 1 << 31);
@@ -1362,7 +1365,7 @@ fn refuse_while_secure(pid: u32, win_pid: u32, what: &str) -> bool {
 
 /// VEIL_USER_CREATE_WINDOW(params*, hwnd_out*).
 pub fn create_window(proc: &crate::sched::process::Process, params: u64, out: u64) -> NtStatus {
-    if !ptr_ok(params, core::mem::size_of::<WindowParams>()) || !ptr_ok(out, 8) {
+    if !ptr_ok(params, core::mem::size_of::<WindowParams>()) || !out_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
     let pid = proc.pid;
@@ -1471,7 +1474,7 @@ pub fn show_window(pid: u32, hwnd: u64, show: u64) -> NtStatus {
         return status::ACCESS_DENIED;
     }
     // Maximizing resizes it (set_pos refuses that too).
-    if show as u32 == 3 && refuse_while_secure(pid, win.pid, "maximizing a window of the program taking a password") {
+    if matches!(show as u32, 3 | 6) && refuse_while_secure(pid, win.pid, "maximizing a window of the program taking a password") {
         return status::ACCESS_DENIED;
     }
     let focus = show as u32 == 1 && secure_input::may_take_focus(pid);
@@ -1484,6 +1487,7 @@ pub fn show_window(pid: u32, hwnd: u64, show: u64) -> NtStatus {
             0 | 2 => dw.minimize(),
             3 => dw.maximize(),
             5 => dw.restore(),
+            6 => dw.maximize_when_shown(),
             _ => dw.unminimize(),
         }
         dw.dirty = true;
@@ -1530,7 +1534,8 @@ pub fn set_text(pid: u32, hwnd: u64, text: u64) -> NtStatus {
 }
 
 /// VEIL_USER_SET_POS(hwnd, place*, flags): place is the frame's screen
-/// position and the client size (flags: 1 move, 2 size).
+/// position and the client size (flags: 1 move, 2 size; 4: only its own
+/// place, which a maximized window goes back to).
 ///
 /// Another process may move and size a window, as SetWindowPos may on
 /// Windows; the owner is then told as if the user had dragged it (its
@@ -1539,7 +1544,7 @@ pub fn set_text(pid: u32, hwnd: u64, text: u64) -> NtStatus {
 /// shrunk to nothing is as good as hidden.
 pub fn set_pos(pid: u32, hwnd: u64, place: u64, flags: u64) -> NtStatus {
     let Some(win) = by_hwnd(hwnd) else { return status::INVALID_HANDLE };
-    if flags & 3 != 0 && refuse_while_secure(pid, win.pid, "moving or resizing a window of the program taking a password") {
+    if flags & 7 != 0 && refuse_while_secure(pid, win.pid, "moving or resizing a window of the program taking a password") {
         return status::ACCESS_DENIED;
     }
     let own = win.pid == pid;
@@ -1549,6 +1554,10 @@ pub fn set_pos(pid: u32, hwnd: u64, place: u64, flags: u64) -> NtStatus {
     let p = unsafe { core::ptr::read_unaligned(place as *const WindowPlace) };
     let (title_h, border) = frame(win.popup || win.look.lock().bare != 0);
     if let Some(dw) = crate::gui::desktop::DESKTOP_WM.lock().windows.iter_mut().find(|w| w.id == win.vid) {
+        if flags & 4 != 0 {
+            dw.set_normal_rect(crate::gui::gui_toolkit::Rect::new(p.x, p.y, p.w.clamp(1, 4096) + 2 * border, p.h.clamp(1, 4096) + title_h));
+            return status::SUCCESS;
+        }
         if flags & 1 != 0 {
             dw.rect.x = p.x;
             dw.rect.y = p.y;
@@ -1578,7 +1587,7 @@ pub fn set_pos(pid: u32, hwnd: u64, place: u64, flags: u64) -> NtStatus {
 
 pub fn get_pos(hwnd: u64, out: u64) -> NtStatus {
     let Some(win) = by_hwnd(hwnd) else { return status::INVALID_HANDLE };
-    if !ptr_ok(out, core::mem::size_of::<WindowPlace>()) {
+    if !out_ok(out, core::mem::size_of::<WindowPlace>()) {
         return status::ACCESS_VIOLATION;
     }
     unsafe { (out as *mut WindowPlace).write_unaligned(*win.reported.lock()) };
@@ -1628,7 +1637,7 @@ pub fn set_surface(proc: &Arc<crate::sched::process::Process>, hwnd: u64, surfac
 /// VEIL_USER_OPEN_SURFACE(hwnd, surface*).
 pub fn open_surface(proc: &Arc<crate::sched::process::Process>, hwnd: u64, surface: u64) -> NtStatus {
     let Some(win) = by_hwnd(hwnd) else { return status::INVALID_HANDLE };
-    if !ptr_ok(surface, core::mem::size_of::<SurfaceRef>()) {
+    if !out_ok(surface, core::mem::size_of::<SurfaceRef>()) {
         return status::ACCESS_VIOLATION;
     }
     if !may_draw(proc.pid, &win) {
@@ -1685,7 +1694,7 @@ pub fn set_look(pid: u32, hwnd: u64, look: u64) -> NtStatus {
 /// VEIL_USER_INFO(hwnd, info*).
 pub fn info(hwnd: u64, out: u64) -> NtStatus {
     let Some(win) = by_hwnd(hwnd) else { return status::INVALID_HANDLE };
-    if !ptr_ok(out, core::mem::size_of::<WindowInfo>()) {
+    if !out_ok(out, core::mem::size_of::<WindowInfo>()) {
         return status::ACCESS_VIOLATION;
     }
     use crate::gui::desktop::WindowState;
@@ -1774,7 +1783,7 @@ pub fn takes_mouse(vid: u32, x: i32, y: i32) -> bool {
 
 /// VEIL_USER_AT(x, y, hwnd*).
 pub fn at(x: i32, y: i32, out: u64) -> NtStatus {
-    if !ptr_ok(out, 8) {
+    if !out_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
     let vid = crate::gui::desktop::DESKTOP_WM.lock().top_at(x, y);
@@ -1950,7 +1959,7 @@ pub fn get_message(out: u64, timeout: u64, flags: u64, filter: u64) -> NtStatus 
     // Stack arguments first: the user RSP they're read through changes once
     // this thread waits.
     let (min, max) = (stack(4).unwrap_or(0) as u32, stack(5).unwrap_or(0) as u32);
-    if !ptr_ok(out, core::mem::size_of::<Msg>()) {
+    if !out_ok(out, core::mem::size_of::<Msg>()) {
         return status::ACCESS_VIOLATION;
     }
     let remove = flags & 1 != 0;
@@ -1968,7 +1977,17 @@ pub fn get_message(out: u64, timeout: u64, flags: u64, filter: u64) -> NtStatus 
             // Asking (and waiting) for messages: responding.
             q.fetched = t;
             q.waiting = false;
-            if let Some(i) = q.messages.iter().position(|m| wanted(m)) {
+            // On Windows a key's character is made as its key-down is
+            // translated, so a program that asks for characters alone never
+            // finds that of a key whose key-down it hasn't taken yet.
+            let mut key_waits = false;
+            let first = q.messages.iter().position(|m| {
+                let typed = matches!(m.message, WM_CHAR | WM_SYSCHAR) && m.lparam & nt_abi::CHAR_TYPED != 0;
+                let found = wanted(m) && !(typed && key_waits);
+                key_waits |= matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                found
+            });
+            if let Some(i) = first {
                 let old = q.messages.iter().skip(i + 1).any(is_mouse);
                 return Ok((if remove { q.messages.remove(i).unwrap() } else { q.messages[i] }, old));
             }
@@ -2075,15 +2094,15 @@ pub fn clip_get(pid: u32, buf: u64, cap: u64, chars_out: u64) -> NtStatus {
         crate::gui::clipboard::CLIPBOARD.lock().paste_text(pid).unwrap_or_default()
     };
     let units: Vec<u16> = text.encode_utf16().collect();
-    if ptr_ok(chars_out, 4) {
+    if out_ok(chars_out, 4) {
         unsafe { (chars_out as *mut u32).write_unaligned(units.len() as u32) };
     }
-    if ptr_ok(seq_out, 4) {
+    if out_ok(seq_out, 4) {
         unsafe { (seq_out as *mut u32).write_unaligned(crate::gui::clipboard::SEQUENCE.load(Ordering::Relaxed)) };
     }
     if buf != 0 {
         let n = units.len().min(cap as usize);
-        if !ptr_ok(buf, n * 2) {
+        if !out_ok(buf, n * 2) {
             return status::ACCESS_VIOLATION;
         }
         unsafe { crate::arch::usercopy::put_list(buf, &units[..n]) };
@@ -2102,7 +2121,7 @@ pub fn query(pid: u32, what: u64, out: u64) -> NtStatus {
     if what as u32 & 0xFF == ri::READ {
         return crate::nt::raw_input::read(pid, (what >> 32) as u32, what as u32 & ri::FROM_NOW != 0, out);
     }
-    if !ptr_ok(out, 8) {
+    if !out_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
     let v: [i32; 2] = match what as u32 {

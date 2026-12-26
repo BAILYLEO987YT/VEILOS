@@ -16,7 +16,7 @@ use core::sync::atomic::Ordering;
 use nt_abi::{status, NtStatus};
 use spin::Mutex;
 
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::objects::KernelObjectRef;
 use crate::sched::process::Process;
 use crate::security::token::{self, Descriptor, Rights};
@@ -51,7 +51,7 @@ pub fn read_name(p: u64) -> Option<String> {
 
 /// VEIL_SYSINFO(op, out*, size).
 pub fn sys_info(op: u64, out: u64, size: u64) -> NtStatus {
-    if !ptr_ok(out, size as usize) {
+    if !out_ok(out, size as usize) {
         return status::ACCESS_VIOLATION;
     }
     match op {
@@ -297,7 +297,7 @@ fn guarded(o: &KernelObjectRef) -> bool {
 /// in use: with OBJ_OPENIF the object there (STATUS_OBJECT_NAME_EXISTS),
 /// otherwise STATUS_OBJECT_NAME_COLLISION.
 pub fn create_named(proc: &Process, out: u64, access: u64, attrs: u64, kind: u32, make: impl FnOnce() -> KernelObjectRef) -> NtStatus {
-    if !ptr_ok(out, 8) {
+    if !out_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
     let (name, flags) = match attr_name(proc, attrs) {
@@ -364,7 +364,7 @@ pub fn create_named(proc: &Process, out: u64, access: u64, attrs: u64, kind: u32
 /// NtOpen{Event,Mutant,Semaphore,Section,DirectoryObject}(out*, access, attrs*).
 /// The namespace's root directory always exists.
 pub fn open_by_attrs(proc: &Process, out: u64, access: u64, attrs: u64, kind: u32) -> NtStatus {
-    if !ptr_ok(out, 8) {
+    if !out_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
     let name = match attr_name(proc, attrs) {
@@ -416,16 +416,16 @@ pub fn create_link(proc: &Process, out: u64, access: u64, attrs: u64, target: u6
 /// NtQuerySymbolicLinkObject(link, target* (a UNICODE_STRING to fill), length*).
 pub fn query_link(proc: &Process, h: u64, target: u64, ret: u64) -> NtStatus {
     let Some(KernelObjectRef::Link(link)) = crate::nt::process::object(proc, h) else { return status::INVALID_HANDLE };
-    if !ptr_ok(target, 16) {
+    if !out_ok(target, 16) {
         return status::ACCESS_VIOLATION;
     }
     let bytes = link.target.len() * 2;
-    if ptr_ok(ret, 4) {
+    if out_ok(ret, 4) {
         unsafe { core::ptr::write_unaligned(ret as *mut u32, bytes as u32) };
     }
     let max = unsafe { core::ptr::read_unaligned((target + 2) as *const u16) } as usize;
     let buf = unsafe { core::ptr::read_unaligned((target + 8) as *const u64) };
-    if max < bytes || !ptr_ok(buf, bytes) {
+    if max < bytes || !out_ok(buf, bytes) {
         return status::BUFFER_TOO_SMALL;
     }
     unsafe {
@@ -464,7 +464,7 @@ pub fn query_directory(proc: &Process, h: u64, buf: u64, len: u64, single: u64, 
         Some(_) => return STATUS_OBJECT_TYPE_MISMATCH,
         None => return status::INVALID_HANDLE,
     };
-    if !ptr_ok(context, 4) || (returned != 0 && !ptr_ok(returned, 4)) || (len > 0 && !ptr_ok(buf, len as usize)) {
+    if !out_ok(context, 4) || (returned != 0 && !out_ok(returned, 4)) || (len > 0 && !out_ok(buf, len as usize)) {
         return status::ACCESS_VIOLATION;
     }
     let start = if restart as u8 != 0 { 0 } else { (unsafe { core::ptr::read_unaligned(context as *const u32) }) as usize };
@@ -570,7 +570,7 @@ pub fn name_object(proc: &Process, h: u64, name: u64, kind: u64, descriptor: u64
 /// VEIL_OPEN_NAMED(name*, kind, out*, access). A name held by another kind of object
 /// is STATUS_OBJECT_TYPE_MISMATCH.
 pub fn open_named(proc: &Process, name: u64, kind: u64, out: u64, access: u32) -> NtStatus {
-    if !ptr_ok(out, 8) {
+    if !out_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
     let Some(name) = read_name(name).map(|n| own_name(proc, &n)) else { return status::ACCESS_VIOLATION };
@@ -628,14 +628,14 @@ fn answer(out: u64, length: u64, ret: u64, a: i32, b: i32) -> NtStatus {
     if length < 8 {
         return 0xC000_0004u32 as NtStatus; // STATUS_INFO_LENGTH_MISMATCH
     }
-    if !ptr_ok(out, 8) {
+    if !out_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
     unsafe {
         core::ptr::write_unaligned(out as *mut i32, a);
         core::ptr::write_unaligned((out + 4) as *mut i32, b);
     }
-    if ptr_ok(ret, 4) {
+    if out_ok(ret, 4) {
         unsafe { core::ptr::write_unaligned(ret as *mut u32, 8) };
     }
     status::SUCCESS
@@ -694,7 +694,7 @@ pub fn set_timer(proc: &Process, h: u64, due: u64) -> NtStatus {
     t.period.store(period.max(0) as u32, Ordering::Release);
     t.due.store((now + ms).max(1), Ordering::Release);
     crate::sched::futex::wake(crate::nt::io::key_of(&t.due), u32::MAX);
-    if ptr_ok(prev, 1) {
+    if out_ok(prev, 1) {
         unsafe { *(prev as *mut u8) = was as u8 };
     }
     status::SUCCESS
@@ -705,7 +705,7 @@ pub fn cancel_timer(proc: &Process, h: u64, current: u64) -> NtStatus {
     let Some(t) = timer(proc, h) else { return status::INVALID_HANDLE };
     let was = t.check();
     t.due.store(0, Ordering::Release);
-    if ptr_ok(current, 1) {
+    if out_ok(current, 1) {
         unsafe { *(current as *mut u8) = was as u8 };
     }
     status::SUCCESS
@@ -721,7 +721,7 @@ pub fn query_timer(proc: &Process, h: u64, class: u64, out: u64, length: u64, re
     if length < 16 {
         return 0xC000_0004u32 as NtStatus;
     }
-    if !ptr_ok(out, 16) {
+    if !out_ok(out, 16) {
         return status::ACCESS_VIOLATION;
     }
     let state = t.check();
@@ -732,7 +732,7 @@ pub fn query_timer(proc: &Process, h: u64, class: u64, out: u64, length: u64, re
         core::ptr::write_unaligned(out as *mut i64, left);
         core::ptr::write_unaligned((out + 8) as *mut u8, state as u8);
     }
-    if ptr_ok(ret, 4) {
+    if out_ok(ret, 4) {
         unsafe { core::ptr::write_unaligned(ret as *mut u32, 16) };
     }
     status::SUCCESS
@@ -743,7 +743,7 @@ pub fn mutex_call(proc: &Process, op: u64, a: u64, b: u64) -> NtStatus {
     use crate::nt::objects::MutexObject;
     match op {
         0 => {
-            if !ptr_ok(b, 8) {
+            if !out_ok(b, 8) {
                 return status::ACCESS_VIOLATION;
             }
             let m = Arc::new(MutexObject::new(None, false));

@@ -272,7 +272,7 @@ pub fn config_lines() -> String {
         .iter()
         .map(|s| {
             let macs: Vec<String> = s.macs.iter().map(|m| hex(m)).collect();
-            format!("asleep={} {} {} {} {} {}\n", s.id.to_hex(), hex(&s.sign), macs.join(","), s.caps, s.for_work as u8, s.name)
+            format!("asleep={} {} {} {} {} {}\n", s.id.to_hex(), hex(&s.sign), macs.join(","), s.caps, s.for_work as u8, crate::net::distributed::plain_name(&s.name))
         })
         .collect()
 }

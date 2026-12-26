@@ -23,7 +23,7 @@ use spin::Mutex;
 
 use crate::arch::interrupts::syscall_stack_arg as stack;
 use crate::arch::usercopy;
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::process::read_wide;
 use crate::nt::user;
 use crate::nt::winsta::Desktop;
@@ -99,7 +99,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
 }
 
 fn put<T: Copy>(at: u64, v: T) -> NtStatus {
-    if ptr_ok(at, core::mem::size_of::<T>()) && usercopy::put(at, v) { status::SUCCESS } else { status::ACCESS_VIOLATION }
+    if out_ok(at, core::mem::size_of::<T>()) && usercopy::put(at, v) { status::SUCCESS } else { status::ACCESS_VIOLATION }
 }
 
 /// NAME: a window of the calling thread's, or its new title.
@@ -179,7 +179,7 @@ fn take(pid: u32, token: u64, out: u64, buf: u64) -> NtStatus {
         let Some(p) = pending.iter_mut().find(|p| p.token as u64 == token && p.to == pid) else { return status::INVALID_HANDLE };
         (p.message, core::mem::take(&mut p.data))
     };
-    if !data.is_empty() && !(ptr_ok(buf, data.len()) && usercopy::write(buf, &data)) {
+    if !data.is_empty() && !(out_ok(buf, data.len()) && usercopy::write(buf, &data)) {
         return status::ACCESS_VIOLATION;
     }
     put(out, message)

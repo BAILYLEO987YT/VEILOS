@@ -272,6 +272,23 @@ pub unsafe extern "system" fn GetAce(acl: *const u8, index: u32, out: *mut *cons
     }
 }
 
+/// Takes entry `index` out, and closes the gap.
+#[no_mangle]
+pub unsafe extern "system" fn DeleteAce(acl: *mut u8, index: u32) -> Bool {
+    if acl.is_null() {
+        return error(ERROR_INVALID_PARAMETER);
+    }
+    let Some(list) = (unsafe { aces(acl) }) else { return error(ERROR_INVALID_ACL) };
+    let Some(gone) = list.get(index as usize) else { return error(ERROR_INVALID_PARAMETER) };
+    let (at, size, count) = (gone.as_ptr() as *mut u8, gone.len(), list.len() as u16);
+    let after: usize = list[index as usize + 1..].iter().map(|a| a.len()).sum();
+    unsafe {
+        core::ptr::copy(at.add(size), at, after);
+        write_unaligned(acl.add(4) as *mut u16, count - 1);
+    }
+    1
+}
+
 /// A mandatory label: `policy` is what lower integrity levels may not do.
 #[no_mangle]
 pub unsafe extern "system" fn AddMandatoryAce(acl: *mut u8, _rev: u32, flags: u32, policy: u32, label: *const u8) -> Bool {

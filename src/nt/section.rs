@@ -30,7 +30,7 @@ use nt_abi::{status, NtStatus};
 use x86_64::structures::paging::PageTableFlags;
 
 use crate::arch::interrupts::syscall_stack_arg as stack;
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::objects::{KernelObjectRef, SectionObject};
 use crate::sched::process::Process;
 
@@ -220,7 +220,7 @@ pub fn query_section(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
     if length < 24 {
         return 0xC000_0004u32 as NtStatus; // STATUS_INFO_LENGTH_MISMATCH
     }
-    if !ptr_ok(out, 24) || (ret != 0 && !ptr_ok(ret, 8)) {
+    if !out_ok(out, 24) || (ret != 0 && !out_ok(ret, 8)) {
         return status::ACCESS_VIOLATION;
     }
     let attributes = match (&sec.image, &sec.file) {
@@ -278,7 +278,7 @@ fn fits(section: u32, view: u32) -> bool {
 pub fn flush_view(proc: &Arc<Process>, process: u64, base_ptr: u64, size_ptr: u64, iosb: u64) -> NtStatus {
     let Some(target) = process_of(proc, process) else { return status::INVALID_HANDLE };
     let (Some(base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
-    if !ptr_ok(iosb, 16) {
+    if !out_ok(iosb, 16) {
         return status::ACCESS_VIOLATION;
     }
     let Some((section, from, end)) = crate::mm::address_space::with(target.cr3, || crate::nt::demand::section_at(base)) else {
@@ -331,6 +331,10 @@ pub fn map_view(proc: &Arc<Process>, section: u64, process: u64, base_ptr: u64) 
         return status::SECTION_PROTECTION;
     }
     let Some(target) = process_of(proc, process) else { return status::INVALID_HANDLE };
+    // Both are written to once the view is there.
+    if !out_ok(base_ptr, 8) || !out_ok(size_ptr, 8) {
+        return status::ACCESS_VIOLATION;
+    }
     let (Some(want), Some(view)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
     let offset = if offset_ptr != 0 { read_u64(offset_ptr).ok_or(status::ACCESS_VIOLATION).unwrap_or(u64::MAX) } else { 0 };
     if offset == u64::MAX {
@@ -420,7 +424,7 @@ pub fn write_memory(proc: &Arc<Process>, process: u64, addr: u64, buf: u64, size
         }
         done += n as u64;
     }
-    if ptr_ok(written_out, 8) {
+    if out_ok(written_out, 8) {
         unsafe { (written_out as *mut u64).write_unaligned(done) };
     }
     result

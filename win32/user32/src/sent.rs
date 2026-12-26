@@ -179,6 +179,22 @@ pub extern "system" fn InSendMessage() -> Bool {
     HANDLING.lock().iter().any(|h| h.0 == tid) as Bool
 }
 
+/// How the message being handled now came: from another program's SendMessage
+/// (ISMEX_SEND), and whether it has its answer already (ISMEX_REPLIED).
+#[no_mangle]
+pub extern "system" fn InSendMessageEx(_reserved: usize) -> u32 {
+    const ISMEX_SEND: u32 = 1;
+    const ISMEX_REPLIED: u32 = 8;
+    let tid = unsafe { crate::GetCurrentThreadId() };
+    HANDLING.lock().iter().rev().find(|h| h.0 == tid).map_or(0, |h| if h.2 { ISMEX_SEND | ISMEX_REPLIED } else { ISMEX_SEND })
+}
+
+/// Has the window's program stopped taking its messages?
+#[no_mangle]
+pub extern "system" fn IsHungAppWindow(hwnd: Hwnd) -> Bool {
+    owner(hwnd).is_some_and(|o| o.2) as Bool
+}
+
 /// Answer the message being handled now, before its procedure returns.
 #[no_mangle]
 pub extern "system" fn ReplyMessage(result: i64) -> Bool {

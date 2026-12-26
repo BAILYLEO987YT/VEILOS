@@ -13,7 +13,7 @@ and says how far it got and what stopped it (BROWSER_DESIGN.md, stage B0):
 Exit status: 0 if every target did what it should.
 
 It builds a kernel that starts what QEMU tells it to (tools/build.sh
---autorun), downloads the pinned browser builds the targets need (about 720 MB
+--autorun), downloads the pinned browser builds the targets need (about 1.3 GB
 for all of them, checked against the hashes below), and makes a disk of them
 and storage/. All of it is kept in target/rig/; each run's whole serial log
 and last screen are in target/rig/runs/TARGET/.
@@ -49,8 +49,12 @@ RIG = os.path.join(REPO, "target", "rig")
 SOURCES = os.path.join(REPO, "tools", "rig")
 CHROMIUM = "https://storage.googleapis.com/chromium-browser-snapshots/Win_x64/1779442/"
 
-# What a target can need: name -> (URL, SHA-256, folder in the zip or None for
-# a plain file, path on the disk).
+# What a target can need: name -> (URL, SHA-256, folder in the zip, None for
+# a plain file or INSTALLER for one to take a browser out of (rig_unpack.py),
+# path on the disk).
+INSTALLER = object()
+# In place of a folder: the zip has the program itself at its top.
+LOOSE = object()
 DOWNLOADS = {
     "chrome": (CHROMIUM + "chrome-win.zip", "043caaaddedf91cc416a1e42afc357cf2f9420123575ad77aa12f93291995125",
                "chrome-win", "/rig/chrome"),
@@ -58,6 +62,13 @@ DOWNLOADS = {
                       "content-shell", "/rig/content_shell"),
     "node": ("https://nodejs.org/dist/v26.15.1/win-x64/node.exe", "b1ace379282a421fdd144e7b4b6870bec23daba268f8919e3405b307d7c5500e",
              None, "/rig/node/node.exe"),
+    # Edge 159.0.4402.78 (stable), from https://edgeupdates.microsoft.com/api/products,
+    # which has the hash too. Microsoft keeps a version's file for a time only.
+    "edge": ("https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/ebc5f4e8-0890-4f7a-9c48-c2bc1da1507f/MicrosoftEdgeEnterpriseX64.msi",
+             "6790c7b0e428dae4900a1d140a5385f780217386eecf3afa1f5ae34a46adbd26", INSTALLER, "/rig/edge"),
+    # Brave 1.101.68 (stable), from its releases on GitHub, which have the hash too.
+    "brave": ("https://github.com/brave/brave-browser/releases/download/v1.101.68/brave-v1.101.68-win32-x64.zip",
+              "3b0d195a71f5264e5bd22195adc22cd7d97ec1189b217d6e9c1a7b1dab6db891", LOOSE, "/rig/brave"),
 }
 
 
@@ -101,9 +112,10 @@ ACCOUNTS = ("# VEILOS users v2 - do not edit by hand\n@setup=done\n"
 
 # Programs in containers may read and run these, as what's in C:\\Program Files:
 # what an installer sets up, or icacls /grant "*S-1-15-2-2:(OI)(CI)(RX)". Chrome's
-# network process isn't started in its container otherwise, there or on Windows.
+# network process isn't started in its container otherwise, there or on Windows,
+# and Edge, whose pages are in containers too, shows none.
 ACCESS = ("# VEILOS access lists - path, how (- or c cut off, o open), entries (a|d flags rights sid), label (flags policy level)\n"
-          "/rig/chrome\t-\ta 3 1200a9 010200000000000f0200000002000000\t\n")
+          + "".join("/rig/%s\t-\ta 3 1200a9 010200000000000f0200000002000000\t\n" % b for b in ("chrome", "edge", "brave")))
 
 BROWSER_FLAGS = "--no-sandbox --disable-gpu --enable-logging=stderr --user-data-dir=C:\\home\\rig\\profile"
 # A child process gives up when the browser hasn't answered it for 15 seconds,
@@ -127,6 +139,9 @@ TARGETS = {
     "old1": Target(
         "system calls by number: the old ones refused, the others given bad addresses (win32/tests/w69)",
         "/tests/old1.exe", expect=(r"old1: pass",)),
+    "only1": Target(
+        "memory a program may only read, given to system calls to write to (win32/tests/w71)",
+        "/tests/only1.exe", expect=(r"only1: ok",)),
     "node": Target(
         "Node 26: V8, workers, sockets, pipes and child processes, without a browser",
         "/rig/node/node.exe", "C:\\rig\\node.js", needs="node",
@@ -144,6 +159,9 @@ TARGETS = {
     "tsf1": Target(
         "the Text Services Framework, and keys typed through it (win32/tests/w61)",
         "/tests/tsf1.exe", "keys", drive=lambda hands: use_tsf1(hands), expect=(r"tsf1: ok",)),
+    "keys1": Target(
+        "each key's character comes with it, however late a program looks",
+        "/tests/keys1.exe", drive=lambda hands: use_keys1(hands), expect=(r"keys1: ok",)),
     "content_shell": Target(
         "Chromium's engine in one process, showing a page",
         "/rig/content_shell/content_shell.exe", "--single-process " + BROWSER_FLAGS + " file:///C:/rig/page.html",
@@ -213,6 +231,52 @@ TARGETS = {
         steps=(("the page loaded", r"RIG tab 1 round 1"), ("ten tabs", r"RIG tab 10 round 1"), ("closing", r"^\[AUTORUN\] exit 0x0"))),
 }
 
+# Edge and Brave are Chromium with parts of their own: the same checks.
+for _name, _called, _run, _dll in (("edge", "Microsoft Edge", "/rig/edge/msedge.exe", "msedge.dll"), ("brave", "Brave", "/rig/brave/brave.exe", "chrome.dll")):
+    # (rend1.exe, which chrome-renderer runs, starts Chrome.)
+    for _of in [n for n in TARGETS if n.startswith("chrome") and n != "chrome-renderer"]:
+        _t = TARGETS[_of]
+        TARGETS[_of.replace("chrome", _name)] = dataclasses.replace(
+            _t, about=_t.about.replace("Chromium", _called), run=_run, needs=_name,
+            steps=tuple((_dll + " loaded", r"\[MODULES\] %s at " % re.escape(_dll)) if s[0] == "chrome.dll loaded" else s for s in _t.steps))
+
+# Brave loads a page headless, but never carries out --dump-dom or --screenshot
+# (1.101.68, on Linux too). So the page's own script says it's there, and
+# there's no way to show brave-local's page, which has none.
+del TARGETS["brave-local"]
+for _name, _about in ("brave", "Brave, headless: load a page"), ("brave-sandbox", "the same with its sandbox"):
+    TARGETS[_name] = dataclasses.replace(TARGETS[_name], about=_about, args=TARGETS[_name].args.replace("--dump-dom ", ""),
+                                         expect=(r'"rig page 42", source: file:///C:/rig/page\.html',), stays=True)
+for _name, _about in ("brave-https", "Brave, headless: load a page over HTTPS"), ("brave-sandbox-https", "the same with its sandbox"):
+    TARGETS[_name] = dataclasses.replace(TARGETS[_name], about=_about, args=re.sub(r"--screenshot=\S+ ", "", TARGETS[_name].args), stays=True, files=(), check=None)
+# Brave has no showSaveFilePicker, by its makers' choice: a link is saved.
+_t = TARGETS["brave-daily"]
+TARGETS["brave-daily"] = dataclasses.replace(_t, drive=lambda hands: use_daily(hands, brave=True), check=lambda home: kept(home, DOWNLOAD),
+                                             steps=tuple(s for s in _t.steps if s[0] != "saving a file"))
+TARGETS["brave-tabs"] = dataclasses.replace(TARGETS["brave-tabs"], drive=lambda hands: use_tabs(hands, brave=True))
+# Brave's network process has no container unless it's asked for
+# (--enable-features=NetworkServiceSandbox): the other processes' sandbox is
+# what there is to see.
+for _name in [n for n in TARGETS if n.startswith("brave-sandbox")]:
+    TARGETS[_name] = dataclasses.replace(TARGETS[_name], logged=(r"\[SANDBOX\] pid \d+: refused ",))
+# Brave tells sites a wrong place for their page on the screen, by which the
+# rig clicks. Only that protection is off here.
+for _name in [n for n in TARGETS if n.startswith("brave")]:
+    _args = lambda args: args.replace(" --no-first-run", " --disable-features=BraveBlockScreenFingerprinting --no-first-run")
+    _t = TARGETS[_name]
+    TARGETS[_name] = dataclasses.replace(_t, args=_args(_t.args), then=tuple(map(_args, _t.then)), beside=tuple(map(_args, _t.beside)))
+
+# Edge and Brave try Windows' software 3D (WARP) first, which VEILOS doesn't
+# have. The graphics process says so and ends; when the browser's main thread is
+# busy, as it is while it starts, it sees the end first, drops the message unread
+# and starts another: 3 to 74 times, with no page drawn and no click heard
+# meanwhile. So where there's a window they're told not to try. (Those without
+# one still do, and get there.)
+for _name, _t in list(TARGETS.items()):
+    if _name.startswith(("edge", "brave")) and _t.drive:
+        _args = lambda args: args.replace("--disable-gpu ", "--disable-gpu --disable-software-rasterizer ")
+        TARGETS[_name] = dataclasses.replace(_t, args=_args(_t.args), then=tuple(map(_args, _t.then)), beside=tuple(map(_args, _t.beside)))
+
 EXIT_NAMES = {
     0x80000003: "breakpoint: a failed check in the program",
     0xC0000005: "access violation",
@@ -265,7 +329,7 @@ def fetch(name):
     url, want, folder, _ = DOWNLOADS[name]
     # The hash names the folder, so a new pin is a new download.
     home = os.path.join(RIG, "downloads", "%s-%s" % (name, want[:12]))
-    result = os.path.join(home, folder or os.path.basename(url))
+    result = os.path.join(home, "browser" if folder in (INSTALLER, LOOSE) else folder or os.path.basename(url))
     if os.path.exists(result):
         return result
     os.makedirs(home, exist_ok=True)
@@ -278,13 +342,21 @@ def fetch(name):
         if got != want:
             os.remove(part)
             sys.exit("%s: its SHA-256 is %s, not %s" % (url, got, want))
-    if folder:
+    if folder is INSTALLER:
+        import rig_unpack
+        say("unpacking %s (a minute or two)..." % name)
+        unpacked = os.path.join(home, "unpacking")
+        shutil.rmtree(unpacked, ignore_errors=True)
+        rig_unpack.unpack(part, unpacked)
+        os.rename(unpacked, result)
+        os.remove(part)
+    elif folder:
         unpacked = os.path.join(home, "unpacking")
         shutil.rmtree(unpacked, ignore_errors=True)
         with zipfile.ZipFile(part) as z:
             z.extractall(unpacked)
-        os.rename(os.path.join(unpacked, folder), result)
-        shutil.rmtree(unpacked)
+        os.rename(unpacked if folder is LOOSE else os.path.join(unpacked, folder), result)
+        shutil.rmtree(unpacked, ignore_errors=True)
         os.remove(part)
     else:
         os.rename(part, result)
@@ -315,19 +387,19 @@ def make_disk(needs, adds):
 DOWNLOAD = b"".join(hashlib.sha256(b"rig %d" % i).digest() for i in range(8 * 1024))
 
 
-def serve_https():
-    """tools/rig over HTTPS: (its port, its key's hash for Chrome). The
+def serve_https(home):
+    """tools/rig over HTTPS, for the run in `home`: (its port, its key's hash for Chrome). The
     certificate is made anew each time, and Chrome is told of this one key:
     with any other it would refuse the page. What it's asked, and when, is
-    in server.log: each connection by its port."""
-    key, cert = os.path.join(RIG, "https.key"), os.path.join(RIG, "https.pem")
+    in its server.log: each connection by its port."""
+    key, cert = os.path.join(home, "https.key"), os.path.join(home, "https.pem")
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
                     "-subj", "/CN=VEILOS test rig", "-addext", "subjectAltName=IP:10.0.2.2", "-keyout", key, "-out", cert],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     public = subprocess.run(["openssl", "x509", "-in", cert, "-pubkey", "-noout"], check=True, stdout=subprocess.PIPE).stdout
     der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "der"], input=public, check=True, stdout=subprocess.PIPE).stdout
 
-    log = open(os.path.join(RIG, "server.log"), "w", buffering=1)
+    log = open(os.path.join(home, "server.log"), "w", buffering=1)
 
     class Logged(http.server.SimpleHTTPRequestHandler):
         def log_message(self, what, *args):
@@ -450,10 +522,10 @@ def tones(path, *frequencies):
     return counts
 
 
-def kept(home):
+def kept(home, saved=b"saved by the page\n"):
     """What chrome-daily should have left."""
     wrong = []
-    for name, want in (("saved.txt", b"saved by the page\n"), ("rig.bin", DOWNLOAD)):
+    for name, want in (("saved.txt", saved), ("rig.bin", DOWNLOAD)):
         path = os.path.join(home, name)
         if not os.path.exists(path):
             wrong.append("there's no " + name)
@@ -472,10 +544,10 @@ class Stuck(Exception):
     pass
 
 
-def tell_qemu(home, *commands):
+def tell_qemu(home, *commands, seconds=10):
     """QMP commands to the VM of the run in `home`."""
     with socket.socket(socket.AF_UNIX) as s:
-        s.settimeout(10)
+        s.settimeout(seconds)
         # Relative: a socket's path can't be longer than 107 bytes.
         s.connect(os.path.relpath(os.path.join(home, "qmp")))
         answers = s.makefile("r")
@@ -516,7 +588,7 @@ class Hands:
     def input(self, *events):
         tell_qemu(self.home, {"execute": "input-send-event", "arguments": {"events": list(events)}})
 
-    def by(self, dx, dy, step=100):
+    def by(self, dx, dy, step=100, pause=0.03):
         """A mouse moves by distances: in steps small enough for its packets."""
         steps = max(1, -(-max(abs(dx), abs(dy)) // step))
         x = y = 0
@@ -524,7 +596,7 @@ class Hands:
             nx, ny = dx * i // steps, dy * i // steps
             self.input({"type": "rel", "data": {"axis": "x", "value": nx - x}}, {"type": "rel", "data": {"axis": "y", "value": ny - y}})
             x, y = nx, ny
-            time.sleep(0.03)
+            time.sleep(pause)
 
     def move(self, x, y, step=100):
         if self.at is None:
@@ -572,6 +644,15 @@ class Hands:
         tell_qemu(self.home, {"execute": "screendump", "arguments": {"filename": name + ".png", "format": "png"}})
         return read_png(os.path.join(self.home, name + ".png"))[2]
 
+    def strip(self, top, bottom):
+        """These rows of the screen, as bytes."""
+        tell_qemu(self.home, {"execute": "screendump", "arguments": {"filename": "strip.ppm", "format": "ppm"}})
+        with open(os.path.join(self.home, "strip.ppm"), "rb") as f:
+            data = f.read()
+        width, height = map(int, data.split(None, 3)[1:3])
+        rows = data[-width * height * 3:]
+        return rows[top * width * 3:bottom * width * 3]
+
 
 # What tools/rig/rig.js logs.
 PLACED = r"RIG placed (-?\d+) (-?\d+) (\d+) (\d+) window (-?\d+) (-?\d+) (\d+) (\d+)((?: \w+ -?\d+ -?\d+)+)"
@@ -595,6 +676,42 @@ class Page:
         self.window = n[4:8]
         for name, x, y in re.findall(r"(\w+) (-?\d+) (-?\d+)", spots):
             setattr(self, name, (self.x + int(x), self.y + int(y)))
+
+
+def new_tab(hands, hidden):
+    """Open a tab and wait until it can be typed in; `hidden` is what the one
+    before logs as it's covered: what's typed earlier goes to that one."""
+    # Edge's new tab page is a site's. When it can't be had, as here, Edge
+    # shows a page of its own instead, and starts the address bar afresh:
+    # what was typed by then is gone.
+    gave_up = lambda: len(re.findall(r"ERROR[^\n]* https://ntp\.msn\.com/edge/ntp", hands.log()))
+    before = gave_up()
+    hands.key("ctrl-t")
+    hands.wait(hidden, 60)
+    if re.search(r"^run=.*/msedge\.exe$", open(os.path.join(hands.home, "request")).read(), re.M):
+        end = time.monotonic() + 60
+        while gave_up() == before:
+            if time.monotonic() > end:
+                raise Stuck("Edge's new tab page doesn't give up on its site")
+            time.sleep(0.3)
+    time.sleep(3)
+
+
+def open_address(hands, page, address):
+    """Type an address and open it, with Enter only once the address bar has
+    taken all of it: Chromium that's still behind may open an address from
+    its history that begins like it (on Linux too)."""
+    hands.type(address)
+    looks, since, end = [], time.monotonic(), time.monotonic() + 60
+    while time.monotonic() - since < 3:
+        if time.monotonic() > end:
+            raise Stuck("the address bar doesn't come to rest")
+        look = hands.strip(page.y - 44, page.y - 4)
+        if look not in looks[-2:]:  # the caret blinks
+            looks.append(look)
+            since = time.monotonic()
+        time.sleep(0.2)
+    hands.key("ret")
 
 
 def expect_colour(hands, name, at, want):
@@ -680,8 +797,9 @@ def use_lock(hands, page):
         for _ in range(4):
             # Chrome puts the pointer back only when it's near the edge of the
             # page, which stops it, as on Windows: a hand that jumped over
-            # what's left would lose the rest. (lock1 is the harder test.)
-            hands.by(-300, 40, step=20)
+            # what's left would lose the rest, as would one too fast for a
+            # Chrome that's kept waiting. (lock1 is the harder test.)
+            hands.by(-300, 40, step=20, pause=0.1)
             time.sleep(0.5)
         hands.type("M")
         m = hands.wait(r"RIG moved (-?\d+) (-?\d+) in")
@@ -695,6 +813,12 @@ def use_tsf1(hands):
     """tsf1.exe: keys are traced, and typed all the same."""
     hands.wait(r"tsf1: type", 120)
     hands.type("ab")
+
+
+def use_keys1(hands):
+    """keys1.exe: keys typed while it's busy."""
+    hands.wait(r"keys1: type", 120)
+    hands.type("abcdefgh")
 
 
 def use_lock1(hands):
@@ -784,7 +908,7 @@ def use_chrome(hands):
     hands.wait(r"^\[AUTORUN\] exit 0x0", 60)
 
 
-def use_daily(hands):
+def use_daily(hands, brave=False):
     """daily.html: sound, files, a second Chrome, a second tab; then closed and
     started again."""
     hands.wait(r"RIG remembers no cookie local 0 database 0", 200)
@@ -799,13 +923,27 @@ def use_daily(hands):
     hands.type("C:\\rig\\page.html\n")
     with open(os.path.join(SOURCES, "page.html"), "rb") as f:
         hands.wait(r"RIG chose page\.html " + hashlib.sha256(f.read()).hexdigest())
-    hands.click(*page.save)
+    if not brave:
+        hands.click(*page.save)
+    else:
+        hands.click(*page.download, "right")
+        time.sleep(2)
+        hands.picture("link")
+        hands.type("k")  # Save link as...
     time.sleep(5)
     hands.picture("saving")
     hands.key("ctrl-a")
     hands.type("C:\\home\\rig\\saved.txt\n")
-    hands.wait(r"RIG saved saved\.txt")
+    if not brave:
+        hands.wait(r"RIG saved saved\.txt")
+    else:
+        time.sleep(3)
     hands.click(*page.download)
+    if brave:
+        # Brave asks where each download goes, unless told not to.
+        time.sleep(5)
+        hands.key("ctrl-a")
+        hands.type("C:\\home\\rig\\Downloads\\rig.bin\n")
     # That done, Chrome is started a second time (`beside`): it hands what it
     # was to open to the one running, and ends.
     # (In any order.)
@@ -822,10 +960,8 @@ def use_daily(hands):
     hands.wait(r"RIG visible")
     hands.picture("downloaded")
     # A tab of its own, and back.
-    hands.key("ctrl-t")
-    hands.wait(r"RIG hidden")
-    time.sleep(3)
-    hands.type("https://10.0.2.2:%d/tab.html\n" % hands.port)
+    new_tab(hands, r"RIG hidden")
+    open_address(hands, page, "https://10.0.2.2:%d/tab.html" % hands.port)
     hands.wait(r"RIG another tab", 60)
     hands.picture("tabs")
     hands.key("ctrl-w")
@@ -837,22 +973,30 @@ def use_daily(hands):
     page = Page(hands)
     hands.picture("again")
     close()
+    if brave:
+        close_all(hands)  # it opened the last time's tab again too
     hands.wait(r"^\[AUTORUN\] exit 0x0", 60)
 
 
+def close_all(hands):
+    """Brave asks whether to close several tabs at once."""
+    time.sleep(3)
+    hands.picture("closing")
+    hands.key("ret")
+
+
 TABS = 10
-# How long chrome-tabs goes on (--minutes).
+# How long the -tabs targets go on (--minutes).
 minutes = 5
 
 
-def use_tabs(hands):
+def use_tabs(hands, brave=False):
     """Ten of busy.html in tabs, going from one to the next, for `minutes`:
     each goes on with its rounds, and none finds anything wrong."""
     page = Page(hands, 200)
     for n in range(2, TABS + 1):
-        hands.key("ctrl-t")
-        time.sleep(3)
-        hands.type("https://10.0.2.2:%d/busy.html#%d\n" % (hands.port, n))
+        new_tab(hands, r"RIG tab %d hidden" % (n - 1))
+        open_address(hands, page, "https://10.0.2.2:%d/busy.html#%d" % (hands.port, n))
         hands.wait(r"RIG tab %d round 1\D" % n, 90)
 
     def rounds():
@@ -873,6 +1017,8 @@ def use_tabs(hands):
         before = now
         hands.picture("tabs")
     hands.click(page.x + page.width - 23, max(page.window[1], 0) + 20)
+    if brave:
+        close_all(hands)
     hands.wait(r"^\[AUTORUN\] exit 0x0", 120)
 
 
@@ -886,6 +1032,15 @@ def screenshot(home, name):
         say("no screenshot: %s" % e)
 
 
+def keep_memory(home):
+    """Leave the VM's memory and CPUs as memory.elf in its folder, for gdb:
+    what a program that got stuck was waiting for is only there."""
+    try:
+        tell_qemu(home, {"execute": "dump-guest-memory", "arguments": {"paging": False, "protocol": "file:memory.elf"}}, seconds=600)
+    except (OSError, ValueError) as e:
+        say("its memory wasn't kept: %s" % e)
+
+
 def boot(name, target, disk, options):
     """Run `target` in a VM: (its serial log, whether time ran out, where
     using it got stuck)."""
@@ -895,7 +1050,7 @@ def boot(name, target, disk, options):
     serial = os.path.join(home, "serial.log")
     runs, port = [target.args, *target.then], None
     if "{port}" in runs[0]:
-        port, key = serve_https()
+        port, key = serve_https(home)
         fill = lambda args: args.format(port=port, key=key)
         runs = [fill(args) for args in runs]
     else:
@@ -927,6 +1082,8 @@ def boot(name, target, disk, options):
          # A sound card; what it plays is kept.
          "-audiodev", "wav,id=sound,path=sound.wav,out.frequency=48000,out.channels=2,out.format=s16",
          "-device", "intel-hda", "-device", "hda-output,audiodev=sound",
+         # The start of every packet, by which server.log can be checked.
+         *(["-object", "filter-dump,id=packets,netdev=net0,file=net.pcap,maxlen=128"] if port else []),
          "-qmp", "unix:qmp,server=on,wait=off", "-serial", "file:serial.log"],
         cwd=home, stdin=subprocess.DEVNULL, stdout=open(os.path.join(home, "qemu.log"), "w"), stderr=subprocess.STDOUT)
     end = time.monotonic() + (options.timeout or target.timeout)
@@ -970,6 +1127,8 @@ def boot(name, target, disk, options):
                 stuck.append("the rig wasn't done with it yet")
         if qemu.poll() is None:
             screenshot(home, "screen.png")
+            if options.keep_memory and (stuck or timed_out):
+                keep_memory(home)
     finally:
         if qemu.poll() is None:
             qemu.kill()
@@ -1123,10 +1282,11 @@ def main():
     ap.add_argument("--performance", action="store_true", help="hold it in Performance Mode")
     ap.add_argument("--zero", action="store_true", help="missing functions return 0 instead of ending it")
     ap.add_argument("--timeout", type=int, metavar="SECONDS", help="for each target, boot included")
-    ap.add_argument("--minutes", type=int, default=5, help="how long chrome-tabs goes on, once they're open (default %(default)s)")
+    ap.add_argument("--minutes", type=int, default=5, help="how long the -tabs targets go on, once they're open (default %(default)s)")
     ap.add_argument("--cpus", type=int, default=2, help="each VM's (default 2: programs run on all but the first)")
     ap.add_argument("--memory", default="4G", help="each VM's (default 4G)")
     ap.add_argument("--jobs", type=int, default=max(1, min(3, (os.cpu_count() or 2) // 2)), help="VMs at once (default %(default)s)")
+    ap.add_argument("--keep-memory", action="store_true", help="of a VM that got stuck, keep the memory too (memory.elf, as large as --memory)")
     ap.add_argument("--no-build", action="store_true", help="use the kernel already built")
     options = ap.parse_args()
     global minutes
@@ -1152,6 +1312,16 @@ def main():
         sys.exit("QEMU isn't installed (qemu-system-x86_64)")
 
     os.makedirs(RIG, exist_ok=True)
+    # The disk is made anew each time: another rig's VMs would find it changed
+    # while they read it, and their programs crash. (Held until this ends.)
+    busy = open(os.path.join(RIG, "busy"), "w")
+    try:
+        import fcntl
+        fcntl.flock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except ImportError:
+        pass  # Windows
+    except OSError:
+        sys.exit("a test rig is running in " + os.path.relpath(RIG) + " already: wait for it, or use another checkout")
     if runs_old_code():
         say("WARNING: this QEMU sometimes runs old code after a program has changed it, which can\n"
             "crash Chrome's pages. That isn't VEILOS's doing. QEMU 8.2.6, 9.0.2, 9.1 and later don't.")

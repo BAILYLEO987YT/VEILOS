@@ -386,6 +386,19 @@ unsafe fn create(ex: u32, class: Name, name: u64, style: u32, x: i32, y: i32, w:
     if state().get(hwnd).is_none() {
         return 0;
     }
+    // Made maximized (WS_MAXIMIZE): it has that place from the start, shown
+    // or not, and goes back to the one it was given.
+    if kernel && style & (WS_MAXIMIZE | WS_MINIMIZE) == WS_MAXIMIZE {
+        if let Some(w) = state().get_mut(hwnd) {
+            w.maximized = true;
+        }
+        publish(hwnd);
+        unsafe { crate::VeilUserShowWindow(hwnd, 6) };
+        geometry_changed(hwnd);
+        if state().get(hwnd).is_none() {
+            return 0;
+        }
+    }
     publish(hwnd);
     if want_visible {
         ShowWindow(hwnd, 5);
@@ -1918,6 +1931,20 @@ pub unsafe extern "system" fn GetWindowPlacement(hwnd: Hwnd, out: *mut i32) -> B
 pub unsafe extern "system" fn SetWindowPlacement(hwnd: Hwnd, p: *const i32) -> Bool {
     let r = unsafe { [*p.add(7), *p.add(8), *p.add(9), *p.add(10)] };
     let show = unsafe { *p.add(2) };
+    let maximized = state().get(hwnd).filter(|w| w.kernel && w.maximized).map(|w| (w.normal_frame, w.popup || w.bare()));
+    if let Some((f, bare)) = maximized {
+        // It stays where it is: this is where it goes back to.
+        let (dx, dy) = if bare { (0, 0) } else { (DESK_BORDER, DESK_TITLE) };
+        let own = WindowPlace {
+            x: r[0] + f[0] - dx,
+            y: r[1] + f[1] - dy,
+            w: (r[2] - r[0] - f[0] - f[2]).max(1) as u32,
+            h: (r[3] - r[1] - f[1] - f[3]).max(1) as u32,
+        };
+        unsafe { crate::VeilUserSetPos(hwnd, &own, 4) };
+        ShowWindow(hwnd, show);
+        return 1;
+    }
     set_window_pos(hwnd, 0, r[0], r[1], r[2] - r[0], r[3] - r[1], SWP_NOZORDER | SWP_NOACTIVATE);
     ShowWindow(hwnd, show);
     1

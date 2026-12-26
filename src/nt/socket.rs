@@ -32,8 +32,9 @@ use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address};
 use spin::Mutex;
 
 use crate::arch::interrupts::syscall_stack_arg as stack;
+use crate::arch::usercopy;
 use crate::net::network::{NetworkStack, NETWORK};
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::objects::KernelObjectRef;
 use crate::security::capability::Capability;
 use crate::sched::process::Process;
@@ -346,7 +347,7 @@ pub(super) fn sockaddr((ip, port): ([u8; 4], u16)) -> [u8; 16] {
 }
 
 fn write_sockaddr(p: u64, at: ([u8; 4], u16)) {
-    if p == 0 || !ptr_ok(p, 16) {
+    if p == 0 || !out_ok(p, 16) {
         return;
     }
     let b = sockaddr(at);
@@ -376,7 +377,7 @@ fn own_ip() -> [u8; 4] {
 }
 
 fn write_out(p: u64, v: u64) {
-    if p != 0 && ptr_ok(p, 8) {
+    if p != 0 && out_ok(p, 8) {
         unsafe { (p as *mut u64).write_unaligned(v) };
     }
 }
@@ -493,7 +494,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
 
 fn create(proc: &Process, kind: u32, out: u64) -> Res<()> {
     let obj = SocketObj::open(kind)?;
-    if !ptr_ok(out, 8) {
+    if !out_ok(out, 8) {
         return Err(WSAEFAULT);
     }
     let h = proc.handles.lock().allocate_ref(KernelObjectRef::Socket(obj), 0x001F_01FF, 0);
@@ -728,7 +729,7 @@ pub(super) fn take_connection(s: &SocketObj) -> Option<Res<(Conn, ([u8; 4], u16)
 }
 
 fn accept(proc: &Process, s: &SocketObj, out: u64, sa: u64) -> Res<()> {
-    if !ptr_ok(out, 8) {
+    if !out_ok(out, 8) {
         return Err(WSAEFAULT);
     }
     let (obj, peer) = accept_one(s, s.nonblocking.load(Ordering::Relaxed), None)?;
@@ -849,7 +850,7 @@ pub(super) fn send_udp(s: &SocketObj, data: &[u8], to: Option<([u8; 4], u16)>) -
 pub(super) const MSG_PEEK: u32 = 2;
 
 fn recv_user(s: &SocketObj, buf: u64, len: usize, flags: u32, from: Option<u64>) -> Res<usize> {
-    if len > 0 && !ptr_ok(buf, len) {
+    if len > 0 && !out_ok(buf, len) {
         return Err(WSAEFAULT);
     }
     let nonblocking = s.nonblocking.load(Ordering::Relaxed);
@@ -1108,7 +1109,7 @@ pub(crate) fn readiness(s: &SocketObj) -> u32 {
 /// Entries of { handle: u64, wanted: u32, got: u32 }; the count of entries
 /// with something to report. `timeout` is milliseconds, u64::MAX for ever.
 fn poll(proc: &Process, list: u64, count: usize, timeout: u64) -> Res<usize> {
-    if count > 4096 || (count > 0 && !ptr_ok(list, count * 16)) {
+    if count > 4096 || (count > 0 && !out_ok(list, count * 16)) {
         return Err(WSAEFAULT);
     }
     let mut sockets = Vec::with_capacity(count);
@@ -1121,9 +1122,12 @@ fn poll(proc: &Process, list: u64, count: usize, timeout: u64) -> Res<usize> {
         let mut n = 0;
         for (i, s) in sockets.iter().enumerate() {
             let p = list + i as u64 * 16;
-            let wanted = unsafe { ((p + 8) as *const u32).read_unaligned() };
+            // It can be a long wait: the list may be gone or read-only by now.
+            let Some(wanted) = usercopy::get::<u32>(p + 8) else { return Some(Err(WSAEFAULT)) };
             let got = readiness(s) & (wanted | POLL_ERROR | POLL_HUP);
-            unsafe { ((p + 12) as *mut u32).write_unaligned(got) };
+            if !usercopy::put(p + 12, got) {
+                return Some(Err(WSAEFAULT));
+            }
             n += (got != 0) as usize;
         }
         (n > 0).then_some(Ok(n))
@@ -1240,7 +1244,7 @@ fn resolve_user(proc: &Process, name: u64, out: u64, max: usize) -> Res<usize> {
         text.push(b);
     }
     let Ok(text) = core::str::from_utf8(&text) else { return Err(WSAHOST_NOT_FOUND) };
-    if max > 0 && !ptr_ok(out, max * 4) {
+    if max > 0 && !out_ok(out, max * 4) {
         return Err(WSAEFAULT);
     }
     let named = crate::native::net::may_resolve(proc, text).map_err(|_| WSAEACCES)?;

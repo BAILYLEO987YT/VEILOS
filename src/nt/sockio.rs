@@ -23,7 +23,7 @@ use nt_abi::{status, NtStatus};
 use spin::Mutex;
 
 use crate::arch::usercopy;
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::io::{self, Request, Waiting};
 use crate::nt::socket::*;
 use crate::sched::futex;
@@ -328,7 +328,8 @@ fn watcher() {
 
 // -----| the call |-----
 
-fn buffers_of(at: u64, count: u64) -> Res<Vec<(u64, usize)>> {
+/// The buffers listed at `at`, for reading, or (`filled`) to be written to.
+fn buffers_of(at: u64, count: u64, filled: bool) -> Res<Vec<(u64, usize)>> {
     if count > MAX_BUFFERS {
         return Err(WSAEINVAL);
     }
@@ -339,7 +340,7 @@ fn buffers_of(at: u64, count: u64) -> Res<Vec<(u64, usize)>> {
     for i in 0..count {
         let len = unsafe { ((at + i * 16) as *const u32).read_unaligned() } as usize;
         let p = unsafe { ((at + i * 16 + 8) as *const u64).read_unaligned() };
-        if len > 0 && !ptr_ok(p, len) {
+        if !(if filled { out_ok(p, len) } else { ptr_ok(p, len) }) {
             return Err(WSAEFAULT);
         }
         list.push((p, len));
@@ -366,10 +367,10 @@ pub fn begin(proc: &Process, s: &Arc<SocketObj>, args: u64) -> Res<NtStatus> {
         return Err(WSAEFAULT);
     }
     let a = unsafe { core::ptr::read_unaligned(args as *const SocketIo) };
-    if !ptr_ok(a.iosb, 16) {
+    if !out_ok(a.iosb, 16) {
         return Err(WSAEFAULT);
     }
-    let buffers = buffers_of(a.buffers, a.count)?;
+    let buffers = buffers_of(a.buffers, a.count, matches!(a.kind, abi::ACCEPT | abi::RECV))?;
     let mut to = None;
     let work = match a.kind {
         abi::ACCEPT => {
@@ -394,7 +395,7 @@ pub fn begin(proc: &Process, s: &Arc<SocketObj>, args: u64) -> Res<NtStatus> {
             Work::Connect { data: gather(&buffers)? }
         }
         abi::RECV => {
-            if a.address != 0 && (!ptr_ok(a.address, 16) || !ptr_ok(a.address_length, 4)) {
+            if a.address != 0 && (!out_ok(a.address, 16) || !out_ok(a.address_length, 4)) {
                 return Err(WSAEFAULT);
             }
             Work::Recv { buffers, flags: a.flags, from: a.address, from_length: a.address_length }

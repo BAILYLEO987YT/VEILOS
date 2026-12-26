@@ -251,8 +251,13 @@ impl Mapped {
         Some(s)
     }
 
+    /// The `len` bytes at `rva`.
+    pub fn bytes(&self, rva: u64, len: usize) -> Option<alloc::vec::Vec<u8>> {
+        self.at(rva, len as u64).map(|a| unsafe { core::slice::from_raw_parts(a as *const u8, len) }.to_vec())
+    }
+
     /// (rva, size) of data directory `index`.
-    fn data_dir(&self, index: u64) -> Option<(u32, u32)> {
+    pub fn data_dir(&self, index: u64) -> Option<(u32, u32)> {
         let d = self.u32(0x3C)? as u64 + 24 + 112 + index * 8;
         Some((self.u32(d)?, self.u32(d + 4)?))
     }
