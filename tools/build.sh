@@ -23,7 +23,8 @@
 # QEMU names (src/sys/autorun.rs), in target/autorun/ so that it's never taken
 # for a normal one.
 #
-# --features LIST builds the kernel with those cargo features (fs-crash-test).
+# --features LIST builds the kernel with those cargo features (fs-crash-test,
+# heap-trace).
 # --bios or --uefi makes only that kind. The image builder (tools/mkimage) is
 # a host program run from outside the repo, so the kernel's .cargo/config.toml
 # (bare-metal target, build-std) doesn't apply to it. It needs a nightly from
@@ -57,7 +58,11 @@ done
 [ -n "$kinds" ] || kinds="--bios --uefi"
 toolchain=${MKIMAGE_TOOLCHAIN:-nightly-2026-11-01}
 
-(cd "$repo" && cargo build $cargo_profile ${features:+--features "$features"} --target-dir "$target")
+# heap-trace reads call stacks (src/mm/heap_trace.rs).
+frames=
+case " $features " in *[,\ ]heap-trace[,\ ]*) frames=1 ;; esac
+(cd "$repo" && cargo build $cargo_profile ${features:+--features "$features"} --target-dir "$target" \
+  ${frames:+--config 'target."cfg(target_os = \"none\")".rustflags=["-Cforce-frame-pointers=yes"]'})
 out="$target/x86_64-unknown-none/$profile"
 # The firmware reads the kernel through slow disk services: leave the debug
 # info (most of a debug build) behind. The unstripped ELF stays for gdb.

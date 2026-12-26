@@ -586,6 +586,47 @@ pub fn open_media_viewer(path: &str, data: Vec<u8>) -> Option<(u32, usize)> {
     pool_full(id, "Viewers")
 }
 
+/// `release_closed`, once a second.
+pub fn release_closed_tick(ms: u64) {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if ms.wrapping_sub(LAST.load(Ordering::Relaxed)) >= 1000 {
+        LAST.store(ms, Ordering::Relaxed);
+        release_closed();
+    }
+}
+
+/// Let go of what closed picture viewers and Text Editors held: a decoded
+/// picture (15 MB for the wallpaper) or a file's text stayed until another
+/// window took the slot, through a sign-out too. From the desktop's loop
+/// (release_closed_tick) and at sign-out. Call holding neither the window
+/// manager's lock nor a slot's.
+pub fn release_closed() {
+    // The slots before the windows: one that opens in between isn't taken
+    // for closed, as its window is made first.
+    let used: alloc::vec::Vec<(bool, usize, u32)> = MEDIA_VIEWER_POOL.iter().enumerate()
+        .filter_map(|(i, s)| Some((true, i, s.try_lock()?.window_id)))
+        .chain(TEXT_EDITOR_POOL.iter().enumerate().filter_map(|(i, s)| Some((false, i, s.try_lock()?.window_id))))
+        .filter(|u| u.2 != 0)
+        .collect();
+    if used.is_empty() {
+        return;
+    }
+    let live: alloc::vec::Vec<u32> = crate::gui::desktop::DESKTOP_WM.lock().windows.iter().map(|w| w.id).collect();
+    for (media, i, id) in used {
+        if live.contains(&id) {
+            continue;
+        }
+        if media {
+            if let Some(mut v) = MEDIA_VIEWER_POOL[i].try_lock().filter(|v| v.window_id == id) {
+                *v = MediaViewer::new();
+            }
+        } else if let Some(mut e) = TEXT_EDITOR_POOL[i].try_lock().filter(|e| e.window_id == id) {
+            *e = TextEditorState::new_const();
+        }
+    }
+}
+
 pub fn media_viewer_slot_for_window(id: u32) -> Option<usize> {
     for (idx, slot) in MEDIA_VIEWER_POOL.iter().enumerate() {
         if let Some(mv) = slot.try_lock() {
@@ -3600,7 +3641,8 @@ pub struct TerminalEmulator {
     recall:           Option<usize>,
     draft:            String,
     /// The first line on show when scrolled back; None follows the output.
-    /// `history` only grows at the end, so a line number keeps its place.
+    /// `history` grows at the end, so a line number keeps its place until
+    /// `trim_history` drops lines, which moves this and the selection too.
     pub scroll_anchor: Option<usize>,
     thumb_grab:       Option<i32>,
     pub cursor_blink: bool,
@@ -3653,6 +3695,11 @@ struct ConsoleGeometry {
     height: usize,
     window_top: usize,
 }
+
+/// Lines of output a terminal keeps, and how many go at once past that
+/// (moving the rest down each time a line came would cost more).
+const TERM_HISTORY: usize = 10_000;
+const TERM_HISTORY_DROP: usize = 1_000;
 
 const TERM_ROW_H: i32 = 16;
 /// A console cell's width: draw_text's pen moves 9 pixels a character.
@@ -4074,6 +4121,30 @@ impl TerminalEmulator {
         moved || scrolled
     }
 
+    /// Drop the oldest lines past TERM_HISTORY: nothing else did, so a
+    /// terminal left open grew with everything run in it.
+    fn trim_history(&mut self) {
+        if self.history.len() <= TERM_HISTORY + TERM_HISTORY_DROP {
+            return;
+        }
+        let n = self.history.len() - TERM_HISTORY;
+        self.history.drain(..n);
+        self.scroll_anchor = self.scroll_anchor.map(|a| a.saturating_sub(n));
+        if self.sel_console {
+            return;
+        }
+        if let (Some(a), Some(b)) = (self.selection_start, self.selection_end) {
+            if a.0 < n || b.0 < n {
+                self.selection_start = None;
+                self.selection_end = None;
+                self.selecting = false;
+            } else {
+                self.selection_start = Some((a.0 - n, a.1));
+                self.selection_end = Some((b.0 - n, b.1));
+            }
+        }
+    }
+
     pub fn tick(&mut self, ms: u64) {
         // A DRIVER LOAD finished in the background (terminal.rs).
         let mut done = crate::task::terminal::take_driver_output();
@@ -4083,6 +4154,7 @@ impl TerminalEmulator {
             self.history.extend(done);
             TERMINAL_OUTPUT.store(true, core::sync::atomic::Ordering::Release);
         }
+        self.trim_history();
         if ms.wrapping_sub(self.blink_tick) > 500 {
             self.cursor_blink = !self.cursor_blink;
             self.blink_tick   = ms;
@@ -4600,6 +4672,7 @@ pub fn clear_session_apps() {
             *f = FileManagerState::new_const();
         }
     }
+    release_closed();
 }
 
 pub static TERMINAL_POOL: [Mutex<TerminalEmulator>; MAX_TERMINALS] = [

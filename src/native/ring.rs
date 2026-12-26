@@ -403,7 +403,7 @@ pub fn enter(sub: &VeilSubsystem, proc: &Process, h: Handle, min_complete: u32, 
             Ok(Waited::Woken) | Ok(Waited::Changed) => {}
             Ok(Waited::TimedOut) => return Err(status::TIMEOUT),
             Ok(Waited::Stopped) => {
-                crate::exec::loader::kill_if_requested();
+                // The thread ends as the call returns.
                 return Ok(ran as Status);
             }
         }

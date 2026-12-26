@@ -728,7 +728,15 @@ fn next(out: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: bool, wait: bool)
         let flags = if remove { 1 } else { 0 };
         // Posted messages and input.
         if kernel_get(&mut m, 0, flags | 2, hwnd, min, max) {
-            if private(&m) {
+            // (Those handled above may also have come since. One only looked
+            // at is still there: it's taken above, the next time round.)
+            if private(&m) || crate::sent::late(&m, remove) {
+                continue;
+            }
+            if m.message == nt_abi::clip::drag::VEIL_OLEDRAG {
+                if remove {
+                    crate::ole::drag_question(&m);
+                }
                 continue;
             }
             if m.message == VEIL_DROP && !dropped(&mut m, remove) {
