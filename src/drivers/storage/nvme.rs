@@ -86,8 +86,24 @@ fn suspend(dev: &crate::hal::pci::PciDevice) {
 /// After S3: the same controller, set up again.
 fn resume(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
     let n = running(dev).ok_or("not set up")?;
-    let r = n.lock().restart();
-    r
+    let mut n = n.lock();
+    // Whatever `asleep` says: a command that came in after `suspend`, while
+    // the other CPUs still ran, started it again before the power went.
+    n.asleep = true;
+    n.restart()
+}
+
+/// Once the other CPUs have stopped for sleep: shut down again whatever a
+/// late command started, so what it wrote isn't left in the disk's cache.
+pub fn settle() {
+    let all = RUNNING.lock().clone();
+    for n in all {
+        let mut n = n.lock();
+        if !n.asleep {
+            crate::serial_println!("[NVME] used after it was shut down for sleep: shutting it down again");
+            n.shut_down();
+        }
+    }
 }
 
 /// The block layer's end of a controller.

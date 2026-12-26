@@ -525,6 +525,7 @@ pub fn suspend() -> Result<String, String> {
         crate::net::mesh_sleep::awake();
         return Err(format!("CPU(s) {:#x} didn't stop for sleep", missing));
     }
+    crate::drivers::storage::nvme::settle();
 
     x86_64::instructions::interrupts::disable();
     let routes = crate::arch::ioapic::save_routes();
