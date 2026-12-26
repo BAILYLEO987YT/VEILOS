@@ -145,7 +145,11 @@ answers.
 QEMU's cards can't wake it, so tests wake the VM from outside when a right packet goes by. The
 chipset's own Intel LAN (e1000e, Pch) comes back but can't wake the PC.
 
-Not done: `_DSW`/`_PSW` and power resources, and Wi-Fi, which is off after sleep until `WIFI UP`.
+Qualcomm Wi-Fi (`ath10k.rs`) leaves its network before sleeping and resets the card. After waking, a
+background thread loads its firmware and joins the network again (up to five tries), with the key
+kept in memory, never the password; one that had a password isn't joined by itself if it is open now.
+
+Not done: `_DSW`/`_PSW` and power resources, and Intel Wi-Fi, which is off after sleep until `WIFI UP`.
 When a PC sleeps by itself, and what wakes it, is the mesh's: NATIVE_ABI_DESIGN.md, *Sleep*.
 
 ## Decisions (agreed 2026-10-28)
