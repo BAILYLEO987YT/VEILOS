@@ -655,7 +655,12 @@ pub mod sys {
     pub const NT_QUERY_SECURITY_OBJECT: u32 = BASE + 155;
     /// NtSetSecurityObject(file or token, information, descriptor*).
     pub const NT_SET_SECURITY_OBJECT: u32 = BASE + 156;
-    pub const END: u32 = BASE + 157;
+    /// NtMapViewOfSectionEx(section, process, base*, offset*, view_size*,
+    /// alloc_type, protect, params*, count).
+    pub const NT_MAP_VIEW_OF_SECTION_EX: u32 = BASE + 157;
+    /// NtUnmapViewOfSectionEx(process, base, flags).
+    pub const NT_UNMAP_VIEW_OF_SECTION_EX: u32 = BASE + 158;
+    pub const END: u32 = BASE + 159;
 }
 
 /// VEIL_USER_SENT's ops: SendMessage to another process's window, and the

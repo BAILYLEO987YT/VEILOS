@@ -9,6 +9,9 @@ use crate::{check, fail, Bool, Handle};
 const HEAP_ZERO_MEMORY: u32 = 0x08;
 const LMEM_ZEROINIT: u32 = 0x40;
 const MEM_RELEASE: u32 = 0x8000;
+/// With MEM_RELEASE, for part of what's there: MEM_COALESCE_PLACEHOLDERS and
+/// MEM_PRESERVE_PLACEHOLDER.
+pub(crate) const PLACEHOLDERS: u32 = 1 | 2;
 
 #[no_mangle]
 pub unsafe extern "system" fn VirtualAlloc(address: usize, size: usize, kind: u32, protect: u32) -> usize {
@@ -24,7 +27,7 @@ pub unsafe extern "system" fn VirtualAlloc(address: usize, size: usize, kind: u3
 
 #[no_mangle]
 pub unsafe extern "system" fn VirtualFree(address: usize, size: usize, kind: u32) -> Bool {
-    if kind & MEM_RELEASE != 0 && size != 0 {
+    if kind & MEM_RELEASE != 0 && kind & PLACEHOLDERS == 0 && size != 0 {
         return fail(status::INVALID_PARAMETER);
     }
     let (mut base, mut len) = (address, size);

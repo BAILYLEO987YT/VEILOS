@@ -116,7 +116,7 @@ pub unsafe extern "system" fn VirtualAllocEx(process: Handle, address: usize, si
 #[no_mangle]
 pub unsafe extern "system" fn VirtualFreeEx(process: Handle, address: usize, size: usize, kind: u32) -> Bool {
     const MEM_RELEASE: u32 = 0x8000;
-    if kind & MEM_RELEASE != 0 && size != 0 {
+    if kind & MEM_RELEASE != 0 && kind & crate::mem::PLACEHOLDERS == 0 && size != 0 {
         return invalid();
     }
     let (mut base, mut len) = (address, size);

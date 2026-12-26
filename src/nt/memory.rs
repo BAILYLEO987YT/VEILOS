@@ -72,6 +72,14 @@ pub const MEM_DECOMMIT:    u32 = 0x00004000;
 pub const MEM_RELEASE:     u32 = 0x00008000;
 pub const MEM_RESET:       u32 = 0x00080000;
 pub const MEM_TOP_DOWN:    u32 = 0x00100000;
+/// VirtualAlloc2: room that only VirtualAlloc2 and MapViewOfFile3 can put
+/// something in, and doing so.
+pub const MEM_RESERVE_PLACEHOLDER: u32 = 0x00040000;
+pub const MEM_REPLACE_PLACEHOLDER: u32 = 0x00004000;
+/// VirtualFree, with MEM_RELEASE: make one placeholder of several, and leave
+/// one where something was (or split one).
+const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+pub const MEM_PRESERVE_PLACEHOLDER: u32 = 2;
 const MEM_WRITE_WATCH:     u32 = 0x00200000;
 const MEM_RESET_UNDO:      u32 = 0x01000000;
 const MEM_LARGE_PAGES:     u32 = 0x20000000;
@@ -121,17 +129,25 @@ pub struct VadEntry {
     pub section: Option<Arc<SectionObject>>,
     /// Offset into the section object's backing buffer.
     pub section_offset: u64,
+    /// Private, and nothing yet: a placeholder (MEM_RESERVE_PLACEHOLDER).
+    pub placeholder: bool,
 }
 
 impl VadEntry {
     pub fn end(&self) -> u64 { self.base + self.size as u64 }
+
+    /// A view of a section, one of an image too. (An image the loader mapped
+    /// has no section, and stays.)
+    fn is_view(&self) -> bool {
+        self.vad_type == VadType::Mapped || self.vad_type == VadType::Image && self.section.is_some()
+    }
 
     pub fn contains(&self, addr: u64) -> bool {
         addr >= self.base && addr < self.end()
     }
 
     fn new(base: u64, size: usize, vad_type: VadType, protect: u32) -> VadEntry {
-        VadEntry { base, size, vad_type, alloc_protect: protect, section: None, section_offset: 0 }
+        VadEntry { base, size, vad_type, alloc_protect: protect, section: None, section_offset: 0, placeholder: false }
     }
 }
 
@@ -434,7 +450,16 @@ impl VadSpace {
         // MEM_TOP_DOWN is a wish, and MEM_WRITE_WATCH only matters to
         // GetWriteWatch, which isn't there.
         const KNOWN: u32 = MEM_COMMIT | MEM_RESERVE | MEM_RESET | MEM_RESET_UNDO | MEM_TOP_DOWN | MEM_WRITE_WATCH | MEM_LARGE_PAGES;
+        let holder = alloc_type & (MEM_RESERVE_PLACEHOLDER | MEM_REPLACE_PLACEHOLDER);
+        let alloc_type = alloc_type & !holder;
         if alloc_type & !KNOWN != 0 { return Err(STATUS_INVALID_PARAMETER); }
+        match holder {
+            0 => {}
+            // Room alone: nothing can be committed in it, or touched.
+            MEM_RESERVE_PLACEHOLDER if alloc_type & !MEM_TOP_DOWN == MEM_RESERVE && protect == PAGE_NOACCESS => {}
+            MEM_REPLACE_PLACEHOLDER if alloc_type & !(MEM_COMMIT | MEM_TOP_DOWN) == MEM_RESERVE => return self.replace(addr, size, alloc_type, protect),
+            _ => return Err(STATUS_INVALID_PARAMETER),
+        }
         // No program has SeLockMemoryPrivilege.
         if alloc_type & MEM_LARGE_PAGES != 0 { return Err(STATUS_PRIVILEGE_NOT_HELD); }
         if !valid_protection(protect) || matches!(protect & 0xFF, PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY) {
@@ -475,13 +500,13 @@ impl VadSpace {
                 self.room_at(base);
                 return Err(STATUS_COMMITMENT_LIMIT);
             }
-            self.insert(VadEntry::new(base, size, VadType::Private, protect));
+            self.insert(VadEntry { placeholder: holder != 0, ..VadEntry::new(base, size, VadType::Private, protect) });
             return Ok((base, size as u64));
         }
 
         if alloc_type & MEM_COMMIT != 0 {
             let (base, end) = self.inside(addr, size)?;
-            match self.find(base).map(|e| e.vad_type) {
+            match self.find(base).filter(|e| !e.placeholder).map(|e| e.vad_type) {
                 Some(VadType::Private) => {
                     // Pages already committed would change protection.
                     if meets(&self.sealed, base, end) { return Err(STATUS_ACCESS_DENIED); }
@@ -496,6 +521,82 @@ impl VadSpace {
         }
 
         Err(STATUS_INVALID_PARAMETER)
+    }
+
+    // ----- Placeholders (VirtualAlloc2, MapViewOfFile3) -----
+    //
+    // V8 keeps the address space for a program's compiled code and its heap
+    // so: one placeholder, split where something is to go, and put back
+    // together when that's gone. At no time can anything else land in between.
+
+    /// The placeholder that is exactly [base, base + size).
+    fn placeholder(&self, base: u64, size: usize) -> Result<&VadEntry, u64> {
+        self.entries.get(&base).filter(|e| e.placeholder && e.size == size).ok_or(STATUS_CONFLICTING_ADDRESSES)
+    }
+
+    /// A private allocation in place of a whole placeholder.
+    fn replace(&mut self, base: u64, size: usize, alloc_type: u32, protect: u32) -> Result<(u64, u64), u64> {
+        if size & 0xFFF != 0 { return Err(STATUS_INVALID_PARAMETER); }
+        self.placeholder(base, size)?;
+        if alloc_type & MEM_COMMIT != 0 && !demand::commit(base, base + size as u64, protect) {
+            return Err(STATUS_COMMITMENT_LIMIT);
+        }
+        self.insert(VadEntry::new(base, size, VadType::Private, protect));
+        Ok((base, size as u64))
+    }
+
+    /// A placeholder where part of one was, which leaves two or three, or
+    /// where (part of) an allocation was.
+    fn preserve(&mut self, addr: u64, size: usize) -> Result<(u64, u64), u64> {
+        if addr & 0xFFF != 0 || size & 0xFFF != 0 { return Err(STATUS_INVALID_PARAMETER); }
+        let e = self.find(addr).ok_or(STATUS_MEMORY_NOT_ALLOCATED)?.clone();
+        if e.vad_type != VadType::Private { return Err(STATUS_UNABLE_TO_FREE_VM); }
+        let (base, end) = if size == 0 {
+            if addr != e.base { return Err(STATUS_FREE_VM_NOT_AT_BASE); }
+            (e.base, e.end())
+        } else {
+            self.inside(addr, size)?
+        };
+        if e.placeholder {
+            // As it is already: nothing was split.
+            if (base, end) == (e.base, e.end()) { return Err(STATUS_CONFLICTING_ADDRESSES); }
+        } else {
+            if meets(&self.sealed, base, end) { return Err(STATUS_ACCESS_DENIED); }
+            if !demand::split(base, end, None) { return Err(STATUS_NO_MEMORY); }
+            self.forget_secret(base, end);
+            demand::decommit(base, end);
+        }
+        // What's before and after stays as it was.
+        self.entries.remove(&e.base);
+        if e.base < base {
+            self.insert(VadEntry { size: (base - e.base) as usize, ..e.clone() });
+        }
+        if end < e.end() {
+            self.insert(VadEntry { base: end, size: (e.end() - end) as usize, ..e.clone() });
+        }
+        self.insert_placeholder(base, (end - base) as usize);
+        Ok((base, end - base))
+    }
+
+    fn insert_placeholder(&mut self, base: u64, size: usize) {
+        self.insert(VadEntry { placeholder: true, ..VadEntry::new(base, size, VadType::Private, PAGE_NOACCESS) });
+    }
+
+    /// One placeholder of those that make up exactly [base, base + size).
+    fn coalesce(&mut self, base: u64, size: usize) -> Result<(u64, u64), u64> {
+        let end = base.checked_add(size as u64).filter(|_| size != 0).ok_or(STATUS_INVALID_PARAMETER)?;
+        let (mut at, mut parts) = (base, 0);
+        while at < end {
+            let e = self.entries.get(&at).filter(|e| e.placeholder && e.end() <= end).ok_or(STATUS_CONFLICTING_ADDRESSES)?;
+            at = e.end();
+            parts += 1;
+        }
+        if parts < 2 { return Err(STATUS_CONFLICTING_ADDRESSES); }
+        while let Some((&b, _)) = self.entries.range(base..end).next() {
+            self.entries.remove(&b);
+        }
+        self.insert_placeholder(base, size);
+        Ok((base, size as u64))
     }
 
     /// `allocate`, for callers that know the size.
@@ -581,10 +682,17 @@ impl VadSpace {
 
     /// VirtualFree: where and how much was freed.
     pub fn free(&mut self, addr: u64, size: usize, free_type: u32) -> Result<(u64, u64), u64> {
-        if !matches!(free_type, MEM_RELEASE | MEM_DECOMMIT) { return Err(STATUS_INVALID_PARAMETER); }
+        const PRESERVE: u32 = MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER;
+        const COALESCE: u32 = MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS;
+        match free_type {
+            MEM_RELEASE | MEM_DECOMMIT => {}
+            PRESERVE => return self.preserve(addr, size),
+            COALESCE => return self.coalesce(addr, size),
+            _ => return Err(STATUS_INVALID_PARAMETER),
+        }
         let addr = if size == 0 { align_down(addr, 0x1000) } else { addr };
         let e = self.find(addr).ok_or(STATUS_MEMORY_NOT_ALLOCATED)?;
-        if e.vad_type != VadType::Private { return Err(STATUS_UNABLE_TO_FREE_VM); }
+        if e.vad_type != VadType::Private || e.placeholder && free_type == MEM_DECOMMIT { return Err(STATUS_UNABLE_TO_FREE_VM); }
         let (whole, limit) = (e.base, e.end());
         // No size: all of it, by its base.
         let (base, end) = if size == 0 {
@@ -647,6 +755,8 @@ impl VadSpace {
             if e.vad_type == VadType::Mapped && matches!(new_protect & 0xFF, 0x04 | 0x40) && matches!(e.alloc_protect & 0xFF, 0x02 | 0x10 | 0x20) {
                 return Err(STATUS_SECTION_PROTECTION);
             }
+            // Nor can one of an image that was only to be read be run.
+            if e.section.as_ref().is_some_and(|s| s.no_execute) && new_protect & 0xF0 != 0 { return Err(STATUS_SECTION_PROTECTION); }
             if !demand::protect_mapped(base, end, new_protect, e.vad_type != VadType::Mapped) { return Err(STATUS_NO_MEMORY); }
             old
         };
@@ -720,30 +830,39 @@ impl VadSpace {
     // Views of sections are nt_demand regions (nt/section.rs); this only
     // keeps their address range out of VirtualAlloc's way.
 
-    /// Record a section view at `base` (which must be free) or anywhere.
-    pub fn record_view(&mut self, base: u64, size: usize, protect: u32, section: Arc<SectionObject>, offset: u64) -> Result<u64, u64> {
+    /// Room for a view of `section` from `offset` on: at `base` (0: anywhere
+    /// there's room, or where `within` says), or in place of the placeholder
+    /// that's exactly there.
+    pub fn record_view(&mut self, base: u64, size: usize, protect: u32, section: Arc<SectionObject>, offset: u64, within: Option<(u64, u64, u64)>, replace: bool) -> Result<u64, u64> {
         if size as u64 > USER_SPACE_END { return Err(STATUS_NO_MEMORY); }
         let size = align_up(size, 0x1000);
-        let base = if base != 0 {
-            if base & 0xFFF != 0 || !user_may_map(base, size) || !self.is_free(base, size) { return Err(0xC000_0018); } // STATUS_CONFLICTING_ADDRESSES
+        let base = if replace {
+            self.placeholder(base, size)?;
             base
+        } else if base != 0 {
+            if base & 0xFFF != 0 || !user_may_map(base, size) || !self.is_free(base, size) { return Err(STATUS_CONFLICTING_ADDRESSES); }
+            base
+        } else if let Some((low, high, align)) = within {
+            self.find_free_within(low, high, align, size, false).ok_or(STATUS_NO_MEMORY)?
         } else {
             self.find_free_region(size).ok_or(STATUS_NO_MEMORY)?
         };
-        self.insert(VadEntry { section: Some(section), section_offset: offset, ..VadEntry::new(base, size, VadType::Mapped, protect) });
+        let kind = if section.image.is_some() { VadType::Image } else { VadType::Mapped };
+        self.insert(VadEntry { section: Some(section), section_offset: offset, ..VadEntry::new(base, size, kind, protect) });
         Ok(base)
     }
 
     // ----- UnmapViewOfSection -----
 
-    pub fn unmap_view_of_section(&mut self, addr: u64) -> Result<(), u64> {
-        let addr = align_down(addr, 0x1000);
-        if self.entries.get(&addr).is_none_or(|e| e.vad_type != VadType::Mapped) {
-            return Err(STATUS_INVALID_PARAMETER);
+    /// The view at `base`, whose pages nt/section.rs has unmapped, is gone;
+    /// with `preserve`, a placeholder is there instead.
+    pub fn forget_view(&mut self, base: u64, preserve: bool) {
+        let Some(size) = self.entries.get(&base).filter(|e| e.is_view()).map(|e| e.size) else { return };
+        if preserve {
+            self.insert_placeholder(base, size);
+        } else {
+            self.forget(base);
         }
-        // Its pages belong to the section; nt_section unmaps them.
-        self.forget(addr);
-        Ok(())
     }
 
     pub fn region_count(&self) -> usize { self.entries.len() }

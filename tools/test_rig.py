@@ -142,6 +142,12 @@ TARGETS = {
     "only1": Target(
         "memory a program may only read, given to system calls to write to (win32/tests/w71)",
         "/tests/only1.exe", expect=(r"only1: ok",)),
+    "view2": Target(
+        "views of images, placeholders, and hearing of DLLs (win32/tests/w74)",
+        "/tests/view2.exe", expect=(r"view2: all passed",)),
+    "gone1": Target(
+        "the memory of a process that has ended (win32/tests/w75)",
+        "/tests/gone1.exe", expect=(r"gone1: all passed",)),
     "node": Target(
         "Node 26: V8, workers, sockets, pipes and child processes, without a browser",
         "/rig/node/node.exe", "C:\\rig\\node.js", needs="node",

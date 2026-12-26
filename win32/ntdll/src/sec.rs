@@ -1016,12 +1016,3 @@ unsafe extern "system" fn current_directory(size: u32, out: *mut u16) -> u32 {
 pub extern "system" fn RtlSetProcessPlaceholderCompatibilityMode(_mode: i8) -> i8 {
     2
 }
-
-/// NtMapViewOfSectionEx(section, process, base*, offset*, size*, type,
-/// protect, params, count): extended parameters aren't honoured.
-#[no_mangle]
-pub unsafe extern "system" fn NtMapViewOfSectionEx(section: u64, process: u64, base: *mut u64, offset: *const i64, size: *mut u64, kind: u32, protect: u32, _params: *const u8, _count: u32) -> NtStatus {
-    let map: unsafe extern "system" fn(u64, u64, *mut u64, usize, usize, *const i64, *mut u64, u32, u32, u32) -> NtStatus =
-        unsafe { core::mem::transmute(crate::NtMapViewOfSection as *const ()) };
-    unsafe { map(section, process, base, 0, 0, offset, size, 2, kind, protect) }
-}
