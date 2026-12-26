@@ -201,8 +201,13 @@ pub fn leave_call(user: *mut UserCtx, f: &mut CallFrame, answer: u64) {
         Ok(Some(mut new)) => {
             // The answer still goes where answers go.
             new.trap.rax = answer;
-            // On the stack: nothing is dropped after this.
-            let new = *new;
+            // On the stack: nothing is dropped after this. (Moved out in a
+            // block of its own: the box they were in is freed at its end,
+            // not by the move.)
+            let new = {
+                let boxed = new;
+                *boxed
+            };
             unsafe { resume(&new) }
         }
         Err(()) => crate::exec::loader::kill_if_requested(),

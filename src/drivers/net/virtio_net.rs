@@ -271,7 +271,7 @@ impl VirtioNet {
         // The old one's memory goes, but not through its Drop, which would
         // reset the device just started.
         let mut old = core::mem::ManuallyDrop::new(core::mem::replace(self, new));
-        old.dma.clear();
+        old.dma = Vec::new(); // (`clear` would keep the list's own memory)
         old.rx_queue = Vec::new();
         Ok(())
     }

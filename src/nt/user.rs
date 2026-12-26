@@ -140,6 +140,12 @@ impl UserWindow {
 static WINDOWS: Mutex<Vec<Arc<UserWindow>>> = Mutex::new(Vec::new());
 static NEXT_HWND: AtomicU32 = AtomicU32::new(0x0001_0010);
 
+/// Windows and message queues there are (sys/counters.rs).
+pub fn counts() -> (usize, usize) {
+    let windows = WINDOWS.lock().len();
+    (windows, QUEUES.lock().len())
+}
+
 /// A window handle nobody has had.
 pub fn new_hwnd() -> u32 {
     NEXT_HWND.fetch_add(4, Ordering::Relaxed)
@@ -2028,7 +2034,7 @@ pub fn get_message(out: u64, timeout: u64, flags: u64, filter: u64) -> NtStatus 
         };
         match futex::wait_any(&keys, || look().ok(), sleep) {
             Ok(m) => break m,
-            Err(futex::Waited::Stopped) => crate::exec::loader::kill_if_requested(),
+            Err(futex::Waited::Stopped) => return crate::nt::process::STOPPED,
             Err(_) => {}
         }
     };

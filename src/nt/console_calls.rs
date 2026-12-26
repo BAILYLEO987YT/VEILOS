@@ -259,7 +259,9 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
                 if !r.is_empty() || !wait || b == 0 || !con.is_live() {
                     break r;
                 }
-                crate::exec::loader::kill_if_requested();
+                if crate::sched::kthread::kill_pending() {
+                    return Err(crate::nt::process::STOPPED);
+                }
                 crate::nt::syscalls::wait_a_little();
             };
             for (i, r) in records.iter().enumerate() {
@@ -498,7 +500,9 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
                 if !con.is_live() {
                     break Vec::new();
                 }
-                crate::exec::loader::kill_if_requested();
+                if crate::sched::kthread::kill_pending() {
+                    return Err(crate::nt::process::STOPPED);
+                }
                 crate::nt::syscalls::wait_a_little();
             };
             unsafe { crate::arch::usercopy::put_list(a, &text) };

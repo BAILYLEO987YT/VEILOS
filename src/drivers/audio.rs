@@ -301,6 +301,9 @@ pub struct Stream {
 /// runs in the timer interrupt and spins on these locks).
 static STREAMS: Mutex<Vec<Arc<Stream>>> = Mutex::new(Vec::new());
 
+/// Streams in the mixer (sys/counters.rs).
+pub fn stream_count() -> usize { without_interrupts(|| STREAMS.lock().len()) }
+
 /// Is a program playing something? Interrupts are off throughout: the mixer
 /// takes the list's lock in the timer interrupt.
 pub fn playing() -> bool {
@@ -1137,7 +1140,10 @@ fn bring_up(h: &mut Hda) -> Result<(u16, u16), alloc::string::String> {
     h.w32(DPLBASE, 0);
     h.w32(DPUBASE, 0);
     h.w8(CORBCTL, 0x02);
-    h.w8(RIRBCTL, 0x02);
+    // With the response interrupt on (bit 0), which INTCTL keeps from the CPU:
+    // without it QEMU's controller never raises the flag `cmd` clears after
+    // each answer, and stops for good after RINTCNT answers.
+    h.w8(RIRBCTL, 0x03);
 
     // The first codec with an output.
     let mut found = false;

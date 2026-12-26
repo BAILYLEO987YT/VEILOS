@@ -1,4 +1,5 @@
 use core::alloc::{GlobalAlloc, Layout};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use linked_list_allocator::LockedHeap;
 use x86_64::instructions::interrupts::without_interrupts;
 use x86_64::{
@@ -28,16 +29,32 @@ struct IrqSafeHeap(LockedHeap);
 
 unsafe impl GlobalAlloc for IrqSafeHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        without_interrupts(|| match slab::class_of(layout) {
-            Some(c) => slab::alloc(c, &self.0),
-            None => unsafe { self.0.alloc(layout) },
+        without_interrupts(|| {
+            let p = match slab::class_of(layout) {
+                Some(c) => slab::alloc(c, &self.0),
+                None => {
+                    let p = unsafe { self.0.alloc(layout) };
+                    if !p.is_null() {
+                        LARGE[large_class(layout)].fetch_add(1, Ordering::Relaxed);
+                    }
+                    p
+                }
+            };
+            #[cfg(feature = "heap-trace")]
+            crate::mm::heap_trace::allocated(p, layout.size());
+            p
         })
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        #[cfg(feature = "heap-trace")]
+        without_interrupts(|| crate::mm::heap_trace::freed(ptr));
         without_interrupts(|| match slab::class_of(layout) {
             Some(c) => unsafe { slab::dealloc(c, ptr, &self.0) },
-            None => unsafe { self.0.dealloc(ptr, layout) },
+            None => {
+                LARGE[large_class(layout)].fetch_sub(1, Ordering::Relaxed);
+                unsafe { self.0.dealloc(ptr, layout) }
+            }
         })
     }
 }
@@ -83,13 +100,16 @@ mod slab {
         partial: *mut Chunk,
         /// A wholly free chunk kept rather than given back.
         spare: *mut Chunk,
+        /// Blocks in use, and chunks held (sys/counters.rs).
+        live: usize,
+        chunks: usize,
     }
 
     // The pointers are into the heap, used only under the class's lock.
     unsafe impl Send for Class {}
 
     static CLASS: [Mutex<Class>; CLASSES] =
-        [const { Mutex::new(Class { partial: null_mut(), spare: null_mut() }) }; CLASSES];
+        [const { Mutex::new(Class { partial: null_mut(), spare: null_mut(), live: 0, chunks: 0 }) }; CLASSES];
 
     /// The class for `layout`, if it's small enough: the smallest power of
     /// two at least its size and its alignment.
@@ -159,7 +179,9 @@ mod slab {
                 let ch = if !c.spare.is_null() {
                     core::mem::replace(&mut c.spare, null_mut())
                 } else {
-                    new_chunk(class, heap)
+                    let ch = new_chunk(class, heap);
+                    c.chunks += !ch.is_null() as usize;
+                    ch
                 };
                 if ch.is_null() {
                     return null_mut();
@@ -170,6 +192,7 @@ mod slab {
             let b = (*ch).free;
             (*ch).free = (b as *const usize).read();
             (*ch).free_count -= 1;
+            c.live += 1;
             if (*ch).free_count == 0 {
                 unlink(&mut c, ch);
             }
@@ -186,6 +209,7 @@ mod slab {
             (ptr as *mut usize).write((*ch).free);
             (*ch).free = ptr as usize;
             (*ch).free_count += 1;
+            c.live -= 1;
             if (*ch).free_count == 1 {
                 // It was full: it has a free block again.
                 push_partial(&mut c, ch);
@@ -195,12 +219,63 @@ mod slab {
                 if c.spare.is_null() {
                     c.spare = ch;
                 } else {
+                    c.chunks -= 1;
                     drop(c);
                     heap.lock().deallocate(core::ptr::NonNull::new_unchecked(ch as *mut u8), Layout::from_size_align(CHUNK, CHUNK).unwrap());
                 }
             }
         }
     }
+
+    /// For each class: block size, blocks in use, chunks held.
+    pub fn counts() -> [(usize, usize, usize); CLASSES] {
+        core::array::from_fn(|i| {
+            let c = CLASS[i].lock();
+            (block_size(i), c.live, c.chunks)
+        })
+    }
+    pub const CHUNK_BYTES: usize = CHUNK;
+}
+
+/// Blocks of more than 2 KiB in use, by size: [0] up to 4 KiB, [1] up to
+/// 8 KiB, and so on (sys/counters.rs).
+static LARGE: [AtomicUsize; 24] = [const { AtomicUsize::new(0) }; 24];
+
+fn large_class(layout: Layout) -> usize {
+    (layout.size().next_power_of_two().trailing_zeros() as usize).saturating_sub(12).min(LARGE.len() - 1)
+}
+
+/// The heap's blocks in use, by size.
+pub struct HeapBlocks {
+    /// (block size, blocks in use, 64 KiB chunks held)
+    small: [(usize, usize, usize); 8],
+    large: [usize; 24],
+    /// Bytes the list allocator has given out: large blocks and chunks.
+    pub list_used: usize,
+}
+
+impl HeapBlocks {
+    pub fn live_bytes(&self) -> usize {
+        let chunks: usize = self.small.iter().map(|s| s.2 * slab::CHUNK_BYTES).sum();
+        self.list_used.saturating_sub(chunks) + self.small.iter().map(|s| s.0 * s.1).sum::<usize>()
+    }
+    pub fn live_blocks(&self) -> usize {
+        self.small.iter().map(|s| s.1).sum::<usize>() + self.large.iter().sum::<usize>()
+    }
+    /// (at most this many bytes, blocks in use)
+    pub fn by_size(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.small.iter().map(|s| (s.0, s.1)).chain(self.large.iter().enumerate().map(|(i, &n)| (4096usize << i, n)))
+    }
+}
+
+pub fn heap_blocks() -> HeapBlocks {
+    // One lock at a time: other CPUs may allocate between them, so the
+    // numbers can disagree by what they did meanwhile.
+    without_interrupts(|| HeapBlocks {
+        small: slab::counts(),
+        large: core::array::from_fn(|i| LARGE[i].load(Ordering::Relaxed)),
+        list_used: ALLOCATOR.0.lock().used(),
+    })
 }
 
 #[global_allocator]
