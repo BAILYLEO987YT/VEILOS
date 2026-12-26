@@ -156,6 +156,9 @@ TARGETS = {
     "chrome1": Target(
         "what Google's build of Chrome asks for beyond Chromium (win32/tests/w74)",
         "/tests/chrome1.exe", expect=(r"chrome1: all passed",)),
+    "wait1": Target(
+        "registered waits: unregistering one waits for a running callback, and not for its thread",
+        "/tests/wait1.exe", expect=(r"wait1: all passed",)),
     "node": Target(
         "Node 26: V8, workers, sockets, pipes and child processes, without a browser",
         "/rig/node/node.exe", "C:\\rig\\node.js", needs="node",
@@ -284,17 +287,6 @@ for _name in [n for n in TARGETS if n.startswith("brave")]:
     _args = lambda args: args.replace(" --no-first-run", " --disable-features=BraveBlockScreenFingerprinting --no-first-run")
     _t = TARGETS[_name]
     TARGETS[_name] = dataclasses.replace(_t, args=_args(_t.args), then=tuple(map(_args, _t.then)), beside=tuple(map(_args, _t.beside)))
-
-# Edge and Brave try Windows' software 3D (WARP) first, which VEILOS doesn't
-# have. The graphics process says so and ends; when the browser's main thread is
-# busy, as it is while it starts, it sees the end first, drops the message unread
-# and starts another: 3 to 74 times, with no page drawn and no click heard
-# meanwhile. So where there's a window they're told not to try. (Those without
-# one still do, and get there.)
-for _name, _t in list(TARGETS.items()):
-    if _name.startswith(("edge", "brave")) and _t.drive:
-        _args = lambda args: args.replace("--disable-gpu ", "--disable-gpu --disable-software-rasterizer ")
-        TARGETS[_name] = dataclasses.replace(_t, args=_args(_t.args), then=tuple(map(_args, _t.then)), beside=tuple(map(_args, _t.beside)))
 
 # Chrome as Google builds it, where people have it and with the graphics it
 # picks for itself: nothing here turns the GPU process off.

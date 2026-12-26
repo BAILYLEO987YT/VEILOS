@@ -128,14 +128,18 @@ The estimates are rough guesses, scaled from this repository's own history (Win3
 
 - **`chrome_elf.dll` is in a folder named after the version.** Only the program's manifest says so (a private side-by-side assembly), and `exec/sxs.rs` finds it. Chrome as its installer leaves it is the same.
 - **What they ask for beyond Chromium** is mostly refused by name. What was needed: `rpcrt4.dll`'s UUIDs, `WindowFromDC`, and strings of the Windows Runtime laid out as Windows does, since C++/WinRT builds and reads them itself (`win32/tests/w60`, `edge1.exe`).
-- **Neither draws with the GPU.** Their GPU process gives up after a few tries (ANGLE wants DXGI 1.2 to present to another process's window) and they draw in software.
+- **Neither draws with the GPU.** Their GPU process gives up (ANGLE wants DXGI 1.2 to present to another process's window) and they draw in software, as Google's build does ("Google's own build", below). The rig used to tell them not to try software 3D, which hid the loop described there; it doesn't any more.
 
 ## Google's own build
 
 Chrome for Testing 154.0.8037.57, unpacked into `C:\Program Files\Chrome`, runs with its sandbox on and the graphics it picks for itself (2026-12-26). The rig's `google-window` does all of `chrome-window` in it, on a page over HTTPS; https://example.com was loaded by hand, its certificate checked as usual.
 
 - **What stopped it:** `dxil.dll`, which the snapshots don't have, is loaded by the graphics process, and wanted `CoGetMalloc`, `_invoke_watson` and `_wsopen_dispatch`. Each graphics process ended with 0xC0000139, until Chrome said "GPU process isn't usable. Goodbye." `dxcompiler.dll` beside it wants `VarBstrCat`. `win32/tests/w74` (`chrome1.exe`) tests them.
-- **Six or so graphics processes still end by themselves** (exit code 0) while it starts, as it tries Direct3D and falls back to drawing in software. That takes some seconds and is no fault.
+- **The graphics process was started again and again** (20 to 30 times on two CPUs, up to 74), with the window blank meanwhile, and `google-window` gave up in two of three runs in review. That was VEILOS's fault:
+  - Why it ends: ANGLE wants DXGI 1.2 (`IDXGIDevice2`) to draw in another process's window, and `d3d11.dll` hasn't got it. So it can't start, tells the browser (`DidFailInitialize`) and ends with exit code 0.
+  - What makes Chrome go on to the next way of drawing (the GPU, then software 3D, then plain software) is that message alone. Code 0 isn't a crash, so nothing counts it. If the browser's main thread hears of the end first, it drops the message and starts the same thing again.
+  - Why it heard of the end first: as a process it started connects, Chromium's main thread calls `UnregisterWaitEx`. Ours waited until the wait's own thread had ended, 100 to 850 ms on a busy machine, and by then the graphics process was gone. Windows waits for a running callback at most, and so do we now (`kernel32/src/wait.rs`; `wait1.exe`, `win32/tests/w76`, which says the same on Windows).
+  - Now graphics processes start 4 or 5 times: one that only looks at what there is, one for each of the three ways, and now and then one more, since Chromium can still lose the message by itself. The rest of the 12 to 14 processes that end with 0 in a run of `google-window` are renderers and services, most of them as it's closed.
 - **`LoadLibrary(...\\chrome.dll) failed: 0xc0000428` in the log is no fault either.** A renderer may load only the system's DLLs by itself. `kernel32` then makes an image section of the file, which Chrome's sandbox has the browser process do for it, and loads from that: `LoadLibrary chrome.dll: 7 module(s) loaded` follows.
 - Its headless `--screenshot` never finishes, on Windows either.
 
@@ -206,6 +210,7 @@ It downloads the pinned builds the first time, about 1.3 GB. On 2026-12-22:
 | `desk1` | (2026-12-25) What a low program may do on the user's desktop: passes |
 | `chrome-sandbox-https` | (2026-12-25) `chrome-https` with the sandbox: the network process fetches the page from its AppContainer |
 | `google-window` | (2026-12-26) `chrome-sandbox-window` in Google's own build, over HTTPS and without `--disable-gpu`: all of it. It isn't downloaded: `--from google=DIR` |
+| `wait1` | (2026-12-26) `UnregisterWaitEx` waits for a running callback and never for its thread (`win32/tests/w76`): passes, on Windows too |
 | `chrome-sandbox-local` | (2026-12-26) `chrome-local` with the sandbox: the network process gets the page by a socket the browser process made for it |
 | `chrome-renderer` | (2026-12-25) What a renderer's token can reach of the user's: nothing. See "The sandbox" |
 | `chrome-local` | (2026-12-23) `--headless` load of a page from 127.0.0.1 |
