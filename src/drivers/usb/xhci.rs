@@ -24,6 +24,8 @@
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use spin::Mutex;
 
+use crate::mm::memory::DmaRegion;
+
 use super::{Endpoint, Interface, Setup};
 
 const RING_TRBS: usize = 256;
@@ -76,14 +78,17 @@ const PORT_WAKE_ON: u32 = 0b111 << 25;
 /// LWS: what a read-modify-write of PORTSC must not write back.
 const PORT_WRITE_MASK: u32 = !(PORT_PED | PORT_PR | (1 << 16) | (0x7F << 17));
 
+/// Memory for as long as the controller runs.
 fn dma(bytes: usize) -> Option<(u64, *mut u8)> {
-    crate::mm::memory::DmaRegion::new(bytes).map(|r| r.leak())
+    DmaRegion::new(bytes).map(|r| r.leak())
 }
 
 // -----| rings |-----
 
 /// A producer ring (the command ring, or one endpoint's transfer ring).
 struct Ring {
+    /// Its memory, given back with it.
+    _mem: DmaRegion,
     phys: u64,
     trbs: *mut u32,
     enqueue: usize,
@@ -92,8 +97,9 @@ struct Ring {
 
 impl Ring {
     fn new() -> Option<Self> {
-        let (phys, virt) = dma(RING_TRBS * 16)?;
-        let ring = Self { phys, trbs: virt as *mut u32, enqueue: 0, cycle: true };
+        let mem = DmaRegion::new(RING_TRBS * 16)?;
+        let phys = mem.phys();
+        let ring = Self { phys, trbs: mem.as_mut_ptr(), _mem: mem, enqueue: 0, cycle: true };
         // The last TRB links back to the first and toggles the cycle state.
         ring.write(RING_TRBS - 1, phys, 0, TRB_LINK << 10 | TRB_TC);
         Some(ring)
@@ -175,6 +181,8 @@ pub enum HidKind {
 
 /// An interrupt-IN endpoint delivering boot-protocol reports.
 struct HidEndpoint {
+    /// What `buf` is in, given back with it.
+    _mem: DmaRegion,
     dci: u8,
     kind: HidKind,
     buf_phys: u64,
@@ -202,6 +210,9 @@ struct Done {
 }
 
 struct Slot {
+    /// The device's context and the input context, given back with it. Only
+    /// once the controller has let go of the slot (`remove`, `restart`).
+    _mem: [DmaRegion; 2],
     at: Attach,
     dev_ctx: *mut u8,
     in_phys: u64,
@@ -1074,15 +1085,16 @@ impl Controller {
 
     fn setup_device(&mut self, slot: u8, at: Attach, found: &mut Vec<MscFound>) -> Result<(), String> {
         let (port, speed) = (at.root_port, at.speed);
-        let (dev_phys, dev_ctx) = dma(4096).ok_or("no DMA memory")?;
-        let (in_phys, in_ctx) = dma(4096).ok_or("no DMA memory")?;
-        unsafe { self.dcbaa.add(slot as usize).write_volatile(dev_phys) };
+        let dev_mem = DmaRegion::new(4096).ok_or("no DMA memory")?;
+        let in_mem = DmaRegion::new(4096).ok_or("no DMA memory")?;
         let ep0 = Ring::new().ok_or("no DMA memory")?;
+        let (dev_ctx, in_phys, in_ctx) = (dev_mem.as_mut_ptr(), in_mem.phys(), in_mem.as_mut_ptr());
+        unsafe { self.dcbaa.add(slot as usize).write_volatile(dev_mem.phys()) };
         let ep0_phys = ep0.phys;
         let mut rings: [Option<Ring>; 32] = Default::default();
         rings[1] = Some(ep0);
         self.slots[slot as usize] = Some(Slot {
-            at, dev_ctx, in_phys, in_ctx, rings, done: [None; 32], hid: Vec::new(), hub: None, hub_changes: 0, can_wake: false,
+            _mem: [dev_mem, in_mem], at, dev_ctx, in_phys, in_ctx, rings, done: [None; 32], hid: Vec::new(), hub: None, hub_changes: 0, can_wake: false,
         });
 
         // Address Device: slot context and EP0.
@@ -1191,10 +1203,11 @@ impl Controller {
                 let _ = self.control_out(slot, Setup { request_type: 0x21, request: 0x0B, value: 0, index: iface.number as u16, length: 0 });
                 let _ = self.control_out(slot, Setup { request_type: 0x21, request: 0x0A, value: 0, index: iface.number as u16, length: 0 });
             }
-            let (buf_phys, buf) = dma(1024).ok_or("no DMA memory")?;
+            let mem = DmaRegion::new(1024).ok_or("no DMA memory")?;
+            let (buf_phys, buf) = (mem.phys(), mem.as_mut_ptr());
             let len = (e.max_packet as usize).clamp(3, if kind == HidKind::BluetoothAcl { 1024 } else { 64 });
             let s = self.slots[slot as usize].as_mut().unwrap();
-            s.hid.push(HidEndpoint { dci: e.dci(), kind, buf_phys, buf, len, last: [0; 8], iface: iface.number, lights: 0xFF, failed: 0, ignore: false });
+            s.hid.push(HidEndpoint { _mem: mem, dci: e.dci(), kind, buf_phys, buf, len, last: [0; 8], iface: iface.number, lights: 0xFF, failed: 0, ignore: false });
             if let Some(ring) = s.rings[e.dci() as usize].as_mut() {
                 ring.push(buf_phys, len as u32, TRB_NORMAL << 10 | TRB_IOC | TRB_ISP);
             }
@@ -1256,10 +1269,11 @@ impl Controller {
 
         // Then listen for changes: one bit per port, bit 0 the hub itself.
         if let Some(e) = status_ep {
-            let (buf_phys, buf) = dma(64).ok_or("no DMA memory")?;
+            let mem = DmaRegion::new(64).ok_or("no DMA memory")?;
+            let (buf_phys, buf) = (mem.phys(), mem.as_mut_ptr());
             let len = (ports as usize / 8 + 1).min(e.max_packet.max(1) as usize);
             let s = self.slots[slot as usize].as_mut().unwrap();
-            s.hid.push(HidEndpoint { dci: e.dci(), kind: HidKind::Hub, buf_phys, buf, len, last: [0; 8], iface: 0, lights: 0xFF, failed: 0, ignore: false });
+            s.hid.push(HidEndpoint { _mem: mem, dci: e.dci(), kind: HidKind::Hub, buf_phys, buf, len, last: [0; 8], iface: 0, lights: 0xFF, failed: 0, ignore: false });
             if let Some(ring) = s.rings[e.dci() as usize].as_mut() {
                 ring.push(buf_phys, len as u32, TRB_NORMAL << 10 | TRB_IOC | TRB_ISP);
             }
@@ -1348,7 +1362,8 @@ impl Controller {
 
     /// Forget the device in `slot` and everything behind it (a hub's
     /// devices): Disable Slot, and the slot id's generation moves on so a
-    /// disk that used it stops. Its DMA memory is not given back.
+    /// disk that used it stops. Its DMA memory is given back, unless the
+    /// controller didn't answer and may still be using it.
     fn remove(&mut self, slot: u8) {
         let Some(s) = self.slots[slot as usize].as_ref() else { return };
         let path = s.at.path();
@@ -1360,9 +1375,13 @@ impl Controller {
                 }
             }
         }
-        let _ = self.command(0, TRB_DISABLE_SLOT << 10 | (slot as u32) << 24);
+        let off = self.command(0, TRB_DISABLE_SLOT << 10 | (slot as u32) << 24);
         unsafe { self.dcbaa.add(slot as usize).write_volatile(0) };
-        self.slots[slot as usize] = None;
+        let gone = self.slots[slot as usize].take();
+        if let Err(why) = off {
+            crate::serial_println!("[XHCI] {}: slot {} not given up ({}): its memory is kept", self.name, slot, why);
+            core::mem::forget(gone);
+        }
         self.gens[slot as usize] = self.gens[slot as usize].wrapping_add(1);
         crate::serial_println!("[XHCI] {} port {}: device gone (slot {})", self.name, path, slot);
     }
