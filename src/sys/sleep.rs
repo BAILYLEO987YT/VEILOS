@@ -516,8 +516,9 @@ pub fn suspend() -> Result<String, String> {
             if let Some(s) = crate::sys::sleeptest::alarm() {
                 clock_alarm(s);
             }
-            let wakers = crate::hal::wake::arm_events();
-            crate::serial_println!("[SLEEP] what wakes it: {}", wakers);
+            // Not kept in a variable: waking goes on in the other branch, and
+            // whatever this one still owns is never freed.
+            crate::serial_println!("[SLEEP] what wakes it: {}", crate::hal::wake::arm_events());
             crate::sys::power::enter_s3(crate::arch::smp::WAKE_VECTOR as u32);
             disarm_marks();
             let _ = crate::hal::wake::woke_by();
