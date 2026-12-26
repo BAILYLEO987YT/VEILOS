@@ -282,6 +282,21 @@ for _name, _t in list(TARGETS.items()):
         _args = lambda args: args.replace("--disable-gpu ", "--disable-gpu --disable-software-rasterizer ")
         TARGETS[_name] = dataclasses.replace(_t, args=_args(_t.args), then=tuple(map(_args, _t.then)), beside=tuple(map(_args, _t.beside)))
 
+# Chromium draws its reload button as a page, in a process of its own. A build
+# without Google's name on it also has the settings Chromium is tested with, and
+# by one of them that process is ended and started again when it hasn't answered
+# for 5 seconds. The new one takes the keyboard from the page (on Windows too):
+# the rest of what the rig types is lost. While Chromium starts on a machine that
+# emulates the CPU, 5 seconds pass easily; so it gets longer, as above. The other
+# settings are those it's tested with: naming one here drops the rest.
+RELOAD_BUTTON = " --enable-features=WebUIReloadButton:" + "/".join("WebUIReloadButton" + s for s in (
+    "BypassLoaderThrottles/true", "KeepVisibleUntilPaint/true", "PrewarmWebUI/true", "PrewarmWebUIPreNavigate/true", "ProfilePrewarming/true",
+    "RestartUnresponsive/true", "RestartUnresponsiveRenderersTimeout/120s"))
+for _name, _t in list(TARGETS.items()):
+    if _t.needs == "chrome" and _t.drive:
+        _args = lambda args: args.replace(" --no-first-run", RELOAD_BUTTON + " --no-first-run")
+        TARGETS[_name] = dataclasses.replace(_t, args=_args(_t.args), then=tuple(map(_args, _t.then)), beside=tuple(map(_args, _t.beside)))
+
 EXIT_NAMES = {
     0x80000003: "breakpoint: a failed check in the program",
     0xC0000005: "access violation",
