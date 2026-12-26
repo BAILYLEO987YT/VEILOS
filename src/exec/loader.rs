@@ -77,6 +77,9 @@ pub enum ConsoleChoice {
     None,
 }
 
+/// Why a sandboxed program can't start a native app.
+pub const NATIVE_IN_SANDBOX: &str = "a native app can't run in a sandbox";
+
 /// How a program is started (CreateProcess); the default is RUN's.
 #[derive(Default)]
 pub struct LaunchOptions {
@@ -253,6 +256,11 @@ fn load_and_spawn_pe_inner(
     // A native VEILOS app (veilpack, NATIVE_ABI_DESIGN.md): its manifest
     // says what it may do, fixed now for the mode it starts in.
     let native = if subsystem == Some(veil_abi::SUBSYSTEM_VEIL) {
+        // Its calls go by its manifest, not by a token: a sandbox that could
+        // start one would have the network, windows and more by it.
+        if crate::security::token::starts_confined(options.token.as_deref(), options.parent_pid) {
+            return Err(NATIVE_IN_SANDBOX);
+        }
         let mut app = native_app(path, &file, &data, &pe, performance)?;
         if options.kernel.is_some() {
             // A mesh kernel run has no abilities at all, whatever its

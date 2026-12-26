@@ -33,7 +33,9 @@
 // every container; a "less privileged" one isn't counted among every
 // container. So what nobody thought of is closed to it. Stricter than Windows:
 // an object with no access list at all is closed too, and so is the user's
-// desktop. The network goes by capabilities: `may_net`.
+// desktop. The network goes by capabilities (`may_net`), and the ports on this
+// machine by whose sockets they are (nt/socket.rs, `connect`). Native apps,
+// which go by their manifests, don't start in a sandbox (`starts_confined`).
 //
 // Not here: privileges (nobody holds one but SeChangeNotifyPrivilege).
 // Asking for them fails.
@@ -531,6 +533,14 @@ pub fn start(process: &Process, given: Option<Arc<Token>>, parent: Option<&Proce
     *process.token.lock() = token;
 }
 
+/// Will a process that's given `token`, or else its parent's, be confined?
+pub fn starts_confined(token: Option<&Token>, parent: u32) -> bool {
+    match token {
+        Some(t) => t.reduced(),
+        None => crate::sched::process::PROCESSOR.lock().find(parent).is_some_and(|p| confined(&p)),
+    }
+}
+
 // -----| what's checked |-----
 
 /// Said once for each process and thing refused.
@@ -718,9 +728,14 @@ pub enum Net {
     Serve,
 }
 
+/// The container a program is in, if it's in one.
+pub fn container_of(proc: &Process) -> Option<Sid> {
+    effective(proc).container.as_ref().map(|c| c.sid.clone())
+}
+
 /// May an AppContainer use the network so? Others may, as far as this goes.
-/// (Windows closes this machine to them unless it's told otherwise; here it's
-/// one of the near ones.)
+/// What's on this machine is a near one, but of its ports a container has
+/// only those that are its own: nt/socket.rs, `connect`.
 pub fn may_net(proc: &Process, net: Net) -> bool {
     let t = effective(proc);
     let Some(c) = &t.container else { return true };

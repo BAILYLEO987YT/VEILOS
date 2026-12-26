@@ -1285,7 +1285,7 @@ pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus
         Ok(c) => c,
         Err(e) => {
             crate::serial_println!("[NT] CreateProcess {}: {}", path, e);
-            return status::INVALID_IMAGE_FORMAT;
+            return if e == crate::exec::loader::NATIVE_IN_SANDBOX { status::ACCESS_DENIED } else { status::INVALID_IMAGE_FORMAT };
         }
     };
     let Some(main) = child.threads.lock().first().cloned() else { return status::INVALID_IMAGE_FORMAT };

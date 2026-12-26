@@ -415,6 +415,10 @@ pub fn begin(proc: &Process, s: &Arc<SocketObj>, args: u64) -> Res<NtStatus> {
         Some(to) => match connect(s, to, true, None, false) {
             Ok(()) | Err(WSAEWOULDBLOCK) => None,
             Err(e @ (WSAECONNREFUSED | WSAENETUNREACH)) => Some(e),
+            Err(WSAEACCES) => {
+                crate::security::token::refused(proc, "another program's port on this machine");
+                return Err(WSAEACCES);
+            }
             Err(e) => return Err(e),
         },
         None => None,

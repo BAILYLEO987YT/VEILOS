@@ -18,7 +18,7 @@ dll() {
         AddFont*) echo gdi32 ;;
         Av*) echo avrt ;;
         *Window*|GetProcessWindowStation|*Desktop*|GetUserObject*) echo user32 ;;
-        WSA*|connect|*sock*|bind|listen|shutdown|getpeername) echo ws2_32 ;;
+        WSA*|connect|accept|*sock*|bind|listen|shutdown|getpeername) echo ws2_32 ;;
         *) echo kernel32 ;;
     esac
 }
