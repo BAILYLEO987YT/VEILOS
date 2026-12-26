@@ -69,6 +69,8 @@ pub struct Process {
     /// The missing imports (by syscall id, modules.rs) it has called: with
     /// `missing_calls_return_zero`, each is logged once.
     pub missing_calls_seen: Mutex<alloc::collections::BTreeSet<u64>>,
+    /// What the sandbox refused it, each logged once (security/token.rs).
+    pub refusals_said: Mutex<alloc::collections::BTreeSet<alloc::string::String>>,
     /// VEILOS_MISSING_CALLS=zero in its environment: a call to an import
     /// nothing provides returns 0 (and is logged) instead of ending it.
     pub missing_calls_return_zero: core::sync::atomic::AtomicBool,
@@ -192,6 +194,7 @@ impl Process {
             mapped_pages: Mutex::new(alloc::vec::Vec::new()),
             nt_env:      Mutex::new(crate::exec::loader::NtEnv::default()),
             missing_calls_seen: Mutex::new(alloc::collections::BTreeSet::new()),
+            refusals_said: Mutex::new(alloc::collections::BTreeSet::new()),
             missing_calls_return_zero: core::sync::atomic::AtomicBool::new(false),
             trace_syscalls: core::sync::atomic::AtomicBool::new(false),
             raw_input_start: AtomicU64::new(0),
@@ -299,6 +302,7 @@ impl ProcessManager {
             mapped_pages: Mutex::new(alloc::vec::Vec::new()),
             nt_env: Mutex::new(crate::exec::loader::NtEnv::default()),
             missing_calls_seen: Mutex::new(alloc::collections::BTreeSet::new()),
+            refusals_said: Mutex::new(alloc::collections::BTreeSet::new()),
             missing_calls_return_zero: core::sync::atomic::AtomicBool::new(false),
             trace_syscalls: core::sync::atomic::AtomicBool::new(false),
             raw_input_start: AtomicU64::new(0),

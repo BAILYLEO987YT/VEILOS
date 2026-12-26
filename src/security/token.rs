@@ -543,14 +543,14 @@ pub fn starts_confined(token: Option<&Token>, parent: u32) -> bool {
 
 // -----| what's checked |-----
 
-/// Said once for each process and thing refused.
+/// Said once for each process and thing refused. What was said goes with the
+/// process.
 pub fn refused(proc: &Process, what: &str) {
-    static SAID: Mutex<alloc::collections::BTreeSet<(u32, alloc::string::String)>> = Mutex::new(alloc::collections::BTreeSet::new());
-    let mut said = SAID.lock();
-    if said.len() > 4096 {
+    let mut said = proc.refusals_said.lock();
+    if said.len() > 256 {
         said.clear();
     }
-    if said.insert((proc.pid, alloc::string::String::from(what))) {
+    if said.insert(alloc::string::String::from(what)) {
         crate::serial_println!("[SANDBOX] pid {}: refused {}", proc.pid, what);
     }
 }
