@@ -12,6 +12,8 @@ unsafe extern "system" {
     fn NtMapViewOfSection(section: Handle, process: Handle, base: *mut usize, zero_bits: usize, commit: usize, offset: *const i64, size: *mut usize, inherit: u32, alloc: u32, protect: u32) -> i32;
     fn NtFlushVirtualMemory(process: Handle, base: *mut usize, size: *mut usize, iosb: *mut nt_abi::IoStatusBlock) -> i32;
     fn NtUnmapViewOfSection(process: Handle, base: usize) -> i32;
+    fn NtMapViewOfSectionEx(section: Handle, process: Handle, base: *mut usize, offset: *const i64, size: *mut usize, kind: u32, protect: u32, params: *const u8, count: u32) -> i32;
+    fn NtUnmapViewOfSectionEx(process: Handle, base: usize, flags: u32) -> i32;
 }
 
 const SECTION_ALL_ACCESS: u32 = 0x000F_001F;
@@ -129,15 +131,7 @@ pub unsafe extern "system" fn MapViewOfFileEx(h: Handle, access: u32, hi: u32, l
     let (mut base, mut size) = (at, bytes);
     let offset = ((hi as u64) << 32 | lo as u64) as i64;
     let s = unsafe { NtMapViewOfSection(h, u64::MAX, &mut base, 0, 0, &offset, &mut size, 1, 0, protect) };
-    if s == status::SECTION_PROTECTION {
-        crate::SetLastError(5); // ERROR_ACCESS_DENIED: a mapping that doesn't allow it
-        return 0;
-    }
-    if !status::is_success(s) {
-        crate::fail(s);
-        return 0;
-    }
-    base
+    if status::is_success(s) { base } else { no_view(s) }
 }
 
 #[no_mangle]
@@ -161,7 +155,56 @@ pub extern "system" fn UnmapViewOfFile(addr: usize) -> Bool {
     0
 }
 
+/// What was asked of a view that couldn't be: the error, and 0.
+fn no_view(s: i32) -> usize {
+    if s == status::SECTION_PROTECTION {
+        crate::SetLastError(5); // ERROR_ACCESS_DENIED: a mapping that doesn't allow it
+    } else {
+        crate::fail(s);
+    }
+    0
+}
+
+/// MapViewOfFile3(mapping, process, base, offset, size, type, protection,
+/// parameters, count): a view with a PAGE_* protection, in any process, and in
+/// place of a placeholder (MEM_REPLACE_PLACEHOLDER) or where the parameters
+/// say.
 #[no_mangle]
-pub extern "system" fn UnmapViewOfFileEx(addr: usize, _flags: u32) -> Bool {
-    UnmapViewOfFile(addr)
+pub unsafe extern "system" fn MapViewOfFile3(mapping: Handle, process: Handle, at: usize, offset: u64, bytes: usize, kind: u32, protect: u32, params: *const u8, count: u32) -> usize {
+    let process = if process == 0 { nt_abi::CURRENT_PROCESS } else { process };
+    let (mut base, mut size, offset) = (at, bytes, offset as i64);
+    let s = unsafe { NtMapViewOfSectionEx(mapping, process, &mut base, &offset, &mut size, kind, protect, params, count) };
+    if status::is_success(s) { base } else { no_view(s) }
+}
+
+/// MapViewOfFile2 is this one, in the SDK's headers. There's one node, so
+/// which is preferred says nothing.
+#[no_mangle]
+pub unsafe extern "system" fn MapViewOfFileNuma2(mapping: Handle, process: Handle, offset: u64, at: usize, bytes: usize, kind: u32, protect: u32, _node: u32) -> usize {
+    unsafe { MapViewOfFile3(mapping, process, at, offset, bytes, kind, protect, core::ptr::null(), 0) }
+}
+
+fn unmap(process: Handle, addr: usize, flags: u32) -> Bool {
+    match unsafe { NtUnmapViewOfSectionEx(process, addr, flags) } {
+        0 => 1,
+        s @ (status::INVALID_PARAMETER | status::INVALID_HANDLE | status::ACCESS_DENIED) => {
+            crate::fail(s);
+            0
+        }
+        _ => {
+            crate::SetLastError(487); // ERROR_INVALID_ADDRESS
+            0
+        }
+    }
+}
+
+/// With MEM_PRESERVE_PLACEHOLDER a placeholder is left where the view was.
+#[no_mangle]
+pub extern "system" fn UnmapViewOfFile2(process: Handle, addr: usize, flags: u32) -> Bool {
+    unmap(process, addr, flags)
+}
+
+#[no_mangle]
+pub extern "system" fn UnmapViewOfFileEx(addr: usize, flags: u32) -> Bool {
+    unmap(nt_abi::CURRENT_PROCESS, addr, flags)
 }

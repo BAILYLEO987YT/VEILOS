@@ -52,6 +52,8 @@ pub struct Process {
 
     // -----| Hardware Context |-----
     pub cr3:       u64,
+    /// Held by whoever is at work in that (`in_memory`).
+    pub space:     crate::mm::address_space::Hold,
     pub entry_point: u64,
     pub stack_top: u64,
     /// Low address of the user stack (stack_top is the launch RSP).
@@ -181,6 +183,7 @@ impl Process {
             capabilities:   Mutex::new(caps),
             syscall_filter: Mutex::new(filter),
             cr3:         l4_frame.start_address().as_u64(),
+            space:       crate::mm::address_space::Hold::new(),
             entry_point: 0,
             stack_top:   0,
             stack_base:  0,
@@ -245,6 +248,13 @@ impl Process {
         self.subsystem.handle_syscall(id, a0, a1, a2, a3)
     }
 
+    /// Run `f` with its address space loaded. None, and `f` isn't run, if
+    /// that has gone: a handle outlives its process, and loading page tables
+    /// that have been freed stops the machine. `f` must not give up the CPU.
+    pub fn in_memory<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        self.space.with(self.cr3, f)
+    }
+
     pub fn is_alive(&self) -> bool { self.exit_code.lock().is_none() }
     pub fn terminate(&self, code: i32) { *self.exit_code.lock() = Some(code); }
 }
@@ -280,6 +290,7 @@ impl ProcessManager {
             capabilities: Mutex::new(CapabilitySet::new(CAP_KERNEL)),
             syscall_filter: Mutex::new(SyscallFilter::permissive()),
             cr3: 0,
+            space: crate::mm::address_space::Hold::new(),
             entry_point: 0,
             stack_top: 0,
             stack_base: 0,

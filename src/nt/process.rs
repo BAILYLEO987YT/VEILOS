@@ -361,7 +361,7 @@ pub fn new_thread(proc: &Arc<Process>, rip: u64, args: [u64; 3], stack_size: u64
     // All of this goes into `proc`'s address space, which needn't be the
     // active one: the kernel starts threads from the terminal (Ctrl+C), and
     // GenerateConsoleCtrlEvent starts them in other processes.
-    let mapped = crate::mm::address_space::with(proc.cr3, || {
+    let mapped = proc.in_memory(|| {
         if !proc.vad.lock().record_stack(stack_base, stack_size as usize) {
             return Err(status::NO_MEMORY);
         }
@@ -392,8 +392,8 @@ pub fn new_thread(proc: &Arc<Process>, rip: u64, args: [u64; 3], stack_size: u64
         }
         Ok(())
     });
-    if let Err(s) = mapped {
-        crate::mm::address_space::with(proc.cr3, || {
+    if let Err(s) = mapped.unwrap_or(Err(status::PROCESS_IS_TERMINATING)) {
+        proc.in_memory(|| {
             free_pages(&mut pages);
             let _ = proc.vad.lock().virtual_free(stack_base, 0, crate::nt::memory::MEM_RELEASE);
         });
@@ -819,14 +819,14 @@ pub fn read_memory(proc: &Arc<Process>, h: u64, addr: u64, buf: u64, size: u64) 
             result = if done == 0 { status::ACCESS_DENIED } else { status::PARTIAL_COPY };
             break;
         }
-        let ok = crate::mm::address_space::with(p.cr3, || {
+        let ok = p.in_memory(|| {
             if !ptr_ok(at, n) {
                 return false;
             }
             unsafe { core::ptr::copy_nonoverlapping(at as *const u8, page.as_mut_ptr(), n) };
             true
         });
-        if !ok {
+        if ok != Some(true) {
             result = status::PARTIAL_COPY;
             break;
         }
@@ -995,7 +995,7 @@ pub fn process_info(proc: &Arc<Process>, op: u64, h: u64, out: u64, size: u64) -
         pinfo::HANDLE_COUNT => numbers(&[target.handles.lock().live_count() as u64]),
         pinfo::PROCESS_CYCLES => numbers(&[crate::sched::kthread::cpu_time(target.pid)]),
         pinfo::MAPPED_FILE => {
-            let path = crate::mm::address_space::with(target.cr3, || crate::nt::demand::mapped_file(arg));
+            let path = target.in_memory(|| crate::nt::demand::mapped_file(arg)).flatten();
             match path {
                 Some(p) => text(&p),
                 None => 0xC000_0098u32 as NtStatus, // STATUS_FILE_INVALID
@@ -1015,7 +1015,7 @@ pub fn process_info(proc: &Arc<Process>, op: u64, h: u64, out: u64, size: u64) -
             for i in 0..size as usize / 16 {
                 let at = (out as usize + i * 16) as *mut u64;
                 let addr = unsafe { core::ptr::read_unaligned(at) };
-                let attrs = crate::mm::address_space::with(target.cr3, || crate::nt::demand::working_set_page(addr));
+                let attrs = target.in_memory(|| crate::nt::demand::working_set_page(addr)).unwrap_or(0);
                 unsafe { core::ptr::write_unaligned(at.add(1), attrs) };
             }
             status::SUCCESS

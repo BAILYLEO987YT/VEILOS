@@ -128,7 +128,8 @@ static void signatures(void) {
     H section, other; U64 basic[3] = {0}, size = 0; U32 n; void *view = 0;
     check("an image's section", !image_section(DLL, 0x20, &given), 0);
     check("... is one", !NtQuerySection(given, 0, basic, 24, 0) && basic[1] >> 24 & 1 && basic[2] >= 4096, basic[1]);
-    check("... no view yet", (U32)NtMapViewOfSection(given, ME, &view, 0, 0, 0, &size, 1, 0, 2) == 0xC00000BB, 0);
+    n = NtMapViewOfSection(given, ME, &view, 0, 0, 0, &size, 1, 0, 2);
+    check("... and has views", n == 0x40000003 && size == basic[2] && ((char *)view)[0] == 'M', n); // STATUS_IMAGE_NOT_AT_BASE
     check("not from a file opened to read", (U32)image_section(DLL, 0x80000000, &section) == 0xC0000022, 0);
     check("nor of what's no image", (U32)image_section(L"C:\\FONTS\\PDF\\LiberationSans-Regular.ttf", 0x20, &section) == 0xC000007B, 0);
     H file = CreateFileW(DLL, 0x40000000, 7, 0, 3, 0, 0);

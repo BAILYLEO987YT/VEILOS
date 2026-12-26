@@ -9,6 +9,7 @@
 #![no_std]
 
 mod address;
+mod crt;
 mod exception;
 mod heap;
 mod registry;
@@ -103,6 +104,8 @@ syscall_stubs! {
     NtCreateSection, ZwCreateSection => sys::NT_CREATE_SECTION;
     NtMapViewOfSection, ZwMapViewOfSection => sys::NT_MAP_VIEW_OF_SECTION;
     NtUnmapViewOfSection, ZwUnmapViewOfSection => sys::NT_UNMAP_VIEW_OF_SECTION;
+    NtMapViewOfSectionEx, ZwMapViewOfSectionEx => sys::NT_MAP_VIEW_OF_SECTION_EX;
+    NtUnmapViewOfSectionEx, ZwUnmapViewOfSectionEx => sys::NT_UNMAP_VIEW_OF_SECTION_EX;
     NtCreateMutant, ZwCreateMutant => sys::NT_CREATE_MUTANT;
     NtCreateDirectoryObject, ZwCreateDirectoryObject => sys::NT_CREATE_DIRECTORY_OBJECT;
     NtOpenEvent, ZwOpenEvent => sys::NT_OPEN_EVENT;
@@ -302,6 +305,7 @@ pub extern "system" fn RtlNtStatusToDosError(s: NtStatus) -> u32 {
         s if s == 0xC000_0225u32 as NtStatus => 1168, // STATUS_NOT_FOUND: ERROR_NOT_FOUND
         s if s == 0xC000_00F0u32 as NtStatus => 13,   // STATUS_INVALID_PARAMETER_2 (VEIL_CRED: a blob that doesn't open): ERROR_INVALID_DATA
         status::NO_MORE_FILES => 18,            // ERROR_NO_MORE_FILES
+        status::PROCESS_IS_TERMINATING => 5,    // ERROR_ACCESS_DENIED
         status::PARTIAL_COPY => 299,            // ERROR_PARTIAL_COPY
         status::NOT_IMPLEMENTED => 1,           // ERROR_INVALID_FUNCTION
         s if s == 0xC000_0010u32 as NtStatus => 1,   // STATUS_INVALID_DEVICE_REQUEST (a driver refused the IOCTL)

@@ -788,8 +788,8 @@ pub fn handle_rights(proc: &Process, id: u32, a0: u64, a1: u64, a2: u64) -> Resu
         sys::NT_READ_VIRTUAL_MEMORY => handle_has(proc, a0, 0x10),
         sys::NT_WRITE_VIRTUAL_MEMORY => handle_has(proc, a0, 0x20),
         sys::NT_ALLOCATE_VIRTUAL_MEMORY | sys::NT_ALLOCATE_VIRTUAL_MEMORY_EX | sys::NT_FREE_VIRTUAL_MEMORY
-        | sys::NT_PROTECT_VIRTUAL_MEMORY | sys::NT_UNMAP_VIEW_OF_SECTION | sys::NT_FLUSH_VIRTUAL_MEMORY => handle_has(proc, a0, 8),
-        sys::NT_MAP_VIEW_OF_SECTION => handle_has(proc, a1, 8),
+        | sys::NT_PROTECT_VIRTUAL_MEMORY | sys::NT_UNMAP_VIEW_OF_SECTION | sys::NT_UNMAP_VIEW_OF_SECTION_EX | sys::NT_FLUSH_VIRTUAL_MEMORY => handle_has(proc, a0, 8),
+        sys::NT_MAP_VIEW_OF_SECTION | sys::NT_MAP_VIEW_OF_SECTION_EX => handle_has(proc, a1, 8),
         sys::NT_QUERY_INFORMATION_PROCESS | sys::NT_QUERY_VIRTUAL_MEMORY => handle_has(proc, a0, 0x1400),
         sys::NT_QUERY_INFORMATION_THREAD => handle_has(proc, a0, 0x840),
         sys::VEIL_PROCESS_INFO => handle_has(proc, a1, if is_thread(a1) { 0x840 } else { 0x1410 }),
@@ -835,7 +835,7 @@ pub fn gate(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, _a2: u64, _a3: u64) 
         | sys::NT_QUERY_INFORMATION_PROCESS | sys::NT_QUERY_INFORMATION_THREAD | sys::NT_RESUME_THREAD | sys::NT_TERMINATE_THREAD
         | sys::NT_SUSPEND_THREAD | sys::NT_GET_CONTEXT_THREAD | sys::NT_SET_CONTEXT_THREAD | sys::NT_SUSPEND_PROCESS | sys::NT_RESUME_PROCESS
         | sys::NT_SET_INFORMATION_THREAD | sys::NT_SET_INFORMATION_PROCESS | sys::NT_DUPLICATE_OBJECT | sys::NT_COMPARE_OBJECTS
-        | sys::NT_MAP_VIEW_OF_SECTION | sys::NT_UNMAP_VIEW_OF_SECTION | sys::NT_QUERY_SECTION
+        | sys::NT_MAP_VIEW_OF_SECTION | sys::NT_UNMAP_VIEW_OF_SECTION | sys::NT_MAP_VIEW_OF_SECTION_EX | sys::NT_UNMAP_VIEW_OF_SECTION_EX | sys::NT_QUERY_SECTION
         | sys::NT_QUERY_EVENT | sys::NT_QUERY_SEMAPHORE | sys::NT_QUERY_TIMER | sys::NT_SET_TIMER | sys::NT_CANCEL_TIMER
         | sys::NT_QUERY_SYMBOLIC_LINK_OBJECT | sys::NT_QUERY_DIRECTORY_OBJECT | sys::NT_SET_INFORMATION_OBJECT | sys::NT_QUERY_OBJECT
         | sys::NT_CREATE_IO_COMPLETION | sys::NT_SET_IO_COMPLETION | sys::NT_REMOVE_IO_COMPLETION_EX
