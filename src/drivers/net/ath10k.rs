@@ -35,6 +35,7 @@
 // emulates none of this: it is tested on real hardware with DMESG WIFI.
 
 use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use spin::Mutex;
 
 use super::iwlwifi::{mac_text, Bss};
@@ -262,7 +263,7 @@ pub const DRIVER: crate::hal::Driver = crate::hal::Driver {
     probe,
     remove: None,
     suspend: Some(suspend),
-    resume: None,
+    resume: Some(resume),
 };
 
 pub static WIFI: Mutex<Option<Ath>> = Mutex::new(None);
@@ -298,12 +299,110 @@ fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
     Ok(())
 }
 
-/// Before S3: the firmware dies with the power.
-fn suspend(_dev: &crate::hal::pci::PciDevice) {
-    if let Some(ath) = WIFI.lock().as_mut() {
+/// Counts sleeps: a `start_again` from before the latest one gives up.
+static SLEEPS: AtomicU32 = AtomicU32::new(0);
+/// The card slept and is to be started again (`after_sleep`).
+static ASLEEP: AtomicBool = AtomicBool::new(false);
+
+/// Before S3: leave the network, remembering it, and quiet the card. The
+/// firmware may die with the power.
+fn suspend(dev: &crate::hal::pci::PciDevice) {
+    SLEEPS.fetch_add(1, Ordering::AcqRel);
+    let mut guard = WIFI.lock();
+    let Some(ath) = guard.as_mut() else { return };
+    if ath.link_up() {
+        ath.rejoin = ath.joined.clone();
+    }
+    if ath.running {
+        ath.disconnect("the PC is going to sleep");
         ath.running = false;
-        ath.link = None;
-        ath.state = String::from("off since the PC slept (WIFI UP starts it)");
+        // Its firmware stopped, so it writes to no memory from here on.
+        if let Err(e) = ath.reset() {
+            wlog!("before sleeping: {}", e);
+        }
+    }
+    dev.clear_command_bits(1 << 2); // no DMA
+    ath.link = None;
+    ath.state = String::from("asleep");
+    LINK_UP.store(false, Ordering::Release);
+    ASLEEP.store(true, Ordering::Release);
+}
+
+/// After S3: the card reachable as `probe` left it. Loading its firmware and
+/// joining the network take seconds: `after_sleep` does that.
+fn resume(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
+    dev.enable_for_driver();
+    dev.set_command_bits(1 << 10);
+    if let Some(cap) = dev.find_capability(0x10) {
+        let addr = dev.address();
+        let ctl = addr.read_u16(cap + 0x10);
+        addr.write_u16(cap + 0x10, ctl & !3);
+    }
+    if let Some(ath) = WIFI.lock().as_mut() {
+        ath.state = String::from("starting again after sleep");
+    }
+    Ok(())
+}
+
+/// Once the PC is awake with its CPUs: start the card and join the network
+/// it was on, in the background.
+pub fn after_sleep() {
+    if !ASLEEP.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let sleep = SLEEPS.load(Ordering::Acquire);
+    let others = crate::arch::smp::CPU_ONLINE.load(Ordering::Acquire) & !1;
+    let cpu = if others != 0 { 63 - others.leading_zeros() as usize } else { 0 };
+    crate::sched::kthread::spawn_on(cpu, "wifi wake", move || start_again(sleep));
+}
+
+/// Several tries: the access point may take a moment to be heard. The card
+/// is let go of between them, for the terminal's WIFI and the next sleep.
+fn start_again(sleep: u32) {
+    let begun = now_ms();
+    for attempt in 1..=5u64 {
+        {
+            let mut guard = WIFI.lock();
+            let Some(ath) = guard.as_mut() else { return };
+            if SLEEPS.load(Ordering::Acquire) != sleep {
+                return;
+            }
+            if !ath.running {
+                if let Err(e) = ath.up() {
+                    wlog!("after sleep, try {}: {}", attempt, e);
+                }
+            }
+        }
+        {
+            let mut guard = WIFI.lock();
+            let Some(ath) = guard.as_mut() else { return };
+            if SLEEPS.load(Ordering::Acquire) != sleep {
+                return;
+            }
+            // Joined or left from the terminal meanwhile, or on none before.
+            let to = match ath.rejoin.clone() {
+                Some(to) if ath.link.is_none() => to,
+                _ if ath.running => return,
+                _ => Joined { ssid: Vec::new(), key: None },
+            };
+            if ath.running {
+                ath.scan_results.clear(); // the PC may be somewhere else now
+                match ath.connect_as(&to.ssid, to.key.as_deref(), to.key.is_some()) {
+                    Ok(()) => {
+                        wlog!("on the network again {} ms after waking", now_ms() - begun);
+                        return;
+                    }
+                    Err(e) => {
+                        wlog!("after sleep, try {}: {}", attempt, e);
+                        ath.state = format!("ready (not back on the network after sleep: {})", e);
+                    }
+                }
+            }
+        }
+        let until = crate::arch::interrupts::TICKS.load(Ordering::Relaxed) + 3000 * attempt;
+        while crate::arch::interrupts::TICKS.load(Ordering::Relaxed) < until {
+            crate::sched::kthread::block(Some(until));
+        }
     }
 }
 
@@ -382,6 +481,14 @@ struct Firmware {
     board: Vec<u8>,
 }
 
+/// A network joined, as joining it again takes: its key as 64 hex digits
+/// (`security_for`), not the password, or None if it was open.
+#[derive(Clone)]
+struct Joined {
+    ssid: Vec<u8>,
+    key: Option<Vec<u8>>,
+}
+
 /// The network we are on, or joining.
 struct Link {
     bss: Bss,
@@ -430,6 +537,9 @@ pub struct Ath {
     mgmt_frames: u64,
     // The network
     link: Option<Link>,
+    /// The last network joined, and the one to go back to after sleep.
+    joined: Option<Joined>,
+    rejoin: Option<Joined>,
     /// The firmware has our station on a channel.
     vdev_started: bool,
     /// The firmware has the access point as a peer.
@@ -509,7 +619,7 @@ impl Ath {
             events: VecDeque::new(), full_reorder: false, chunks: Vec::new(), mac: [0; 6], chains: 1,
             htt: VecDeque::new(), htt_version: (0, 0), rx_ring: None, rx_next: 0,
             tx_bufs: Vec::new(), tx_free: Vec::new(), tx_mgmt_next: 0, mgmt_by_wmi: false,
-            scan_results: Vec::new(), mgmt_frames: 0, link: None, vdev_started: false, peer_mapped: false, lost: None,
+            scan_results: Vec::new(), mgmt_frames: 0, link: None, joined: None, rejoin: None, vdev_started: false, peer_mapped: false, lost: None,
             mgmt_rx: VecDeque::new(), eapol_rx: VecDeque::new(), eth_rx: VecDeque::new(),
             tx_ok: 0, tx_failed: 0, rx_data: 0, rx_dropped: 0,
         })
@@ -1664,6 +1774,12 @@ impl Ath {
     /// Join `ssid`: open, or WPA2-Personal with `pass`. Returns when data can
     /// flow, or with why it can't.
     pub fn connect(&mut self, ssid: &[u8], pass: Option<&[u8]>) -> Result<(), String> {
+        self.connect_as(ssid, pass, false)
+    }
+
+    /// `secured`: not if it is open now. It had a password, and anyone can
+    /// name a network.
+    fn connect_as(&mut self, ssid: &[u8], pass: Option<&[u8]>, secured: bool) -> Result<(), String> {
         if !self.running {
             return Err(format!("the card is {}", self.state));
         }
@@ -1675,6 +1791,10 @@ impl Ath {
         }
         let bss = found.ok_or_else(|| format!("no network '{}' found by the scan", String::from_utf8_lossy(ssid)))?;
         let (wpa, pmk, rsn_ie) = super::iwlwifi::security_for(&bss, pass)?;
+        if secured && !wpa {
+            return Err(String::from("it had a password and doesn't now: not joined by itself"));
+        }
+        let joining = Joined { ssid: bss.ssid.clone(), key: wpa.then(|| pmk.iter().flat_map(|b| format!("{:02x}", b).into_bytes()).collect()) };
         let mut snonce = [0u8; 32];
         crate::security::entropy::fill(&mut snonce);
         wlog!("joining '{}' ch {} {} dBm, {}", bss.ssid_text(), bss.channel, bss.signal, if wpa { "WPA2-PSK" } else { "open" });
@@ -1693,6 +1813,7 @@ impl Ath {
         match &r {
             Ok(()) => {
                 self.state = format!("connected to {}", bss.ssid_text());
+                (self.joined, self.rejoin) = (Some(joining), None);
                 wlog!("connected to '{}' in {} ms", bss.ssid_text(), now_ms() - begun);
             }
             Err(e) => {
@@ -1986,7 +2107,16 @@ pub fn summary() -> Option<Option<(bool, String)>> {
 
 /// The terminal's WIFI command on a PC with this card; None without one.
 pub fn command(args: &[&str]) -> Option<Vec<String>> {
-    let mut guard = WIFI.lock();
+    // Held for seconds while the card starts and joins after sleep: say so
+    // rather than hold up the desktop.
+    let until = now_ms() + 300;
+    let mut guard = loop {
+        match WIFI.try_lock() {
+            Some(g) => break g,
+            None if now_ms() > until => return Some(vec![String::from("  Wi-Fi is busy (starting or joining a network); try again in a few seconds.")]),
+            None => core::hint::spin_loop(),
+        }
+    };
     let ath = guard.as_mut()?;
     let sub = args.first().map(|s| s.to_ascii_uppercase()).unwrap_or_else(|| String::from("STATUS"));
     let mut out = Vec::new();
@@ -2018,6 +2148,7 @@ pub fn command(args: &[&str]) -> Option<Vec<String>> {
         }
         "DISCONNECT" => {
             ath.disconnect("by request");
+            (ath.joined, ath.rejoin) = (None, None);
             out.push(String::from("  Disconnected."));
         }
         _ => out.push(String::from("Usage: WIFI [STATUS|UP|SCAN|CONNECT <ssid> [password]|DISCONNECT]")),
@@ -2027,12 +2158,15 @@ pub fn command(args: &[&str]) -> Option<Vec<String>> {
 
 // ---- the network stack's view ---------------------------------------------------
 
-static ATTACHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static ATTACHED: AtomicBool = AtomicBool::new(false);
+/// The link as last seen, for when the driver is busy.
+static LINK_UP: AtomicBool = AtomicBool::new(false);
 
 /// The first time a network is joined, the card joins the network stack.
 fn attach_to_network(mac: [u8; 6], base: u64) {
-    if !ATTACHED.swap(true, core::sync::atomic::Ordering::AcqRel) {
-        crate::net::network::attach_nic(alloc::boxed::Box::new(AthNic { mac, base, rx: 0, tx: 0, up: true }));
+    LINK_UP.store(true, Ordering::Release);
+    if !ATTACHED.swap(true, Ordering::AcqRel) {
+        crate::net::network::attach_nic(alloc::boxed::Box::new(AthNic { mac, base, rx: 0, tx: 0 }));
     }
 }
 
@@ -2043,7 +2177,6 @@ struct AthNic {
     base: u64,
     rx: u64,
     tx: u64,
-    up: bool,
 }
 
 impl crate::net::network::Nic for AthNic {
@@ -2056,14 +2189,14 @@ impl crate::net::network::Nic for AthNic {
     }
 
     fn link_up(&self) -> bool {
-        WIFI.try_lock().map_or(self.up, |w| w.as_ref().is_some_and(|a| a.link_up()))
+        WIFI.try_lock().map_or(LINK_UP.load(Ordering::Acquire), |w| w.as_ref().is_some_and(|a| a.link_up()))
     }
 
     fn poll_rx(&mut self, out: &mut Vec<crate::drivers::net::virtio_net::PacketBuf>) {
         let Some(mut guard) = WIFI.try_lock() else { return };
         let Some(ath) = guard.as_mut() else { return };
         ath.service();
-        self.up = ath.link_up();
+        LINK_UP.store(ath.link_up(), Ordering::Release);
         while let Some(f) = ath.eth_rx.pop_front() {
             let mut pkt = crate::drivers::net::virtio_net::PacketBuf::new();
             let n = f.len().min(crate::drivers::net::virtio_net::MTU);
@@ -2075,7 +2208,9 @@ impl crate::net::network::Nic for AthNic {
     }
 
     fn transmit(&mut self, frame: &[u8]) {
-        if let Some(ath) = WIFI.lock().as_mut() {
+        // Busy starting or joining, for seconds: no link to send on.
+        let Some(mut guard) = WIFI.try_lock() else { return };
+        if let Some(ath) = guard.as_mut() {
             ath.transmit_eth(frame);
             self.tx += 1;
         }
