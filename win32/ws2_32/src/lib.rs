@@ -32,6 +32,9 @@ unsafe extern "system" {
     fn SetLastError(e: u32);
     fn GetLastError() -> u32;
     fn CloseHandle(h: u64) -> Bool;
+    fn GetCurrentProcess() -> u64;
+    fn OpenProcess(access: u32, inherit: Bool, pid: u32) -> u64;
+    fn DuplicateHandle(from: u64, h: u64, to: u64, out: *mut u64, access: u32, inherit: Bool, options: u32) -> Bool;
     fn SetHandleInformation(h: u64, mask: u32, flags: u32) -> Bool;
     fn CreateEventW(sa: usize, manual: Bool, initial: Bool, name: *const u16) -> u64;
     fn GetOverlappedResult(file: u64, overlapped: *const u8, moved: *mut u32, wait: Bool) -> Bool;
@@ -260,10 +263,87 @@ pub unsafe extern "system" fn WSASocketW(af: i32, kind: i32, protocol: i32, info
     let (af, kind, protocol) = if info.is_null() {
         (af, kind, protocol)
     } else {
-        // WSAPROTOCOL_INFOW: iAddressFamily at 76, iSocketType at 88, iProtocol at 92.
-        unsafe { (*(info.add(76) as *const i32), *(info.add(88) as *const i32), *(info.add(92) as *const i32)) }
+        let field = |at: usize| unsafe { (info.add(at) as *const i32).read_unaligned() };
+        let (kind, protocol, shared) = (field(INFO_KIND), field(INFO_PROTOCOL), field(INFO_SOCKET) as u32 as u64);
+        if shared != 0 {
+            return take_shared(shared, kind);
+        }
+        (field(INFO_FAMILY), kind, protocol)
     };
     make_socket(af, kind, protocol, flags & WSA_FLAG_NO_HANDLE_INHERIT == 0)
+}
+
+// WSAPROTOCOL_INFOW, and INFOA up to its last field, the protocol's name.
+const INFO_VERSION: usize = 72;
+const INFO_FAMILY: usize = 76;
+const INFO_LONGEST_NAME: usize = 80;
+const INFO_SHORTEST_NAME: usize = 84;
+const INFO_KIND: usize = 88;
+const INFO_PROTOCOL: usize = 92;
+/// dwProviderReserved. In what WSADuplicateSocket gives, the socket's handle
+/// in the other process, as in Windows' own.
+const INFO_SOCKET: usize = 112;
+const INFO_NAME: usize = 116;
+
+/// The socket another process put among this one's handles.
+fn take_shared(s: Socket, kind: i32) -> Socket {
+    if !started() {
+        unsafe { SetLastError(WSANOTINITIALISED) };
+        return INVALID_SOCKET;
+    }
+    match get_opt(s, OPT_TYPE) {
+        Ok(k) if k == kind as u64 => s,
+        _ => {
+            unsafe { SetLastError(WSAEINVAL) };
+            INVALID_SOCKET
+        }
+    }
+}
+
+/// Gives the process `pid` the socket too: that one passes `info` to
+/// WSASocket. It is one socket with two handles, and stays its maker's as far
+/// as containers go. (`name`: the size of the info's name field.)
+unsafe fn share(s: Socket, pid: u32, info: *mut u8, name: usize) -> i32 {
+    const PROCESS_DUP_HANDLE: u32 = 0x40;
+    const DUPLICATE_SAME_ACCESS: u32 = 2;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    result((|| {
+        let fail = |e: u32| {
+            unsafe { SetLastError(e) };
+            Err(e)
+        };
+        let kind = get_opt(s, OPT_TYPE)? as i32;
+        if info.is_null() {
+            return fail(WSAEFAULT);
+        }
+        let why = || if unsafe { GetLastError() } == ERROR_ACCESS_DENIED { WSAEACCES } else { WSAEINVAL };
+        let to = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, pid) };
+        if to == 0 {
+            return fail(why());
+        }
+        let mut theirs = 0u64;
+        let e = if unsafe { DuplicateHandle(GetCurrentProcess(), s, to, &mut theirs, 0, 0, DUPLICATE_SAME_ACCESS) } == 0 { why() } else { 0 };
+        unsafe { CloseHandle(to) };
+        if e != 0 {
+            return fail(e);
+        }
+        unsafe { core::ptr::write_bytes(info, 0, INFO_NAME + name) };
+        let protocol = if kind == SOCK_STREAM { IPPROTO_TCP } else { IPPROTO_UDP };
+        for (at, v) in [(INFO_VERSION, 2), (INFO_FAMILY, AF_INET), (INFO_LONGEST_NAME, 16), (INFO_SHORTEST_NAME, 16), (INFO_KIND, kind), (INFO_PROTOCOL, protocol), (INFO_SOCKET, theirs as i32)] {
+            unsafe { (info.add(at) as *mut i32).write_unaligned(v) };
+        }
+        Ok(())
+    })())
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn WSADuplicateSocketW(s: Socket, pid: u32, info: *mut u8) -> i32 {
+    unsafe { share(s, pid, info, 512) }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn WSADuplicateSocketA(s: Socket, pid: u32, info: *mut u8) -> i32 {
+    unsafe { share(s, pid, info, 256) }
 }
 
 #[no_mangle]

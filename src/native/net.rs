@@ -369,13 +369,13 @@ fn allowed(sub: &VeilSubsystem, proc: &Process, s: &SocketObj, reach: Reach, (ip
     check(proc, Some(&s.flows), s.kind == sock::KIND_UDP, reach, ip, port).map(|_| ()).map_err(|_| status::DENIED)
 }
 
-pub(super) fn open(sub: &VeilSubsystem, kind: u32, out: u64) -> Result<Status, Status> {
+pub(super) fn open(sub: &VeilSubsystem, proc: &Process, kind: u32, out: u64) -> Result<Status, Status> {
     if kind != net::TCP && kind != net::UDP {
         return Err(status::INVALID_ARGUMENT);
     }
     // Before anything is made: a bad pointer leaves no socket behind.
     put(out, 0 as Handle)?;
-    let s = st(SocketObj::open(if kind == net::TCP { sock::KIND_TCP } else { sock::KIND_UDP }))?;
+    let s = st(SocketObj::open(proc, if kind == net::TCP { sock::KIND_TCP } else { sock::KIND_UDP }))?;
     let h = add_socket(sub, s)?;
     put(out, h)?;
     Ok(status::OK)

@@ -612,7 +612,7 @@ impl Subsystem for VeilSubsystem {
             call::CELL_START => cell::start(self, proc, a0, a1),
             call::CELL_WAIT => cell::wait(self, a0, a1, a2),
             call::CELL_CLOSE => cell::close(self, proc, a0),
-            call::NET_OPEN => net::open(self, a0 as u32, a1),
+            call::NET_OPEN => net::open(self, proc, a0 as u32, a1),
             call::NET_BIND => net::bind(self, proc, a0, a1),
             call::NET_CONNECT => net::connect(self, proc, a0, a1, a2),
             call::NET_LISTEN => net::listen(self, proc, a0, a1 as u32),

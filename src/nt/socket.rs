@@ -156,6 +156,8 @@ struct LoopListener {
     backlog: usize,
     pending: Arc<Mutex<VecDeque<Arc<LoopPair>>>>,
     at: Weak<SocketObj>,
+    /// The socket's.
+    container: Option<token::Sid>,
 }
 
 static LOOP_LISTENERS: Mutex<Vec<LoopListener>> = Mutex::new(Vec::new());
@@ -193,6 +195,9 @@ pub(super) struct State {
 
 pub struct SocketObj {
     pub(crate) kind: u32,
+    /// The container of the program that made it, whoever has it now. What's
+    /// on this machine meets only its like: see `connect`.
+    container: Option<token::Sid>,
     /// Itself.
     pub(super) me: Weak<SocketObj>,
     pub(super) state: Mutex<State>,
@@ -214,9 +219,10 @@ pub struct SocketObj {
 }
 
 impl SocketObj {
-    fn new(kind: u32, conn: Conn) -> Arc<Self> {
+    fn new(kind: u32, conn: Conn, container: Option<token::Sid>) -> Arc<Self> {
         Arc::new_cyclic(|me| SocketObj {
             kind,
+            container,
             me: me.clone(),
             waits: Default::default(),
             state: Mutex::new(State { conn, local: None, peer: None, connecting: false, connect_started: 0, shut_read: false, shut_write: false, error: 0 }),
@@ -229,12 +235,12 @@ impl SocketObj {
         })
     }
 
-    /// A new socket, TCP or UDP (`kind`).
-    pub(crate) fn open(kind: u32) -> Res<Arc<SocketObj>> {
+    /// A new socket of `proc`'s, TCP or UDP (`kind`).
+    pub(crate) fn open(proc: &Process, kind: u32) -> Res<Arc<SocketObj>> {
         if kind != KIND_TCP && kind != KIND_UDP {
             return Err(WSAEOPNOTSUPP);
         }
-        Ok(SocketObj::new(kind, Conn::Fresh))
+        Ok(SocketObj::new(kind, Conn::Fresh, token::container_of(proc)))
     }
 
     /// A new socket becomes the server's end of a connection.
@@ -375,6 +381,11 @@ pub(crate) fn is_loopback(ip: [u8; 4]) -> bool {
     ip[0] == 127
 }
 
+/// Is it one of this machine's own addresses on the network?
+fn is_own(ip: [u8; 4]) -> bool {
+    ip == own_ip() || crate::net::network::local_nets().iter().any(|n| n.ip.address().octets() == ip)
+}
+
 /// This machine's address on the network.
 fn own_ip() -> [u8; 4] {
     crate::net::network::NETWORK_CONFIG.lock().ip.address().octets()
@@ -418,7 +429,11 @@ pub(super) fn may_reach(proc: &Process, s: &SocketObj, to: ([u8; 4], u16), sendi
         return Err(WSAEACCES);
     }
     if is_loopback(ip) {
-        return Ok(());
+        return Ok(()); // the rest is `connect`'s
+    }
+    if s.container.is_some() && is_own(ip) {
+        token::refused(proc, "this machine's own address");
+        return Err(WSAEACCES);
     }
     net_cap(proc, Capability::NetConnect, if sending { "sending to the network" } else { "connecting to the network" })?;
     reach(proc, s, false, to)?;
@@ -457,6 +472,9 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
             // own, and ends its network process.
             let nonblocking = s.nonblocking.load(Ordering::Relaxed);
             let r = connect(&s, to, nonblocking, None, false);
+            if r == Err(WSAEACCES) {
+                token::refused(proc, "another program's port on this machine");
+            }
             if nonblocking && s.kind == KIND_TCP && r.is_ok() { Err(WSAEWOULDBLOCK) } else { r }
         }),
         3 | 14 if !token::may_net(proc, if op == 3 { token::Net::Serve } else { token::Net::Any }) => Err(WSAEACCES),
@@ -497,7 +515,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
 }
 
 fn create(proc: &Process, kind: u32, out: u64) -> Res<()> {
-    let obj = SocketObj::open(kind)?;
+    let obj = SocketObj::open(proc, kind)?;
     if !out_ok(out, 8) {
         return Err(WSAEFAULT);
     }
@@ -560,7 +578,12 @@ pub(crate) fn connect(s: &SocketObj, to: ([u8; 4], u16), nonblocking: bool, limi
             // Before taking the listeners' lock: choosing a port takes it too.
             let client_port = st.local.map(|l| l.1).unwrap_or_else(ephemeral_port);
             let listeners = LOOP_LISTENERS.lock();
-            let Some(l) = listeners.iter().find(|l| l.port == to.1) else { return Err(WSAECONNREFUSED) };
+            // A container's sockets meet those of the same container, and
+            // nobody else's, as on Windows. One in a container isn't told
+            // whether there is a server; one outside is told there's none.
+            let Some(l) = listeners.iter().find(|l| l.port == to.1 && l.container == s.container) else {
+                return Err(if s.container.is_some() { WSAEACCES } else { WSAECONNREFUSED });
+            };
             let mut pending = l.pending.lock();
             if pending.len() >= l.backlog {
                 return Err(WSAECONNREFUSED);
@@ -673,7 +696,7 @@ pub(crate) fn listen(s: &SocketObj, backlog: usize) -> Res<()> {
             return Err(WSAEADDRINUSE);
         }
         let pending = Arc::new(Mutex::new(VecDeque::new()));
-        listeners.push(LoopListener { port, backlog, pending: pending.clone(), at: s.me.clone() });
+        listeners.push(LoopListener { port, backlog, pending: pending.clone(), at: s.me.clone(), container: s.container.clone() });
         st.conn = Conn::Listen { port, waiting: Vec::new(), pending };
     }
     // Bound to 127.0.0.1 only: nothing on the network can reach it.
@@ -747,7 +770,7 @@ fn accept(proc: &Process, s: &SocketObj, out: u64, sa: u64) -> Res<()> {
 /// socket: its socket and where it comes from.
 pub(crate) fn accept_one(s: &SocketObj, nonblocking: bool, deadline: Option<u64>) -> Res<(Arc<SocketObj>, ([u8; 4], u16))> {
     let (conn, local, peer) = wait(nonblocking, deadline, || take_connection(s))?;
-    let obj = SocketObj::new(KIND_TCP, Conn::Fresh);
+    let obj = SocketObj::new(KIND_TCP, Conn::Fresh, s.container.clone());
     obj.become_connection(conn, local, peer);
     Ok((obj, peer))
 }

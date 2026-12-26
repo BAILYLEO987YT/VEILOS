@@ -204,6 +204,11 @@ TARGETS = {
         "/rig/chrome/chrome.exe", "--headless --dump-dom --remote-debugging-port=9222 " + CHROME_FLAGS + " http://127.0.0.1:9222/json/version",
         needs="chrome", stdout=True, expect=(r"webSocketDebuggerUrl",), stays=True, timeout=400,  # (with that port open it stays, everywhere)
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("its server running", r"DevTools listening"))),
+    "chrome-sandbox-local": Target(
+        "the same with its sandbox (stage B6): the browser makes the socket, its network process may not",
+        "/rig/chrome/chrome.exe", "--headless --dump-dom --remote-debugging-port=9222 " + SANDBOX_FLAGS + " http://127.0.0.1:9222/json/version",
+        **CONTAINED, needs="chrome", stdout=True, expect=(r"webSocketDebuggerUrl",), stays=True, timeout=400,
+        steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("its server running", r"DevTools listening"))),
     "chrome-window": Target(
         "Chromium in a window: typing, clicking, scrolling, menus, moving, sizing and closing it",
         "/rig/chrome/chrome.exe", CHROME_FLAGS + " file:///C:/rig/window.html",
@@ -243,7 +248,7 @@ for _name, _called, _run, _dll in (("edge", "Microsoft Edge", "/rig/edge/msedge.
 # Brave loads a page headless, but never carries out --dump-dom or --screenshot
 # (1.101.68, on Linux too). So the page's own script says it's there, and
 # there's no way to show brave-local's page, which has none.
-del TARGETS["brave-local"]
+del TARGETS["brave-local"], TARGETS["brave-sandbox-local"]
 for _name, _about in ("brave", "Brave, headless: load a page"), ("brave-sandbox", "the same with its sandbox"):
     TARGETS[_name] = dataclasses.replace(TARGETS[_name], about=_about, args=TARGETS[_name].args.replace("--dump-dom ", ""),
                                          expect=(r'"rig page 42", source: file:///C:/rig/page\.html',), stays=True)
