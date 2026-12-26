@@ -129,6 +129,13 @@ register of their own is written, which is done before sleeping and after waking
 for itself whether moving it is enough or it takes a click, and the test PC's does neither: it
 says it can wake a PC, and doesn't (2026-12-25, cause not found). PS/2 and Bluetooth ones don't wake it.
 
+A laptop's own screen has no video BIOS to run again after a UEFI boot. For Intel's generation 9
+graphics (6th to 10th generation Core) with an eDP panel on the first pipe, `gfx/intel_wake.rs`
+notes the firmware's settings before sleeping and goes through Intel's documented start-up with
+them after: power and clock, panel power, link training, picture, light. The firmware may start
+the display clock's PLL on wake at a rate of its own, so its rate is checked, not only that it's
+on. Where nothing can bring the screen back, `SLEEP` says so and doesn't; `SLEEP ANYWAY` does.
+
 `SLEEP TEST` finds what wakes a PC that doesn't stay asleep: it sleeps four times by itself, each
 time letting other devices wake it, and the clock ends it (`sys/sleeptest.rs`); `SLEEP TEST ALL`
 tries each of the chipset's signals too, in nine. `SLEEP STATUS` and `/sleeptest.txt` have the

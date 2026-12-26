@@ -639,10 +639,19 @@ pub fn stays_dark() -> Option<String> {
             return None;
         }
         let gpu = crate::hal::devices().iter().map(|d| d.pci.clone()).find(|p| p.class == 0x03 && p.subclass == 0x00)?;
+        // A laptop's own screen: VEILOS starts it again itself.
+        let laptop = crate::gfx::intel_wake::supported();
+        if laptop.is_ok() {
+            return None;
+        }
         if PciAddress::new(0, 0, 0).read_u32(0) & 0xFFFF != 0x8086 {
             return Some(String::from("VEILOS can't run a video BIOS on this chipset"));
         }
-        rom_image(&gpu).err()
+        let why = rom_image(&gpu).err()?;
+        Some(match laptop {
+            Err(l) if gpu.vendor_id == 0x8086 => format!("{}; {}", why, l),
+            _ => why,
+        })
     };
     let why = find();
     *known = Some(why.clone());
