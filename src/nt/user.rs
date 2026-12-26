@@ -1480,7 +1480,7 @@ pub fn show_window(pid: u32, hwnd: u64, show: u64) -> NtStatus {
         return status::ACCESS_DENIED;
     }
     // Maximizing resizes it (set_pos refuses that too).
-    if show as u32 == 3 && refuse_while_secure(pid, win.pid, "maximizing a window of the program taking a password") {
+    if matches!(show as u32, 3 | 6) && refuse_while_secure(pid, win.pid, "maximizing a window of the program taking a password") {
         return status::ACCESS_DENIED;
     }
     let focus = show as u32 == 1 && secure_input::may_take_focus(pid);
@@ -1493,6 +1493,7 @@ pub fn show_window(pid: u32, hwnd: u64, show: u64) -> NtStatus {
             0 | 2 => dw.minimize(),
             3 => dw.maximize(),
             5 => dw.restore(),
+            6 => dw.maximize_when_shown(),
             _ => dw.unminimize(),
         }
         dw.dirty = true;
@@ -1539,7 +1540,8 @@ pub fn set_text(pid: u32, hwnd: u64, text: u64) -> NtStatus {
 }
 
 /// VEIL_USER_SET_POS(hwnd, place*, flags): place is the frame's screen
-/// position and the client size (flags: 1 move, 2 size).
+/// position and the client size (flags: 1 move, 2 size; 4: only its own
+/// place, which a maximized window goes back to).
 ///
 /// Another process may move and size a window, as SetWindowPos may on
 /// Windows; the owner is then told as if the user had dragged it (its
@@ -1548,7 +1550,7 @@ pub fn set_text(pid: u32, hwnd: u64, text: u64) -> NtStatus {
 /// shrunk to nothing is as good as hidden.
 pub fn set_pos(pid: u32, hwnd: u64, place: u64, flags: u64) -> NtStatus {
     let Some(win) = by_hwnd(hwnd) else { return status::INVALID_HANDLE };
-    if flags & 3 != 0 && refuse_while_secure(pid, win.pid, "moving or resizing a window of the program taking a password") {
+    if flags & 7 != 0 && refuse_while_secure(pid, win.pid, "moving or resizing a window of the program taking a password") {
         return status::ACCESS_DENIED;
     }
     let own = win.pid == pid;
@@ -1558,6 +1560,10 @@ pub fn set_pos(pid: u32, hwnd: u64, place: u64, flags: u64) -> NtStatus {
     let p = unsafe { core::ptr::read_unaligned(place as *const WindowPlace) };
     let (title_h, border) = frame(win.popup || win.look.lock().bare != 0);
     if let Some(dw) = crate::gui::desktop::DESKTOP_WM.lock().windows.iter_mut().find(|w| w.id == win.vid) {
+        if flags & 4 != 0 {
+            dw.set_normal_rect(crate::gui::gui_toolkit::Rect::new(p.x, p.y, p.w.clamp(1, 4096) + 2 * border, p.h.clamp(1, 4096) + title_h));
+            return status::SUCCESS;
+        }
         if flags & 1 != 0 {
             dw.rect.x = p.x;
             dw.rect.y = p.y;
