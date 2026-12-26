@@ -1376,6 +1376,10 @@ pub fn def_window_proc(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, unicode: bool) ->
                 0xF020 => {
                     crate::window::ShowWindow(hwnd, 6);
                 }
+                // A window that's maximized already is left alone, hidden or
+                // not: Chromium makes its window so, and sends this before it
+                // can stand being shown and activated.
+                0xF030 if crate::window::IsZoomed(hwnd) != 0 => {}
                 0xF030 => {
                     crate::window::ShowWindow(hwnd, 3);
                 }

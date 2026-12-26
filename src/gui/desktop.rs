@@ -244,6 +244,16 @@ impl DesktopWindow {
         }
     }
 
+    /// Hidden or minimized: maximized as it's shown next, and it has that
+    /// place already.
+    pub fn maximize_when_shown(&mut self) {
+        if self.state == WindowState::Minimized && !self.was_maximized {
+            self.saved_rect = self.rect;
+            self.rect = maximized_rect(display_of(&self.rect));
+            self.was_maximized = true;
+        }
+    }
+
     /// Back to its own size and place, from minimized or maximized.
     pub fn restore(&mut self) {
         self.unminimize();
@@ -256,6 +266,13 @@ impl DesktopWindow {
     /// Its own place, whatever it's at now.
     pub fn normal_rect(&self) -> Rect {
         if self.state == WindowState::Maximized || self.was_maximized { self.saved_rect } else { self.rect }
+    }
+
+    /// While it's maximized: where it goes back to.
+    pub fn set_normal_rect(&mut self, r: Rect) {
+        if self.state == WindowState::Maximized || self.was_maximized {
+            self.saved_rect = r;
+        }
     }
 
     pub fn new(id: u32, title: &str, x: i32, y: i32, w: u32, h: u32, pid: u32) -> Self {
