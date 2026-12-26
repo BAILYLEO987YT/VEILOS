@@ -188,6 +188,8 @@ struct HidEndpoint {
     /// Non-zero: the last transfer failed with this completion code and the
     /// endpoint waits for `service` to reset it.
     failed: u8,
+    /// Its reports aren't in the boot format (a mouse about to sleep).
+    ignore: bool,
 }
 
 /// What a finished transfer reported: completion code, bytes not
@@ -753,6 +755,9 @@ impl Controller {
         }
         let mut armed = Vec::new();
         for (slot, name) in todo {
+            // Some mice may only wake a PC from their own report format, not
+            // the boot one VEILOS reads them in.
+            self.mouse_format(slot, false);
             // SET_FEATURE, DEVICE_REMOTE_WAKEUP.
             match self.control_out(slot, Setup { request_type: 0, request: 3, value: 1, index: 0, length: 0 }) {
                 Ok(()) => {
@@ -763,7 +768,10 @@ impl Controller {
                     }
                     armed.push(name)
                 }
-                Err(why) => crate::serial_println!("[XHCI] {}: {} won't wake the PC: {}", self.name, name, why),
+                Err(why) => {
+                    crate::serial_println!("[XHCI] {}: {} won't wake the PC: {}", self.name, name, why);
+                    self.mouse_format(slot, true);
+                }
             }
         }
         if armed.is_empty() {
@@ -810,6 +818,28 @@ impl Controller {
             h.failed = 0;
         }
         armed
+    }
+
+    /// Tell the mice on `slot` to report in the boot format, or in their own
+    /// (SET_PROTOCOL); what they send in their own isn't read.
+    fn mouse_format(&mut self, slot: u8, boot: bool) {
+        let Some(s) = self.slots[slot as usize].as_mut() else { return };
+        let mut mice = Vec::new();
+        for h in s.hid.iter_mut().filter(|h| h.kind == HidKind::Mouse) {
+            h.ignore = true;
+            mice.push(h.iface);
+        }
+        for iface in mice {
+            let done = self.control_out(slot, Setup { request_type: 0x21, request: 0x0B, value: !boot as u16, index: iface as u16, length: 0 });
+            if let Err(why) = &done {
+                crate::serial_println!("[XHCI] {}: slot {}'s mouse didn't change its report format: {}", self.name, slot, why);
+            }
+            if boot == done.is_ok() {
+                if let Some(s) = self.slots[slot as usize].as_mut() {
+                    s.hid.iter_mut().filter(|h| h.kind == HidKind::Mouse && h.iface == iface).for_each(|h| h.ignore = false);
+                }
+            }
+        }
     }
 
     // -----| events |-----
@@ -888,6 +918,7 @@ impl Controller {
             let report = unsafe { core::slice::from_raw_parts(h.buf, len) };
             match h.kind {
                 HidKind::Keyboard => super::hid::keyboard_report(report, &mut h.last),
+                HidKind::Mouse if h.ignore => {}
                 HidKind::Mouse => super::hid::mouse_report(report),
                 HidKind::Bluetooth => super::bt::event_bytes(slot as u8, report),
                 HidKind::BluetoothAcl => super::bt::acl_bytes(slot as u8, report),
@@ -1163,7 +1194,7 @@ impl Controller {
             let (buf_phys, buf) = dma(1024).ok_or("no DMA memory")?;
             let len = (e.max_packet as usize).clamp(3, if kind == HidKind::BluetoothAcl { 1024 } else { 64 });
             let s = self.slots[slot as usize].as_mut().unwrap();
-            s.hid.push(HidEndpoint { dci: e.dci(), kind, buf_phys, buf, len, last: [0; 8], iface: iface.number, lights: 0xFF, failed: 0 });
+            s.hid.push(HidEndpoint { dci: e.dci(), kind, buf_phys, buf, len, last: [0; 8], iface: iface.number, lights: 0xFF, failed: 0, ignore: false });
             if let Some(ring) = s.rings[e.dci() as usize].as_mut() {
                 ring.push(buf_phys, len as u32, TRB_NORMAL << 10 | TRB_IOC | TRB_ISP);
             }
@@ -1228,7 +1259,7 @@ impl Controller {
             let (buf_phys, buf) = dma(64).ok_or("no DMA memory")?;
             let len = (ports as usize / 8 + 1).min(e.max_packet.max(1) as usize);
             let s = self.slots[slot as usize].as_mut().unwrap();
-            s.hid.push(HidEndpoint { dci: e.dci(), kind: HidKind::Hub, buf_phys, buf, len, last: [0; 8], iface: 0, lights: 0xFF, failed: 0 });
+            s.hid.push(HidEndpoint { dci: e.dci(), kind: HidKind::Hub, buf_phys, buf, len, last: [0; 8], iface: 0, lights: 0xFF, failed: 0, ignore: false });
             if let Some(ring) = s.rings[e.dci() as usize].as_mut() {
                 ring.push(buf_phys, len as u32, TRB_NORMAL << 10 | TRB_IOC | TRB_ISP);
             }

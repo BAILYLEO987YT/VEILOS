@@ -126,8 +126,9 @@ across restarts). `usb/xhci.rs` tells each one that can to signal (remote wakeup
 port and arms the controller. Nothing else plugged in may wake the PC, nor plugging something in
 or out. Some Intel controllers (Sunrise Point and a few others) keep their wake signal on until a
 register of their own is written, which is done before sleeping and after waking. A mouse decides
-for itself whether moving it is enough or it takes a click, and the test PC's does neither: it
-says it can wake a PC, and doesn't (2026-12-25, cause not found). PS/2 and Bluetooth ones don't wake it.
+for itself whether moving it is enough or it takes a click. VEILOS reads mice in the boot report
+format, and puts them back in their own (SET_PROTOCOL) just before sleeping: the test PC's didn't
+wake it before that, and does with it (2026-12-26). PS/2 and Bluetooth ones don't wake it.
 
 A laptop's own screen has no video BIOS to run again after a UEFI boot. For Intel's generation 9
 graphics (6th to 10th generation Core) with an eDP panel on the first pipe, `gfx/intel_wake.rs`
