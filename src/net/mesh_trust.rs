@@ -260,6 +260,11 @@ pub fn is_paired(id: &Identity) -> bool {
     with_paired(|l| l.iter().any(|p| &p.id == id))
 }
 
+/// Is the node that signs with this key paired?
+pub fn is_paired_key(sign: &[u8; 32]) -> bool {
+    with_paired(|l| l.iter().any(|p| &p.id.sign == sign))
+}
+
 pub fn paired_list() -> Vec<Paired> {
     with_paired(|l| l.clone())
 }

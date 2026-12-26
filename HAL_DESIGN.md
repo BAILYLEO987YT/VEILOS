@@ -101,6 +101,36 @@ Closing the lid locks the desktop and turns the light off; it doesn't sleep.
 Not done: `Load`/`LoadTable`, the I2C touchpad (HID over I2C, for gestures; it works as a PS/2
 mouse meanwhile), `_PTS`/`_WAK` around sleep, and the ACPI interrupt.
 
+### Sleep, network cards and Wake-on-LAN
+
+`sys/sleep.rs` puts the PC in S3. Each driver's `suspend` stops its device first and `resume` sets
+it up again after; the cable drivers (`r8169.rs`, `e1000.rs`, virtio-net) have both. A card doesn't
+wait for its link on waking, and asks for its address again (one it made up itself is used at once).
+
+A driver whose card was left listening for a magic packet calls `hal::wake::arm`. `hal/wake.rs`
+then enables PME in the device and the bridges above it, puts the device in D3hot, and enables the
+general-purpose events the firmware's `_PRW` names for them (read by `sys/acpi.rs` at start, on
+every PC) and PCI Express's own wake bit in PM1. After waking, the log says what the chipset gives
+as the reason (`[SLEEP] woken by`) and whether the card asked (`[WAKE]`). A card with no link when
+the PC sleeps isn't armed.
+
+A wake request stays on in the root port until it's cleared: in Root Status and, in Intel's
+chipsets, in SMSCS (0xDC, bit 31) too. Left on, the next sleep can end at once, so both are
+cleared before sleeping and after waking. Nothing else may wake the PC: every other device's PME,
+the other ports' events and every general-purpose event the firmware left on are turned off first,
+and the log says what was on (`[WAKE]`), before sleeping and after waking. Turning the PC off
+stops the devices the same way, with none left able to wake it.
+
+`SLEEP TEST` finds what wakes a PC that doesn't stay asleep: it sleeps six times by itself, each
+time letting other signals through, and the clock wakes it (`sys/sleeptest.rs`). `SLEEP STATUS`
+and `/sleeptest.txt` have the answers.
+
+QEMU's cards can't wake it, so tests wake the VM from outside when a right packet goes by. The
+chipset's own Intel LAN (e1000e, Pch) comes back but can't wake the PC.
+
+Not done: `_DSW`/`_PSW` and power resources, and Wi-Fi, which is off after sleep until `WIFI UP`.
+When a PC sleeps by itself, and what wakes it, is the mesh's: NATIVE_ABI_DESIGN.md, *Sleep*.
+
 ## Decisions (agreed 2026-10-28)
 
 - **First class:** GPU / compute.

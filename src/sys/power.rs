@@ -52,6 +52,8 @@ struct Pm {
     /// SMI_CMD and its ACPI_ENABLE value: asks the firmware for ACPI mode.
     smi_cmd: u16,
     acpi_enable: u8,
+    /// The FADT says PM1 has the PCI Express wake bits.
+    pcie_wake: bool,
 }
 
 static PM: Mutex<Option<Pm>> = Mutex::new(None);
@@ -140,7 +142,7 @@ pub fn init() {
         "[POWER] ACPI: PM1a_CNT {:#x}, PM1b_CNT {:#x}, PM1a_EVT {:#x}, S5 {:?}, S3 {:?}, FACS {:#x} (FIRMWARE_CTRL {:#x}, X_FIRMWARE_CTRL {:#x})",
         pm1a_cnt, pm1b_cnt, pm1a_evt, s5, s3, facs, facs32, facs64
     );
-    *PM.lock() = Some(Pm { pm1a_cnt, pm1b_cnt, pm1a_evt, pm1b_evt, evt_len, s5, s3, facs, facs_other, smi_cmd, acpi_enable });
+    *PM.lock() = Some(Pm { pm1a_cnt, pm1b_cnt, pm1a_evt, pm1b_evt, evt_len, s5, s3, facs, facs_other, smi_cmd, acpi_enable, pcie_wake: flags & 1 << 14 != 0 });
 }
 
 /// Find `Name(\_Sx, Package(n) { SLP_TYPa, SLP_TYPb, ... })` in AML.
@@ -510,6 +512,48 @@ pub fn enter_s3(waking_vector: u32) {
         }
     }
     crate::arch::time::delay_ms(2_000);
+}
+
+/// PM1's status registers, both blocks' together.
+pub fn pm1_status() -> u16 {
+    let Some(pm) = *PM.lock() else { return 0 };
+    // SAFETY: the PM1 status registers the FADT names.
+    [pm.pm1a_evt, pm.pm1b_evt].iter().filter(|e| **e != 0).fold(0, |v, &e| v | unsafe { Port::<u16>::new(e).read() })
+}
+
+/// Let PCI Express's wake signal wake the PC (its status cleared first), or
+/// hold it off again. False: this chipset isn't known to have the bit (the
+/// FADT's PCI_EXP_WAK, or an Intel one, which all do).
+pub fn pcie_wake(on: bool) -> bool {
+    const PCIEXP: u16 = 1 << 14;
+    let Some(pm) = *PM.lock() else { return false };
+    if !(pm.pcie_wake || intel_pmbase().is_some()) || pm.evt_len < 4 || pm.pm1a_evt == 0 {
+        return false;
+    }
+    // SAFETY: PM1a status (write 1 to clear) and enable (bit 14 set: off).
+    unsafe {
+        Port::<u16>::new(pm.pm1a_evt).write(PCIEXP);
+        let mut en: Port<u16> = Port::new(pm.pm1a_evt + pm.evt_len as u16 / 2);
+        let v = en.read();
+        en.write(if on { v & !PCIEXP } else { v | PCIEXP });
+    }
+    true
+}
+
+/// Let the clock's alarm wake the PC (its status cleared), or not.
+pub fn clock_wake(on: bool) {
+    const RTC: u16 = 1 << 10;
+    let Some(pm) = *PM.lock() else { return };
+    if pm.evt_len < 4 || pm.pm1a_evt == 0 {
+        return;
+    }
+    // SAFETY: PM1a status (write 1 to clear) and enable.
+    unsafe {
+        Port::<u16>::new(pm.pm1a_evt).write(RTC);
+        let mut en: Port<u16> = Port::new(pm.pm1a_evt + pm.evt_len as u16 / 2);
+        let v = en.read();
+        en.write(if on { v | RTC } else { v & !RTC });
+    }
 }
 
 /// After waking: ACPI mode (SCI_EN) back on if the firmware left it off,

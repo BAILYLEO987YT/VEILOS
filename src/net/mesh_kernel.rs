@@ -543,6 +543,39 @@ struct Flight {
 
 static FLIGHTS: Mutex<Vec<Flight>> = Mutex::new(Vec::new());
 
+/// Work is coming (veil_mesh_prepare): wake the nodes asleep, and wait until
+/// TICKS reach `until` for them. How many nodes can take work now, and how
+/// many are still waking; None: the user doesn't let the app send any.
+pub fn prepare(app_id: &str, app_name: &str, exe: &[u8; 32], until: Option<u64>, installed: impl FnOnce() -> bool) -> Option<(usize, usize)> {
+    /// How often to look.
+    const LOOK_MS: u64 = 50;
+    static LOOK: AtomicBool = AtomicBool::new(false);
+    if !crate::net::network::is_ready() || !permitted(app_id, app_name, exe, installed) {
+        return None;
+    }
+    crate::net::mesh_sleep::work_coming();
+    loop {
+        let t = now();
+        // Both under the mesh's lock: a node that is heard leaves the one
+        // and joins the other.
+        let (up, waking) = {
+            let m = NODE_MESH.lock();
+            let up = m.peers.values().filter(|n| n.paired && n.is_alive(t) && n.capabilities & CAP_EXEC != 0 && n.identity.is_some()).count();
+            (up, crate::net::mesh_sleep::waking())
+        };
+        if waking == 0 || until.is_some_and(|u| t >= u) {
+            return Some((up, waking));
+        }
+        let look = until.map_or(t + LOOK_MS, |u| u.min(t + LOOK_MS));
+        let key = futex::Key { space: 0, addr: &LOOK as *const AtomicBool as u64 };
+        if !matches!(futex::wait(key, || Some(true), Some(look)), Ok(Waited::TimedOut | Waited::Woken | Waited::Changed)) {
+            // The app is ending: that ends this call.
+            crate::exec::loader::kill_if_requested();
+            return Some((up, waking));
+        }
+    }
+}
+
 /// Send `export` of `module` on `input` to a paired node that has room.
 /// None: it stays here (the policy says so, or no node has room); the
 /// caller says RUN_LOCALLY. Else the job and the node's name. `here`: how
@@ -571,15 +604,19 @@ pub fn submit(
             .filter_map(|n| n.identity.map(|id| (n.id, n.ip, id.dh, n.hostname.clone())))
             .collect()
     };
-    if nodes.is_empty() {
-        return None;
-    }
     let kind = Kind {
         module: module.hash,
         export: export.clone(),
         input: input.len().checked_ilog2().unwrap_or(0),
         here_ns,
     };
+    // One that's asleep joins in once it's up.
+    crate::net::mesh_sleep::work_wanted(here_ns.saturating_mul(pieces) / 1_000_000, |id| {
+        load_of(&mut LOADS.lock(), id).worth(&kind, pieces, t)
+    });
+    if nodes.is_empty() {
+        return None;
+    }
     // The one with the most room (in proportion), reserved.
     let (node, ip, dh, name) = {
         let mut loads = LOADS.lock();
@@ -1364,6 +1401,11 @@ fn serve() {
     for p in kills {
         crate::nt::process::kill_process(&p, KILLED);
     }
+}
+
+/// Is there shared work here, this PC's or another's?
+pub fn working() -> bool {
+    !FLIGHTS.lock().is_empty() || SERVER.lock().running() > 0
 }
 
 /// Both sides, a step at a time (distributed::tick, with no lock held).

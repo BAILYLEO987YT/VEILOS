@@ -197,7 +197,7 @@ starts: it can give abilities up (`sec.drop`), never gain one.
 | `net.bind` | Listen for connections |
 | `crew` | Pin threads to CPUs and run crews |
 | `crew.all_cpus` | Use CPU 0 (the desktop's) too |
-| `mesh` | Send mesh kernels to paired machines |
+| `mesh` | Send mesh kernels to paired machines, and wake those asleep (`veil_mesh_prepare`) |
 | `ui.script` | Open windows its `ui` scripts define |
 | `ui.user_script` | Let the user restyle those windows with an override |
 | `ui.notify` | Show notifications (`notify(title, text)` in its scripts) |

@@ -24,11 +24,11 @@
 // devices' configuration and drivers (`hal::resume_devices`), and finally
 // starts each other CPU the same way, which returns into its worker loop.
 //
-// Not done: AML (\_PTS, \_WAK: no interpreter). On Intel chipsets the
+// Not done: the firmware's \_PTS and \_WAK methods. On Intel chipsets the
 // part of \_PTS the firmware's resume depends on, SLP_SMI_EN, is set here
 // (power::arm_sleep_smi): without it the test PC's firmware never came back
 // to the wake address. Devices whose driver has no `resume` stay dead until a
-// restart (NICs, Wi-Fi). A display the firmware set up (GOP/VBE) comes back
+// restart; Wi-Fi is off until WIFI UP. A display the firmware set up (GOP/VBE) comes back
 // only if the firmware sets the GPU up again on wake.
 
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
@@ -126,6 +126,11 @@ static RTC_BEFORE: AtomicU64 = AtomicU64::new(0);
 static TSC_SHIFT: AtomicU64 = AtomicU64::new(0);
 /// How long the last sleep lasted (s), and how many sleeps.
 static SLEPT_S: AtomicU64 = AtomicU64::new(0);
+
+/// How long the last sleep was, in seconds.
+pub fn slept_s() -> u64 {
+    SLEPT_S.load(Ordering::Relaxed)
+}
 static SLEEPS: AtomicU64 = AtomicU64::new(0);
 
 /// The stacks `wake_entry` runs on (one per CPU), from `suspend` to the end
@@ -444,8 +449,8 @@ pub fn unavailable() -> Option<String> {
     None
 }
 
-/// Sleep (S3) until the power button (or another wake event the firmware
-/// arms) wakes the PC. Returns a summary once awake, or why it didn't sleep.
+/// Sleep (S3) until the power button, or a device armed for it (a network
+/// card hearing a magic packet: hal/wake.rs), wakes the PC. Returns a summary once awake, or why it didn't sleep.
 /// CPU 0 only, from a kernel thread or the desktop's loop.
 pub fn suspend() -> Result<String, String> {
     if let Some(why) = unavailable() {
@@ -462,6 +467,9 @@ pub fn suspend() -> Result<String, String> {
     crate::serial_println!("[SLEEP] screen: {}", note);
     save_log();
     crate::vsh::shell::save_for_power_off();
+    if crate::sys::sleeptest::round().map_or(true, |a| a.tell) {
+        crate::net::mesh_sleep::going_to_sleep();
+    }
     let saved = crate::hal::suspend_devices();
 
     let online = crate::arch::smp::CPU_ONLINE.load(Ordering::Acquire);
@@ -485,6 +493,7 @@ pub fn suspend() -> Result<String, String> {
         let missing = others & !FROZEN.load(Ordering::Acquire);
         thaw();
         let _ = crate::hal::resume_devices(&saved);
+        crate::net::mesh_sleep::awake();
         return Err(format!("CPU(s) {:#x} didn't stop for sleep", missing));
     }
 
@@ -504,8 +513,15 @@ pub fn suspend() -> Result<String, String> {
                 crate::arch::smp::set_wake_jump(0x400);
             }
             arm_marks();
+            if let Some(s) = crate::sys::sleeptest::alarm() {
+                clock_alarm(s);
+            }
+            let wakers = crate::hal::wake::arm_events();
+            crate::serial_println!("[SLEEP] what wakes it: {}", wakers);
             crate::sys::power::enter_s3(crate::arch::smp::WAKE_VECTOR as u32);
             disarm_marks();
+            let _ = crate::hal::wake::woke_by();
+            clock_alarm_off();
         } else {
             why = String::from("the kernel's page tables are above 4 GiB");
         }
@@ -530,6 +546,8 @@ pub fn suspend() -> Result<String, String> {
         crate::arch::interrupts::restore_legacy(masks);
         crate::arch::ioapic::restore_routes(&routes);
         mark(STAGE_INTERRUPTS);
+        crate::serial_println!("[SLEEP] woken by {}", crate::hal::wake::woke_by());
+        clock_alarm_off();
         crate::sys::power::after_s3();
         mark(STAGE_ACPI);
         crate::hal::vtd::resume();
@@ -589,6 +607,7 @@ pub fn suspend() -> Result<String, String> {
     }
     WAKE_STACKS.lock().clear();
     crate::gui::ui::request_full_repaint();
+    crate::net::mesh_sleep::awake();
 
     crate::sys::power::disarm_sleep_smi();
     if !slept {
@@ -614,11 +633,12 @@ fn save_log_later() {
     let online = crate::arch::smp::CPU_ONLINE.load(Ordering::Acquire);
     let cpu = if online & !1 != 0 { 63 - (online & !1).leading_zeros() as usize } else { 0 };
     crate::sched::kthread::spawn_on(cpu, "sleep log", || {
-        let start = crate::arch::time::rdtsc();
-        let hz = crate::arch::time::tsc_hz();
+        let ticks = || crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+        let start = ticks();
         for s in [10u64, 30, 60] {
-            while crate::arch::time::rdtsc().wrapping_sub(start) < s * hz {
-                crate::sched::kthread::yield_now();
+            // Blocked, not polling: the PC may have been woken to work.
+            while ticks() < start + s * 1000 {
+                crate::sched::kthread::block(Some(start + s * 1000));
             }
             crate::serial_println!(
                 "[SLEEP] {} s after waking: still running; xHCI interrupts so far: {}",
@@ -735,6 +755,48 @@ fn arm_marks() {
     ALARM_BEFORE.store(before, Ordering::Relaxed);
     cmos_write(ALARM_MINUTES, MARK);
     mark(STAGE_SLEEPING);
+}
+
+const REG_B: u8 = 0x0B;
+const REG_B_ALARM: u8 = 1 << 5;
+/// `clock_alarm` set the alarm: the date it was limited to.
+static ALARM_ON: spin::Mutex<Option<u8>> = spin::Mutex::new(None);
+
+/// Have the clock wake the PC in `s` seconds (under a minute's rounding, less
+/// than an hour). The marks' registers are the alarm's: after `arm_marks`.
+fn clock_alarm(s: u32) {
+    while cmos_read(0x0A) & 0x80 != 0 {
+        core::hint::spin_loop(); // the time is being updated
+    }
+    let binary = cmos_read(REG_B) & 1 << 2 != 0;
+    let read = |r: u8| {
+        let v = cmos_read(r) as u32;
+        if binary { v } else { (v >> 4) * 10 + (v & 0xF) }
+    };
+    let write = |r: u8, v: u32| cmos_write(r, if binary { v } else { (v / 10) << 4 | v % 10 } as u8);
+    let t = read(0x02) * 60 + read(0x00) + s;
+    write(ALARM_SECONDS, t % 60);
+    write(ALARM_MINUTES, t / 60 % 60);
+    cmos_write(ALARM_HOURS, 0xC0); // any hour
+    // Intel's chipsets keep a date for the alarm here: any date.
+    let date = cmos_read(0x0D);
+    if date & 0x3F != 0 {
+        cmos_write(0x0D, date & !0x3F);
+    }
+    let _ = cmos_read(0x0C); // an old alarm, seen
+    cmos_write(REG_B, cmos_read(REG_B) | REG_B_ALARM);
+    crate::sys::power::clock_wake(true);
+    *ALARM_ON.lock() = Some(date);
+}
+
+fn clock_alarm_off() {
+    let Some(date) = ALARM_ON.lock().take() else { return };
+    crate::sys::power::clock_wake(false);
+    cmos_write(REG_B, cmos_read(REG_B) & !REG_B_ALARM);
+    let _ = cmos_read(0x0C);
+    if date & 0x3F != 0 {
+        cmos_write(0x0D, date);
+    }
 }
 
 /// After a wake that finished: the alarm registers as they were.
