@@ -1141,6 +1141,9 @@ pub fn on_process_exit(process: &Arc<Process>) {
         process.terminate(0);
     }
     crate::nt::job::count_time(process);
+    // Kept for whoever has a handle to it (GetProcessTimes).
+    process.cycles.store(crate::sched::kthread::cpu_time(process.pid), core::sync::atomic::Ordering::Release);
+    process.exited.store(crate::nt::kusd::system_time(), core::sync::atomic::Ordering::Release);
     // Its CPU-time slot goes back (the Task Manager's figures).
     crate::sched::kthread::forget_cpu_time(process.pid);
     // A drag it started is over (nt::clip).
