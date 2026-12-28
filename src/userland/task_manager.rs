@@ -274,7 +274,7 @@ impl TaskManager {
                 user: user_name(p.uid.load(Ordering::Relaxed)),
                 status,
                 cpu,
-                mem: if status == Status::Ending { 0 } else { crate::mm::memory::resident_user_bytes(p.cr3) },
+                mem: if status == Status::Ending { 0 } else { p.in_memory(|| crate::mm::memory::resident_user_bytes(p.cr3)).unwrap_or(0) },
             }
         }).collect();
         // The rest: VEILOS itself.

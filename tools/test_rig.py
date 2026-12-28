@@ -154,11 +154,17 @@ TARGETS = {
         "memory a program may only read, given to system calls to write to (win32/tests/w71)",
         "/tests/only1.exe", expect=(r"only1: ok",)),
     "chrome1": Target(
-        "what Google's build of Chrome asks for beyond Chromium (win32/tests/w74)",
+        "what Google's build of Chrome asks for beyond Chromium (win32/tests/w77)",
         "/tests/chrome1.exe", expect=(r"chrome1: all passed",)),
     "wait1": Target(
-        "registered waits: unregistering one waits for a running callback, and not for its thread",
+        "registered waits: unregistering one waits for a running callback, and not for its thread (win32/tests/w76)",
         "/tests/wait1.exe", expect=(r"wait1: all passed",)),
+    "view2": Target(
+        "views of images, placeholders, and hearing of DLLs (win32/tests/w74)",
+        "/tests/view2.exe", expect=(r"view2: all passed",)),
+    "gone1": Target(
+        "the memory of a process that has ended (win32/tests/w75)",
+        "/tests/gone1.exe", expect=(r"gone1: all passed",)),
     "node": Target(
         "Node 26: V8, workers, sockets, pipes and child processes, without a browser",
         "/rig/node/node.exe", "C:\\rig\\node.js", needs="node",

@@ -166,11 +166,23 @@ fn frame_bytes(phys: u64) -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut((memory::get_phys_mem_offset().as_u64() + phys) as *mut u8, PAGE as usize) }
 }
 
+/// What an image is there for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ImageUse {
+    /// The loader's: it stays until the program ends.
+    Module,
+    /// A view of its section.
+    View,
+    /// One that's only to be read (SEC_IMAGE_NO_EXECUTE).
+    DataView,
+}
+
 enum Backing {
     Image {
         image: Arc<SharedImage>,
         /// Linked: pages take their sections' protection, not read-write.
         linked: AtomicBool,
+        what: ImageUse,
     },
     /// A view of a section (nt/section.rs): `offset` into it. Shared views
     /// map the section's own pages; private ones (copy-on-write) get a copy.
@@ -341,6 +353,7 @@ pub fn code_files(cr3: u64) -> Vec<Arc<SharedFile>> {
     let mut out: Vec<Arc<SharedFile>> = Vec::new();
     for r in s.regions.lock().values() {
         let file = match &r.backing {
+            Backing::Image { what: ImageUse::DataView, .. } => continue,
             Backing::Image { image, .. } => image.hold.file(),
             Backing::Section { section, flags, .. } if !flags.contains(PageTableFlags::NO_EXECUTE) => match &section.file {
                 Some(f) => f.file(),
@@ -354,8 +367,20 @@ pub fn code_files(cr3: u64) -> Vec<Arc<SharedFile>> {
     }
     out
 }
-/// Add an image at `base` to the active address space.
-pub fn add_image(base: u64, size: u64, file: Arc<SharedFile>, headers: u32, sections: Vec<Sec>, delta: u64, reloc_dir: Option<(u32, u32)>) {
+/// An image to be `delta` from where it was made to be, and its size. What's
+/// needed to relocate it is read from the file here.
+pub struct ReadyImage {
+    image: Arc<SharedImage>,
+    size: u64,
+}
+
+impl ReadyImage {
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+pub fn ready_image(size: u64, file: Arc<SharedFile>, headers: u32, sections: Vec<Sec>, delta: u64, reloc_dir: Option<(u32, u32)>) -> ReadyImage {
     let there = |images: &Vec<Weak<SharedImage>>| images.iter().filter_map(Weak::upgrade).find(|i| i.delta == delta && Arc::ptr_eq(i.hold.file(), &file));
     let known = there(&IMAGES.lock());
     let image = known.unwrap_or_else(|| {
@@ -379,7 +404,14 @@ pub fn add_image(base: u64, size: u64, file: Arc<SharedFile>, headers: u32, sect
             new
         })
     });
-    add(base, size, Backing::Image { image, linked: AtomicBool::new(false) });
+    ReadyImage { image, size }
+}
+
+/// Put an image at `base` of the active address space, for which it was made
+/// ready.
+pub fn add_ready_image(what: ImageUse, base: u64, ready: ReadyImage) {
+    // (Nobody links a view.)
+    add(base, ready.size, Backing::Image { image: ready.image, linked: AtomicBool::new(what != ImageUse::Module), what });
 }
 
 impl image::ImageFile for SharedFile {
@@ -403,10 +435,10 @@ pub fn add_section_view(base: u64, size: u64, section: Arc<crate::nt::objects::S
     add(base, size, Backing::Section { section, offset, flags, private });
 }
 
-/// Take away the section view at `base`: its pages are unmapped (a private
-/// copy freed, the section's own left to it). Its size.
+/// Take away the section view at `base`, an image's too: its pages are unmapped
+/// (a private copy freed, the section's own left to it). Its size.
 pub fn remove_section_view(base: u64) -> Option<u64> {
-    remove(base, |r| r.base == base && matches!(r.backing, Backing::Section { .. })).map(|r| r.1)
+    remove(base, |r| r.base == base && !matches!(r.backing, Backing::Image { what: ImageUse::Module, .. })).map(|r| r.1)
 }
 
 /// The section view holding `addr` in the active address space: its section,
@@ -907,9 +939,9 @@ fn bring_in(s: &Space, page: u64, take_guard: bool) -> (Touch, bool) {
         return (Touch::Mapped, true);
     }
     // A page of an image that can't be written to is everyone's.
-    if let Backing::Image { image, linked } = &r.backing {
+    if let Backing::Image { image, linked, what } = &r.backing {
         let rva = (page - r.base) as u32;
-        let flags = image_flags(&image.sections, rva, linked.load(Ordering::Acquire));
+        let flags = image_flags(&image.sections, rva, linked.load(Ordering::Acquire), *what);
         if !flags.contains(PageTableFlags::WRITABLE) {
             let Some(phys) = image.frame(rva) else { return REFUSED };
             let _entries = s.private.lock();
@@ -961,20 +993,20 @@ fn fill(r: &Region, page: u64, bytes: &mut [u8]) -> Option<PageTableFlags> {
             bytes.copy_from_slice(frame_bytes(phys));
             Some(*flags)
         }
-        Backing::Image { image, linked } => {
+        Backing::Image { image, linked, what } => {
             let rva = (page - r.base) as u32;
             // (Zeros need no copy.)
             if image.in_file(rva).next().is_some() {
                 bytes.copy_from_slice(frame_bytes(image.frame(rva)?));
             }
-            Some(image_flags(&image.sections, rva, linked.load(Ordering::Acquire)))
+            Some(image_flags(&image.sections, rva, linked.load(Ordering::Acquire), *what))
         }
     }
 }
 
 /// An image page's protection, from the sections it holds (read-write
 /// until the image is linked).
-fn image_flags(sections: &[Sec], rva: u32, linked: bool) -> PageTableFlags {
+fn image_flags(sections: &[Sec], rva: u32, linked: bool, what: ImageUse) -> PageTableFlags {
     if !linked {
         return USER | PageTableFlags::WRITABLE;
     }
@@ -990,7 +1022,7 @@ fn image_flags(sections: &[Sec], rva: u32, linked: bool) -> PageTableFlags {
     if w {
         flags |= PageTableFlags::WRITABLE;
     }
-    if !x {
+    if !x || what == ImageUse::DataView {
         flags |= PageTableFlags::NO_EXECUTE;
     }
     flags
@@ -1012,7 +1044,7 @@ pub fn page_protection(addr: u64) -> Option<u32> {
     let r = current()?.region(page)?;
     Some(flags_to_protect(match &r.backing {
         Backing::Section { flags, .. } => *flags,
-        Backing::Image { image, linked } => image_flags(&image.sections, (page - r.base) as u32, linked.load(Ordering::Acquire)),
+        Backing::Image { image, linked, what } => image_flags(&image.sections, (page - r.base) as u32, linked.load(Ordering::Acquire), *what),
     }))
 }
 

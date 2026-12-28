@@ -11,10 +11,12 @@
 // other threads while they wait and end the process if it's killed meanwhile.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use nt_abi::{status, sys, IoStatusBlock, NtStatus, CURRENT_PROCESS};
 
 use crate::arch::interrupts::syscall_stack_arg as stack;
 use crate::nt::file::{out_ok, ptr_ok};
+use crate::nt::memory::{MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER};
 use crate::nt::objects::KernelObjectRef;
 use crate::sched::process::Process;
 
@@ -164,7 +166,9 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::NT_WRITE_VIRTUAL_MEMORY => crate::nt::section::write_memory(proc, a0, a1, a2, a3),
         sys::NT_CREATE_SECTION => crate::nt::section::create_section(proc, a0, a1, a2, a3),
         sys::NT_MAP_VIEW_OF_SECTION => crate::nt::section::map_view(proc, a0, a1, a2),
-        sys::NT_UNMAP_VIEW_OF_SECTION => crate::nt::section::unmap_view(proc, a0, a1),
+        sys::NT_MAP_VIEW_OF_SECTION_EX => crate::nt::section::map_view_ex(proc, a0, a1, a2, a3),
+        sys::NT_UNMAP_VIEW_OF_SECTION => crate::nt::section::unmap_view(proc, a0, a1, 0),
+        sys::NT_UNMAP_VIEW_OF_SECTION_EX => crate::nt::section::unmap_view(proc, a0, a1, a2 as u32),
         sys::NT_CREATE_MUTANT => crate::nt::ipc::create_mutant(proc, a0, a1, a2, a3),
         sys::NT_CREATE_DIRECTORY_OBJECT => crate::nt::ipc::create_directory(proc, a0, a1, a2),
         sys::NT_OPEN_EVENT => crate::nt::ipc::open_by_attrs(proc, a0, a1, a2, crate::nt::ipc::KIND_EVENT),
@@ -353,13 +357,12 @@ fn permitted(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, a2: u64, a3: u64) -
         sys::NT_ALLOCATE_VIRTUAL_MEMORY => stack(5),
         sys::NT_ALLOCATE_VIRTUAL_MEMORY_EX => stack(4),
         sys::NT_PROTECT_VIRTUAL_MEMORY => Some(a3),
-        sys::NT_MAP_VIEW_OF_SECTION => stack(9),
+        // (A view's, nt/section.rs asks about: an image's isn't what counts.)
         _ => None,
     };
     if let Some(p) = protect {
         // (Whose memory it is counts, not who asks.)
-        let whose = if id == sys::NT_MAP_VIEW_OF_SECTION { a1 } else { a0 };
-        match object(proc, whose) {
+        match object(proc, a0) {
             Some(KernelObjectRef::Process(target)) => crate::security::mitigation::code_allowed(&target, p as u32)?,
             _ => crate::security::mitigation::code_allowed(proc, p as u32)?,
         }
@@ -409,11 +412,12 @@ fn permitted(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, a2: u64, a3: u64) -
         | sys::NT_QUERY_VIRTUAL_MEMORY
         | sys::NT_READ_VIRTUAL_MEMORY
         | sys::NT_WRITE_VIRTUAL_MEMORY
-        | sys::NT_UNMAP_VIEW_OF_SECTION => match other(a0) {
+        | sys::NT_UNMAP_VIEW_OF_SECTION
+        | sys::NT_UNMAP_VIEW_OF_SECTION_EX => match other(a0) {
             Some(pid) => require_on(proc, pid, C::ProcTrace, "another program's memory"),
             None => Ok(()),
         },
-        sys::NT_MAP_VIEW_OF_SECTION => match other(a1) {
+        sys::NT_MAP_VIEW_OF_SECTION | sys::NT_MAP_VIEW_OF_SECTION_EX => match other(a1) {
             Some(pid) => require_on(proc, pid, C::ProcTrace, "another program's memory"),
             None => Ok(()),
         },
@@ -751,7 +755,11 @@ fn allocate_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64) -> NtS
     if !out_ok(base_ptr, 8) || !out_ok(size_ptr, 8) {
         return status::ACCESS_VIOLATION;
     }
-    let r = crate::mm::address_space::with(target.cr3, || target.vad.lock().allocate(base, size as usize, alloc_type as u32, protect as u32));
+    // Placeholders are for the call with extended parameters.
+    if alloc_type as u32 & (MEM_RESERVE_PLACEHOLDER | MEM_REPLACE_PLACEHOLDER) != 0 {
+        return status::INVALID_PARAMETER;
+    }
+    let r = target.in_memory(|| target.vad.lock().allocate(base, size as usize, alloc_type as u32, protect as u32)).unwrap_or(Err(status::PROCESS_IS_TERMINATING as u32 as u64));
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
         crate::serial_println!("[VM] pid {}: alloc {:#x}+{:#x} type {:#x} protect {:#x} -> {:x?}", target.pid, base, size, alloc_type, protect, r);
     }
@@ -765,6 +773,28 @@ fn allocate_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64) -> NtS
     }
 }
 
+/// Where memory may go (MEM_ADDRESS_REQUIREMENTS): the lowest and highest
+/// address and the alignment, each 0 for no matter.
+pub type Requirements = (u64, u64, u64);
+
+/// MEM_EXTENDED_PARAMETERs, as (type, pointer or value).
+pub fn extended_parameters(params: u64, count: u32) -> Result<Vec<(u64, u64)>, NtStatus> {
+    let count = count as usize;
+    if count > 16 || (count != 0 && !ptr_ok(params, count * 16)) {
+        return Err(status::INVALID_PARAMETER);
+    }
+    let all = unsafe { crate::arch::usercopy::list::<[u64; 2]>(params, count) };
+    Ok(all.into_iter().map(|[kind, value]| (kind & 0xFF, value)).collect())
+}
+
+pub fn read_requirements(at: u64) -> Result<Requirements, NtStatus> {
+    if !ptr_ok(at, 24) {
+        return Err(status::ACCESS_VIOLATION);
+    }
+    let [low, high, align] = unsafe { core::ptr::read_unaligned(at as *const [u64; 3]) };
+    Ok((low, high, align))
+}
+
 /// NtAllocateVirtualMemoryEx(process, base*, size*, type, protect, params*,
 /// count): MemExtendedParameterAddressRequirements says where (the lowest
 /// and highest address, and the alignment); other parameters aren't kept.
@@ -773,30 +803,25 @@ fn allocate_vm_ex(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, all
     const REQUIREMENTS: u64 = 1;
     let Some(target) = vm_target(proc, h) else { return status::INVALID_HANDLE };
     let (Some(protect), Some(params), Some(count)) = (stack(4), stack(5), stack(6)) else { return status::ACCESS_VIOLATION };
-    let (protect, alloc_type, count) = (protect as u32, alloc_type as u32, count as u32 as usize);
+    let (protect, alloc_type, count) = (protect as u32, alloc_type as u32, count as u32);
     let (Some(mut base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
     if !out_ok(base_ptr, 8) || !out_ok(size_ptr, 8) {
         return status::ACCESS_VIOLATION;
     }
-    if count > 16 || (count != 0 && !ptr_ok(params, count * 16)) {
-        return status::INVALID_PARAMETER;
-    }
+    let list = match extended_parameters(params, count) {
+        Ok(l) => l,
+        Err(s) => return s,
+    };
     let mut wanted = None;
-    for i in 0..count as u64 {
-        // MEM_EXTENDED_PARAMETER: its type in the low 8 bits, then a pointer or value.
-        let (kind, value) = unsafe {
-            (core::ptr::read_unaligned((params + i * 16) as *const u64) & 0xFF, core::ptr::read_unaligned((params + i * 16 + 8) as *const u64))
-        };
+    for (kind, value) in list {
         if kind == REQUIREMENTS {
-            if !ptr_ok(value, 24) {
-                return status::ACCESS_VIOLATION;
-            }
-            wanted = Some(unsafe {
-                (core::ptr::read_unaligned(value as *const u64), core::ptr::read_unaligned((value + 8) as *const u64), core::ptr::read_unaligned((value + 16) as *const u64))
-            });
+            wanted = match read_requirements(value) {
+                Ok(r) => Some(r),
+                Err(s) => return s,
+            };
         }
     }
-    let r = crate::mm::address_space::with(target.cr3, || {
+    let r = target.in_memory(|| {
         let mut vad = target.vad.lock();
         if let (0, Some((low, high, align))) = (base, wanted) {
             match vad.find_free_within(low, high, align, size as usize, alloc_type & MEM_TOP_DOWN != 0) {
@@ -805,7 +830,8 @@ fn allocate_vm_ex(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, all
             }
         }
         vad.allocate(base, size as usize, alloc_type, protect)
-    });
+    })
+    .unwrap_or(Err(status::PROCESS_IS_TERMINATING as u32 as u64));
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
         crate::serial_println!("[VM] pid {}: alloc-ex {:#x}+{:#x} type {:#x} protect {:#x} wanted {:x?} -> {:x?}", target.pid, base, size, alloc_type, protect, wanted, r);
     }
@@ -826,7 +852,7 @@ fn free_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, free_type:
     if !out_ok(base_ptr, 8) || !out_ok(size_ptr, 8) {
         return status::ACCESS_VIOLATION;
     }
-    let r = crate::mm::address_space::with(target.cr3, || target.vad.lock().free(base, size as usize, free_type as u32));
+    let r = target.in_memory(|| target.vad.lock().free(base, size as usize, free_type as u32)).unwrap_or(Err(status::PROCESS_IS_TERMINATING as u32 as u64));
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
         crate::serial_println!("[VM] pid {}: free {:#x}+{:#x} type {:#x} -> {:x?}", target.pid, base, size, free_type, r.as_ref().map(|_| ()));
     }
@@ -857,13 +883,14 @@ fn protect_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, new: u6
     if !out_ok(base_ptr, 8) || !out_ok(size_ptr, 8) {
         return status::ACCESS_VIOLATION;
     }
-    let r = crate::mm::address_space::with(target.cr3, || {
+    let r = target.in_memory(|| {
         // Pages not read from their file yet would lose the new protection.
         if target.vad.lock().is_mapped_range(base, size as usize) {
             crate::nt::demand::fault_range(base, size.saturating_add(base & 0xFFF));
         }
         target.vad.lock().protect(base, size as usize, new as u32)
-    });
+    })
+    .unwrap_or(Err(status::PROCESS_IS_TERMINATING as u32 as u64));
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
         crate::serial_println!("[VM] pid {}: protect {:#x}+{:#x} to {:#x} -> {:x?}", target.pid, base, size, new, r.as_ref().map(|(old, _, _)| *old));
     }
@@ -880,13 +907,42 @@ fn protect_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, new: u6
     }
 }
 
+/// MemorySectionName (MemoryMappedFilenameInformation): the NT path of the
+/// file whose view or image is at `addr`, as a UNICODE_STRING and its text.
+fn mapped_file_name(target: &Process, addr: u64, out: u64, length: usize, ret_len: u64) -> NtStatus {
+    const STATUS_BUFFER_OVERFLOW: NtStatus = 0x8000_0005u32 as NtStatus;
+    const STATUS_INFO_LENGTH_MISMATCH: NtStatus = 0xC000_0004u32 as NtStatus;
+    const STATUS_INVALID_ADDRESS: NtStatus = 0xC000_0141u32 as NtStatus;
+    const HEADER: usize = 16;
+    let Some(path) = target.in_memory(|| crate::nt::demand::mapped_file(addr)).flatten() else { return STATUS_INVALID_ADDRESS };
+    let name: Vec<u16> = alloc::format!("\\Device\\HarddiskVolume0{}", path.replace('/', "\\")).encode_utf16().chain([0]).collect();
+    let needed = HEADER + name.len() * 2;
+    write_u64(ret_len, needed as u64);
+    if length < needed {
+        return if length < HEADER { STATUS_INFO_LENGTH_MISMATCH } else { STATUS_BUFFER_OVERFLOW };
+    }
+    if !out_ok(out, needed) {
+        return status::ACCESS_VIOLATION;
+    }
+    let text = out + HEADER as u64;
+    unsafe {
+        (out as *mut u64).write_unaligned((name.len() as u64 * 2 - 2) | (name.len() as u64 * 2) << 16);
+        ((out + 8) as *mut u64).write_unaligned(text);
+        crate::arch::usercopy::put_list(text, &name);
+    }
+    status::SUCCESS
+}
+
 /// NtQueryVirtualMemory(ProcessHandle, BaseAddress, MemoryInformationClass,
-/// MemoryInformation*, Length, ReturnLength*): MemoryBasicInformation only.
+/// MemoryInformation*, Length, ReturnLength*): MemoryBasicInformation, and
+/// the file that's mapped there.
 fn query_vm(proc: &Arc<Process>, h: u64, addr: u64, class: u64, out: u64) -> NtStatus {
     let Some(target) = vm_target(proc, h) else { return status::INVALID_HANDLE };
     let (length, ret_len) = (stack(4).unwrap_or(0) as usize, stack(5).unwrap_or(0));
-    if class != 0 {
-        return status::INVALID_INFO_CLASS;
+    match class {
+        0 => {}
+        2 => return mapped_file_name(&target, addr, out, length, ret_len),
+        _ => return status::INVALID_INFO_CLASS,
     }
     if length < 48 {
         return status::BUFFER_TOO_SMALL;
@@ -894,7 +950,8 @@ fn query_vm(proc: &Arc<Process>, h: u64, addr: u64, class: u64, out: u64) -> NtS
     if !out_ok(out, 48) {
         return status::ACCESS_VIOLATION;
     }
-    let Some(m) = crate::mm::address_space::with(target.cr3, || target.vad.lock().virtual_query(addr)) else {
+    let Some(found) = target.in_memory(|| target.vad.lock().virtual_query(addr)) else { return status::PROCESS_IS_TERMINATING };
+    let Some(m) = found else {
         return status::INVALID_PARAMETER;
     };
     unsafe {

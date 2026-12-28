@@ -292,7 +292,7 @@ pub fn create(sub: &VeilSubsystem, proc: &Arc<Process>, spec_ptr: u64, out: u64)
     for i in 0..(mapped / 4096) as usize {
         pages.push(section.frame(i).ok_or(status::NO_MEMORY)?);
     }
-    let base = proc.vad.lock().record_view(0, mapped as usize, PAGE_READWRITE, section.clone(), 0).map_err(|_| status::NO_MEMORY)?;
+    let base = proc.vad.lock().record_view(0, mapped as usize, PAGE_READWRITE, section.clone(), 0, None, false).map_err(|_| status::NO_MEMORY)?;
     {
         use x86_64::structures::paging::PageTableFlags as F;
         let flags = F::PRESENT | F::USER_ACCESSIBLE | F::WRITABLE | F::NO_EXECUTE;
@@ -424,7 +424,7 @@ pub fn destroy(sub: &VeilSubsystem, proc: &Process, h: Handle) -> Result<Status,
 fn tear_down(sub: &VeilSubsystem, proc: &Process, r: &Arc<Ring>) {
     r.shut_down();
     if crate::nt::demand::remove_section_view(r.base).is_some() {
-        let _ = proc.vad.lock().unmap_view_of_section(r.base);
+        proc.vad.lock().forget_view(r.base, false);
     }
     sub.rings.lock().retain(|x| !Arc::ptr_eq(x, r));
 }

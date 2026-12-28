@@ -177,7 +177,7 @@ fn unmap_app_view(proc: &Process, c: &Cell) {
         return;
     }
     if crate::nt::demand::remove_section_view(base).is_some() {
-        let _ = proc.vad.lock().unmap_view_of_section(base);
+        proc.vad.lock().forget_view(base, false);
     }
 }
 
@@ -221,7 +221,7 @@ pub fn start(sub: &VeilSubsystem, proc: &Arc<Process>, spec_ptr: u64, out: u64) 
     let mapped = cell::DATA_OFFSET + 2 * pipe as u64;
     let section = Arc::new(SectionObject::new(mapped, PAGE_READWRITE, None));
     let header = section.frame(0).ok_or(status::NO_MEMORY)?;
-    let app_view = proc.vad.lock().record_view(0, mapped as usize, PAGE_READWRITE, section.clone(), 0).map_err(|_| status::NO_MEMORY)?;
+    let app_view = proc.vad.lock().record_view(0, mapped as usize, PAGE_READWRITE, section.clone(), 0, None, false).map_err(|_| status::NO_MEMORY)?;
     {
         use x86_64::structures::paging::PageTableFlags as F;
         crate::nt::demand::add_section_view(app_view, mapped, section.clone(), 0, F::PRESENT | F::USER_ACCESSIBLE | F::WRITABLE | F::NO_EXECUTE, false);
@@ -388,7 +388,7 @@ pub(super) fn refresh_cells(sub: &VeilSubsystem, to_security: bool) {
             continue;
         }
         if to_security {
-            crate::mm::address_space::with(p.cr3, crate::nt::demand::revoke_writable_code);
+            p.in_memory(crate::nt::demand::revoke_writable_code);
         }
         if let Some(v) = p.subsystem.veil() {
             super::grants::refresh(&p, v, to_security);

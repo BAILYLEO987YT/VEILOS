@@ -153,6 +153,126 @@ fn modules(list: u64, mut f: impl FnMut(u64)) {
 const LOAD_ORDER: u64 = 0x10;
 const INIT_ORDER: u64 = 0x30;
 
+// -----| hearing of DLLs |-----
+//
+// LdrRegisterDllNotification: a routine hears of each DLL once it's mapped and
+// linked, before its DllMain runs, in the thread that loads it. DLLs aren't
+// unloaded here (FreeLibrary), so nobody hears of that.
+
+type DllHeard = unsafe extern "system" fn(u32, *const DllLoaded, usize);
+
+/// LDR_DLL_LOADED_NOTIFICATION_DATA. The names are UNICODE_STRINGs.
+#[repr(C)]
+struct DllLoaded {
+    flags: u32,
+    full_name: u64,
+    base_name: u64,
+    base: u64,
+    size: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Listener {
+    /// What it was told to say it's done by; 0: nobody.
+    cookie: u64,
+    heard: Option<DllHeard>,
+    context: usize,
+}
+
+const NO_LISTENER: Listener = Listener { cookie: 0, heard: None, context: 0 };
+const MOST_LISTENERS: usize = 32;
+/// Under the loader lock, as is what's below.
+static mut LISTENERS: [Listener; MOST_LISTENERS] = [NO_LISTENER; MOST_LISTENERS];
+static mut LAST_COOKIE: u64 = 0;
+/// How many modules, in the order they were loaded, have been told of. (The
+/// kernel makes the list again each time, but only ever adds to its end.)
+static mut TOLD: usize = 0;
+
+fn module_count() -> usize {
+    let mut n = 0;
+    modules(LOAD_ORDER, |_| n += 1);
+    n
+}
+
+/// Take the loader lock, and let it go.
+unsafe fn with_loader_lock<T>(f: impl FnOnce() -> T) -> T {
+    unsafe { crate::sec::RtlEnterCriticalSection(loader_lock()) };
+    let r = f();
+    unsafe { crate::sec::RtlLeaveCriticalSection(loader_lock()) };
+    r
+}
+
+/// LdrRegisterDllNotification(flags, routine, context, cookie*).
+#[no_mangle]
+pub unsafe extern "system" fn LdrRegisterDllNotification(flags: u32, heard: Option<DllHeard>, context: usize, cookie: *mut u64) -> NtStatus {
+    if flags != 0 || heard.is_none() || cookie.is_null() {
+        return status::INVALID_PARAMETER;
+    }
+    unsafe {
+        with_loader_lock(|| {
+            let all = &mut *core::ptr::addr_of_mut!(LISTENERS);
+            if all.iter().all(|l| l.cookie == 0) {
+                TOLD = module_count(); // Those there are aren't news.
+            }
+            let Some(free) = all.iter_mut().find(|l| l.cookie == 0) else { return status::NO_MEMORY };
+            LAST_COOKIE += 1;
+            *free = Listener { cookie: LAST_COOKIE, heard, context };
+            *cookie = LAST_COOKIE;
+            status::SUCCESS
+        })
+    }
+}
+
+/// LdrUnregisterDllNotification(cookie).
+#[no_mangle]
+pub unsafe extern "system" fn LdrUnregisterDllNotification(cookie: u64) -> NtStatus {
+    unsafe {
+        with_loader_lock(|| {
+            let all = &mut *core::ptr::addr_of_mut!(LISTENERS);
+            match all.iter_mut().find(|l| cookie != 0 && l.cookie == cookie) {
+                Some(l) => {
+                    *l = NO_LISTENER;
+                    status::SUCCESS
+                }
+                None => status::DLL_NOT_FOUND,
+            }
+        })
+    }
+}
+
+/// kernel32 has loaded a DLL, with what that needs, and none of their
+/// DllMains has run. It holds the loader lock.
+#[no_mangle]
+pub unsafe extern "system" fn LdrVeilDllsLoaded() {
+    const LOADED: u32 = 1;
+    // Copied out: a routine may register another, or load a DLL.
+    let listeners = || unsafe { *core::ptr::addr_of!(LISTENERS) };
+    if listeners().iter().all(|l| l.cookie == 0) {
+        return;
+    }
+    loop {
+        let next = unsafe { TOLD };
+        let (mut i, mut entry) = (0, 0);
+        modules(LOAD_ORDER, |e| {
+            if i == next {
+                entry = e;
+            }
+            i += 1;
+        });
+        if entry == 0 {
+            return;
+        }
+        unsafe { TOLD = next + 1 };
+        let data = DllLoaded { flags: 0, full_name: entry + 0x48, base_name: entry + 0x58, base: unsafe { rd64(entry + 0x30) }, size: unsafe { rd32(entry + 0x40) } };
+        for l in listeners().iter().filter(|l| l.cookie != 0) {
+            // (Unless an earlier one's routine took it off.)
+            if let (Some(heard), true) = (l.heard, listeners().iter().any(|n| n.cookie == l.cookie)) {
+                unsafe { heard(LOADED, &data, l.context) };
+            }
+        }
+    }
+}
+
 /// The module's IMAGE_TLS_DIRECTORY64, if it has one.
 fn tls_directory(base: u64) -> Option<u64> {
     unsafe {
