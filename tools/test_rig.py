@@ -15,8 +15,15 @@ Exit status: 0 if every target did what it should.
 It builds a kernel that starts what QEMU tells it to (tools/build.sh
 --autorun), downloads the pinned browser builds the targets need (about 1.3 GB
 for all of them, checked against the hashes below), and makes a disk of them
-and storage/. All of it is kept in target/rig/; each run's whole serial log
-and last screen are in target/rig/runs/TARGET/.
+and storage/. All of it is kept in target/rig/ (or the folder VEILOS_RIG
+names); each run's whole serial log and last screen are in its
+runs/TARGET/.
+
+A browser that's here already needn't be downloaded: --from chrome=DIR. Chrome
+as Google builds it is only taken so ("Chrome for Testing", unpacked), and its
+target isn't among "every target" without it:
+
+    python3 tools/test_rig.py --from google=chrome-win64 google-window
 
 Needs QEMU, Python 3.9 and the Rust toolchains in README.md.
 """
@@ -45,7 +52,7 @@ import zipfile
 import zlib
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RIG = os.path.join(REPO, "target", "rig")
+RIG = os.path.abspath(os.environ.get("VEILOS_RIG") or os.path.join(REPO, "target", "rig"))
 SOURCES = os.path.join(REPO, "tools", "rig")
 CHROMIUM = "https://storage.googleapis.com/chromium-browser-snapshots/Win_x64/1779442/"
 
@@ -69,7 +76,11 @@ DOWNLOADS = {
     # Brave 1.101.68 (stable), from its releases on GitHub, which have the hash too.
     "brave": ("https://github.com/brave/brave-browser/releases/download/v1.101.68/brave-v1.101.68-win32-x64.zip",
               "3b0d195a71f5264e5bd22195adc22cd7d97ec1189b217d6e9c1a7b1dab6db891", LOOSE, "/rig/brave"),
+    # Google's own build, where its installer puts it. No URL: see --from.
+    "google": (None, None, None, "/Program Files/Chrome"),
 }
+# --from: name -> the folder here to take in place of the download.
+HERE_ALREADY = {}
 
 
 @dataclasses.dataclass
@@ -142,6 +153,12 @@ TARGETS = {
     "only1": Target(
         "memory a program may only read, given to system calls to write to (win32/tests/w71)",
         "/tests/only1.exe", expect=(r"only1: ok",)),
+    "chrome1": Target(
+        "what Google's build of Chrome asks for beyond Chromium (win32/tests/w77)",
+        "/tests/chrome1.exe", expect=(r"chrome1: all passed",)),
+    "wait1": Target(
+        "registered waits: unregistering one waits for a running callback, and not for its thread (win32/tests/w76)",
+        "/tests/wait1.exe", expect=(r"wait1: all passed",)),
     "view2": Target(
         "views of images, placeholders, and hearing of DLLs (win32/tests/w74)",
         "/tests/view2.exe", expect=(r"view2: all passed",)),
@@ -280,16 +297,14 @@ for _name in [n for n in TARGETS if n.startswith("brave")]:
     _t = TARGETS[_name]
     TARGETS[_name] = dataclasses.replace(_t, args=_args(_t.args), then=tuple(map(_args, _t.then)), beside=tuple(map(_args, _t.beside)))
 
-# Edge and Brave try Windows' software 3D (WARP) first, which VEILOS doesn't
-# have. The graphics process says so and ends; when the browser's main thread is
-# busy, as it is while it starts, it sees the end first, drops the message unread
-# and starts another: 3 to 74 times, with no page drawn and no click heard
-# meanwhile. So where there's a window they're told not to try. (Those without
-# one still do, and get there.)
-for _name, _t in list(TARGETS.items()):
-    if _name.startswith(("edge", "brave")) and _t.drive:
-        _args = lambda args: args.replace("--disable-gpu ", "--disable-gpu --disable-software-rasterizer ")
-        TARGETS[_name] = dataclasses.replace(_t, args=_args(_t.args), then=tuple(map(_args, _t.then)), beside=tuple(map(_args, _t.beside)))
+# Chrome as Google builds it, where people have it and with the graphics it
+# picks for itself: nothing here turns the GPU process off.
+# (No headless target: 154.0.8037.57 never finishes --screenshot, on Windows too.)
+_t = TARGETS["chrome-sandbox-window"]
+TARGETS["google-window"] = dataclasses.replace(
+    _t, about="Google's own build in a window, with its sandbox: a page over HTTPS, typing, clicking, scrolling, menus, moving, sizing and closing it",
+    run="/Program Files/Chrome/chrome.exe", args=SANDBOX_FLAGS.replace("--disable-gpu ", "") + SITE + "/window.html", needs="google",
+    unwanted=(*_t.unwanted, r"GPU process isn't usable"), timeout=600)
 
 EXIT_NAMES = {
     0x80000003: "breakpoint: a failed check in the program",
@@ -340,7 +355,11 @@ def sha256(path):
 
 def fetch(name):
     """The download `name`, unpacked: its path here."""
+    if name in HERE_ALREADY:
+        return HERE_ALREADY[name]
     url, want, folder, _ = DOWNLOADS[name]
+    if url is None:
+        sys.exit("%s isn't downloaded: say where it is, unpacked, with --from %s=DIR" % (name, name))
     # The hash names the folder, so a new pin is a new download.
     home = os.path.join(RIG, "downloads", "%s-%s" % (name, want[:12]))
     result = os.path.join(home, "browser" if folder in (INSTALLER, LOOSE) else folder or os.path.basename(url))
@@ -560,10 +579,14 @@ class Stuck(Exception):
 
 def tell_qemu(home, *commands, seconds=10):
     """QMP commands to the VM of the run in `home`."""
-    with socket.socket(socket.AF_UNIX) as s:
+    with socket.socket(getattr(socket, "AF_UNIX", socket.AF_INET)) as s:
         s.settimeout(seconds)
-        # Relative: a socket's path can't be longer than 107 bytes.
-        s.connect(os.path.relpath(os.path.join(home, "qmp")))
+        if hasattr(socket, "AF_UNIX"):
+            # Relative: a socket's path can't be longer than 107 bytes.
+            s.connect(os.path.relpath(os.path.join(home, "qmp")))
+        else:
+            with open(os.path.join(home, "qmp.port")) as f:
+                s.connect(("127.0.0.1", int(f.read())))
         answers = s.makefile("r")
         answers.readline()  # the greeting
         for command in ({"execute": "qmp_capabilities"}, *commands):
@@ -1080,10 +1103,17 @@ def boot(name, target, disk, options):
         request.append("mode=performance")
     if options.zero:
         request.append("env=VEILOS_MISSING_CALLS=zero")
-    with open(os.path.join(home, "request"), "w") as f:
+    with open(os.path.join(home, "request"), "w", newline="\n") as f:
         f.write("\n".join(request))
     open(serial, "w").close()
 
+    qmp = "unix:qmp"
+    if not hasattr(socket, "AF_UNIX"):  # Python on Windows
+        with socket.create_server(("127.0.0.1", 0)) as free:
+            number = free.getsockname()[1]
+        with open(os.path.join(home, "qmp.port"), "w") as f:
+            f.write(str(number))
+        qmp = "tcp:127.0.0.1:%d" % number
     qemu = subprocess.Popen(
         ["qemu-system-x86_64", "-cpu", "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+rdrand", "-smp", str(options.cpus), "-m", options.memory,
          "-accel", "tcg,thread=multi", "-vga", "std", "-display", "none", "-no-reboot",
@@ -1098,7 +1128,7 @@ def boot(name, target, disk, options):
          "-device", "intel-hda", "-device", "hda-output,audiodev=sound",
          # The start of every packet, by which server.log can be checked.
          *(["-object", "filter-dump,id=packets,netdev=net0,file=net.pcap,maxlen=128"] if port else []),
-         "-qmp", "unix:qmp,server=on,wait=off", "-serial", "file:serial.log"],
+         "-qmp", qmp + ",server=on,wait=off", "-serial", "file:serial.log"],
         cwd=home, stdin=subprocess.DEVNULL, stdout=open(os.path.join(home, "qemu.log"), "w"), stderr=subprocess.STDOUT)
     end = time.monotonic() + (options.timeout or target.timeout)
     stuck = []
@@ -1292,6 +1322,7 @@ def main():
     ap.add_argument("--expect", help="a regular expression it should write (default: it should exit with 0)")
     ap.add_argument("--stdout", action="store_true", help="it's a GUI program: log what it writes to standard output")
     ap.add_argument("--add", action="append", default=[], metavar="HOST=GUEST", help="also put this file or folder on the disk")
+    ap.add_argument("--from", action="append", default=[], metavar="NAME=DIR", dest="here", help="take this download's files from a folder here (names: %s)" % ", ".join(DOWNLOADS))
     ap.add_argument("--trace", action="store_true", help="log its system calls")
     ap.add_argument("--performance", action="store_true", help="hold it in Performance Mode")
     ap.add_argument("--zero", action="store_true", help="missing functions return 0 instead of ending it")
@@ -1303,6 +1334,11 @@ def main():
     ap.add_argument("--keep-memory", action="store_true", help="of a VM that got stuck, keep the memory too (memory.elf, as large as --memory)")
     ap.add_argument("--no-build", action="store_true", help="use the kernel already built")
     options = ap.parse_args()
+    for spec in options.here:
+        name, _, folder = spec.partition("=")
+        if name not in DOWNLOADS or not os.path.exists(folder):
+            ap.error("--from %s: it's NAME=DIR, of a download and what's there" % spec)
+        HERE_ALREADY[name] = os.path.abspath(folder)
     global minutes
     minutes = options.minutes
     for name in TARGETS:
@@ -1321,7 +1357,7 @@ def main():
         for name in options.targets:
             if name not in TARGETS:
                 ap.error("no target %r: there are %s" % (name, ", ".join(TARGETS)))
-        chosen = {name: TARGETS[name] for name in options.targets or TARGETS}
+        chosen = {name: TARGETS[name] for name in options.targets or [n for n, t in TARGETS.items() if t.needs != "google" or "google" in HERE_ALREADY]}
     if not shutil.which("qemu-system-x86_64"):
         sys.exit("QEMU isn't installed (qemu-system-x86_64)")
 

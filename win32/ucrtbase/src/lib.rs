@@ -208,6 +208,13 @@ pub extern "C" fn _invalid_parameter(_e: *const u16, _f: *const u16, _file: *con
     invalid_parameter();
 }
 
+/// What the checks in the headers call when a program has set no handler that
+/// ends it: it ends here.
+#[no_mangle]
+pub extern "C" fn _invoke_watson(_e: *const u16, _f: *const u16, _file: *const u16, _line: u32, _r: usize) -> ! {
+    startup::fatal("invalid parameter", 0xC000_0409)
+}
+
 // -----| variadic entry points |-----
 //
 // printf-style functions are C variadic. On Windows x64 every argument has

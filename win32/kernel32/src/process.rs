@@ -735,6 +735,8 @@ pub extern "system" fn NeedCurrentDirectoryForExePathA(_name: *const u8) -> Bool
 
 const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
 const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+const PROC_THREAD_ATTRIBUTE_EXTENDED_FLAGS: usize = 0x0006_0001;
+const EXTENDED_PROCESS_CREATION_FLAG_ELEVATION_HANDLED: u32 = 1;
 const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
 const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002_000D;
 const PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY: usize = 0x0002_0007;
@@ -796,8 +798,13 @@ pub unsafe extern "system" fn UpdateProcThreadAttribute(list: *mut u8, _flags: u
         crate::SetLastError(87);
         return 0;
     }
+    // ("I see to elevation myself", as cmd.exe says of all it starts: nothing
+    // here is started with more rights than its parent, so that's kept. The
+    // other flags there ask for something.)
+    let handles_elevation = which == PROC_THREAD_ATTRIBUTE_EXTENDED_FLAGS && size == 4 && !value.is_null()
+        && unsafe { (value as *const u32).read_unaligned() } & !EXTENDED_PROCESS_CREATION_FLAG_ELEVATION_HANDLED == 0;
     // One that isn't kept is refused: whoever asks may count on it.
-    if !matches!(
+    if !handles_elevation && !matches!(
         which,
         PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE | PROC_THREAD_ATTRIBUTE_HANDLE_LIST | PROC_THREAD_ATTRIBUTE_JOB_LIST
             | PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES | PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY

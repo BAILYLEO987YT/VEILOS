@@ -190,7 +190,7 @@ EXPORTS
     cp "target/forwarders/$out" "$SYSTEM/$out"
 }
 # oleaut32.dll: imported by number.
-thunk_dll oleaut32.dll kernel32.dll.lib SysAllocString:2 SysAllocStringLen:4 SysFreeString:6 SysStringLen:7 VariantInit:8 VariantClear:9 VariantCopy:10 SafeArrayCreate:15 SafeArrayDestroy:16 SafeArrayGetDim:17 SafeArrayGetElemsize:18 SafeArrayGetUBound:19 SafeArrayGetLBound:20 SafeArrayLock:21 SafeArrayUnlock:22 SafeArrayAccessData:23 SafeArrayUnaccessData:24 SafeArrayGetElement:25 SafeArrayPutElement:26 SafeArrayCopy:27 SafeArrayGetVartype:77 SysStringByteLen:149 SysAllocStringByteLen:150 LoadRegTypeLib:162 SafeArrayCreateVector:411 GetActiveObject=VeilHresultNotImpl:35 VariantTimeToSystemTime:185 GetErrorInfo:200 SetErrorInfo:201 VarBstrCmp:314
+thunk_dll oleaut32.dll kernel32.dll.lib SysAllocString:2 SysAllocStringLen:4 SysFreeString:6 SysStringLen:7 VariantInit:8 VariantClear:9 VariantCopy:10 SafeArrayCreate:15 SafeArrayDestroy:16 SafeArrayGetDim:17 SafeArrayGetElemsize:18 SafeArrayGetUBound:19 SafeArrayGetLBound:20 SafeArrayLock:21 SafeArrayUnlock:22 SafeArrayAccessData:23 SafeArrayUnaccessData:24 SafeArrayGetElement:25 SafeArrayPutElement:26 SafeArrayCopy:27 SafeArrayGetVartype:77 SysStringByteLen:149 SysAllocStringByteLen:150 LoadRegTypeLib:162 SafeArrayCreateVector:411 GetActiveObject=VeilHresultNotImpl:35 VariantTimeToSystemTime:185 GetErrorInfo:200 SetErrorInfo:201 VarBstrCat:313 VarBstrCmp:314
 # ole32.dll: COM's basics from kernel32; OLE's clipboard and drag-and-drop
 # from user32 (ole.rs), where the windows and the clipboard are.
 EXTRA="$(unsup VeilHresultNotImpl CreateStreamOnHGlobal GetHGlobalFromStream CoGetInterfaceAndReleaseStream CoMarshalInterThreadInterfaceInStream \
@@ -201,7 +201,7 @@ $(unsup VeilNothingToFree CoFreeUnusedLibrariesEx)
 $(unsup VeilCryptUnsupported OleDuplicateData)
 $(for f in RegisterDragDrop RevokeDragDrop DoDragDrop OleSetClipboard OleGetClipboard OleFlushClipboard OleIsCurrentClipboard ReleaseStgMedium; do printf '    %s=user32.%s\n' "$f" "$f"; done)
 " fwd ole32.dll CoCreateGuid CoCreateInstance CoInitializeEx CoUninitialize CoTaskMemFree CoCreateFreeThreadedMarshaler \
-    CoInitialize OleInitialize OleUninitialize CoGetClassObject CoTaskMemAlloc CoTaskMemRealloc PropVariantClear CoWaitForMultipleHandles StringFromGUID2 CLSIDFromString IIDFromString StringFromCLSID CoGetApartmentType
+    CoInitialize OleInitialize OleUninitialize CoGetClassObject CoGetMalloc CoTaskMemAlloc CoTaskMemRealloc PropVariantClear CoWaitForMultipleHandles StringFromGUID2 CLSIDFromString IIDFromString StringFromCLSID CoGetApartmentType
 fwd authz.dll AuthzInitializeResourceManager AuthzFreeResourceManager AuthzInitializeContextFromSid AuthzFreeContext AuthzAccessCheck
 fwd version.dll GetFileVersionInfoSizeW GetFileVersionInfoSizeA GetFileVersionInfoW GetFileVersionInfoA GetFileVersionInfoSizeExW GetFileVersionInfoExW VerQueryValueW VerQueryValueA
 EXTRA="$(unsup VeilHresultNotImpl InitPropVariantFromCLSID InitPropVariantFromStringVector PSCreateMemoryPropertyStore PSFormatForDisplayAlloc PSGetPropertyKeyFromName)
