@@ -10,6 +10,9 @@ use crate::{Bool, Handle};
 const WAIT_TIMEOUT: u32 = 258;
 const INVALID_HANDLE_VALUE: Handle = usize::MAX as Handle;
 const WT_EXECUTEONLYONCE: u32 = 8;
+const DUPLICATE_SAME_ACCESS: u32 = 2;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_IO_PENDING: u32 = 997;
 
 fn event(manual: bool) -> Handle {
     crate::sync::CreateEventW(0, manual as Bool, 0, core::ptr::null())
@@ -24,16 +27,38 @@ fn thread(start: unsafe extern "system" fn(u64) -> u32, param: u64, tid: &mut u3
 
 #[repr(C)]
 struct Wait {
+    /// A handle of its own: the program may close the one it gave as soon as
+    /// the wait is unregistered.
     object: Handle,
     callback: u64,
     context: u64,
     ms: u32,
     flags: u32,
     cancel: Handle,
-    thread: Handle,
     /// Its thread's, which says so itself: a callback can come before
     /// CreateThread has returned.
     tid: AtomicU32,
+    /// RUNNING and CANCELLED.
+    state: AtomicU32,
+    /// The event to set once the running callback is done (0: none). Stored
+    /// before CANCELLED is.
+    completion: AtomicU64,
+    /// The thread, and the registration: the last to go frees it.
+    holders: AtomicU32,
+}
+
+/// In its callback.
+const RUNNING: u32 = 1;
+/// Unregistered: no callback begins any more.
+const CANCELLED: u32 = 2;
+
+fn let_go(p: *mut Wait) {
+    let w = unsafe { &*p };
+    if w.holders.fetch_sub(1, Ordering::AcqRel) == 1 {
+        crate::CloseHandle(w.object);
+        crate::CloseHandle(w.cancel);
+        free(p as *mut u8);
+    }
 }
 
 unsafe extern "system" fn wait_thread(p: u64) -> u32 {
@@ -43,46 +68,88 @@ unsafe extern "system" fn wait_thread(p: u64) -> u32 {
     loop {
         let r = unsafe { crate::process::WaitForMultipleObjects(2, handles.as_ptr(), 0, w.ms) };
         if r != 1 && r != WAIT_TIMEOUT {
-            return 0; // cancelled, or the object went away
+            break; // cancelled, or the object can't be waited for
+        }
+        if w.state.compare_exchange(0, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            break; // unregistered as the object was signalled
         }
         // WAITORTIMERCALLBACK(context, timed_out)
         let f: unsafe extern "system" fn(u64, u8) = unsafe { core::mem::transmute(w.callback) };
         unsafe { f(w.context, (r == WAIT_TIMEOUT) as u8) };
+        if w.state.fetch_and(!RUNNING, Ordering::AcqRel) & CANCELLED != 0 {
+            let done = w.completion.load(Ordering::Acquire) as Handle;
+            if done != 0 {
+                crate::sync::SetEvent(done);
+            }
+            break;
+        }
         if w.flags & WT_EXECUTEONLYONCE != 0 {
-            return 0;
+            break;
         }
     }
+    let_go(p as *mut Wait);
+    0
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn RegisterWaitForSingleObject(out: *mut Handle, object: Handle, callback: u64, context: u64, ms: u32, flags: u32) -> Bool {
+    if out.is_null() {
+        crate::SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let me = crate::GetCurrentProcess();
+    let mut own: Handle = 0;
+    if unsafe { crate::process::DuplicateHandle(me, object, me, &mut own, 0, 0, DUPLICATE_SAME_ACCESS) } == 0 {
+        return 0; // (with its error)
+    }
     let p = alloc(core::mem::size_of::<Wait>()) as *mut Wait;
-    if p.is_null() || out.is_null() {
+    if p.is_null() {
+        crate::CloseHandle(own);
         crate::SetLastError(8); // ERROR_NOT_ENOUGH_MEMORY
         return 0;
     }
+    let cancel = event(true);
     unsafe {
-        p.write(Wait { object, callback, context, ms, flags, cancel: event(true), thread: 0, tid: AtomicU32::new(0) });
-        let mut tid = 0;
-        let started = if (*p).cancel != 0 { thread(wait_thread, p as u64, &mut tid) } else { 0 };
-        if started == 0 {
-            // (With the error of what couldn't be made.)
-            if (*p).cancel != 0 {
-                let e = crate::GetLastError();
-                crate::CloseHandle((*p).cancel);
-                crate::SetLastError(e);
-            }
-            free(p as *mut u8);
-            return 0;
-        }
-        (*p).thread = started;
+        p.write(Wait {
+            object: own,
+            callback,
+            context,
+            ms,
+            flags,
+            cancel,
+            tid: AtomicU32::new(0),
+            state: AtomicU32::new(0),
+            completion: AtomicU64::new(0),
+            holders: AtomicU32::new(2),
+        });
+        // Before its thread starts: the callback may look for it there.
         *out = p as Handle;
     }
+    let mut tid = 0;
+    let started = if cancel != 0 { thread(wait_thread, p as u64, &mut tid) } else { 0 };
+    if started == 0 {
+        // (With the error of what couldn't be made.)
+        let e = crate::GetLastError();
+        unsafe { *out = 0 };
+        if cancel != 0 {
+            crate::CloseHandle(cancel);
+        }
+        crate::CloseHandle(own);
+        free(p as *mut u8);
+        crate::SetLastError(e);
+        return 0;
+    }
+    crate::CloseHandle(started);
     1
 }
 
-/// UnregisterWaitEx(wait, completion): INVALID_HANDLE_VALUE waits for a
-/// running callback (unless called from it); an event is set once it's done.
+/// UnregisterWaitEx(wait, completion): no callback begins after it. One that
+/// is running is waited for with INVALID_HANDLE_VALUE (unless called from
+/// it); else the answer is ERROR_IO_PENDING, and an event given is set once
+/// the callback is done, or at once if none runs. The wait's thread is never
+/// waited for: on a busy machine it takes a while to end, and Chrome's main
+/// thread, which calls this for each process it starts, stood still meanwhile
+/// (BROWSER_DESIGN.md, "Google's own build").
 #[no_mangle]
 pub unsafe extern "system" fn UnregisterWaitEx(wait: Handle, completion: Handle) -> Bool {
     let p = wait as *mut Wait;
@@ -91,19 +158,36 @@ pub unsafe extern "system" fn UnregisterWaitEx(wait: Handle, completion: Handle)
         return 0;
     }
     let w = unsafe { &*p };
-    crate::sync::SetEvent(w.cancel);
+    let blocks = completion == INVALID_HANDLE_VALUE;
     let mine = w.tid.load(Ordering::Acquire) == crate::GetCurrentThreadId();
-    if completion == 0 || mine {
-        // Not waited for: the thread ends by itself; its few bytes stay.
-        return 1;
+    let done = match completion {
+        INVALID_HANDLE_VALUE if mine => 0,
+        INVALID_HANDLE_VALUE => event(true),
+        e => e,
+    };
+    w.completion.store(done as u64, Ordering::Release);
+    let running = w.state.fetch_or(CANCELLED, Ordering::AcqRel) & RUNNING != 0;
+    crate::sync::SetEvent(w.cancel);
+    if blocks {
+        if running && done != 0 {
+            crate::sync::WaitForSingleObject(done, u32::MAX);
+        } else if running && !mine {
+            // No event could be made.
+            while w.state.load(Ordering::Acquire) & RUNNING != 0 {
+                crate::time::Sleep(1);
+            }
+        }
+        if done != 0 {
+            crate::CloseHandle(done);
+        }
+    } else if !running && done != 0 {
+        crate::sync::SetEvent(done);
     }
-    crate::sync::WaitForSingleObject(w.thread, u32::MAX);
-    if completion != INVALID_HANDLE_VALUE {
-        crate::sync::SetEvent(completion);
+    let_go(p);
+    if running && !blocks {
+        crate::SetLastError(ERROR_IO_PENDING);
+        return 0;
     }
-    crate::CloseHandle(w.thread);
-    crate::CloseHandle(w.cancel);
-    free(p as *mut u8);
     1
 }
 
