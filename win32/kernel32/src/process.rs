@@ -7,6 +7,7 @@
 //! kernel loads it and hands back process and thread handles, which are
 //! signalled when it ends.
 
+use nt_abi::times::{KernelUserTimes, PROCESS_TIMES, THREAD_TIMES};
 use nt_abi::{status, NtStatus, ProcessParams, ProcessResult, ThreadResult, CURRENT_PROCESS};
 
 use crate::util::{wstr, WBuf};
@@ -165,18 +166,31 @@ pub unsafe extern "system" fn SetThreadDescription(_thread: Handle, _name: *cons
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn GetThreadTimes(_t: Handle, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> Bool {
-    for p in [created, exited, kernel, user] {
-        if !p.is_null() {
-            unsafe { *p = 0 };
-        }
-    }
-    1
+pub unsafe extern "system" fn GetThreadTimes(t: Handle, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> Bool {
+    let mut times = KernelUserTimes::default();
+    let s = unsafe { NtQueryInformationThread(t, THREAD_TIMES, &mut times as *mut _ as *mut u8, size_of::<KernelUserTimes>() as u32, core::ptr::null_mut()) };
+    unsafe { give_times(s, &times, [created, exited, kernel, user]) }
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn GetProcessTimes(p: Handle, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> Bool {
-    unsafe { GetThreadTimes(p, created, exited, kernel, user) }
+    let mut times = KernelUserTimes::default();
+    let s = unsafe { NtQueryInformationProcess(p, PROCESS_TIMES, &mut times as *mut _ as *mut u8, size_of::<KernelUserTimes>() as u32, core::ptr::null_mut()) };
+    unsafe { give_times(s, &times, [created, exited, kernel, user]) }
+}
+
+/// What was asked for, to the caller. (FILETIMEs: only 4-aligned.) VEILOS
+/// doesn't tell kernel time from user time: it's all user time (nt_abi::times).
+unsafe fn give_times(s: NtStatus, times: &KernelUserTimes, to: [*mut u64; 4]) -> Bool {
+    if !status::is_success(s) {
+        return fail(s);
+    }
+    for (p, v) in to.into_iter().zip([times.created, times.exited, times.kernel, times.user]) {
+        if !p.is_null() {
+            unsafe { p.write_unaligned(v) };
+        }
+    }
+    1
 }
 
 // -----| waiting |-----

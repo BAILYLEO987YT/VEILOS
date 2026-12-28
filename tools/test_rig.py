@@ -148,6 +148,9 @@ TARGETS = {
     "gone1": Target(
         "the memory of a process that has ended (win32/tests/w75)",
         "/tests/gone1.exe", expect=(r"gone1: all passed",)),
+    "times1": Target(
+        "how long threads and processes have run: GetThreadTimes, GetProcessTimes (win32/tests/w78)",
+        "/tests/times1.exe", expect=(r"times1: all passed",)),
     "node": Target(
         "Node 26: V8, workers, sockets, pipes and child processes, without a browser",
         "/rig/node/node.exe", "C:\\rig\\node.js", needs="node",

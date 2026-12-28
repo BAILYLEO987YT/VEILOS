@@ -110,6 +110,11 @@ pub struct Process {
     pub dying: core::sync::atomic::AtomicBool,
     /// Torn down: its handles are signalled.
     pub ended: core::sync::atomic::AtomicBool,
+    /// When it was made and when it ended (0: it hasn't), as FILETIMEs.
+    pub created: u64,
+    pub exited: AtomicU64,
+    /// Once ended: the time stamp counter cycles its threads ran for.
+    pub cycles: AtomicU64,
     pub parent_pid: core::sync::atomic::AtomicU32,
     /// The account it runs as (security::access): its parent's, else the
     /// signed-in user's; 0 for the kernel and programs started with nobody
@@ -211,6 +216,9 @@ impl Process {
             live_threads: core::sync::atomic::AtomicUsize::new(0),
             dying: core::sync::atomic::AtomicBool::new(false),
             ended: core::sync::atomic::AtomicBool::new(false),
+            created: crate::nt::kusd::system_time(),
+            exited: AtomicU64::new(0),
+            cycles: AtomicU64::new(0),
             parent_pid: core::sync::atomic::AtomicU32::new(0),
             uid: core::sync::atomic::AtomicU32::new(0),
             token:       Mutex::new(crate::security::token::Token::for_user()),
@@ -259,6 +267,17 @@ impl Process {
     }
 
     pub fn is_alive(&self) -> bool { self.exit_code.lock().is_none() }
+    /// The time stamp counter cycles its threads have run for, those that have
+    /// ended included.
+    pub fn cycles(&self) -> u64 {
+        // In this order: the count goes from one to the other as it ends.
+        let running = crate::sched::kthread::cpu_time(self.pid);
+        match self.cycles.load(core::sync::atomic::Ordering::Acquire) {
+            0 => running,
+            total => total,
+        }
+    }
+
     pub fn terminate(&self, code: i32) { *self.exit_code.lock() = Some(code); }
 }
 
@@ -319,6 +338,9 @@ impl ProcessManager {
             live_threads: core::sync::atomic::AtomicUsize::new(0),
             dying: core::sync::atomic::AtomicBool::new(false),
             ended: core::sync::atomic::AtomicBool::new(false),
+            created: 0,
+            exited: AtomicU64::new(0),
+            cycles: AtomicU64::new(0),
             parent_pid: core::sync::atomic::AtomicU32::new(0),
             uid: core::sync::atomic::AtomicU32::new(0),
             token:       Mutex::new(crate::security::token::Token::for_user()),
