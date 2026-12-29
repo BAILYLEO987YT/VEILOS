@@ -229,7 +229,7 @@ fn prune_parents(folder: &str, rel: &str) {
 
 /// A running process that runs a file in `folder` (its exe or one of its
 /// DLLs): pid and name.
-fn in_use(folder: &str) -> Option<(u32, String)> {
+pub(crate) fn in_use(folder: &str) -> Option<(u32, String)> {
     let prefix = format!("{}/", folder.to_ascii_lowercase());
     let procs: Vec<_> = crate::sched::process::PROCESSOR.lock().processes.clone();
     for p in procs {
@@ -785,7 +785,7 @@ fn advance(n: u64) {
 
 /// The last application processor online, so the desktop's CPU (the BSP)
 /// keeps drawing; the BSP itself when it's the only one.
-fn worker_cpu() -> usize {
+pub(crate) fn worker_cpu() -> usize {
     let online = crate::arch::smp::CPU_ONLINE.load(Ordering::Acquire) & !1;
     if online == 0 { 0 } else { 63 - online.leading_zeros() as usize }
 }

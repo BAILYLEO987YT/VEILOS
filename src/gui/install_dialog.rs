@@ -27,7 +27,7 @@ const W: i32 = 480;
 const H: i32 = 240;
 const BTN_W: i32 = 120;
 const BTN_H: i32 = 26;
-const PAD: i32 = 16;
+pub(super) const PAD: i32 = 16;
 
 static SEEN: AtomicU32 = AtomicU32::new(0);
 
@@ -65,12 +65,12 @@ fn buttons() -> (Rect, Rect) {
     )
 }
 
-fn text(s: &str, x: i32, y: i32, c: Color) {
+pub(super) fn text(s: &str, x: i32, y: i32, c: Color) {
     crate::gui::text::draw(crate::gui::text::Face::Ui, s, x, y, c);
 }
 
 /// `s`, cut to fit in `w` pixels.
-fn fit(s: &str, w: i32) -> String {
+pub(super) fn fit(s: &str, w: i32) -> String {
     let measure = |t: &str| crate::gui::text::measure(crate::gui::text::Face::Ui, t);
     if measure(s) <= w {
         return String::from(s);
@@ -82,7 +82,7 @@ fn fit(s: &str, w: i32) -> String {
     format!("{}...", out)
 }
 
-fn button(r: &Rect, label: &str, fill: Color, fg: Color) {
+pub(super) fn button(r: &Rect, label: &str, fill: Color, fg: Color) {
     draw_rect_atomic(r.x as usize, r.y as usize, r.w as usize, r.h as usize, fill);
     let tw = crate::gui::text::measure(crate::gui::text::Face::Ui, label).max(0);
     text(label, r.x + (r.w as i32 - tw) / 2, r.y + 6, fg);

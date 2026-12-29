@@ -19,9 +19,11 @@ rm -rf dist
 mkdir -p "$out"
 
 sh tools/build.sh
-# Room to work, and still small once zipped (empty space compresses to nothing).
+# Room for a browser (sys/browser: 0.6 GB, and 0.9 GB more while a newer one is
+# got) and what it keeps, and still small once zipped: 1.5 GB of empty space
+# takes 1.5 MB there.
 for kind in bios uefi; do
-    "$python" tools/mkdisk.py "$out/veilos-$kind.img" --size 512M --from "$storage" \
+    "$python" tools/mkdisk.py "$out/veilos-$kind.img" --size 2G --from "$storage" \
         --boot target/x86_64-unknown-none/debug/veilos-$kind.img
 done
 mv "$out/veilos-bios.img" "$out/veilos.img"

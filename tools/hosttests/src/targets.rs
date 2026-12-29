@@ -26,6 +26,7 @@ pub static TARGETS: &[Target] = &[
     Target { name: "text", files: &["src/userland/text_encoding.rs", "src/userland/text_buffer.rs"], run: text, seeds: text_seeds, words: &["\r\n", "\n", "\u{FEFF}", "é"], max_len: 1 << 13, fixed: false },
     Target { name: "timezone", files: &["src/sys/timezone.rs", "win32/nt_abi/src/tz.rs"], run: timezone, seeds: timezone_seeds, words: &["VTZ1\n", "zone=", "UTC", "rtc=local"], max_len: 1 << 10, fixed: false },
     Target { name: "kept", files: &["src/security/kept.rs"], run: kept, seeds: || vec![sys_kept_seed()], words: &["@crc=", "\n"], max_len: 1 << 11, fixed: false },
+    Target { name: "browser", files: &["src/sys/browser/pgp.rs", "src/sys/browser/release.rs"], run: browser, seeds: browser_seeds, words: &["-----BEGIN PGP SIGNATURE-----\n\n", "=", "tag/v", "VEILOS browser 1\n"], max_len: 1 << 11, fixed: false },
     Target { name: "wpa", files: &["src/drivers/net/wpa.rs"], run: wpa, seeds: wpa_seeds, words: &[], max_len: 1 << 11, fixed: false },
     Target { name: "sbc", files: &["src/drivers/usb/sbc.rs"], run: sbc, seeds: || vec![[&[2, 1, 0, 53][..], &[0x55; 512]].concat(), vec![0, 0, 1, 250]], words: &[], max_len: 1 << 11, fixed: false },
     Target { name: "pci", files: &["src/hal/pci.rs"], run: pci, seeds: pci_seeds, words: &[], max_len: 1 << 13, fixed: true },
@@ -628,6 +629,36 @@ pub fn kept(d: &[u8]) {
         assert_eq!(seal(&text).as_bytes(), d);
     }
     open(d, |_| true);
+}
+
+// -----| getting a browser |-----
+
+pub const BRAVE_SHA256: &[u8] = include_bytes!("../../rig/brave/brave-v1.101.68-win32-x64.zip.sha256");
+pub const BRAVE_ASC: &[u8] = include_bytes!("../../rig/brave/brave-v1.101.68-win32-x64.zip.sha256.asc");
+pub const BRAVE_KEYS: &str = include_str!("../../../src/sys/browser/brave_keys.txt");
+
+fn browser_seeds() -> Vec<Vec<u8>> {
+    vec![BRAVE_ASC.to_vec(), BRAVE_SHA256.to_vec(), b"https://x/releases/tag/v1.101.68".to_vec(), b"VEILOS browser 1\nversion=1.2.3\ninstalled=5\nend\n".to_vec(), b"5 1.2.3\n".to_vec()]
+}
+
+/// Whatever a server sends: nothing is a signature of another text.
+pub fn browser(d: &[u8]) {
+    use crate::sys::browser::{pgp, release::*};
+    static KEYS: std::sync::LazyLock<Vec<pgp::Key>> = std::sync::LazyLock::new(|| pgp::keys(BRAVE_KEYS).unwrap());
+    assert!(pgp::verify(b"another text", d, &KEYS).is_err());
+    checksum(d, "brave-v1.101.68-win32-x64.zip");
+    if let Some(r) = Record::parse(d) {
+        assert_eq!(Record::parse(r.text().as_bytes()), Some(r));
+    }
+    if let Some(a) = Asked::parse(d) {
+        assert_eq!(Asked::parse(a.text().as_bytes()), Some(a));
+    }
+    if let Ok(page) = std::str::from_utf8(d) {
+        if let Some(v) = Version::from_page("https://x/releases/", page) {
+            assert_eq!(page, format!("https://x/releases/tag/v{v}"));
+        }
+        pgp::keys(page);
+    }
 }
 
 // -----| devices |-----

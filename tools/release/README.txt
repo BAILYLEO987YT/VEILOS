@@ -18,6 +18,15 @@ Rust or anything else; this folder has everything except QEMU itself.
    PIN (or none). There are no built-in logins. It also offers a recovery key:
    write it down, as it's shown only once.
 
+VEILOS gets 4 GB of your PC's memory while it runs, which a web browser needs.
+On a PC with 8 GB or less, change "-m 4G" to "-m 1G" in the script you start it
+with; everything but the browser runs in that.
+
+4. Get a web browser (if you want one)
+   VEILOS comes without one. Start, "Get a browser" downloads Brave from its
+   maker (about 250 MB), checks that it's really theirs, and puts it in Start.
+   VEILOS looks once a day whether there's a newer version, and tells you.
+
 The first boot can take a minute or two; VEILOS runs emulated, so it's slower
 than it would be on real hardware. VirtualBox and VMware aren't supported yet.
 

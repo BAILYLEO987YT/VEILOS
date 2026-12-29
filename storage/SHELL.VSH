@@ -114,6 +114,7 @@ var NETWORK_UP:     bool  = true;
 var PERFORMANCE_MODE: bool = false; // Security (false) or Performance Mode; the kernel updates it
 var KBD_SHORT:      string = "US";  // the keyboard layout in use; the kernel updates it
 var KBD_COUNT:      int   = 1;       // how many layouts the user has
+var BROWSER_LABEL:  string = "Get a browser";  // or the browser's name; the kernel updates it
 var BATTERY_PRESENT:  bool = false;  // a laptop's battery; the kernel updates these
 var BATTERY_LEVEL:    int  = 100;    // 0 - 100
 var BATTERY_CHARGING: bool = false;
@@ -517,6 +518,15 @@ var MenuCmd: element.button = {
     on_click: { handle_open("/cmd.exe"); },
 };
 
+// The browser: "Get a browser" until there is one (sys/browser), then
+// it. A right click shows its version and looks for a newer one.
+var MenuBrowser: element.button = {
+    ...MenuItem,
+    label:          "{BROWSER_LABEL}",
+    on_click:       { MENU_OPEN = false; browser_open(); },
+    on_right_click: { MENU_OPEN = false; browser_dialog(); },
+};
+
 // Logs: the security and audit logs, crash reports and hardware
 // errors.
 var MenuLogs: element.button = {
@@ -902,6 +912,7 @@ on_event start {
     var menu_ref: element_ref = add element.menu(StartMenu, parent: desktop_ref);
 
     add element.button(MenuFiles,      parent: menu_ref);
+    add element.button(MenuBrowser,    parent: menu_ref);
     add element.button(MenuTerminal,   parent: menu_ref);
     add element.button(MenuEditor,     parent: menu_ref);
     add element.button(MenuClipboard,  parent: menu_ref);

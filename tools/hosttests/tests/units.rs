@@ -8,6 +8,70 @@ fn hex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
 }
 
+// -----| getting a browser |-----
+
+#[test]
+fn brave_signature() {
+    use hosttests::sys::browser::pgp::*;
+    use hosttests::targets::{BRAVE_ASC, BRAVE_KEYS, BRAVE_SHA256};
+    // Brave's own, of its release 1.101.68.
+    let all = keys(BRAVE_KEYS).unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(verify(BRAVE_SHA256, BRAVE_ASC, &all), Ok(()));
+    // Not of anything else, down to a bit.
+    for i in 0..BRAVE_SHA256.len() {
+        let mut bad = BRAVE_SHA256.to_vec();
+        bad[i] ^= 1;
+        assert_eq!(verify(&bad, BRAVE_ASC, &all), Err(Fault::Wrong));
+    }
+    // Nor another signature: what isn't signed of it is the key's short
+    // number, the start of the hash and the armour's checksum.
+    let text = std::str::from_utf8(BRAVE_ASC).unwrap();
+    let from = text.find("\n\n").unwrap() + 2;
+    let (mut refused, mut taken) = (0, 0);
+    for i in from..text.rfind("\n=").unwrap() {
+        if BRAVE_ASC[i] == b'\n' {
+            continue;
+        }
+        let mut bad = BRAVE_ASC.to_vec();
+        bad[i] = if bad[i] == b'A' { b'B' } else { b'A' };
+        if verify(BRAVE_SHA256, &bad, &all).is_err() { refused += 1 } else { taken += 1 }
+    }
+    assert!(taken <= 18 && refused > 700, "{taken} {refused}");
+    for cut in 0..text.rfind("\n=").unwrap() {
+        assert!(verify(BRAVE_SHA256, &BRAVE_ASC[..cut], &all).is_err());
+    }
+    // By a key that isn't there; and by one under another's name.
+    let others: String = BRAVE_KEYS.lines().filter(|l| !l.starts_with("B840")).map(|l| format!("{l}\n")).collect();
+    assert_eq!(verify(BRAVE_SHA256, BRAVE_ASC, &keys(&others).unwrap()), Err(Fault::UnknownKey("B840107020F8BED83CF7696DEDC0814C91A8144D".into())));
+    let swapped = others.replace("10A714FCA3C829A605E686A5C479D18E038EAF42", "B840107020F8BED83CF7696DEDC0814C91A8144D");
+    assert_eq!(verify(BRAVE_SHA256, BRAVE_ASC, &keys(&swapped).unwrap()), Err(Fault::Wrong));
+    assert!(keys("nonsense").is_none());
+}
+
+#[test]
+fn brave_releases() {
+    use hosttests::sys::browser::release::*;
+    use hosttests::targets::BRAVE_SHA256;
+    const BASE: &str = "https://github.com/brave/brave-browser/releases/";
+    let v = Version::from_page(BASE, "https://github.com/brave/brave-browser/releases/tag/v1.101.68").unwrap();
+    assert_eq!(v, Version(1, 101, 68));
+    assert!(v > Version(1, 99, 200) && v < Version(1, 102, 0) && v < Version(2, 0, 0));
+    assert_eq!(v.address(BASE, &v.package()), "https://github.com/brave/brave-browser/releases/download/v1.101.68/brave-v1.101.68-win32-x64.zip");
+    assert_eq!(Version::from_page(BASE, "https://example.com/tag/v1.2.3"), None);
+    for bad in ["1.2", "1.2.3.4", "1.2.3/../x", "01.2.3", "+1.2.3", "1.2.99999999999", "1..3", ""] {
+        assert_eq!(Version::from_page(BASE, &format!("{BASE}tag/v{bad}")), None, "{bad}");
+    }
+    let hash = checksum(BRAVE_SHA256, &v.package()).unwrap();
+    assert_eq!(hash[..], hex("3b0d195a71f5264e5bd22195adc22cd7d97ec1189b217d6e9c1a7b1dab6db891"));
+    // Signed, but another release's.
+    assert_eq!(checksum(BRAVE_SHA256, &Version(1, 101, 69).package()), None);
+    let r = Record { version: v, installed: 1_798_500_000 };
+    assert_eq!(Record::parse(r.text().as_bytes()), Some(r.clone()));
+    // One that wasn't finished.
+    assert_eq!(Record::parse(&r.text().as_bytes()[..r.text().len() - 4]), None);
+}
+
 // -----| Wi-Fi |-----
 
 #[test]

@@ -6,3 +6,5 @@
 # Device firmware (storage/lib/firmware): bytes.
 *.ucode binary
 storage/lib/firmware/**/*.bin binary
+# Brave's signed checksum: a changed byte is a wrong signature.
+tools/rig/brave/** binary

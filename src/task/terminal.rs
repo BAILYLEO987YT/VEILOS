@@ -896,7 +896,7 @@ const LOCAL_ONLY: &[&str] = &[
     "USERADD", "USERDEL", "USERMOD", "USERS", "PASSWD", "UNLOCK", "GUEST", "LOGOUT", "MODE", "KEYS", "VAULT",
     "PKG", "CHOWN", "GRANT", "ELEVATE", "SIGNIN", "FIREWALL",
     // Admin tasks: with an admin signed in, a peer would run these as them.
-    "DRIVER", "INSTALL", "UPDATE", "CRASH", "WIFI", "VOLUME", "RECOVERY",
+    "DRIVER", "INSTALL", "UPDATE", "BROWSER", "CRASH", "WIFI", "VOLUME", "RECOVERY",
     // A paired node is trusted by this one, not by the others it is paired with.
     "EXEC", "DFSGET", "DFSPUT",
     // These go on after the command, and report to a terminal here.
@@ -925,7 +925,7 @@ pub fn execute_remote_command(cmd: &str, history: &mut Vec<String>) {
 /// terminal (userland::apps). Keep it in step with the match below.
 pub const COMMANDS: &[&str] = &[
     "HELP", "LS", "CAT", "HEAD", "PWD", "MKDIR", "RM", "PS", "KILL", "CAPS", "POLICY", "PKG",
-    "TRACE", "PROFILE", "DBG", "SDK", "FUZZ", "AUDIT", "STRESS", "UPDATE", "DOCS", "VSH",
+    "TRACE", "PROFILE", "DBG", "SDK", "FUZZ", "AUDIT", "STRESS", "UPDATE", "BROWSER", "DOCS", "VSH",
     "CLEAR", "GFXTEST", "FONTS", "WHOAMI", "LOGOUT", "USERADD", "PASSWD", "USERDEL", "UNLOCK",
     "USERMOD", "ELEVATE", "CP", "OWNER", "CHOWN", "GRANT", "SIGNIN", "GUEST", "USERS", "ECHO", "DATE",
     "UPTIME", "TZ", "KEYBOARD", "WORKERS", "KEYS", "VAULT", "SOUND", "RUN", "SLOTS", "IOMMU", "DISPLAYS", "GPUTEST",
@@ -1489,6 +1489,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Procs:   PS  KILL [pid]  CAPS [pid]"));
             history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [volume|TEST|OUTPUT]  BT [SCAN|PAIR|PLAY|STOP]  CPU  RUN"));
             history.push(String::from(" Apps:    PKG [LIST]  PKG INFO|INSTALL <file.vpk>  PKG REMOVE <app id> [ALL]  PKG FORGET <app id>"));
+            history.push(String::from(" Browser: BROWSER [CHECK|GET|CANCEL|REMOVE|OPEN]  (Brave, from its maker)"));
             history.push(String::from(" Debug:   TRACE [n]  PROFILE [START|STOP|REPORT]  DBG [ATTACH|BP] [pid/addr]"));
             history.push(String::from(" Policy:  POLICY  POLICY SET [profile] [pid]  MODE [SECURITY|PERFORMANCE|APP pid SECURITY|PERFORMANCE|FOLLOW|DONE]"));
             history.push(String::from(" Firewall: FIREWALL  FIREWALL ALLOW|DENY IN|OUT|BOTH TCP|UDP|ANY port|ANY [program.exe]  FIREWALL REMOVE n"));
@@ -1945,6 +1946,21 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             } else {
                 history.push(String::from("Usage: STRESS DRIVERS"));
             }
+        }
+
+        // -----| the browser (sys/browser, BROWSER_DESIGN.md) |-----
+        "BROWSER" => {
+            use crate::sys::browser;
+            let r = match parts.get(1).copied() {
+                None | Some("STATUS") => Ok(browser::status()),
+                Some("CHECK") => browser::check().map(|_| String::from("Asking Brave's site. BROWSER shows what it says.")),
+                Some("GET") => browser::get().map(|_| String::from("Getting it. BROWSER shows how far it is, BROWSER CANCEL stops it.")),
+                Some("CANCEL") => browser::cancel().map(|_| String::from("Stopping.")),
+                Some("REMOVE") => browser::remove().map(|_| String::from("Removing it.")),
+                Some("OPEN") => { browser::start(); Ok(String::new()) }
+                Some(_) => Err(String::from("BROWSER [STATUS]  BROWSER CHECK  BROWSER GET  BROWSER CANCEL  BROWSER REMOVE  BROWSER OPEN")),
+            };
+            history.extend(wrap_lines(&r.unwrap_or_else(|e| alloc::format!("BROWSER: {}", e))));
         }
 
         // -----| distribution / update |-----

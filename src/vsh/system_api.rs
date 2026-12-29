@@ -9,6 +9,8 @@
 //!   mode_switch()              to the other (Performance asks an administrator)
 //!   about()                    this computer: name, version, processor, memory, display, uptime
 //!   storage()                  [{ text }] a line per volume
+//!   browser_open()             open the browser, or offer to get one (sys/browser)
+//!   browser_dialog()           "Get a browser": what there is, and a newer version
 //!   update_step(what)          online updates: "check", "download", "install", "cancel"
 //!   default_apps()             [{ ext, app }] the user's choices
 //!   default_app_reset(ext)     forget one: what opens it otherwise does again
@@ -183,6 +185,16 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             Ok(()) => VValue::Boolean(true),
             Err(e) => warn("Update", &e),
         }),
+        // The browser (sys/browser): open it, or offer to get one; and its
+        // dialog.
+        "browser_open" => {
+            crate::sys::browser::start();
+            Ok(VValue::None)
+        }
+        "browser_dialog" => {
+            crate::sys::browser::show();
+            Ok(VValue::None)
+        }
         "default_apps" => {
             let list = crate::gui::open_with::choices().into_iter().map(|(ext, app)| {
                 let mut o = BTreeMap::new();
@@ -249,7 +261,7 @@ pub fn display_text(n: usize, h: &crate::gfx::graphics::HeadInfo) -> String {
 }
 
 /// `text` in lines of at most `max` characters, broken between words.
-fn lines_of(text: &str, max: usize) -> Vec<String> {
+pub fn lines_of(text: &str, max: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for w in text.split_whitespace() {
         match out.last_mut() {
@@ -302,4 +314,9 @@ pub fn display_globals(eng: &mut crate::vsh::vscript::VScriptEngine, now_ms: u64
         eng.set_global(name, VValue::String(lines.next().unwrap_or_default()));
     }
     eng.set_global("UPDATE_NEXT", s(next));
+    eng.set_global("BROWSER_LABEL", s(crate::sys::browser::label()));
+    let mut lines = lines_of(&crate::sys::browser::summary(), 62).into_iter();
+    for name in ["BROWSER_1", "BROWSER_2"] {
+        eng.set_global(name, VValue::String(lines.next().unwrap_or_default()));
+    }
 }

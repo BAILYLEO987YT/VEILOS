@@ -1,4 +1,5 @@
-//! HTTPS for the kernel's own use (online updates, sys/update).
+//! HTTPS for the kernel's own use (online updates, sys/update, and getting a
+//! browser, sys/browser).
 //!
 //! GET over HTTP/1.1 and TLS 1.3, with the server's certificate checked:
 //! rustls does the protocol, rustls-webpki the chain up to one of Mozilla's
@@ -134,7 +135,7 @@ fn pause() {
 fn with<T>(f: impl FnOnce(&mut NetworkStack) -> T) -> Res<T> {
     match NETWORK.lock().as_mut() {
         Some(n) => Ok(f(n)),
-        None => net("no network"),
+        None => net("VEILOS isn't connected to a network"),
     }
 }
 
@@ -447,6 +448,11 @@ impl Url {
         Ok(Url { host: host.to_ascii_lowercase(), port, path })
     }
 
+    /// The server, as a request names it.
+    fn server(&self) -> String {
+        if self.port == 443 { self.host.clone() } else { format!("{}:{}", self.host, self.port) }
+    }
+
     /// `to`, as a Location header gives it.
     fn follow(&self, to: &str) -> Res<Url> {
         if to.starts_with("//") {
@@ -478,6 +484,70 @@ impl Head {
     }
 }
 
+/// Ask `url`'s server for it (`method`; from byte `from` on): its answer, and
+/// the connection the body comes on.
+fn ask<'s>(method: &str, url: &Url, from: u64, trust: &Trust, stop: &'s dyn Fn() -> bool) -> Res<(Tls<'s>, Head)> {
+    let host = url.host.as_str();
+    let mut t = Tls::connect(host, url.port, trust, stop)?;
+    let range = if from > 0 { format!("Range: bytes={}-\r\n", from) } else { String::new() };
+    let request = format!("{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: VEILOS\r\nAccept: */*\r\n{}Connection: close\r\n\r\n", method, url.path, url.server(), range);
+    t.run(host, Some(request.as_bytes()))?;
+    let end = loop {
+        if let Some(i) = t.plain.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i;
+        }
+        if t.plain.len() > HEADERS_MAX {
+            return http("the server's answer isn't HTTP");
+        }
+        if !t.more(host)? {
+            return net("the connection ended before an answer");
+        }
+    };
+    let head = Head::parse(&String::from_utf8_lossy(&t.plain[..end]))?;
+    t.plain.drain(..end + 4);
+    crate::serial_println!("[HTTPS] {}{} -> {}", host, url.path.split('?').next().unwrap_or(""), head.status);
+    Ok((t, head))
+}
+
+/// What's wrong when an answer's status isn't one that was hoped for.
+fn refused<T>(host: &str, status: u16) -> Res<T> {
+    match status {
+        404 => http(format!("{} doesn't have the file (404)", host)),
+        s if s >= 500 || s == 429 => net(format!("{} can't answer now ({})", host, s)),
+        s => http(format!("{} answered {}", host, s)),
+    }
+}
+
+/// Where `url` leads: the whole address it redirects to, which isn't asked.
+pub fn leads_to(url: &str, trust: &Trust, stop: &dyn Fn() -> bool) -> Res<String> {
+    let url = Url::parse(url)?;
+    let (_, head) = ask("HEAD", &url, 0, trust, stop)?;
+    match head.status {
+        301 | 302 | 303 | 307 | 308 => {
+            let to = url.follow(head.get("location").unwrap_or(""))?;
+            Ok(format!("https://{}{}", to.server(), to.path))
+        }
+        s => refused(&url.host, s),
+    }
+}
+
+/// How long the file at `url` is.
+pub fn size(url: &str, trust: &Trust, stop: &dyn Fn() -> bool) -> Res<u64> {
+    let mut url = Url::parse(url)?;
+    for _ in 0..=REDIRECTS {
+        let (_, head) = ask("HEAD", &url, 0, trust, stop)?;
+        match head.status {
+            301 | 302 | 303 | 307 | 308 => url = url.follow(head.get("location").unwrap_or(""))?,
+            200 => return match head.get("content-length").and_then(|n| n.parse().ok()) {
+                Some(n) => Ok(n),
+                None => http("the server doesn't say how long the file is"),
+            },
+            s => return refused(&url.host, s),
+        }
+    }
+    http("too many redirects")
+}
+
 /// Get `url`, from byte `from` on, and give the body to `sink` as it comes
 /// with where it belongs in the file (the server may start over from 0, which
 /// the first call shows). `stop` is asked between pieces. Ok only if the whole
@@ -486,25 +556,7 @@ pub fn get(url: &str, from: u64, max: u64, trust: &Trust, stop: &dyn Fn() -> boo
     let mut url = Url::parse(url)?;
     for _ in 0..=REDIRECTS {
         let host = url.host.clone();
-        let mut t = Tls::connect(&host, url.port, trust, stop)?;
-        let port = if url.port == 443 { String::new() } else { format!(":{}", url.port) };
-        let range = if from > 0 { format!("Range: bytes={}-\r\n", from) } else { String::new() };
-        let request = format!("GET {} HTTP/1.1\r\nHost: {}{}\r\nUser-Agent: VEILOS\r\nAccept: */*\r\n{}Connection: close\r\n\r\n", url.path, host, port, range);
-        t.run(&host, Some(request.as_bytes()))?;
-        let end = loop {
-            if let Some(i) = t.plain.windows(4).position(|w| w == b"\r\n\r\n") {
-                break i;
-            }
-            if t.plain.len() > HEADERS_MAX {
-                return http("the server's answer isn't HTTP");
-            }
-            if !t.more(&host)? {
-                return net("the connection ended before an answer");
-            }
-        };
-        let head = Head::parse(&String::from_utf8_lossy(&t.plain[..end]))?;
-        t.plain.drain(..end + 4);
-        crate::serial_println!("[HTTPS] {}{} -> {}", host, url.path.split('?').next().unwrap_or(""), head.status);
+        let (mut t, head) = ask("GET", &url, from, trust, stop)?;
         let mut at = match head.status {
             301 | 302 | 303 | 307 | 308 => {
                 let Some(to) = head.get("location") else { return http("a redirect to nowhere") };
@@ -520,9 +572,7 @@ pub fn get(url: &str, from: u64, max: u64, trust: &Trust, stop: &dyn Fn() -> boo
                     _ => return http("the server sent another part of the file than asked"),
                 }
             }
-            404 => return http(format!("{} doesn't have the file (404)", host)),
-            s if s >= 500 || s == 429 => return net(format!("{} can't answer now ({})", host, s)),
-            s => return http(format!("{} answered {}", host, s)),
+            s => return refused(&host, s),
         };
         if head.get("transfer-encoding").is_some_and(|v| !v.eq_ignore_ascii_case("identity")) {
             return http("the server sends the file in pieces, which isn't supported");
