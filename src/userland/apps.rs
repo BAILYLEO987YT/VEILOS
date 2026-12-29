@@ -385,6 +385,12 @@ pub fn pointer_over_text(id: u32, rect: Rect, x: i32, y: i32) -> Option<bool> {
         if term.window_id != id {
             continue;
         }
+        if term.hosted.is_some() {
+            if term.text_at.is_some_and(|a| a.contains(x, y)) {
+                return Some(true);
+            }
+            continue;
+        }
         // The output (selectable) and the command line.
         let a = term.area(rect);
         return Some(y >= a.y && !on_bar(&*term, a, x, y));
@@ -3642,6 +3648,11 @@ pub fn fm_slot_for_window(id: u32) -> Option<usize> {
 // -----| Terminal Emulator |-----
 // =====================================================================
 
+/// The Terminal with tabs, defined by VSH (/system/apps/terminal): it shows
+/// these same terminals. The window here is the fallback.
+#[path = "terminal_app.rs"]
+pub mod terminal_app;
+
 pub struct TerminalEmulator {
     pub window_id:    u32,
     pub history:      Vec<String>,
@@ -3686,6 +3697,13 @@ pub struct TerminalEmulator {
     /// Asking for passwords (PASSWD, USERADD, KEYS RELINK): typed input is
     /// shown as `*` and never reaches the history.
     secret: Option<SecretPrompt>,
+    /// Shown by terminal_app, in a grid of this many columns and rows: its
+    /// window's other terminals have the same `window_id`.
+    hosted: Option<(usize, usize)>,
+    /// Hosted, and another of its window's terminals has the keyboard.
+    background: bool,
+    /// Hosted and on show: where its text is on the screen.
+    text_at: Option<Rect>,
 }
 
 /// Where a terminal's output is on screen (TerminalEmulator::sel_geometry).
@@ -3739,7 +3757,8 @@ fn shown_cell(b: &crate::nt::conbuf::ScreenBuffer, x: usize, y: usize, left: usi
 const TERM_RESERVED_H: u32 = 28;
 
 impl Scrollable for TerminalEmulator {
-    fn window_id(&self) -> u32 { self.window_id }
+    // One terminal_app shows is scrolled there: 0 is no window's id.
+    fn window_id(&self) -> u32 { if self.hosted.is_some() { 0 } else { self.window_id } }
     // While a console program runs, scrolling is through its buffer: the
     // lines down to its window's last, its history above.
     fn area(&self, win: Rect) -> ScrollArea {
@@ -3801,6 +3820,9 @@ impl TerminalEmulator {
             console_view: None,
             grid: (0, 0),
             secret: None,
+            hosted: None,
+            background: false,
+            text_at: None,
         }
     }
 
@@ -3852,6 +3874,9 @@ impl TerminalEmulator {
 
     /// Columns and rows of a console's grid in this terminal's window.
     pub fn grid_size(&self) -> (usize, usize) {
+        if let Some(size) = self.hosted {
+            return size;
+        }
         let wm = DESKTOP_WM.lock();
         let Some(win) = wm.windows.iter().find(|w| w.id == self.window_id) else {
             return (crate::nt::console::DEFAULT_COLUMNS, crate::nt::console::DEFAULT_ROWS);
@@ -4160,9 +4185,13 @@ impl TerminalEmulator {
 
     pub fn tick(&mut self, ms: u64) {
         // A DRIVER LOAD finished in the background (terminal.rs).
-        let mut done = crate::task::terminal::take_driver_output();
-        // A PKG INFO or INSTALL finished (native/package.rs).
-        done.extend(crate::native::package::take_lines());
+        // (Not into a tab nobody sees.)
+        let mut done = Vec::new();
+        if !self.background {
+            done = crate::task::terminal::take_driver_output();
+            // A PKG INFO or INSTALL finished (native/package.rs).
+            done.extend(crate::native::package::take_lines());
+        }
         if !done.is_empty() {
             self.history.extend(done);
             TERMINAL_OUTPUT.store(true, core::sync::atomic::Ordering::Release);
@@ -4189,6 +4218,9 @@ impl TerminalEmulator {
 
     /// grid_size, without waiting for the window manager.
     fn try_grid_size(&self) -> Option<(usize, usize)> {
+        if self.hosted.is_some() {
+            return self.hosted;
+        }
         let wm = DESKTOP_WM.try_lock()?;
         let win = wm.windows.iter().find(|w| w.id == self.window_id)?;
         let cols = (win.rect.w.saturating_sub(2 + 16 + 12) / TERM_CELL_W as u32) as usize;
@@ -4652,8 +4684,8 @@ impl TerminalEmulator {
     }
 }
 
-/// Maximum number of terminal windows that can be open simultaneously.
-pub const MAX_TERMINALS: usize = 4;
+/// The most terminals open at once: windows, and terminal_app's tabs.
+pub const MAX_TERMINALS: usize = 16;
 
 /// Pool of independent terminal instances.
 /// Each call to `open_terminal()` claims a free slot (none if all are taken:
@@ -4688,12 +4720,8 @@ pub fn clear_session_apps() {
     release_closed();
 }
 
-pub static TERMINAL_POOL: [Mutex<TerminalEmulator>; MAX_TERMINALS] = [
-    Mutex::new(TerminalEmulator::new_const()),
-    Mutex::new(TerminalEmulator::new_const()),
-    Mutex::new(TerminalEmulator::new_const()),
-    Mutex::new(TerminalEmulator::new_const()),
-];
+pub static TERMINAL_POOL: [Mutex<TerminalEmulator>; MAX_TERMINALS] =
+    [const { Mutex::new(TerminalEmulator::new_const()) }; MAX_TERMINALS];
 
 /// Legacy alias kept so existing callers that reference `TERMINAL_EMU` still
 /// compile. They operate on slot 0, which is the initial/boot terminal.
@@ -4712,30 +4740,47 @@ pub fn open_terminal_with(line: &str, run: bool) {
     }
 }
 
+/// A new terminal: a tab of the Terminal window (or a new one of those), or
+/// the plain window if its scripts can't be used (terminal_app).
 pub fn open_terminal(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
-    let id = crate::gui::desktop::DESKTOP_WM.lock().open_cascaded("terminal", "Terminal", x, y, w, h, z);
+    match terminal_app::open() {
+        Ok(opened) => opened,
+        Err(_) => open_plain_terminal(x, y, w, h, z),
+    }
+}
 
-    // Try to find a slot that has no live window (window_id == 0 or window no
-    // longer exists in the WM).
+/// The plain terminal window: one terminal, drawn here.
+pub fn open_plain_terminal(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
+    let id = crate::gui::desktop::DESKTOP_WM.lock().open_cascaded("terminal", "Terminal", x, y, w, h, z);
+    match claim_terminal(id, None) {
+        Some(idx) => Some((id, idx)),
+        None => pool_full(id, "Terminals"),
+    }
+}
+
+/// Take a free TERMINAL_POOL slot (never used, or its window has gone) for
+/// window `id`. The plain window's lines come with it; `hosted`: shown by
+/// terminal_app, in the background until it says otherwise.
+fn claim_terminal(id: u32, hosted: Option<(usize, usize)>) -> Option<usize> {
     let live_ids: alloc::vec::Vec<u32> = {
         let wm = crate::gui::desktop::DESKTOP_WM.lock();
         wm.windows.iter().map(|w| w.id).collect()
     };
-
     for (idx, slot) in TERMINAL_POOL.iter().enumerate() {
         if let Some(mut term) = slot.try_lock() {
             let owned = term.window_id;
             if owned == 0 || !live_ids.contains(&owned) {
-                // Claim this slot for the new window.
                 *term = TerminalEmulator::new_const();
                 term.window_id = id;
                 term.slot = idx;
+                term.hosted = hosted;
+                term.background = hosted.is_some();
                 term.populate_welcome();
-                return Some((id, idx));
+                return Some(idx);
             }
         }
     }
-    pool_full(id, "Terminals")
+    None
 }
 
 /// Find the pool index whose `window_id` matches `id`, if any.
@@ -4755,7 +4800,10 @@ pub fn console_key(key: pc_keyboard::KeyCode, state: pc_keyboard::KeyState, deco
     // These wait rather than try: a program drawing holds the terminal's lock
     // often, and a key that doesn't get through here is lost.
     let Some(id) = crate::gui::desktop::DESKTOP_WM.lock().focused_id else { return false };
-    let Some(idx) = TERMINAL_POOL.iter().position(|slot| slot.lock().window_id == id) else { return false };
+    let Some(idx) = TERMINAL_POOL.iter().position(|slot| {
+        let term = slot.lock();
+        term.window_id == id && !term.background
+    }) else { return false };
     let Some(console) = TERMINAL_POOL[idx].lock().console.clone().filter(|c| c.is_live()) else { return false };
     let Some((vk, scan, ext)) = crate::nt::user::console_key_code(key) else { return true };
     let mods = crate::nt::user::control_key_state(ext);
@@ -4823,14 +4871,15 @@ pub fn console_has_keyboard() -> bool {
     let Some(id) = crate::gui::desktop::DESKTOP_WM.lock().focused_id else { return false };
     TERMINAL_POOL.iter().any(|slot| {
         let term = slot.lock();
-        term.window_id == id && term.live_console().is_some()
+        term.window_id == id && !term.background && term.live_console().is_some()
     })
 }
 
+/// The terminal of window `id` that has its keyboard.
 pub fn terminal_slot_for_window(id: u32) -> Option<usize> {
     for (idx, slot) in TERMINAL_POOL.iter().enumerate() {
         if let Some(term) = slot.try_lock() {
-            if term.window_id == id {
+            if term.window_id == id && !term.background {
                 return Some(idx);
             }
         }

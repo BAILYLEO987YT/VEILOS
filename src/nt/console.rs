@@ -514,12 +514,14 @@ impl Console {
         let shown = self.shown_lines();
         if let Some(term) = crate::userland::apps::TERMINAL_POOL.get(self.terminal.load(Ordering::Acquire)) {
             let mut term = term.lock();
+            // (Closed meanwhile, the slot may be another terminal's by now.)
+            if !term.console.as_ref().is_some_and(|c| c.pid == self.pid) {
+                return;
+            }
             term.history.extend(shown);
             term.history.push(line);
             term.history.push(String::new());
-            if term.console.as_ref().is_some_and(|c| c.pid == self.pid) {
-                term.console = None;
-            }
+            term.console = None;
             crate::userland::apps::TERMINAL_OUTPUT.store(true, Ordering::Release);
         }
     }

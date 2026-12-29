@@ -877,6 +877,27 @@ stay out of reach.
     font (Cascadia Mono to Poppins 16), keeping the count;
   - the close button ends the app with code 0.
 
+**Built-in apps in such windows** (2026-12-29, `src/native/builtin.rs`):
+
+- A built-in app's window can be made the same way: `ui.vsh` in
+  `/system/apps/<app>`, `APP_THEME`, the user's override
+  `/home/<user>/apps/<app id>.vsh`, `APPUI RELOAD`. Its program is a Rust
+  object in the kernel (`Program`) rather than a process: the ABI has no
+  calls for what these apps do (terminal commands, folders, the mesh).
+- The program writes the scripts' variables, runs their `on_event` blocks
+  and hears what they `emit`. It paints the `element.canvas`es it names as
+  its views itself.
+- `set APP_OPTIONS = {...}` sets how the app behaves (each lists its own);
+  scripts read them as `OPTIONS`. What is changed in the window is kept in
+  `/home/<user>/apps/<app id>.options.vsh`, loaded before the override.
+- *Fallback*: a mistake in the user's files is said in a notification, and
+  the window opens without them. If the shipped scripts can't make the
+  window, the app opens the plain one it always had.
+- *The Terminal* (`src/userland/terminal_app.rs`,
+  `storage/system/apps/terminal/`) is the first: tabs, terminals side by
+  side, zoom, wrapping. `example_override.vsh` next to its `ui.vsh` is one
+  to start from.
+
 **As built in N4** (2026-12-16):
 
 - *Shapes* (`src/gui/shape.rs`): `DesktopWindow::shape` is a rectangle,
