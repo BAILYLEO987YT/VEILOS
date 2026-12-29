@@ -231,6 +231,12 @@ impl Win {
         self.asked.lock().focus = Some((String::from(name), 30));
     }
 
+    /// After a click on a button: the keys are the program's again, instead
+    /// of Enter clicking the button once more. One reached with Tab keeps them.
+    pub fn keys_after_click(&self) {
+        self.win.ui.lock().shell.disengage_click();
+    }
+
     /// A field has the keyboard.
     pub fn in_field(&self) -> bool {
         self.win.ui.lock().shell.field_has_keys()
@@ -378,6 +384,21 @@ pub fn windows_of(app: &str) -> Vec<u32> {
     out.into_iter().map(|w| w.1).collect()
 }
 
+/// The keys held with the key or press a program is being told of, which
+/// may be let go by then; HELD_NOW outside of that.
+static EVENT_HELD: AtomicU8 = AtomicU8::new(HELD_NOW);
+const HELD_NOW: u8 = 0xFF;
+
+/// Ctrl, Shift and Alt, as they were when what is being handled was
+/// pressed. For code that a built-in app's window and a plain one share.
+pub fn held() -> (bool, bool, bool) {
+    let h = match EVENT_HELD.load(Ordering::Relaxed) {
+        HELD_NOW => super::keys_held(),
+        h => h,
+    };
+    (h & 1 != 0, h & 2 != 0, h & 4 != 0)
+}
+
 /// The `Win` of window `id`.
 pub fn win(id: u32) -> Option<Win> {
     PROGRAMS.lock().iter().find(|i| i.win.id() == id).map(|i| i.win.clone())
@@ -400,14 +421,19 @@ pub(super) fn run(ms: u64) {
         let there = crate::gui::desktop::DESKTOP_WM.lock().windows.iter().any(|w| w.id == id);
         let mut close = !there;
         while let Some((ev, _)) = if close { None } else { win.win.pop() } {
+            let held = match &ev {
+                Ev::Key(_, _, held) => *held,
+                Ev::Pointer(_, PointerAction::Press, ..) => super::PRESS_HELD.load(Ordering::Relaxed),
+                _ => HELD_NOW,
+            };
             let ev = match ev {
                 Ev::Close => {
                     close = program.lock().closing(&win);
                     continue;
                 }
                 Ev::Emit(n, v) => Event::Emit(n, v),
-                Ev::Key(Some(c), _) => Event::Char(c),
-                Ev::Key(None, name) => match key_named(name) {
+                Ev::Key(Some(c), ..) => Event::Char(c),
+                Ev::Key(None, name, _) => match key_named(name) {
                     Some(k) => Event::Key(k),
                     None => continue,
                 },
@@ -423,7 +449,9 @@ pub(super) fn run(ms: u64) {
                 // Logged by AppWindow::error; no process, so no mode of its own.
                 Ev::Error(_) | Ev::Mode(_) => continue,
             };
+            EVENT_HELD.store(held, Ordering::Relaxed);
             program.lock().event(&win, ev);
+            EVENT_HELD.store(HELD_NOW, Ordering::Relaxed);
         }
         if !close && program.lock().tick(&win, ms) {
             win.redraw();
@@ -700,13 +728,12 @@ pub fn user_options(id: &str) -> BTreeMap<String, VValue> {
     found
 }
 
-/// Add `new` to the app's saved options, and to its other windows'.
-fn write_options(win: &Win, new: Vec<(String, VValue)>) {
-    let Some(folder) = user_apps_folder() else { return };
-    let id = &win.win.app.id;
-    let path = options_file(&folder, id);
+/// Add `new` to the options saved for the app with this id. False (said so)
+/// if they can't be written.
+fn write_options_file(folder: &str, id: &str, app_name: &str, new: &[(String, VValue)]) -> bool {
+    let path = options_file(folder, id);
     let mut all = read_options(core::slice::from_ref(&path));
-    for (k, v) in &new {
+    for (k, v) in new {
         put_option(&mut all, k, v);
     }
     let mut text = String::from("// What was chosen in the window. Written by VEILOS: put your own changes in\n// ");
@@ -718,13 +745,22 @@ fn write_options(win: &Win, new: Vec<(String, VValue)>) {
     }
     text.push_str("};\n");
     let vfs = &crate::fs::vfs::VFS;
-    if vfs.stat(&folder).is_none() {
-        let _ = vfs.create_dir(&folder);
+    if vfs.stat(folder).is_none() {
+        let _ = vfs.create_dir(folder);
     }
-    if vfs.write_file(&path, text.as_bytes()).is_err() {
-        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, &win.win.app.name, "Your choice couldn't be saved: your home folder can't be written");
+    let ok = vfs.write_file(&path, text.as_bytes()).is_ok();
+    if !ok {
+        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, app_name, "Your choice couldn't be saved: your home folder can't be written");
     }
     OPTIONS_GEN.fetch_add(1, Ordering::AcqRel);
+    ok
+}
+
+/// Add `new` to the app's saved options, and to its other windows'.
+fn write_options(win: &Win, new: Vec<(String, VValue)>) {
+    let Some(folder) = user_apps_folder() else { return };
+    let id = &win.win.app.id;
+    write_options_file(&folder, id, &win.win.app.name, &new);
     let others: Vec<Win> = PROGRAMS.lock().iter().filter(|i| i.win.win.app.id == *id && i.win.id() != win.id()).map(|i| i.win.clone()).collect();
     for o in others {
         let mut ui = o.win.ui.lock();
@@ -732,4 +768,22 @@ fn write_options(win: &Win, new: Vec<(String, VValue)>) {
             put_option(&mut ui.options, k, v);
         }
     }
+}
+
+/// Keep one option for the app with this id, with or without a window of it
+/// open (`Win::save_option` where the program is at hand). True if it's now
+/// in force: false if it couldn't be kept (said why), or the user's own
+/// script says otherwise.
+pub fn save_user_option(id: &str, app_name: &str, name: &str, value: VValue) -> bool {
+    let Some(folder) = user_apps_folder() else { return false };
+    if !write_options_file(&folder, id, app_name, &[(String::from(name), value.clone())]) {
+        return false;
+    }
+    let now = user_options(id).remove(name).unwrap_or(VValue::None);
+    let open: Vec<Win> = PROGRAMS.lock().iter().filter(|i| i.win.win.app.id == id).map(|i| i.win.clone()).collect();
+    for w in open {
+        put_option(&mut w.win.ui.lock().options, name, &now);
+        w.redraw();
+    }
+    now == value
 }

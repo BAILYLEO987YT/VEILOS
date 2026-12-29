@@ -44,7 +44,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use spin::Mutex;
 use veil_abi::{ability, event_flags, event_kind, pixel_format, pointer_action, status, value_kind, ui as limits};
 use veil_abi::{CanvasInfo, Handle, Image, Status, UiEvent, Value, WindowSpec};
@@ -82,7 +82,8 @@ enum Ev {
     Close,
     Canvas(String, i32, i32),
     /// A character, or a key without one by name.
-    Key(Option<char>, &'static str),
+    /// With `keys_held()` when it was pressed.
+    Key(Option<char>, &'static str, u8),
     Error(String),
     Reloaded,
     Pointer(String, PointerAction, i32, i32),
@@ -1072,7 +1073,7 @@ fn to_abi(ev: Ev, lost: bool) -> UiEvent {
             e.width = w.max(0) as u32;
             e.height = h.max(0) as u32;
         }
-        Ev::Key(ch, key_name) => {
+        Ev::Key(ch, key_name, _) => {
             e.kind = event_kind::KEY;
             match ch {
                 Some(c) => {
@@ -1500,6 +1501,14 @@ fn paint_elements(win: &AppWindow, from: usize) -> Option<(usize, String, crate:
 // -----| input (the GUI task) |-----
 // =====================================================================
 
+/// keys_held() at the last left press on an app window.
+pub(super) static PRESS_HELD: AtomicU8 = AtomicU8::new(0);
+
+/// Ctrl (1), Shift (2) and Alt (4), held now.
+pub(super) fn keys_held() -> u8 {
+    crate::CTRL_HELD.load(Ordering::Relaxed) as u8 | (crate::SHIFT_HELD.load(Ordering::Relaxed) as u8) << 1 | (crate::ALT_HELD.load(Ordering::Relaxed) as u8) << 2
+}
+
 /// A left press on an app window's content (desktop.rs dispatch_pending_click).
 /// False if it isn't one.
 pub fn press(window_id: u32, x: i32, y: i32) -> bool {
@@ -1516,6 +1525,7 @@ pub fn press(window_id: u32, x: i32, y: i32) -> bool {
         crate::gui::desktop::DESKTOP_WM.lock().begin_drag(window_id, x, y);
         return true;
     }
+    PRESS_HELD.store(keys_held(), Ordering::Relaxed);
     win.ui.lock().shell.pointer(x, y, true, false);
     POINTER_OWNER.store(window_id, Ordering::Release);
     LAST_LEFT.store(true, Ordering::Release);
@@ -1676,7 +1686,7 @@ pub fn key(window_id: u32, ch: char) -> bool {
         DIRTY.store(true, Ordering::Release);
         return true;
     }
-    win.push(Ev::Key(Some(ch), ""));
+    win.push(Ev::Key(Some(ch), "", keys_held()));
     true
 }
 
@@ -1724,7 +1734,7 @@ pub fn raw_key(window_id: u32, key: pc_keyboard::KeyCode) -> bool {
         K::F12 => "f12",
         _ => return true,
     };
-    win.push(Ev::Key(None, name));
+    win.push(Ev::Key(None, name, keys_held()));
     true
 }
 
