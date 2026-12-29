@@ -1,5 +1,10 @@
 // =============================================================
-//  /SETTINGS.VSH - the ready-made settings panel
+//  /SETTINGS.VSH - the plain settings panel, for when it's needed
+//
+//  Settings is a window of its own: /system/apps/settings/ui.vsh.
+//  This panel is what opens instead when that can't be used (its
+//  script is missing or broken, safe mode), so that settings can
+//  always be reached. handle_settings() decides, further down.
 //
 //  Imported by /SHELL.VSH and opened from its Settings menu item.
 //  It is an ordinary VSH script: copy it, change it, or write your
@@ -89,6 +94,9 @@ var DISPLAY_SIZES:   string = "";
 var DISPLAY_SCALE:   string = "";
 var S_POLICY = {};
 
+// What it's added to, and whether it has been.
+var settings_parent: element_ref;
+var settings_built:  bool = false;
 var settings_ref:      element_ref;
 var settings_list_ref: element_ref;
 var settings_rows: list = [];
@@ -522,17 +530,38 @@ function settings_rebuild_accounts() {
 // -- Changing ---------------------------------------------------
 
 function handle_settings() {
+    handle_settings_page("");
+}
+
+// Opened at a page (SHELL.VSH's open_settings; "" keeps the last): the
+// Settings window, or this panel if there can't be one.
+function handle_settings_page(page) {
     MENU_OPEN = false;
+    if (settings_window(page)) {
+        return;
+    }
+    // The window has more pages than this.
+    if (page == "accessibility") {
+        page = "personalise";
+    }
+    if (page == "network" or page == "display" or page == "sound" or page == "storage") {
+        page = "system";
+    }
+    if (page != "") {
+        SETTINGS_PAGE = page;
+    }
+    // Made when it's first needed.
+    if (not settings_built) {
+        settings_built = true;
+        settings_build_panel(settings_parent);
+    }
     settings_refresh();
     SETTINGS_OPEN = true;
 }
 
-// Opened at a page (SHELL.VSH's open_settings; "" keeps the last).
-function handle_settings_page(page) {
-    if (page != "") {
-        SETTINGS_PAGE = page;
-    }
-    handle_settings();
+// The theme or accent was changed in the Settings window.
+on_event look_changed {
+    apply_personal();
 }
 
 function settings_close() {
@@ -752,6 +781,18 @@ function settings_delete_account(self) {
 // -- Building (called once by SHELL.VSH's start) ----------------
 
 function settings_build(parent) {
+    settings_parent = parent;
+    settings_built = false;
+
+    // After a display change, from Settings or DISPLAYS in a terminal.
+    var dc: element_ref = add element.panel(DisplayConfirm, parent: parent);
+    add element.label(DisplayConfirmText, parent: dc);
+    var dcb: element_ref = add element.row(SettingsRow, parent: dc);
+    add element.button(DispKeepBtn, parent: dcb);
+    add element.button(DispUndoBtn, parent: dcb);
+}
+
+function settings_build_panel(parent) {
     settings_ref = add element.panel(SettingsPanel, parent: parent);
     var top: element_ref = add element.row(SettingsRow, parent: settings_ref);
     add element.label(SettingsTitle, parent: top, size: (460, 24), text: "Settings");
@@ -932,13 +973,6 @@ function settings_build(parent) {
     add element.label(SettingsTitle, parent: ah, size: (300, 24), text: "Accounts");
     add element.button(NewAccountBtn, parent: ah);
     settings_list_ref = add element.column(AccountList, parent: adm);
-
-    // After a display change, from here or DISPLAYS in a terminal.
-    var dc: element_ref = add element.panel(DisplayConfirm, parent: parent);
-    add element.label(DisplayConfirmText, parent: dc);
-    var dcb: element_ref = add element.row(SettingsRow, parent: dc);
-    add element.button(DispKeepBtn, parent: dcb);
-    add element.button(DispUndoBtn, parent: dcb);
 }
 
 // Display n's row: what it shows, then its buttons.
