@@ -3143,7 +3143,9 @@ pub fn dispatch_pending_click(click: PendingClick) {
     // A native app's window (native/ui.rs): its elements take the press;
     // it has no Copy/Cut/Paste menu of the desktop's.
     if crate::native::ui::owns(window_id) {
-        if !is_right {
+        if is_right {
+            crate::native::ui::right_press(window_id, x, y);
+        } else {
             crate::native::ui::press(window_id, x, y);
         }
         return;
@@ -3303,6 +3305,7 @@ pub fn poll_input() {
     // Native apps' windows (native/ui.rs): hover, and a held press's moves
     // and release, before anything below can return.
     crate::native::ui::pointer_tick(mx as i32, my as i32, held_l);
+    let wheel = if crate::native::ui::wheel(mx as i32, my as i32, wheel) { 0 } else { wheel };
     crate::userland::apps::scroll_pointer(mx as i32, my as i32, mb, wheel);
 
     let last_mx = LAST_MX.load(Ordering::Relaxed);
@@ -4354,7 +4357,11 @@ pub fn paint_desktop(ms: u64) {
 
                     // 2. Draw app content clipped to the window's content area.
                     clip_to_window(win_id);
-                    if let Some(&(_, idx)) = term_slots.iter().find(|(id, _)| *id == win_id) {
+                    if crate::native::ui::paint(win_id) {
+                        // A native app's window, drawn from its scripts, or a
+                        // built-in app's drawn the same way (its terminal or
+                        // file manager slot has the same window).
+                    } else if let Some(&(_, idx)) = term_slots.iter().find(|(id, _)| *id == win_id) {
                         crate::userland::apps::TERMINAL_POOL[idx].lock().paint();
                     } else if let Some(&(_, idx)) = text_editor_slots.iter().find(|(id, _)| *id == win_id) {
                         crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().paint();
@@ -4380,8 +4387,6 @@ pub fn paint_desktop(ms: u64) {
                         crate::userland::installer::INSTALLER_POOL[0].lock().paint();
                     } else if let Some(zip) = crate::userland::zip_viewer::of(win_id) {
                         zip.lock().paint();
-                    } else if crate::native::ui::paint(win_id) {
-                        // A native app's window, drawn from its scripts.
                     }
                     crate::gui::ui::clip_reset();
                     // 3. A shaped window's edge, cut-away parts and shadow.
