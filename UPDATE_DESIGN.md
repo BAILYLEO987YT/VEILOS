@@ -58,16 +58,35 @@ Off until the owner makes the keys; no key exists yet. An offline Ed25519 root k
 approves a release key for a limited time; CI signs with the release key. Losing
 the CI secret then costs one release key, which expires, not the root.
 
-    python3 tools/release_key.py root /safe/place/root.pem
-        # the line it prints goes into src/sys/update/root_key.txt
-    python3 tools/release_key.py release /safe/place/root.pem release.pem --days 365
-        # release.pem: the GitHub secret VEILOS_RELEASE_KEY, then delete it
-        # commit tools/release/release-key.txt
+**Making the keys** (once; Windows, macOS or Linux, with Python 3 and Git or
+OpenSSL 3). Private keys are refused inside the repository.
 
-A VEILOS built with a root key takes only signed updates. Builds from before don't
-look at the signature, so they can still update to the first signed one. Before
-the release key runs out, make another with the same root key. If the root key
-is lost, installed systems need `UPDATE <disk>` from a stick.
+1. On GitHub: Settings, Environments, New environment, `release`. Under Deployment
+   branches and tags choose Selected branches and tags, and add `main`.
+2. In the repository's folder, on a new branch (`E:` being a USB stick):
+
+       python tools/release_key.py root E:/veilos-root.pem
+       python tools/release_key.py release E:/veilos-root.pem E:/veilos-release.pem
+
+3. The whole text of `veilos-release.pem` goes into a secret of that environment
+   (not of the repository) named `VEILOS_RELEASE_KEY`. Then delete the file.
+4. Commit the two public files these wrote, `src/sys/update/root_key.txt` and
+   `tools/release/release-key.txt`, and merge, after step 3.
+5. Unplug the stick, and keep a second copy of `veilos-root.pem` elsewhere.
+
+The secret belongs to the environment because every branch's workflows can read a
+repository secret; the environment gives it to `main` alone. In `release.yml` only
+the job that publishes sees it, and that job runs nothing that was built.
+
+**From then on.** A VEILOS built with a root key takes only signed updates. Builds
+from before don't look at the signature, so an installed VEILOS updates to the
+first signed one as to any other, and has the key from then on; nothing has to be
+installed again. If the secret is missing or wrong, `VEILOS.zip` is still published,
+without an update, and the run fails so that it is noticed.
+
+**Each year.** The run warns from 45 days before the release key ends. Do the second
+command of step 2 again, then 3 and 4 (`release-key.txt` alone changes); installed
+systems need nothing. If the root key is lost, they need `UPDATE <disk>` from a stick.
 
 A release key that has leaked can be used until its date: there is no way to take
 it back sooner except a new root key.
@@ -156,5 +175,11 @@ record, and `/boot`; not `/var/update`. They are refused while a build is on tri
 ## Testing
 
     sh tools/update_test/build.sh builds
-    python3 tools/update_test/run.py builds good panics dead hangs stalls dropped early f8 copy disk cuts full settings
+    python3 tools/update_test/run.py builds good panics dead hangs stalls dropped early f8 copy disk cuts full settings signed
+    python3 tools/update_test/run.py builds github
     bash tools/update_test/signing.sh
+
+`signed` uses a key made for the test (`builds/keys`, `VEILOS_TEST_ROOT_KEY`).
+`github` updates from the real release, and needs the internet with no proxy that
+replaces certificates. `.github/workflows/update-test.yml` runs these last three
+when this code changes.

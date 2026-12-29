@@ -152,7 +152,10 @@ fn fetch() -> Result<Manifest, String> {
     let text = https::get_small(&format!("{}{}", s.base, DESCRIPTION), 8192, &s.trust, &stopped).map_err(|e| e.to_string())?;
     if let Some(root) = manifest::root_key() {
         let sig = https::get_small(&format!("{}{}", s.base, SIGNATURE), 8192, &s.trust, &stopped)
-            .map_err(|e| format!("the release isn't signed, and this VEILOS only takes signed ones ({})", e))?;
+            .map_err(|e| match e {
+                https::Error::Http(e) => format!("the release isn't signed, and this VEILOS only takes signed ones ({})", e),
+                e => format!("the release's signature couldn't be fetched: {}", e),
+            })?;
         manifest::check_signature(&root, &text, &sig, https::unix_now())?;
     }
     Manifest::parse(&text)
