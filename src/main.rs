@@ -891,6 +891,8 @@ async fn gui_refresh_task() {
                     ));
                 }
             }
+            // A key held on a USB keyboard, pressed again when it's due.
+            crate::drivers::usb::hid::repeat();
             loop {
                 let sc = match crate::task::keyboard::pop_scancode() {
                     Some(s) => s,

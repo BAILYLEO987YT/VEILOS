@@ -134,6 +134,35 @@ fn wpa_handshake() {
     assert_eq!((s.tk, s.gtk), (None, Some((1, vec![9; 16]))));
 }
 
+// -----| USB mice |-----
+
+#[test]
+fn mouse_reports() {
+    use hosttests::{drivers::usb::hid_report::*, targets::MOUSE_REPORTS};
+    let m = Mouse::from_descriptor(MOUSE_REPORTS[0]).unwrap();
+    assert!(m.has_wheel());
+    // X -2, Y 300, a notch towards the user, the right button.
+    let said = Moved { buttons: 2, dx: -2, dy: 300, wheel: -1 };
+    assert_eq!(m.read(&[1, 2, 0xFE, 0xCF, 0x12, 0xFF]), Some(said));
+    // Another report, one cut short, nothing.
+    assert_eq!(m.read(&[2, 2, 0xFE, 0xCF, 0x12, 0xFF]), None);
+    assert_eq!(m.read(&[1, 2, 0xFE]), None);
+    assert_eq!(m.read(&[]), None);
+    // Reports without numbers.
+    let m = Mouse::from_descriptor(MOUSE_REPORTS[1]).unwrap();
+    assert_eq!(m.read(&[1, 5, 0xFB, 1]), Some(Moved { buttons: 1, dx: 5, dy: -5, wheel: 1 }));
+    // Positions, not movement (a tablet): not read as a mouse.
+    let mut tablet = MOUSE_REPORTS[1].to_vec();
+    let at = tablet.iter().rposition(|&b| b == 0x06).unwrap();
+    tablet[at] = 0x02;
+    assert!(Mouse::from_descriptor(&tablet).is_none());
+    // A mouse beside media keys in reports of their own, which come first.
+    let keys = [0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x03, 0x75, 0x10, 0x95, 0x02, 0x15, 0x01, 0x26, 0x8C, 0x02, 0x19, 0x01, 0x2A, 0x8C, 0x02, 0x81, 0x00, 0xC0];
+    let both = Mouse::from_descriptor(&[&keys[..], MOUSE_REPORTS[0]].concat()).unwrap();
+    assert_eq!(both.read(&[1, 2, 0xFE, 0xCF, 0x12, 0xFF]), Some(said));
+    assert_eq!(both.read(&[3, 0xE9, 0, 0, 0]), None);
+}
+
 // -----| Bluetooth audio |-----
 
 #[test]

@@ -28,6 +28,7 @@ pub static TARGETS: &[Target] = &[
     Target { name: "kept", files: &["src/security/kept.rs"], run: kept, seeds: || vec![sys_kept_seed()], words: &["@crc=", "\n"], max_len: 1 << 11, fixed: false },
     Target { name: "browser", files: &["src/sys/browser/pgp.rs", "src/sys/browser/release.rs"], run: browser, seeds: browser_seeds, words: &["-----BEGIN PGP SIGNATURE-----\n\n", "=", "tag/v", "VEILOS browser 1\n"], max_len: 1 << 11, fixed: false },
     Target { name: "wpa", files: &["src/drivers/net/wpa.rs"], run: wpa, seeds: wpa_seeds, words: &[], max_len: 1 << 11, fixed: false },
+    Target { name: "hidreport", files: &["src/drivers/usb/hid_report.rs"], run: hid_report, seeds: || MOUSE_REPORTS.iter().map(|d| [&[d.len() as u8], *d, &[1, 2, 3, 4, 5, 6]].concat()).collect(), words: &[], max_len: 1 << 9, fixed: false },
     Target { name: "sbc", files: &["src/drivers/usb/sbc.rs"], run: sbc, seeds: || vec![[&[2, 1, 0, 53][..], &[0x55; 512]].concat(), vec![0, 0, 1, 250]], words: &[], max_len: 1 << 11, fixed: false },
     Target { name: "pci", files: &["src/hal/pci.rs"], run: pci, seeds: pci_seeds, words: &[], max_len: 1 << 13, fixed: true },
 ];
@@ -758,6 +759,39 @@ pub fn wpa(d: &[u8]) {
         mic(&kek, d);
         // As long a PRF as 802.11 has (PRF-512).
         assert_eq!(prf(&kek, b"label", d, d[0] as usize % 65).len(), d[0] as usize % 65);
+    }
+}
+
+/// Report descriptors: a mouse as they come from the shop (five buttons, 12
+/// bits of movement, a wheel, report 1), and QEMU's.
+pub const MOUSE_REPORTS: &[&[u8]] = &[
+    &[
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x85, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01,
+        0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0xF8, 0x26,
+        0xFF, 0x07, 0x75, 0x0C, 0x95, 0x02, 0x81, 0x06, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0, 0xC0,
+    ],
+    &[
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x95, 0x05,
+        0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F,
+        0x75, 0x08, 0x95, 0x03, 0x81, 0x06, 0xC0, 0xC0,
+    ],
+];
+
+pub fn hid_report(d: &[u8]) {
+    use crate::drivers::usb::hid_report::{Mouse, parse};
+    // A descriptor, and after a byte that says how long it is, a report.
+    let Some((&n, d)) = d.split_first() else { return };
+    let (desc, report) = d.split_at((n as usize).min(d.len()));
+    for f in parse(desc) {
+        if let Some(v) = f.get(report) {
+            assert!(f.bits <= 32 && (f.at + f.bits) as usize <= report.len() * 8);
+            assert!(f.min < 0 || f.bits == 32 || v >= 0);
+        }
+    }
+    if let Some(m) = Mouse::from_descriptor(desc) {
+        if let Some(r) = m.read(report) {
+            assert!(r.buttons < 32 && r.wheel.abs() <= 127);
+        }
     }
 }
 
