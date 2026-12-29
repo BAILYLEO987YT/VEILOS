@@ -4571,6 +4571,12 @@ impl TerminalEmulator {
         if self.live_console().is_some() {
             return damage::window(self.window_id);
         }
+        // In the VSH window (terminal_app) the command line may be on any
+        // line, and a tab that isn't shown has none.
+        if self.hosted.is_some() {
+            if let Some(at) = self.text_at { damage::window_part(self.window_id, damage::irect(at)); }
+            return;
+        }
         let rect = DESKTOP_WM.try_lock().and_then(|wm| wm.windows.iter().find(|w| w.id == self.window_id).map(|w| w.rect));
         match rect {
             Some(r) => damage::window_part(self.window_id,
