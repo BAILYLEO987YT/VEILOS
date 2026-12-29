@@ -41,7 +41,10 @@ try {
     $global:usbDisks = @($n)
     function global:Get-Disk {
         Storage\Get-Disk | ForEach-Object {
-            if ($_.Number -in $global:usbDisks) { $_ | Add-Member BusType 'USB' -Force -PassThru } else { $_ }
+            # A copy: a real disk object's BusType can't be replaced.
+            $d = $_ | Select-Object Number, FriendlyName, Path, Size, LogicalSectorSize, IsBoot, IsSystem, IsReadOnly, BusType
+            if ($d.Number -in $global:usbDisks) { $d.BusType = 'USB' }
+            $d
         }
     }
     Assert-Fails 'another disk by number' "*isn't a USB disk*" { & $script $img -Disk $before[0] -Yes }
