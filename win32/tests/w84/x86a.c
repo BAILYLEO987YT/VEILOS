@@ -1,0 +1,101 @@
+/* W84: a 32-bit program (win32/wow64): calls with and without structures,
+ * callbacks, a window, threads, thread-local storage, exceptions. */
+#include <windows.h>
+static HANDLE out;
+static int failed;
+static void say(const char *f, ...) {
+    char b[300];
+    va_list a;
+    DWORD n;
+    va_start(a, f);
+    n = wvsprintfA(b, f, a);
+    va_end(a);
+    b[n++] = '\n';
+    WriteFile(out, b, n, &n, 0);
+}
+static void check(int ok, const char *what) {
+    if (!ok) { failed++; say("x86a: WRONG %s (error %d)", what, GetLastError()); }
+}
+static DWORD WINAPI thread(void *p) { TlsSetValue(*(DWORD *)p, (void *)7); return 41 + (DWORD)TlsGetValue(*(DWORD *)p) - 6; }
+static int created, painted, sent;
+static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_CREATE) { CREATESTRUCTA *c = (void *)l; created = c->lpCreateParams == (void *)0x1234567 && c->cx == 300 && !lstrcmpA(c->lpszName, "x86a"); }
+    if (m == WM_PAINT) { PAINTSTRUCT p; HDC d = BeginPaint(h, &p); painted = d != 0 && GetWindowLongA(h, GWL_WNDPROC) == (LONG)proc; EndPaint(h, &p); return 0; }
+    if (m == WM_COPYDATA) { COPYDATASTRUCT *c = (void *)l; sent = c->dwData == 5 && c->cbData == 3 && ((char *)c->lpData)[1] == 'b'; return 99; }
+    return DefWindowProcA(h, m, w, l);
+}
+static BOOL CALLBACK count(HWND h, LPARAM l) { (*(int *)l)++; return h != 0; }
+/* An SEH frame by hand: fs:[0]. */
+struct frame { struct frame *next; void *handler; void *esp, *ebp, *eip; };
+static DWORD seen, seen_at, unwound;
+static EXCEPTION_DISPOSITION __cdecl handler(EXCEPTION_RECORD *r, void *f, CONTEXT *c, void *d) {
+    struct frame *fr = f;
+    if (r->ExceptionFlags & 6) { unwound++; return ExceptionContinueSearch; }
+    seen = r->ExceptionCode;
+    seen_at = r->NumberParameters ? r->ExceptionInformation[r->NumberParameters - 1] : 0;
+    c->Eip = (DWORD)fr->eip;
+    c->Esp = (DWORD)fr->esp;
+    c->Ebp = (DWORD)fr->ebp;
+    return ExceptionContinueExecution;
+}
+static __attribute__((noinline)) void guarded(int how) {
+    struct frame f;
+    f.handler = handler;
+    __asm__ volatile(
+        "movl %%fs:0, %%eax; movl %%eax, (%0); movl %%esp, 8(%0); movl %%ebp, 12(%0); movl $1f, 16(%0); movl %0, %%fs:0;"
+        "cmpl $0, %1; jne 2f; movl $0x10, %%eax; movl (%%eax), %%eax; jmp 1f;"
+        "2: pushl $0; pushl $0; pushl $0; pushl $0xE0001234; call _RaiseException@16;"
+        "1: "
+        : : "b"(&f), "S"(how) : "eax", "ecx", "edx", "edi", "memory", "cc");
+    __asm__ volatile("movl %0, %%fs:0" : : "r"(f.next));
+}
+void start(void) {
+    OSVERSIONINFOA v = {sizeof v};
+    char b[200];
+    WCHAR w[100];
+    DWORD id, code = 0, slot = TlsAlloc();
+    HANDLE t, m;
+    WNDCLASSA c = {0};
+    HWND h;
+    MSG msg;
+    int windows = 0, i;
+    BOOL wow = 0;
+    COPYDATASTRUCT cd = {5, 3, "abc"};
+    LARGE_INTEGER size;
+    MEMORY_BASIC_INFORMATION mbi;
+    STARTUPINFOA si = {sizeof si};
+    PROCESS_INFORMATION pi;
+    out = GetStdHandle(STD_OUTPUT_HANDLE);
+    say("x86a: runs, %d-bit pointers", sizeof(void *) * 8);
+    check(GetVersionExA(&v) && v.dwMajorVersion >= 6, "version");
+    check(wsprintfW(w, L"%s %I64d %d", L"q", 0x100000000ll, -5) == 15 && !lstrcmpW(w, L"q 4294967296 -5"), "wsprintfW");
+    check(IsWow64Process(GetCurrentProcess(), &wow) && wow, "IsWow64Process");
+    check(GetModuleHandleA(0) == (HMODULE)0x400000, "GetModuleHandle");
+    check(GetModuleFileNameA(0, b, 200) > 8 && !lstrcmpiA(b + lstrlenA(b) - 8, "x86a.exe"), b);
+    check(GetProcAddress(GetModuleHandleA("kernel32"), "Sleep") == (FARPROC)GetProcAddress(LoadLibraryA("C:\\SysWOW64\\KERNEL32.dll"), "Sleep"), "GetProcAddress");
+    check(VirtualQuery(start, &mbi, sizeof mbi) == sizeof mbi && mbi.AllocationBase == (void *)0x400000 && mbi.State == MEM_COMMIT, "VirtualQuery");
+    t = CreateThread(0, 0, thread, &slot, 0, &id);
+    check(t && WaitForSingleObject(t, 10000) == 0 && GetExitCodeThread(t, &code) && code == 42, "thread");
+    m = CreateFileA(b, GENERIC_READ, 1, 0, 3, 0, 0);
+    check(m != INVALID_HANDLE_VALUE && GetFileSizeEx(m, &size) && size.QuadPart > 1000 && size.QuadPart < 1000000, "file");
+    CloseHandle(m);
+    guarded(0);
+    check(seen == 0xC0000005 && seen_at == 0x10, "access violation");
+    guarded(1);
+    check(seen == 0xE0001234, "RaiseException");
+    c.lpfnWndProc = proc;
+    c.hInstance = GetModuleHandleA(0);
+    c.lpszClassName = "x86a";
+    c.hbrBackground = (HBRUSH)6;
+    check(RegisterClassA(&c), "RegisterClass");
+    h = CreateWindowExA(0, "x86a", "x86a", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 60, 300, 200, 0, 0, c.hInstance, (void *)0x1234567);
+    check(h && created, "WM_CREATE");
+    for (i = 0; i < 100 && !painted; i++) { while (PeekMessageA(&msg, 0, 0, 0, 1)) DispatchMessageA(&msg); Sleep(10); }
+    check(painted, "WM_PAINT");
+    check(SendMessageA(h, WM_COPYDATA, 0, (LPARAM)&cd) == 99 && sent, "WM_COPYDATA");
+    check(EnumThreadWindows(GetCurrentThreadId(), count, (LPARAM)&windows) && windows >= 1, "EnumThreadWindows");
+    DestroyWindow(h);
+    check(CreateProcessA(0, "C:\\tests\\w1test.exe", 0, 0, 0, 0, 0, 0, &si, &pi) && WaitForSingleObject(pi.hProcess, 20000) == 0 && GetExitCodeProcess(pi.hProcess, &code), "CreateProcess");
+    say(failed ? "x86a: %d wrong" : "x86a: all passed", failed);
+    ExitProcess(failed);
+}

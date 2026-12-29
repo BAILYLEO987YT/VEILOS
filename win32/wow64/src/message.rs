@@ -127,7 +127,8 @@ pub fn to_program(_hwnd: u64, message: u32, wp: u64, lp: u64, call: impl FnOnce(
     let mut small = [0u32; 256];
     let at = small.as_mut_ptr() as u32;
     let l = crate::layout::layout(name);
-    small[0] = sizes(l).0 as u32;
+    // (Those that say their size are cut to it.)
+    unsafe { *(at as *mut u32) = sizes(l).0 as u32 };
     narrow(name, lp as *mut u8, at);
     call(wp as u32, at);
     if back {

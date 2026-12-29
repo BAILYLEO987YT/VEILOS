@@ -51,7 +51,6 @@ pub fn holds(a: u32) -> bool {
 
 #[derive(Clone, Copy)]
 pub struct Headers {
-    base: u32,
     nt: u32,
 }
 
@@ -70,7 +69,7 @@ fn text_at(a: u32) -> &'static [u8] {
 
 impl Headers {
     pub fn at(base: u32) -> Self {
-        Headers { base, nt: base + u32_at(base + 0x3C) }
+        Headers { nt: base + u32_at(base + 0x3C) }
     }
     fn dir(&self, n: u32) -> (u32, u32) {
         if n >= u32_at(self.nt + 24 + 92) {
@@ -378,6 +377,19 @@ pub fn load(path: &[u16]) -> Result<u32, u32> {
         return Err(1114);
     }
     Ok(base)
+}
+
+/// GetModuleHandle's: by file name, or the whole path.
+pub fn loaded(path: &[u16]) -> Option<Module> {
+    let name = file_name(path);
+    if let Some(known) = api::has_dll(&name) {
+        // Those a Windows process always has are there without asking.
+        if matches!(known, "kernel32.dll" | "ntdll.dll" | "user32.dll" | "gdi32.dll" | "advapi32.dll") {
+            return load(path).ok().and_then(|b| find(|m| m.base == b));
+        }
+        return find(|m| m.system && m.name == known);
+    }
+    find(|m| !m.system && m.name == name)
 }
 
 fn lower(c: u16) -> u16 {

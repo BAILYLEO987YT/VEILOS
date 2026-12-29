@@ -82,10 +82,7 @@ pub fn missing(name: &str) -> u32 {
 /// Is `name` one of Windows' DLLs this knows? Its name in the table.
 pub fn has_dll(name: &str) -> Option<&'static str> {
     let name = if name.starts_with("api-ms-win-crt") { "ucrtbase.dll" } else if name.starts_with("api-ms-win-") || name == "kernelbase.dll" { "kernel32.dll" } else { name };
-    lines().map(|l| l.0).find(|d| name.strip_suffix(".dll").or(name.strip_suffix(".drv")) == Some(d)).map(|d| match d {
-        // (With the ending, which the table leaves out.)
-        _ => full_name(d),
-    })
+    crate::table::DLLS.iter().copied().find(|d| *d == name)
 }
 
 fn full_name(d: &str) -> &'static str {

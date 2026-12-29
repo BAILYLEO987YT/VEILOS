@@ -14,8 +14,8 @@
 use core::arch::global_asm;
 
 /// How many functions can have a stub, and callbacks a trampoline.
-pub const STUBS: usize = 8192;
-pub const TRAMPOLINES: usize = 8192;
+pub const STUBS: usize = 4096;
+pub const TRAMPOLINES: usize = 4096;
 const STEP: usize = 16;
 
 /// The program's registers at a call (gate64 puts them there).

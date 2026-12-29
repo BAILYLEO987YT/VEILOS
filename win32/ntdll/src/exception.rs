@@ -661,10 +661,24 @@ unsafe fn unhandled(rec: *mut ExceptionRecord, context: *mut Context) -> ! {
     }
 }
 
+/// wow64.exe's part in exceptions: those of 32-bit code are its business
+/// (win32/wow64/src/seh.rs). It says 0 to any other.
+static WOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[no_mangle]
+pub extern "system" fn VeilWowExceptions(f: u64) {
+    WOW.store(f, core::sync::atomic::Ordering::Release);
+}
+
 /// Where a fault in user mode starts (see KiUserExceptionDispatcher).
 #[no_mangle]
 unsafe extern "C" fn veil_dispatch_user(rec: *mut ExceptionRecord, context: *mut Context) -> ! {
     unsafe {
+        let wow = WOW.load(core::sync::atomic::Ordering::Acquire);
+        if wow != 0 {
+            let f: extern "system" fn(*mut ExceptionRecord, *mut Context) -> i32 = core::mem::transmute(wow);
+            f(rec, context);
+        }
         if RtlDispatchException(rec, context) != 0 {
             RtlRestoreContext(context, null_mut());
         }
