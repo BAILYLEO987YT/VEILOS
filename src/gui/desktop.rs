@@ -1104,7 +1104,7 @@ impl DesktopWindowManager {
 
     pub fn on_mouse_down(&mut self, x: i32, y: i32) -> PendingClick {
         // Hit-test in reverse Z order (topmost first).
-        // windows is kept sorted by repaint_all(), so we just reverse-iterate.
+        // windows is kept sorted by restack(), so we just reverse-iterate.
         let n = self.windows.len();
         for rev_i in 0..n {
             let i = n - 1 - rev_i; // highest Z first
@@ -1455,20 +1455,13 @@ impl DesktopWindowManager {
         }
     }
 
-    /// Repaint all visible windows, sorted by Z-order.
-    ///
-    /// Sort is skipped unless z_order_dirty is set, which only happens on
-    /// open/close/focus. In typical steady-state rendering (no focus change)
-    /// this saves an O(N log N) sort on every 60 Hz frame.
-    pub fn repaint_all(&mut self) {
-        if self.z_order_dirty {
+    /// Keep `windows` in Z-order, back to front: what finds the window under
+    /// the pointer goes by the list's order. Done each frame before the
+    /// desktop looks at what changed (damage.rs), so a click goes to the
+    /// window drawn on top.
+    pub fn restack(&mut self) {
+        if core::mem::replace(&mut self.z_order_dirty, false) {
             self.windows.sort_by_key(|w| w.z_order);
-            self.z_order_dirty = false;
-        }
-        for win in &self.windows {
-            if win.state != WindowState::Minimized {
-                win.paint(&self.renderer);
-            }
         }
     }
 
