@@ -1165,8 +1165,13 @@ const DETACHED_PROCESS: u64 = 0x8;
 const CREATE_NEW_CONSOLE: u64 = 0x10;
 const CREATE_BREAKAWAY_FROM_JOB: u64 = 0x0100_0000;
 
-/// VEIL_CREATE_PROCESS(params*, result*).
+/// VEIL_CREATE_PROCESS(params*, result*). It takes a while: others have their
+/// turns meanwhile.
 pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus {
+    crate::sched::kthread::taking_turns(|| create(proc, params, result))
+}
+
+fn create(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus {
     if !ptr_ok(params, core::mem::size_of::<ProcessParams>()) || !out_ok(result, core::mem::size_of::<ProcessResult>()) {
         return status::ACCESS_VIOLATION;
     }
@@ -1176,6 +1181,7 @@ pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus
     if crate::fs::vfs::VFS.stat(&path).is_none_or(|s| s.is_dir) {
         return status::OBJECT_NAME_NOT_FOUND;
     }
+    crate::sched::kthread::turn();
 
     // A pseudo-console given (PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE).
     let pseudo = if p.console != 0 {
@@ -1252,6 +1258,7 @@ pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus
             Err(s) => return s,
         },
     };
+    crate::sched::kthread::turn();
     let mitigations = crate::security::mitigation::Wanted { bits: p.mitigations, no_children: p.no_children != 0 };
     if let Err(s) = mitigations.check() {
         return s;
@@ -1278,6 +1285,7 @@ pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus
         mode: None,
     };
     let mut fa = crate::mm::memory::GlobalFrameAllocator;
+    crate::sched::kthread::turn();
     let child = match crate::exec::loader::load_and_spawn_pe_with(&path, options, &mut fa) {
         Ok(c) => c,
         Err(e) => {

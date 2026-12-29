@@ -219,11 +219,14 @@ pub struct UserCtx {
     /// rest of the boot. return_from_usermode lets go of this one. Only
     /// this thread reads or writes it.
     pub syscall_proc: Option<alloc::sync::Arc<crate::sched::process::Process>>,
+    /// It holds no spinlock wherever `turn` is called (`taking_turns`). Only
+    /// this thread reads or writes it.
+    taking_turns: bool,
 }
 
 impl UserCtx {
     const fn new(pid: u32) -> Self {
-        UserCtx { jump: [0; 8], jump_valid: false, kernel_rsp: 0, pid, kill: false, dying: 0, tid: 0, stop: 0, acting_for: 0, write_policy: WRITE_BY_MODE, syscall_proc: None }
+        UserCtx { jump: [0; 8], jump_valid: false, kernel_rsp: 0, pid, kill: false, dying: 0, tid: 0, stop: 0, acting_for: 0, write_policy: WRITE_BY_MODE, syscall_proc: None, taking_turns: false }
     }
 }
 
@@ -445,6 +448,16 @@ impl CpuThreads {
             }
         }
         best.map(|b| b.2)
+    }
+
+    /// Is it another thread's turn: one more urgent than the current one, or
+    /// one as urgent once that has run for `slice` ms?
+    fn turn_over(&self, slice: u64) -> bool {
+        let now = now_ms();
+        let used = now.wrapping_sub(self.slice_start) >= slice;
+        let mine = self.threads.get(self.current).map_or(NORMAL_LEVEL, |t| t.level);
+        let other = self.next_ready().map_or(0, |i| self.threads[i].urgency(now));
+        if used { other >= mine.min(STARVED_LEVEL) } else { other > self.slice_level.max(mine) }
     }
 
     /// The thread to run next, if there's another.
@@ -1071,10 +1084,95 @@ pub fn set_current_cr3(cr3: u64) {
     });
 }
 
+/// The page tables the running thread is recorded as using (0 = the kernel's).
+fn current_cr3() -> u64 {
+    let cpu = crate::arch::smp::cpu_index();
+    without_interrupts(|| {
+        let ct = CPUS[cpu].lock();
+        ct.threads.get(ct.current).map_or(0, |t| t.cr3)
+    })
+}
+
+/// `address_space::with` for work that may give up the CPU: this thread comes
+/// back on the tables at `cr3` until `f` is done.
+pub fn with_cr3<R>(cr3: u64, f: impl FnOnce() -> R) -> R {
+    let was = current_cr3();
+    set_current_cr3(cr3);
+    let r = crate::mm::address_space::with(cr3, f);
+    set_current_cr3(was);
+    r
+}
+
+/// A lock that may be held while others have their turns (`taking_turns`), so
+/// a thread that waits for it gives way to the holder, which may be on its CPU.
+/// Lock it holding no spinlock.
+pub struct TurnLock<T>(Mutex<T>);
+
+impl<T> TurnLock<T> {
+    pub const fn new(v: T) -> Self {
+        TurnLock(Mutex::new(v))
+    }
+
+    pub fn lock(&self) -> spin::MutexGuard<'_, T> {
+        loop {
+            if let Some(g) = self.0.try_lock() {
+                return g;
+            }
+            give_way();
+            core::hint::spin_loop();
+        }
+    }
+
+    pub fn try_lock(&self) -> Option<spin::MutexGuard<'_, T>> {
+        self.0.try_lock()
+    }
+}
+
 /// True if another thread on this CPU is waiting to run.
 pub fn others_ready() -> bool {
     let cpu = crate::arch::smp::cpu_index();
     without_interrupts(|| CPUS[cpu].lock().next_ready().is_some())
+}
+
+/// How long the running thread, on CPU `cpu`, keeps it from others that are as
+/// urgent.
+fn slice_ms(cpu: usize) -> u64 {
+    let fg = FOREGROUND_PID.load(core::sync::atomic::Ordering::Relaxed);
+    // The focused program's longer slice is Performance Mode's: its own
+    // mode, so one held in Security Mode keeps the usual slice.
+    let pid = current_pid();
+    if long_slice(pid) {
+        if crate::arch::smp::reserved_by(cpu) == pid { RESERVED_SLICE_MS } else { FOREGROUND_SLICE_MS }
+    } else if fg != 0 && pid == fg && crate::security::policy::performance_of(fg) {
+        FOREGROUND_SLICE_MS
+    } else {
+        USER_SLICE_MS
+    }
+}
+
+/// Run `f`, in which a system call that takes long gives others their turns,
+/// wherever it says it can (`turn`). A thread in a system call keeps its CPU
+/// otherwise, and one that plays sound waits. The caller holds no spinlock:
+/// another thread on this CPU would wait for it for ever.
+pub fn taking_turns<R>(f: impl FnOnce() -> R) -> R {
+    let was = unsafe { core::mem::replace(&mut (*current_user()).taking_turns, true) };
+    let r = f();
+    unsafe { (*current_user()).taking_turns = was };
+    r
+}
+
+/// A place in long work where nothing is locked but what `taking_turns`'s
+/// caller knows of: in it, others go first when they would in ring 3 (the
+/// rule is `preempt_from_timer`'s). Elsewhere nothing happens.
+pub fn turn() {
+    if !unsafe { (*current_user()).taking_turns } {
+        return;
+    }
+    let cpu = crate::arch::smp::cpu_index();
+    let slice = slice_ms(cpu);
+    if without_interrupts(|| CPUS[cpu].lock().turn_over(slice)) {
+        yield_now();
+    }
 }
 
 /// Called from the timer ISR (interrupts off, no locks held) when it
@@ -1082,17 +1180,7 @@ pub fn others_ready() -> bool {
 /// another as urgent waits, or at once for a more urgent one.
 pub fn preempt_from_timer() {
     let cpu = crate::arch::smp::cpu_index();
-    let fg = FOREGROUND_PID.load(core::sync::atomic::Ordering::Relaxed);
-    // The focused program's longer slice is Performance Mode's: its own
-    // mode, so one held in Security Mode keeps the usual slice.
-    let pid = current_pid();
-    let slice = if long_slice(pid) {
-        if crate::arch::smp::reserved_by(cpu) == pid { RESERVED_SLICE_MS } else { FOREGROUND_SLICE_MS }
-    } else if fg != 0 && pid == fg && crate::security::policy::performance_of(fg) {
-        FOREGROUND_SLICE_MS
-    } else {
-        USER_SLICE_MS
-    };
+    let slice = slice_ms(cpu);
     // Something urgent may be stuck behind a system call on another CPU.
     if cpu != 0 && now_ms().wrapping_sub(URGENT_AT.load(AtomicOrdering::Relaxed)) < URGENT_MS {
         let running = {
@@ -1107,11 +1195,7 @@ pub fn preempt_from_timer() {
         // CPU that a program keeps busy never halts, and `woke` alone would
         // leave them waiting for as long as it runs.
         ct.wakes += 1;
-        let now = now_ms();
-        let used = now.wrapping_sub(ct.slice_start) >= slice;
-        let mine = ct.threads.get(ct.current).map_or(NORMAL_LEVEL, |t| t.level);
-        let other = ct.next_ready().map_or(0, |i| ct.threads[i].urgency(now));
-        let due = if used { other >= mine.min(STARVED_LEVEL) } else { other > ct.slice_level.max(mine) };
+        let due = ct.turn_over(slice);
         let current = ct.current;
         if let Some(t) = ct.threads.get_mut(current) {
             t.at_rest = due;

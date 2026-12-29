@@ -947,7 +947,21 @@ impl Vol<'_> {
                     from = sector;
                 }
                 last = sector;
-                let i = fs.fat_offset(c) as usize - from as usize * SECTOR;
+                let mut i = fs.fat_offset(c) as usize - from as usize * SECTOR;
+                if width == 4 {
+                    // Clusters that follow each other, as most do, all at
+                    // once: a large file has tens of thousands, and the
+                    // volume is locked meanwhile.
+                    let room = (most.min(fs.cluster_count as usize) - out.len()).min((fs.cluster_count + 1 - c) as usize);
+                    let run = held[i..].chunks_exact(4).zip(c + 1..).take(room).take_while(|(e, next)| le32(e, 0) & 0x0FFF_FFFF == *next).count();
+                    // The last one's own entry may be in the next sectors.
+                    let run = run.min((held.len() - i) / 4 - 1);
+                    if run > 0 && out.try_reserve(run).is_ok() {
+                        out.extend(c + 1..=c + run as u32);
+                        i += run * 4;
+                        last = from + (i / SECTOR) as u32;
+                    }
+                }
                 if width == 2 { le16(&held, i) as u32 } else { le32(&held, i) & 0x0FFF_FFFF }
             };
             if fs.is_end(next) {

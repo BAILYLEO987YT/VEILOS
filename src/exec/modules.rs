@@ -70,7 +70,6 @@ const MAX_FORWARD_DEPTH: u32 = 16;
 
 const SCN_CNT_CODE: u32 = 0x0000_0020;
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
-const SCN_MEM_WRITE: u32 = 0x8000_0000;
 
 const DLL_PROCESS_ATTACH: u64 = 1;
 
@@ -80,6 +79,9 @@ pub struct Mem<'a, M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>> {
     pub mapper: &'a mut M,
     pub fa: &'a mut F,
     pub pages: &'a mut Vec<u64>,
+    /// Of a program that runs: where a DLL goes is taken here as soon as it's
+    /// chosen, as other threads run meanwhile and allocate memory.
+    pub vad: Option<&'a spin::Mutex<crate::nt::memory::VadSpace>>,
 }
 
 impl<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>> Mem<'_, M, F> {
@@ -335,12 +337,6 @@ impl Linker {
         Some((&m.name, address - m.base))
     }
 
-    /// Where each of its modules was loaded from (the files it runs, which
-    /// must not change under it: the package installer checks).
-    pub fn module_paths(&self) -> Vec<String> {
-        self.modules.iter().map(|m| m.path.clone()).collect()
-    }
-
     pub fn new(exe_path: &str) -> Self {
         let exe_dir = match exe_path.rfind('/') {
             Some(0) | None => String::from("/"),
@@ -397,6 +393,7 @@ impl Linker {
         }).collect();
         // Only pages that get touched are read from the file (nt/demand.rs).
         crate::nt::demand::add_image(base, size_of_image, file.clone(), size_of_headers, sections, base.wrapping_sub(pe.image_base), pe.reloc_dir);
+        crate::sched::kthread::turn();
         // The import table is in the image; reading it brings in those pages.
         pe.imports = Mapped { base, size: size_of_image }.imports(pe.import_dir)?;
         Ok(size_of_image)
@@ -507,6 +504,7 @@ impl Linker {
                 continue;
             }
             if let Ok(file) = crate::nt::file::open_mapped(&path) {
+                crate::sched::kthread::turn();
                 // Sealed before anything is read from it (load_found).
                 let sealed = ImageHold::new(file.clone());
                 if let Ok(headers) = read_headers(&file) {
@@ -523,6 +521,7 @@ impl Linker {
             return Ok(Some(i));
         }
         let Some((path, file, data, sealed)) = self.find_dll_file(name) else { return Ok(None) };
+        crate::sched::kthread::turn();
         self.load_found(mem, name, path, file, data, sealed)
     }
 
@@ -539,6 +538,7 @@ impl Linker {
             return Ok(None);
         }
         let Ok(file) = crate::nt::file::open_mapped(path) else { return Ok(None) };
+        crate::sched::kthread::turn();
         let sealed = ImageHold::new(file.clone());
         let Ok(data) = read_headers(&file) else { return Ok(None) };
         self.load_found(mem, name, String::from(path), file, data, sealed)
@@ -585,6 +585,10 @@ impl Linker {
             self.refused = Some(s);
             return Ok(None);
         }
+        let mut vad = mem.vad.map(|v| v.lock());
+        if let Some(v) = &vad {
+            self.taken = v.ranges();
+        }
         let base = if stripped {
             let lo = pe.image_base;
             if !self.base_free(lo, size) {
@@ -612,6 +616,11 @@ impl Linker {
             self.dll_next = b + size;
             b
         };
+        if let Some(v) = &mut vad {
+            v.record_image(base, size as usize);
+        }
+        drop(vad);
+        crate::sched::kthread::turn();
         Self::map_image(&file, &data, &mut pe, base)?;
         let entry = if pe.entry_point != 0 { base + pe.entry_point } else { 0 };
         let idx = self.push_module(String::from(name), path, base, size, entry, false, pe);
@@ -637,6 +646,9 @@ impl Linker {
         let (Some(count), Some(functions)) = (image.u32(dir + 0x14), image.u32(dir + 0x1C)) else { return Ok(()) };
         let mut targets: Vec<String> = Vec::new();
         for i in 0..count.min(0x1_0000) as u64 {
+            if i % 1024 == 0 {
+                crate::sched::kthread::turn();
+            }
             let Some(rva) = image.u32(functions as u64 + i * 4) else { break };
             if rva < lo || rva >= hi {
                 continue;
@@ -736,6 +748,9 @@ impl Linker {
             let slots = ft as u64;
             let mut i = 0u64;
             loop {
+                if i % 16 == 0 {
+                    crate::sched::kthread::turn();
+                }
                 let entry = image.u64(names + i * 8).ok_or(BAD)?;
                 if entry == 0 {
                     break;
@@ -1076,39 +1091,10 @@ impl Linker {
         Ok(())
     }
 
-    /// Final page protection for the modules from `first` on: headers
-    /// read-only; each section read-only or writable, executable only if it is
-    /// code. (Those before it are the program's by now: what VirtualProtect
-    /// did to them stays.)
-    fn protect_images<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&self, mem: &mut Mem<M, F>, first: usize) {
-        // What isn't in yet takes its real protection when it comes in.
+    /// Final page protection for the modules just linked: headers read-only;
+    /// each section read-only or writable, executable only if it is code.
+    fn protect_images<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&self, mem: &mut Mem<M, F>) {
         crate::nt::demand::images_linked();
-        for m in &self.modules[first..] {
-            let pages = m.size.div_ceil(4096) as usize;
-            // Per page: (writable, executable); pages no section covers stay read-only, NX.
-            let mut want = alloc::vec![(false, false); pages];
-            for s in &m.pe.sections {
-                let len = (s.virtual_size.max(s.size_of_raw_data)) as u64;
-                let first = s.virtual_address as u64 / 4096;
-                let last = (s.virtual_address as u64 + len).div_ceil(4096);
-                let w = s.characteristics & SCN_MEM_WRITE != 0;
-                let x = s.characteristics & (SCN_MEM_EXECUTE | SCN_CNT_CODE) != 0;
-                for p in first..last.min(pages as u64) {
-                    want[p as usize].0 |= w;
-                    want[p as usize].1 |= x;
-                }
-            }
-            for (p, (w, x)) in want.into_iter().enumerate() {
-                let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-                if w {
-                    flags |= PageTableFlags::WRITABLE;
-                }
-                if !x {
-                    flags |= PageTableFlags::NO_EXECUTE;
-                }
-                mem.protect(m.base + p as u64 * 4096, flags);
-            }
-        }
         // The startup routine: read-execute. Loader data: NX.
         let rx = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
         let (start, len) = self.init.used(INIT_ENTRY);
@@ -1137,7 +1123,8 @@ impl Linker {
         self.initialized = order.clone();
         self.write_ldr(mem, ldr, &order)?;
         self.write_startup(mem, &order, peb)?;
-        self.protect_images(mem, 0);
+        crate::sched::kthread::turn();
+        self.protect_images(mem);
         let names: Vec<&str> = order.iter().map(|&i| self.modules[i].name.as_str()).collect();
         crate::trace_println!("[MODULES] linked {} module(s), init order: {}", self.modules.len(), names.join(", "));
         crate::trace_println!("[MODULES] imports: {} from modules, {} unresolved",
@@ -1207,6 +1194,7 @@ impl Linker {
         visit(self, idx, first, &mut seen, &mut order);
         let mut inits = Vec::new();
         for &i in &order {
+            crate::sched::kthread::turn();
             // The threads' blocks are ntdll's to make (LdrVeilTlsEnd), before these run.
             if let Err(e) = self.assign_tls(i) {
                 crate::serial_println!("[MODULES] {}: {}", self.modules[i].name, e);
@@ -1227,7 +1215,8 @@ impl Linker {
         self.initialized.extend_from_slice(&order);
         let (ldr, init_order) = (self.ldr, self.initialized.clone());
         self.write_ldr(mem, ldr, &init_order).map_err(|_| nt_abi::status::NO_MEMORY)?;
-        self.protect_images(mem, first);
+        crate::sched::kthread::turn();
+        self.protect_images(mem);
         crate::trace_println!("[MODULES] LoadLibrary {}: {} module(s) loaded, {} init call(s)", n, order.len(), inits.len());
         Ok((self.modules[idx].base, inits))
     }

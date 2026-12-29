@@ -84,7 +84,7 @@ pub struct Process {
     /// console the process has now, instead of `console`.
     pub console_now: Mutex<Option<Option<alloc::sync::Arc<crate::nt::console::Console>>>>,
     /// The module loader, kept for LoadLibrary / GetProcAddress.
-    pub linker: Mutex<Option<crate::exec::modules::Linker>>,
+    pub linker: crate::sched::kthread::TurnLock<Option<crate::exec::modules::Linker>>,
     /// ntdll's KiUserExceptionDispatcher, where CPU exceptions in user mode
     /// are delivered (0: none, the process just ends).
     pub exception_dispatcher: core::sync::atomic::AtomicU64,
@@ -194,7 +194,7 @@ impl Process {
             raw_input_start: AtomicU64::new(0),
             trace_net: core::sync::atomic::AtomicBool::new(false),
             console:     None,
-            linker:      Mutex::new(None),
+            linker:      crate::sched::kthread::TurnLock::new(None),
             exception_dispatcher: core::sync::atomic::AtomicU64::new(0),
             thread_entry: core::sync::atomic::AtomicU64::new(0),
             placed_cpus: core::sync::atomic::AtomicU64::new(0),
@@ -293,7 +293,7 @@ impl ProcessManager {
             raw_input_start: AtomicU64::new(0),
             trace_net: core::sync::atomic::AtomicBool::new(false),
             console: None,
-            linker: Mutex::new(None),
+            linker: crate::sched::kthread::TurnLock::new(None),
             exception_dispatcher: core::sync::atomic::AtomicU64::new(0),
             thread_entry: core::sync::atomic::AtomicU64::new(0),
             placed_cpus: core::sync::atomic::AtomicU64::new(0),

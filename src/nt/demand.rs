@@ -386,15 +386,36 @@ impl image::ImageFile for SharedFile {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Option<usize> {
         SharedFile::read_at(self, off, buf).ok()
     }
+    fn turn(&self) {
+        crate::sched::kthread::turn();
+    }
 }
 
-/// All images linked: from now on their pages take their real protection.
+/// All images linked: their pages take their real protection, those that are
+/// in now (the rest of a large image isn't looked at, page by page), the
+/// others when they come in. (Images linked before are the program's by now:
+/// what VirtualProtect did to them stays.)
 pub fn images_linked() {
     let Some(s) = current() else { return };
-    for r in s.regions.lock().values() {
-        if let Backing::Image { linked, .. } = &r.backing {
-            linked.store(true, Ordering::Release);
+    let cr3 = address_space::active();
+    let regions: Vec<Arc<Region>> = s.regions.lock().values().cloned().collect();
+    let mut changed = false;
+    for r in regions {
+        let Backing::Image { image, linked } = &r.backing else { continue };
+        let _entries = s.private.lock();
+        if linked.swap(true, Ordering::AcqRel) {
+            continue;
         }
+        address_space::for_each_entry(cr3, r.base, r.base + r.size, |at, e| {
+            // Whose the page is stays as it was.
+            let owned = e.flags() & OWNED;
+            e.set_flags(image_flags(&image.sections, (at - r.base) as u32, true) | owned);
+            changed = true;
+            true
+        });
+    }
+    if changed {
+        let _ = address_space::flush_everywhere(cr3);
     }
 }
 

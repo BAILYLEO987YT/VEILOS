@@ -160,7 +160,7 @@ pub fn load_and_spawn_pe_with(
         return Err("Out of memory for page tables");
     };
 
-    let result = crate::mm::address_space::with(cr3, || {
+    let result = crate::sched::kthread::with_cr3(cr3, || {
         let mut mapper = unsafe { memory::get_mapper() }; // the new process's tables
         let mut scratch: Vec<u64> = Vec::new();
         // SMAP (smp.rs): building a process writes its image, stack, TEB and PEB.
@@ -227,6 +227,7 @@ fn load_and_spawn_pe_inner(
     // runs, and the abilities it gets, are what's on the disk.
     let _sealed = crate::nt::file::ImageHold::new(file.clone());
     let data = crate::exec::modules::read_headers(&file)?;
+    crate::sched::kthread::turn();
 
     // 2. Parse PE Headers
     let pe = match PeFile::parse(&data) {
@@ -321,6 +322,7 @@ fn load_and_spawn_pe_inner(
     let mapped_image_base = {
         linker.load_exe(path, &file, &data, pe)?
     };
+    crate::sched::kthread::turn();
 
     // 4. Set up Stack (Small 64KB stack for now)
     // To prevent overlapping processes from hitting PageAlreadyMapped over same execution runs
@@ -570,6 +572,7 @@ fn load_and_spawn_pe_inner(
     //   +0x4000 RTL_USER_PROCESS_PARAMETERS, its strings after PARAMS_SIZE
     //   +0x5000 environment block (two pages)
     const ENV_PAGES: u64 = 7;
+    crate::sched::kthread::turn();
     let teb_base = alloc_teb_range(ENV_PAGES);
     for i in 0..ENV_PAGES {
         let page  = Page::containing_address(VirtAddr::new(teb_base + i * 0x1000));
@@ -846,7 +849,8 @@ fn load_and_spawn_pe_inner(
         None => None,
     };
     {
-        let mut mem = crate::exec::modules::Mem { mapper: &mut *mapper, fa: &mut *frame_allocator, pages: &mut *mapped_pages };
+        let mut mem = crate::exec::modules::Mem { mapper: &mut *mapper, fa: &mut *frame_allocator, pages: &mut *mapped_pages, vad: None };
+        crate::sched::kthread::turn();
         linker.link(&mut mem, teb_base, peb_base, ldr_base)?;
         // Where the kernel sends this process's exceptions (nt/exception.rs),
         // and where its threads after the first start (nt/process.rs).
@@ -896,6 +900,12 @@ fn load_and_spawn_pe_inner(
             false,
         );
         unsafe { (at as *mut veil_abi::CellStart).write_unaligned(c.start_block(view)) };
+    }
+    // Ended by somebody while others had their turns: with no thread yet, it's
+    // off the list already, and nothing would end it again.
+    crate::sched::kthread::turn();
+    if !process.is_alive() {
+        return Err("it was ended while it started");
     }
     // Kept for LoadLibrary / GetProcAddress.
     *process.linker.lock() = Some(linker);

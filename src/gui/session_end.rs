@@ -471,7 +471,11 @@ fn begin_end(e: &mut Ending) {
             continue;
         }
         let Some(console) = p.current_console() else { continue };
-        let gui = p.linker.lock().as_ref().is_some_and(|l| l.has_module("user32.dll") || l.has_module("gdi32.dll"));
+        // (Not from its linker, which it may hold for long: this holds STATE.)
+        let gui = crate::nt::demand::code_files(p.cr3).iter().any(|f| {
+            let path = f.path().to_ascii_lowercase();
+            path.ends_with("/user32.dll") || path.ends_with("/gdi32.dll")
+        });
         if gui {
             continue;
         }

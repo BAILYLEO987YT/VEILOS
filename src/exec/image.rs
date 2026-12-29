@@ -9,7 +9,6 @@
 // trusted. No page tables and no kernel state: tools/hosttests compiles this
 // file on the host and fuzzes it.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -21,6 +20,8 @@ const PAGE: u64 = 4096;
 pub trait ImageFile {
     /// Read at `off`: the bytes read, None if the disk can't be read.
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Option<usize>;
+    /// Called between steps of long work: others may go first here.
+    fn turn(&self) {}
 }
 
 /// A section of an image.
@@ -51,14 +52,18 @@ impl Sec {
 #[derive(Default)]
 pub struct Relocs {
     table: Vec<u8>,
-    /// Per page RVA: where its entries start in the table, and how many bytes.
-    index: BTreeMap<u32, (usize, usize)>,
+    /// By page RVA: the page, where its entries start in the table, and how
+    /// many bytes. (Linkers write them in this order, so there's nothing to
+    /// sort: a large image has tens of thousands.)
+    index: Vec<(u32, u32, u32)>,
 }
 
 impl Relocs {
     /// The entries of the page at `rva`: type << 12 | offset in the page.
     fn of(&self, rva: u32) -> impl Iterator<Item = u16> + '_ {
-        let (at, n) = self.index.get(&rva).copied().unwrap_or((0, 0));
+        // Of two blocks for one page, the later.
+        let after = self.index.partition_point(|b| b.0 <= rva);
+        let (at, n) = after.checked_sub(1).map(|i| self.index[i]).filter(|b| b.0 == rva).map_or((0, 0), |b| (b.1 as usize, b.2 as usize));
         self.table[at..at + n].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]))
     }
 }
@@ -121,9 +126,13 @@ pub fn index_relocs(file: &impl ImageFile, sections: &[Sec], dir: Option<(u32, u
         if got < want {
             break;
         }
+        file.turn();
     }
     let mut off = 0;
-    for _ in 0..MAX_BLOCKS {
+    for i in 0..MAX_BLOCKS {
+        if i % 4096 == 4095 {
+            file.turn();
+        }
         let Some(h) = r.table.get(off..off + 8) else { break };
         let page = u32::from_le_bytes(h[0..4].try_into().unwrap());
         let block = u32::from_le_bytes(h[4..8].try_into().unwrap());
@@ -131,8 +140,11 @@ pub fn index_relocs(file: &impl ImageFile, sections: &[Sec], dir: Option<(u32, u
             break;
         }
         let end = (off + block as usize).min(r.table.len());
-        r.index.insert(page, (off + 8, (end - off - 8) & !1));
+        r.index.push((page, off as u32 + 8, (end - off - 8) as u32 & !1));
         off += block as usize;
+    }
+    if !r.index.is_sorted_by_key(|b| b.0) {
+        r.index.sort_by_key(|b| b.0);
     }
     r
 }
