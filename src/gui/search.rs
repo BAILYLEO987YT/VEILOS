@@ -98,7 +98,7 @@ const SETTINGS: &[(Setting, &str, &str, &str)] = &[
     (Setting::Panel("personalise"), "Personalise", "Theme, accent colour, wallpaper", "personalise personalize theme dark light mode colour color accent wallpaper background picture desktop"),
     (Setting::Panel("accessibility"), "Accessibility", "Text size, magnifier, high contrast", "accessibility ease of access text size bigger larger font zoom magnifier magnify high contrast vision keyboard"),
     (Setting::Panel("system"), "About this computer", "Version, processor, memory, display", "about version system info processor cpu memory ram display build"),
-    (Setting::Panel("network"), "Network settings", "Your address, DNS servers", "network settings internet wifi wi-fi ethernet ip address dns dhcp static router gateway"),
+    (Setting::Panel("network"), "Network settings", "Your address, DNS servers", "network settings internet ethernet ip address dns dhcp static router gateway"),
     (Setting::Panel("display"), "Display", "Resolution, scale, several displays", "display screen monitor resolution scale size dpi main"),
     (Setting::Panel("sound"), "Sound settings", "Volume, what it plays on", "sound settings audio output speakers headphones hdmi"),
     (Setting::Panel("system"), "Updates", "Look for a newer VEILOS", "update updates upgrade new version"),
