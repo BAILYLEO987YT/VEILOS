@@ -256,7 +256,8 @@ pub fn active() -> u64 {
 }
 
 /// Run `f` with `cr3` loaded, then restore the previous CR3. Kernel memory
-/// stays reachable throughout (it is shared).
+/// stays reachable throughout (it is shared). `f` keeps the CPU; if it can't,
+/// see `kthread::with_cr3`.
 pub fn with<R>(cr3: u64, f: impl FnOnce() -> R) -> R {
     let previous = active();
     activate(cr3);

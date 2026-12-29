@@ -418,15 +418,36 @@ impl image::ImageFile for SharedFile {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Option<usize> {
         SharedFile::read_at(self, off, buf).ok()
     }
+    fn turn(&self) {
+        crate::sched::kthread::turn();
+    }
 }
 
-/// All images linked: from now on their pages take their real protection.
+/// All images linked: their pages take their real protection, those that are
+/// in now (the rest of a large image isn't looked at, page by page), the
+/// others when they come in. (Images linked before are the program's by now:
+/// what VirtualProtect did to them stays.)
 pub fn images_linked() {
     let Some(s) = current() else { return };
-    for r in s.regions.lock().values() {
-        if let Backing::Image { linked, .. } = &r.backing {
-            linked.store(true, Ordering::Release);
+    let cr3 = address_space::active();
+    let regions: Vec<Arc<Region>> = s.regions.lock().values().cloned().collect();
+    let mut changed = false;
+    for r in regions {
+        let Backing::Image { image, linked, what } = &r.backing else { continue };
+        let _entries = s.private.lock();
+        if linked.swap(true, Ordering::AcqRel) {
+            continue;
         }
+        address_space::for_each_entry(cr3, r.base, r.base + r.size, |at, e| {
+            // Whose the page is stays as it was.
+            let owned = e.flags() & OWNED;
+            e.set_flags(image_flags(&image.sections, (at - r.base) as u32, true, *what) | owned);
+            changed = true;
+            true
+        });
+    }
+    if changed {
+        let _ = address_space::flush_everywhere(cr3);
     }
 }
 
@@ -462,24 +483,70 @@ fn remove(addr: u64, wanted: impl Fn(&Region) -> bool) -> Option<(u64, u64)> {
 }
 
 /// The active address space is going, and nothing runs in it any more: free
-/// every page brought in.
+/// every page brought in. A large program has many: others have their turns
+/// meanwhile, so the caller holds no spinlock.
 pub fn release_active() {
     let cr3 = address_space::active();
     let Some(s) = SPACES.lock().remove(&cr3) else { return };
-    let mut runs = s.private.lock();
-    commit::uncharge(runs.clear(0, memory::USER_HALF_END));
-    take_pages(cr3, 0, memory::USER_HALF_END, true);
+    let turn = crate::sched::kthread::turn;
+    let large = {
+        let mut runs = s.private.lock();
+        commit::uncharge(runs.clear(0, memory::USER_HALF_END));
+        take_large(cr3, 0, memory::USER_HALF_END)
+    };
+    for phys in large {
+        free_large(phys);
+        turn();
+    }
+    let mut from = Some(0);
+    while let Some(at) = from {
+        let entries = s.private.lock();
+        from = take_batch(cr3, at, memory::USER_HALF_END, true);
+        drop(entries);
+        turn();
+    }
+    let regions = core::mem::take(&mut *s.regions.lock());
+    for r in regions.into_values() {
+        let_go(r);
+        turn();
+    }
 }
+
+/// Drop `r`, and what's kept of its image if no other process has it: many
+/// pages, so with turns (which `SharedImage`'s own drop can't give, as that
+/// may be under a lock).
+fn let_go(r: Arc<Region>) {
+    let Some(Backing::Image { image, .. }) = Arc::into_inner(r).map(|r| r.backing) else { return };
+    let Some(mut image) = Arc::into_inner(image) else { return };
+    for (i, phys) in core::mem::take(image.pages.get_mut()).into_values().enumerate() {
+        // More often than for others: freeing a page whose code has run can
+        // take up to 1 ms in QEMU (TCG).
+        if i % 16 == 0 {
+            crate::sched::kthread::turn();
+        }
+        memory::deallocate_frame(PhysFrame::containing_address(x86_64::PhysAddr::new(phys)));
+    }
+}
+
+/// Pages are taken away a batch at a time: none may go to anyone else while a
+/// CPU remembers it, and asking them all once a page would take for ever.
+const BATCH: usize = 512;
 
 /// Clear the page-table entries in [start, end) (only those of the address
 /// space's own pages, if `owned_only`) and free those pages. The caller holds
 /// the space's `private` lock, or nothing else can use the space.
 fn take_pages(cr3: u64, start: u64, end: u64, owned_only: bool) {
-    // A batch at a time: no page may go to anyone else while a CPU remembers
-    // it, and asking them all once a page would take for ever.
-    const BATCH: usize = 512;
-    // The 2 MiB pages first (perf.memory). `split` has split any that's only
-    // partly in the range.
+    take_large(cr3, start, end).into_iter().for_each(free_large);
+    let mut from = Some(start);
+    while let Some(at) = from {
+        from = take_batch(cr3, at, end, owned_only);
+    }
+}
+
+/// `take_pages` for the 2 MiB pages (perf.memory), which come first: those to
+/// free now (`free_large`). `split` has split any that's only partly in the
+/// range.
+fn take_large(cr3: u64, start: u64, end: u64) -> Vec<u64> {
     let mut large: Vec<u64> = Vec::new();
     address_space::for_each_large(cr3, start, end, |at, e| {
         if at >= start && at + memory::LARGE_PAGE <= end && e.flags().contains(OWNED) {
@@ -487,36 +554,42 @@ fn take_pages(cr3: u64, start: u64, end: u64, owned_only: bool) {
             e.set_unused();
         }
     });
-    if !large.is_empty() && address_space::flush_everywhere(cr3) {
-        for phys in large {
-            memory::deallocate_contiguous(PhysFrame::containing_address(x86_64::PhysAddr::new(phys)), (memory::LARGE_PAGE / PAGE) as usize);
-        }
+    if !large.is_empty() && !address_space::flush_everywhere(cr3) {
+        large.clear(); // Lost, rather than shared with whoever is next.
     }
+    large
+}
+
+fn free_large(phys: u64) {
+    memory::deallocate_contiguous(PhysFrame::containing_address(x86_64::PhysAddr::new(phys)), (memory::LARGE_PAGE / PAGE) as usize);
+}
+
+/// `take_pages` for the next batch of 4 KiB pages: where it goes on, if it
+/// isn't done.
+fn take_batch(cr3: u64, start: u64, end: u64, owned_only: bool) -> Option<u64> {
     let mut frames: Vec<PhysFrame<Size4KiB>> = Vec::new();
-    let mut from = Some(start);
-    while let Some(at) = from {
-        let mut cleared = false;
-        from = address_space::for_each_entry(cr3, at, end, |_, e| {
-            if frames.len() == BATCH {
-                return false;
-            }
-            let owned = e.flags().contains(OWNED);
-            if owned {
-                frames.push(PhysFrame::containing_address(e.addr()));
-            }
-            if owned || !owned_only {
-                e.set_unused();
-                cleared = true;
-            }
-            true
-        });
-        if cleared && !address_space::flush_everywhere(cr3) {
-            frames.clear(); // Lost, rather than shared with whoever is next.
+    let mut cleared = false;
+    let next = address_space::for_each_entry(cr3, start, end, |_, e| {
+        if frames.len() == BATCH {
+            return false;
         }
-        for f in frames.drain(..) {
-            memory::deallocate_frame(f);
+        let owned = e.flags().contains(OWNED);
+        if owned {
+            frames.push(PhysFrame::containing_address(e.addr()));
         }
+        if owned || !owned_only {
+            e.set_unused();
+            cleared = true;
+        }
+        true
+    });
+    if cleared && !address_space::flush_everywhere(cr3) {
+        frames.clear(); // Lost, rather than shared with whoever is next.
     }
+    for f in frames {
+        memory::deallocate_frame(f);
+    }
+    next
 }
 
 // -----| private memory |-----

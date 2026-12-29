@@ -199,6 +199,41 @@ fn fat_reads_and_writes_all_three_kinds() {
 }
 
 #[test]
+fn fat_follows_long_and_broken_chains() {
+    // Clusters that follow each other are read in runs (`chain_within`): a
+    // file whose chain goes on over hundreds of the table's sectors, and two
+    // that grew by turns, in runs of all lengths that end anywhere in one.
+    for (clusters, long) in [(5000, 3000usize), (66000, 40_000)] {
+        let d = images::fat(clusters, 1);
+        let (fs, _) = fat::detect(&d).unwrap();
+        let text = |seed: usize, n: usize| -> Vec<u8> { (0..n).map(|i| (i / 512 * 31 + i + seed) as u8).collect() };
+        fs.write_file(&d, "/long.bin", &text(1, long * 512)).unwrap();
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for f in ["/a.bin", "/b.bin"] {
+            fs.write_file(&d, f, b"").unwrap();
+        }
+        let (mut fa, mut fb) = (fs.open_file(&d, "/a.bin").unwrap(), fs.open_file(&d, "/b.bin").unwrap());
+        for i in 0..90 {
+            for (f, all, seed) in [(&mut fa, &mut a, 2), (&mut fb, &mut b, 3)] {
+                let more = text(seed + i, (1 + (i * 7 + seed) % 13) * 512 - i);
+                fs.write_at(&d, f, all.len() as u64, &more).unwrap();
+                all.extend(more);
+            }
+        }
+        for (f, _) in [(&mut fa, 0), (&mut fb, 0)] {
+            fs.sync(&d, f).unwrap();
+        }
+        for (name, want) in [("/long.bin", &text(1, long * 512)), ("/a.bin", &a), ("/b.bin", &b)] {
+            let mut f = fs.open_file(&d, name).unwrap();
+            let mut got = vec![0; want.len()];
+            assert_eq!(fs.read_at(&d, &mut f, 0, &mut got).unwrap(), want.len(), "{name}");
+            assert!(got == *want, "{name}");
+            assert!(f.chain.len() == want.len().div_ceil(512), "{name}: {} clusters", f.chain.len());
+        }
+    }
+}
+
+#[test]
 fn partition_tables() {
     for (gpt, kind) in [(false, "MBR #1 type 0x01"), (true, "GPT #1 'VEILOS'")] {
         let d = images::partitioned(gpt);
@@ -211,6 +246,38 @@ fn partition_tables() {
 }
 
 // -----| programs |-----
+
+#[test]
+fn relocation_blocks_in_any_order() {
+    use hosttests::exec::image::*;
+    struct F(Vec<u8>);
+    impl ImageFile for F {
+        fn read_at(&self, off: u64, b: &mut [u8]) -> Option<usize> {
+            let r = self.0.get(off as usize..).unwrap_or_default();
+            let n = r.len().min(b.len());
+            b[..n].copy_from_slice(&r[..n]);
+            Some(n)
+        }
+    }
+    // Page 2, page 0, and page 2 again: the later one counts.
+    let mut t = Vec::new();
+    for (page, at) in [(0x2000u32, 0x10u16), (0, 0x20), (0x2000, 0x30)] {
+        t.extend(page.to_le_bytes());
+        t.extend(12u32.to_le_bytes());
+        t.extend((10 << 12 | at).to_le_bytes());
+        t.extend(0u16.to_le_bytes());
+    }
+    let size = t.len() as u32;
+    let secs = [Sec { va: 0x3000, vsize: size, raw_ptr: 0, raw_size: size, chars: 0 }];
+    let f = F(t);
+    let relocs = index_relocs(&f, &secs, Some((0x3000, size)));
+    for (page, places) in [(0, vec![0x20]), (0x1000, vec![]), (0x2000, vec![0x30]), (0x4000, vec![])] {
+        let mut bytes = [0u8; 4096];
+        apply_relocs(&f, &secs, &relocs, 0x55, page, &mut bytes);
+        let moved: Vec<usize> = (0..4096).filter(|&i| bytes[i] != 0).collect();
+        assert_eq!(moved, places, "page {page:#x}");
+    }
+}
 
 #[test]
 fn a_program_image() {

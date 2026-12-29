@@ -982,6 +982,18 @@ fn set_event(proc: &Process, h: u64, prev: u64, set: bool) -> NtStatus {
 
 // -----| run-time loading |-----
 
+/// Run `f`, which loads into `proc`, the caller's process, with turns for
+/// others. The caller holds its linker, and no spinlock.
+fn with_mem<R>(proc: &Process, f: impl FnOnce(&mut crate::exec::modules::Mem<x86_64::structures::paging::OffsetPageTable<'static>, crate::mm::memory::GlobalFrameAllocator>) -> R) -> R {
+    let mut mapper = unsafe { crate::mm::memory::get_mapper() };
+    let mut fa = crate::mm::memory::GlobalFrameAllocator;
+    // On the process's list afterwards, which is a spinlock's.
+    let mut pages = alloc::vec::Vec::new();
+    let r = crate::sched::kthread::taking_turns(|| f(&mut crate::exec::modules::Mem { mapper: &mut mapper, fa: &mut fa, pages: &mut pages, vad: Some(&proc.vad) }));
+    proc.mapped_pages.lock().append(&mut pages);
+    r
+}
+
 /// VEIL_LOAD_DLL(name*, name_chars, base_out*, inits*, inits_capacity, count_out*,
 /// dirs, image section or 0).
 fn load_dll(proc: &Process, name: u64, chars: u64, base_out: u64, inits: u64) -> NtStatus {
@@ -1001,13 +1013,10 @@ fn load_dll(proc: &Process, name: u64, chars: u64, base_out: u64, inits: u64) ->
     };
     let mut linker = proc.linker.lock();
     let Some(linker) = linker.as_mut() else { return status::DLL_NOT_FOUND };
-    let mut mapper = unsafe { crate::mm::memory::get_mapper() };
-    let mut fa = crate::mm::memory::GlobalFrameAllocator;
-    let mut pages = proc.mapped_pages.lock();
-    let mut mem = crate::exec::modules::Mem { mapper: &mut mapper, fa: &mut fa, pages: &mut pages };
-    // What the process already uses, so a DLL's preferred base isn't taken over it.
-    linker.taken = proc.vad.lock().ranges();
-    let (base, calls) = match linker.load_at_runtime(&mut mem, &name, dirs as u32, image) {
+    // A large DLL, and those it needs, take a while: others have their turns
+    // meanwhile. Only the linker is locked, which is made for that.
+    let loaded = with_mem(proc, |mem| linker.load_at_runtime(mem, &name, dirs as u32, image));
+    let (base, calls) = match loaded {
         Ok(r) => r,
         Err(s) => {
             crate::trace_println!("[MODULES] pid {}: LoadLibrary({}) failed: {:#x}", proc.pid, name, s as u32);
@@ -1050,11 +1059,8 @@ fn get_proc_address(proc: &Process, base: u64, name: u64, out: u64) -> NtStatus 
     };
     let mut linker = proc.linker.lock();
     let Some(linker) = linker.as_mut() else { return status::PROCEDURE_NOT_FOUND };
-    let mut mapper = unsafe { crate::mm::memory::get_mapper() };
-    let mut fa = crate::mm::memory::GlobalFrameAllocator;
-    let mut pages = proc.mapped_pages.lock();
-    let mut mem = crate::exec::modules::Mem { mapper: &mut mapper, fa: &mut fa, pages: &mut pages };
-    match linker.proc_address(&mut mem, base, symbol.as_deref(), name as u16) {
+    // (Following a forwarder can load a DLL.)
+    match with_mem(proc, |mem| linker.proc_address(mem, base, symbol.as_deref(), name as u16)) {
         Some(addr) => {
             if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
                 crate::trace_println!("[MODULES] pid {}: GetProcAddress({:#x}, {}) = {:#x}", proc.pid, base, symbol.as_deref().unwrap_or("#"), addr);

@@ -528,21 +528,28 @@ impl Console {
     /// cursor's (or the last written, if later).
     fn shown_lines(&self) -> Vec<String> {
         let a = self.active();
-        let b = a.buf.lock();
-        let text = |y: usize| -> String {
-            let s: String = (0..b.width).map(|x| b.cell(x, y)).filter(|c| !c.is_trail())
-                .map(|c| char::from_u32(c.ch).unwrap_or('\u{FFFD}')).collect();
-            s.trim_end().into()
+        let shows = |c: &crate::nt::conbuf::Cell| !c.is_trail() && !char::from_u32(c.ch).is_some_and(char::is_whitespace);
+        let (first, last) = {
+            let b = a.buf.lock();
+            let row = |cell: Option<usize>| cell.map(|i| i / b.width);
+            let last = row(b.cells.iter().rposition(shows)).map_or(b.cursor.1, |y| y.max(b.cursor.1));
+            (row(b.cells.iter().position(shows)).unwrap_or(last), last)
         };
-        let mut last = b.cursor.1;
-        for y in (0..b.height).rev() {
-            if !text(y).is_empty() {
-                last = last.max(y);
+        // A long history takes a while: others have their turns between rows,
+        // and may write or change the buffer's size.
+        let mut lines: Vec<String> = Vec::new();
+        for y in first..=last {
+            if y % 32 == 0 {
+                crate::sched::kthread::turn();
+            }
+            let b = a.buf.lock();
+            if y >= b.height {
                 break;
             }
+            let s: String = (0..b.width).map(|x| b.cell(x, y)).filter(|c| !c.is_trail())
+                .map(|c| char::from_u32(c.ch).unwrap_or('\u{FFFD}')).collect();
+            lines.push(s.trim_end().into());
         }
-        let first = (0..=last).find(|&y| !text(y).is_empty()).unwrap_or(last);
-        let mut lines: Vec<String> = (first..=last).map(text).collect();
         while lines.last().is_some_and(|l| l.is_empty()) {
             lines.pop();
         }

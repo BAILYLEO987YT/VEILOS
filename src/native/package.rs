@@ -236,8 +236,8 @@ fn in_use(folder: &str) -> Option<(u32, String)> {
         if !p.is_alive() {
             continue;
         }
-        let paths = p.linker.lock().as_ref().map(|l| l.module_paths()).unwrap_or_default();
-        if paths.iter().any(|m| m.to_ascii_lowercase().starts_with(&prefix)) {
+        // (Not from its linker, which it may hold for long: this holds IO.)
+        if crate::nt::demand::code_files(p.cr3).iter().any(|f| f.path().to_ascii_lowercase().starts_with(&prefix)) {
             return Some((p.pid, p.name.clone()));
         }
     }
