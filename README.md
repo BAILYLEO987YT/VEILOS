@@ -102,11 +102,19 @@ To test the mesh/cluster networking, [`run_dual.ps1`](run_dual.ps1) starts two V
 > [!WARNING]
 > Test builds are for trying out changes. They may not work or be stable, so don't use one as your everyday version.
 
-Every push to a branch other than `main` builds test disk images: the **Test images** workflow ([`test-images.yml`](.github/workflows/test-images.yml)), which also runs by hand from the Actions tab for any branch. Open the run, download the artifact under *Artifacts* (or `gh run download -R BAILYLEO987YT/VEILOS <run-id>`), and write one image to a USB stick with Rufus (DD mode) or `dd`:
+Every push to a branch other than `main` builds test disk images: the **Test images** workflow ([`test-images.yml`](.github/workflows/test-images.yml)), which also runs by hand from the Actions tab for any branch. Open the run, download the artifact under *Artifacts* (or `gh run download -R BAILYLEO987YT/VEILOS <run-id>`), and write one image to a USB stick:
 
 - `veilos-uefi-disk.img`: UEFI PCs, with Secure Boot off;
 - `veilos-bios-disk.img`: BIOS/CSM PCs;
 - `veilos-uefi-ram.img`, `veilos-bios-ram.img`: the system loaded into memory (changes are lost), for when VEILOS can't reach the stick.
+
+On Windows, [`tools/writestick.ps1`](tools/writestick.ps1) writes the image and reads it back to check it. It **erases the stick**, and shows you which one first:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\writestick.ps1 "C:\path\to\veilos-uefi-disk.img"
+```
+
+It only writes to USB disks; with more than one connected, add `-Disk N` to say which. Rufus (DD mode) or, on Linux, `dd` works too.
 
 Nothing reaches `main` or the release until the branch is merged. To build the same images locally: `sh tools/build.sh --disk 4G` (and `--ramdisk 128M`), output in `target/x86_64-unknown-none/debug/`.
 
