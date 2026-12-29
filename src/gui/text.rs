@@ -123,6 +123,35 @@ pub fn draw(face: Face, s: &str, x: i32, y: i32, color: Color) -> i32 {
     }
 }
 
+/// Draw `s` as a grid of cells `cell_w` pixels wide, its capitals centred on
+/// `centre_y`: Face::Mono at any size, in the monospaced family `family` if
+/// there is one of that name.
+pub fn draw_cells(s: &str, x: i32, centre_y: i32, cell_w: i32, family: &str, color: Color) {
+    if s.is_empty() || cell_w <= 0 {
+        return;
+    }
+    let drawn = with_text(|canvas, glyphs, lib| {
+        let named = if family.is_empty() { None } else { lib.pick(family, 400, false).filter(|f| is_mono(f)) };
+        let f = named.or_else(|| mono_font(lib))?;
+        let adv = f.advance(f.glyph_index('M')) as u32;
+        if adv == 0 {
+            return None;
+        }
+        let style = TextStyle::q6(cell_w as u32 * 64 * f.units_per_em as u32 / adv).cells(cell_w * 64);
+        let baseline = f.baseline_for_centre(centre_y, style.size_q6);
+        let c = crate::gfx::render2d::Color32::rgb(color.r, color.g, color.b);
+        font::draw_text_with(canvas, glyphs, f, &lib.fallbacks(), s, x, baseline, c, 255, &style);
+        Some(())
+    }).flatten();
+    if drawn.is_none() && x >= 0 && centre_y >= 4 {
+        // No fonts: the bitmap one, a character a cell.
+        for (i, ch) in s.chars().enumerate() {
+            let mut b = [0u8; 4];
+            crate::gui::ui::draw_string_atomic(ch.encode_utf8(&mut b), (x + i as i32 * cell_w) as usize, (centre_y - 4) as usize, color);
+        }
+    }
+}
+
 /// How many grid cells `s` takes (a wide character two: font::cell_width).
 pub fn cols(s: &str) -> usize {
     s.chars().map(font::cell_width).sum()

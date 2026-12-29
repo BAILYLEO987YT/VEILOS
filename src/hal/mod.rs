@@ -262,7 +262,8 @@ pub fn power_down_idle() {
     }
 }
 
-/// A Windows driver (nt/ntos/pnp.rs) takes device `id`: only if no VEILOS
+/// A Windows driver (nt/ntos/pnp.rs), or one found by the firmware's tables
+/// (drivers/touchpad), takes device `id`: only if no VEILOS
 /// driver has it. Woken to D0 first, as `bind_one` does.
 pub fn claim(id: usize, driver: &'static str) -> bool {
     let mut devices = DEVICES.lock();
@@ -275,7 +276,7 @@ pub fn claim(id: usize, driver: &'static str) -> bool {
     }
     d.driver = Some(driver);
     d.state = DeviceState::Bound;
-    crate::serial_println!("[HAL] {} {:?} -> {} (Windows driver)", d.location(), d.class, driver);
+    crate::serial_println!("[HAL] {} {:?} -> {}", d.location(), d.class, driver);
     true
 }
 

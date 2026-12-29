@@ -41,6 +41,7 @@ mod ring;
 mod selfcheck;
 mod thread;
 pub mod ui;
+pub use ui::builtin;
 pub mod package;
 pub mod vault;
 

@@ -186,6 +186,16 @@ pub fn flush_everywhere(cr3: u64) -> bool {
     crate::arch::smp::flush_others(cr3)
 }
 
+/// Pages of the kernel's own, which every address space has, were taken away:
+/// make every CPU forget them, as `flush_everywhere`.
+#[must_use]
+pub fn flush_kernel_everywhere() -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        flush_here();
+        crate::arch::smp::flush_all_others()
+    })
+}
+
 /// The page-table entries that hold something in [start, end) of the tables at
 /// `cr3`, in order, until `f` returns false. Tables that aren't there are
 /// stepped over whole, so an empty terabyte costs a thousand steps. Slots

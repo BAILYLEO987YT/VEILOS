@@ -229,6 +229,9 @@ pub fn drivers() -> Vec<DriverChoice> {
         };
         out.push(DriverChoice { kind: Kind::Veilos, name: String::from(name), about: String::from(about), off: false });
     }
+    if crate::drivers::touchpad::present() {
+        out.push(DriverChoice { kind: Kind::Veilos, name: String::from("touchpad"), about: String::from("touchpad (off: a plain mouse, without scrolling)"), off: false });
+    }
     for (file, methods) in crate::security::signin::installed() {
         let about = if methods.is_empty() { String::from("Windows driver") } else { format!("Windows driver, sign-in method {}", methods) };
         out.push(DriverChoice { kind: Kind::Windows, name: windows_name(&file), about, off: false });

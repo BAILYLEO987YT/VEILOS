@@ -60,7 +60,8 @@ pub fn sys_info(op: u64, out: u64, size: u64) -> NtStatus {
             status::SUCCESS
         }
         1 if size >= 16 => {
-            let free = crate::mm::memory::available_frame_count() as u64 * 4096;
+            // What a program can have of it.
+            let free = crate::mm::memory::available_frame_count().saturating_sub(crate::mm::memory::left_for_heap()) as u64 * 4096;
             let total = crate::mm::memory::total_frame_count() as u64 * 4096;
             unsafe {
                 (out as *mut u64).write_unaligned(total.max(free));

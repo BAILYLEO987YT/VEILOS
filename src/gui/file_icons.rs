@@ -7,25 +7,7 @@ use alloc::string::String;
 use crate::gfx::graphics::Color;
 use crate::gui::gui_toolkit::{ColorPalette, Rect, Renderer};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind {
-    Folder,
-    /// ".." in a File Manager: the folder above.
-    Up,
-    Text,
-    Image,
-    Program,
-    /// DLLs and drivers.
-    Library,
-    Script,
-    Archive,
-    Audio,
-    Video,
-    /// A disk or volume image.
-    Disk,
-    Pdf,
-    Other,
-}
+pub use crate::gui::icon_rules::Kind;
 
 /// The extension, upper-cased, if the name has one ("" if not).
 fn ext(name: &str) -> String {
@@ -94,9 +76,68 @@ const LINE: Color = Color { r: 150, g: 156, b: 176 };
 const FOLDER_BACK: Color = Color { r: 214, g: 160, b: 60 };
 const FOLDER_FRONT: Color = Color { r: 244, g: 196, b: 92 };
 
+/// `a` with `t` percent of `b` in it.
+fn mix(a: Color, b: Color, t: u32) -> Color {
+    let m = |x: u8, y: u8| ((x as u32 * (100 - t) + y as u32 * t) / 100) as u8;
+    Color { r: m(a.r, b.r), g: m(a.g, b.g), b: m(a.b, b.b) }
+}
+
+/// The icon of the file or folder `name` as the user has it: the icon rule
+/// for it, if there is one (userland::file_prefs), else with `thumbs` a
+/// picture's thumbnail once it's made, else its kind's. `path` is asked for
+/// only when it's needed; `bytes` and `mtime` are the file's.
+pub fn draw_entry(r: &Renderer, path: impl Fn() -> String, name: &str, is_dir: bool, bytes: u64, mtime: i64, thumbs: bool,
+                  x: i32, y: i32, size: i32, p: ColorPalette) {
+    use crate::gui::icon_rules::Icon;
+    let mut kind = kind_of(name, is_dir);
+    let mut tint = None;
+    let prefs = crate::userland::file_prefs::get();
+    // ".." is the way up, not a folder to dress.
+    let look = if prefs.rules.is_empty() || kind == Kind::Up { None } else {
+        crate::gui::icon_rules::look(&prefs.rules, &path(), name, kind)
+    };
+    if let Some(look) = look {
+        match &look.icon {
+            Some(Icon::Picture(pic)) => {
+                if let Some(t) = prefs.picture(pic) {
+                    crate::gui::thumbs::draw_small(&t, x, y, size);
+                    return;
+                }
+                // Not made yet, or gone: the usual icon.
+            }
+            Some(Icon::Builtin(k)) => kind = *k,
+            None => {}
+        }
+        tint = look.color.map(|(r, g, b)| Color { r, g, b });
+    } else if thumbs && !is_dir && crate::gui::thumbs::is_picture(name) {
+        if let Some(t) = crate::gui::thumbs::get(&path(), bytes, mtime) {
+            crate::gui::thumbs::draw(&t, x, y, size);
+            return;
+        }
+    }
+    draw_tinted(r, kind, tint, x, y, size, p);
+}
+
 /// Draw `kind`'s icon in the square at (x, y), `size` pixels (a multiple
 /// of 16 draws exactly; others are rounded down).
 pub fn draw(r: &Renderer, kind: Kind, x: i32, y: i32, size: i32, p: ColorPalette) {
+    draw_tinted(r, kind, None, x, y, size, p);
+}
+
+/// The same in a colour of the user's: a folder, or a file's page, in
+/// `tint`, its edges darker.
+pub fn draw_tinted(r: &Renderer, kind: Kind, tint: Option<Color>, x: i32, y: i32, size: i32, p: ColorPalette) {
+    const BLACK: Color = Color { r: 0, g: 0, b: 0 };
+    const WHITE: Color = Color { r: 255, g: 255, b: 255 };
+    // The usual colours, or those made from the tint. The lines on a dark
+    // page are lighter than it, so they show.
+    let (page_c, edge, fold, line, back, front) = match tint {
+        None => (PAGE, PAGE_EDGE, FOLD, LINE, FOLDER_BACK, FOLDER_FRONT),
+        Some(t) => {
+            let dark = (t.r as u32 * 299 + t.g as u32 * 587 + t.b as u32 * 114) / 1000 < 90;
+            (t, mix(t, BLACK, 35), mix(t, WHITE, 45), if dark { mix(t, WHITE, 45) } else { mix(t, BLACK, 45) }, mix(t, BLACK, 25), t)
+        }
+    };
     let u = (size / 16).max(1);
     // Centred if `size` isn't a multiple of 16.
     let (x, y) = (x + (size - u * 16) / 2, y + (size - u * 16) / 2);
@@ -105,16 +146,16 @@ pub fn draw(r: &Renderer, kind: Kind, x: i32, y: i32, size: i32, p: ColorPalette
     };
     // A page with a folded corner: most files start from it.
     let page = || {
-        fill(3, 1, 10, 14, PAGE_EDGE);
-        fill(4, 2, 8, 12, PAGE);
-        fill(10, 1, 3, 3, PAGE_EDGE);
-        fill(10, 2, 2, 2, FOLD);
+        fill(3, 1, 10, 14, edge);
+        fill(4, 2, 8, 12, page_c);
+        fill(10, 1, 3, 3, edge);
+        fill(10, 2, 2, 2, fold);
     };
     match kind {
         Kind::Folder | Kind::Up => {
-            fill(1, 3, 6, 2, FOLDER_BACK);
-            fill(1, 4, 14, 10, FOLDER_BACK);
-            fill(1, 6, 14, 8, FOLDER_FRONT);
+            fill(1, 3, 6, 2, back);
+            fill(1, 4, 14, 10, back);
+            fill(1, 6, 14, 8, front);
             if kind == Kind::Up {
                 // An arrow pointing up.
                 let a = Color { r: 90, g: 60, b: 10 };
@@ -126,7 +167,7 @@ pub fn draw(r: &Renderer, kind: Kind, x: i32, y: i32, size: i32, p: ColorPalette
         Kind::Text => {
             page();
             for (i, w) in [6, 6, 6, 4].iter().enumerate() {
-                fill(5, 5 + i as i32 * 2, *w, 1, LINE);
+                fill(5, 5 + i as i32 * 2, *w, 1, line);
             }
         }
         Kind::Image => {
@@ -137,12 +178,12 @@ pub fn draw(r: &Renderer, kind: Kind, x: i32, y: i32, size: i32, p: ColorPalette
             fill(7, 8, 4, 3, Color { r: 50, g: 120, b: 64 });
         }
         Kind::Program => {
-            fill(1, 2, 14, 12, PAGE_EDGE);
-            fill(2, 5, 12, 8, PAGE);
+            fill(1, 2, 14, 12, edge);
+            fill(2, 5, 12, 8, page_c);
             fill(2, 3, 12, 2, p.accent);
-            fill(11, 3, 2, 1, PAGE);
-            fill(4, 7, 4, 1, LINE);
-            fill(4, 9, 6, 1, LINE);
+            fill(11, 3, 2, 1, page_c);
+            fill(4, 7, 4, 1, line);
+            fill(4, 9, 6, 1, line);
         }
         Kind::Library => {
             page();
@@ -150,7 +191,7 @@ pub fn draw(r: &Renderer, kind: Kind, x: i32, y: i32, size: i32, p: ColorPalette
             fill(6, 6, 4, 4, g);
             fill(7, 5, 2, 6, g);
             fill(5, 7, 6, 2, g);
-            fill(7, 7, 2, 2, PAGE);
+            fill(7, 7, 2, 2, page_c);
         }
         Kind::Script => {
             page();
@@ -159,7 +200,7 @@ pub fn draw(r: &Renderer, kind: Kind, x: i32, y: i32, size: i32, p: ColorPalette
             fill(6, 7, 1, 1, c);
             fill(5, 8, 1, 1, c);
             fill(8, 8, 3, 1, c);
-            fill(5, 11, 6, 1, LINE);
+            fill(5, 11, 6, 1, line);
         }
         Kind::Archive => {
             page();
@@ -182,23 +223,23 @@ pub fn draw(r: &Renderer, kind: Kind, x: i32, y: i32, size: i32, p: ColorPalette
             fill(6, 6, 1, 5, c);
             fill(7, 7, 1, 3, c);
             fill(8, 8, 1, 1, c);
-            fill(5, 12, 6, 1, LINE);
+            fill(5, 12, 6, 1, line);
         }
         Kind::Disk => {
-            fill(2, 4, 12, 9, PAGE_EDGE);
-            fill(3, 5, 10, 7, Color { r: 200, g: 204, b: 214 });
-            fill(4, 6, 8, 2, Color { r: 170, g: 176, b: 190 });
+            fill(2, 4, 12, 9, edge);
+            fill(3, 5, 10, 7, tint.unwrap_or(Color { r: 200, g: 204, b: 214 }));
+            fill(4, 6, 8, 2, tint.map_or(Color { r: 170, g: 176, b: 190 }, |t| mix(t, BLACK, 20)));
             fill(10, 10, 2, 1, p.success);
         }
         Kind::Pdf => {
             // Lines of text, and a red band across the foot.
             page();
-            fill(5, 5, 5, 1, LINE);
-            fill(5, 7, 6, 1, LINE);
+            fill(5, 5, 5, 1, line);
+            fill(5, 7, 6, 1, line);
             fill(2, 9, 12, 4, Color { r: 206, g: 54, b: 50 });
-            fill(4, 10, 2, 2, PAGE);
-            fill(7, 10, 2, 2, PAGE);
-            fill(10, 10, 2, 2, PAGE);
+            fill(4, 10, 2, 2, page_c);
+            fill(7, 10, 2, 2, page_c);
+            fill(10, 10, 2, 2, page_c);
         }
         Kind::Other => page(),
     }

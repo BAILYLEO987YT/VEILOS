@@ -4,5 +4,8 @@ version = "0.1.0"
 edition = "2021"
 description = "VEILOS comdlg32.dll: the common dialogs: open and save, find and replace, fonts"
 
+[dependencies]
+nt_abi = { path = "../nt_abi" }
+
 [lib]
 crate-type = ["cdylib"]

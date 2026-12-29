@@ -308,21 +308,51 @@ pub static CLIP_Y:  AtomicI32 = AtomicI32::new(0);
 pub static CLIP_X2: AtomicI32 = AtomicI32::new(1024); // exclusive right edge
 pub static CLIP_Y2: AtomicI32 = AtomicI32::new(768);  // exclusive bottom edge
 
+/// The part of the screen being drawn (x, y, right, bottom): every clip stays
+/// inside it. All of it, except while a frame draws only what changed
+/// (gui::damage).
+static LIMIT: [AtomicI32; 4] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(i32::MAX), AtomicI32::new(i32::MAX)];
+
+/// (x, y, right, bottom), on the screen.
+fn limit_edges() -> [i32; 4] {
+    let [x, y, x2, y2] = [0, 1, 2, 3].map(|i| LIMIT[i].load(AtomicOrd::Relaxed));
+    [x.max(0), y.max(0), x2.min(screen_w() as i32), y2.min(screen_h() as i32)]
+}
+
+pub fn limit() -> crate::gfx::render2d::IRect {
+    let [x, y, x2, y2] = limit_edges();
+    crate::gfx::render2d::IRect::new(x, y, (x2 - x).max(0), (y2 - y).max(0))
+}
+
+/// Draw nothing outside `r` until `limit_reset`. Resets the clip to it.
+pub fn limit_set(r: crate::gfx::render2d::IRect) {
+    for (slot, v) in LIMIT.iter().zip([r.x, r.y, r.right(), r.bottom()]) {
+        slot.store(v, AtomicOrd::Relaxed);
+    }
+    clip_reset();
+}
+
+pub fn limit_reset() {
+    limit_set(crate::gfx::render2d::IRect::new(0, 0, i32::MAX, i32::MAX));
+}
+
 /// Set the clip rectangle.  All subsequent draw_*_atomic calls will be
 /// constrained to this region until clip_reset() is called.
 pub fn clip_set(x: i32, y: i32, w: u32, h: u32) {
-    CLIP_X .store(x,                    AtomicOrd::Relaxed);
-    CLIP_Y .store(y,                    AtomicOrd::Relaxed);
-    CLIP_X2.store(x + w as i32,         AtomicOrd::Relaxed);
-    CLIP_Y2.store(y + h as i32,         AtomicOrd::Relaxed);
+    let [lx, ly, lx2, ly2] = limit_edges();
+    let (cx, cy) = (x.max(lx), y.max(ly));
+    CLIP_X .store(cx, AtomicOrd::Relaxed);
+    CLIP_Y .store(cy, AtomicOrd::Relaxed);
+    CLIP_X2.store(x.saturating_add(w as i32).min(lx2).max(cx), AtomicOrd::Relaxed);
+    CLIP_Y2.store(y.saturating_add(h as i32).min(ly2).max(cy), AtomicOrd::Relaxed);
 }
 
-/// Reset the clip rectangle to the full screen (no clipping).
+/// Reset the clip rectangle to all that is being drawn: the full screen, or
+/// the part a frame is limited to.
 pub fn clip_reset() {
-    CLIP_X .store(0,              AtomicOrd::Relaxed);
-    CLIP_Y .store(0,              AtomicOrd::Relaxed);
-    CLIP_X2.store(screen_w() as i32, AtomicOrd::Relaxed);
-    CLIP_Y2.store(screen_h() as i32, AtomicOrd::Relaxed);
+    for (slot, v) in [&CLIP_X, &CLIP_Y, &CLIP_X2, &CLIP_Y2].into_iter().zip(limit_edges()) {
+        slot.store(v, AtomicOrd::Relaxed);
+    }
 }
 
 // -----| double buffering subsystem |-----

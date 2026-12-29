@@ -218,6 +218,8 @@ unsafe extern "system" fn show(this: This, owner: Hwnd) -> HResult {
                 initial_name: s.name[at..].to_vec(),
                 results: Vec::new(),
                 com: this,
+                face: false,
+                face_seq: 0,
             })
         })
     };
@@ -467,6 +469,7 @@ unsafe extern "system" fn set_name(this: This, text: *const u16) -> HResult {
         let window = with(this, |s| s.window);
         if hr == S_OK && window != 0 {
             crate::set_text(window, crate::ID_NAME, &wstr(text));
+            crate::face::changed(window);
         }
         hr
     }

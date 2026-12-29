@@ -115,6 +115,16 @@ pub fn draw(t: &Thumb, x: i32, y: i32, box_px: i32) {
     crate::gui::ui::draw_decoded_rgb_ext(&t.rgba, t.w, t.h, 4, x + (box_px - w) / 2, y + (box_px - h) / 2, w, h);
 }
 
+/// The same, where the square may be much smaller than `t` (a 16 px icon):
+/// each pixel is the average of those it covers, so thin lines stay.
+pub fn draw_small(t: &Thumb, x: i32, y: i32, box_px: i32) {
+    if t.w <= box_px && t.h <= box_px {
+        draw(t, x, y, box_px);
+    } else {
+        draw(&shrink_to(&t.rgba, t.w, t.h, 4, box_px), x, y, box_px);
+    }
+}
+
 /// Keep the cache to CACHE_SLOTS: drop the least recently drawn (not one
 /// still waiting for the worker).
 fn evict(c: &mut Cache) {
@@ -240,22 +250,25 @@ pub fn shrink_to(px: &[u8], w: i32, h: i32, ch: usize, max: i32) -> Thumb {
         let (y0, y1) = ((ty * h / th) as usize, (((ty + 1) * h / th) as usize).max((ty * h / th) as usize + 1));
         for tx in 0..tw {
             let (x0, x1) = ((tx * w / tw) as usize, (((tx + 1) * w / tw) as usize).max((tx * w / tw) as usize + 1));
-            let mut sum = [0u32; 4];
-            let mut n = 0u32;
+            // Colours count by how solid their pixel is: a clear pixel's
+            // colour (often black) would darken the edges.
+            let mut sum = [0u64; 4];
+            let mut n = 0u64;
             for y in y0..y1.min(h as usize) {
                 let row = y * w as usize;
                 for x in x0..x1.min(w as usize) {
                     let o = (row + x) * ch;
                     if o + ch > px.len() { continue; }
-                    sum[0] += px[o] as u32;
-                    sum[1] += px[o + 1] as u32;
-                    sum[2] += px[o + 2] as u32;
-                    sum[3] += if ch >= 4 { px[o + 3] as u32 } else { 255 };
+                    let a = if ch >= 4 { px[o + 3] as u64 } else { 255 };
+                    sum[0] += px[o] as u64 * a;
+                    sum[1] += px[o + 1] as u64 * a;
+                    sum[2] += px[o + 2] as u64 * a;
+                    sum[3] += a;
                     n += 1;
                 }
             }
-            let n = n.max(1);
-            rgba.extend_from_slice(&[(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8, (sum[3] / n) as u8]);
+            let a = sum[3].max(1);
+            rgba.extend_from_slice(&[(sum[0] / a) as u8, (sum[1] / a) as u8, (sum[2] / a) as u8, (sum[3] / n.max(1)) as u8]);
         }
     }
     Thumb { w: tw, h: th, rgba }

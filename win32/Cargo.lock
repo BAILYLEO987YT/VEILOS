@@ -9,6 +9,9 @@ version = "0.1.0"
 [[package]]
 name = "comdlg32"
 version = "0.1.0"
+dependencies = [
+ "nt_abi",
+]
 
 [[package]]
 name = "d3d10"

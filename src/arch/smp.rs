@@ -1274,8 +1274,8 @@ pub fn least_loaded_in(mask: u64) -> Option<usize> {
 ///
 /// Each pass it helps with any posted `workers::for_each` batch, gives the
 /// CPU to a thread that waits for it, takes over one that waits for its turn
-/// on another CPU, and otherwise halts until an interrupt: the
-/// 1 ms LAPIC tick or a wake IPI from `wake_aps`. A running process is preempted back to this loop every slice (the AP timer
+/// on another CPU, and otherwise halts until an interrupt: its timer's, when
+/// something is due (arch/rest.rs), or a wake IPI. A running process is preempted back to this loop every slice (the AP timer
 /// handler calls `kthread::preempt_from_timer`), so batches never wait
 /// behind it for long. APs used to run one process to completion here and
 /// do nothing else.
@@ -1289,23 +1289,32 @@ pub fn park_and_wait_for_work() -> ! {
         }
         // A reserved CPU runs only its app's threads: no batches.
         let reserved = reserved_by(cpu) != 0;
-        if !reserved && crate::sched::workers::help() {
-            continue;
+        if !reserved && crate::sched::workers::pending() {
+            crate::sched::kthread::leave_lookout(cpu);
+            if crate::sched::workers::help() {
+                continue;
+            }
         }
         if crate::sched::kthread::idle_yield() {
             continue;
         }
-        IDLE_APS.fetch_or(1u64 << cpu, Ordering::AcqRel);
+        // (A reserved CPU takes nobody's threads: no use asking it to.)
+        if !reserved {
+            IDLE_APS.fetch_or(1u64 << cpu, Ordering::AcqRel);
+        }
         if crate::sched::kthread::take_waiting(0) {
             IDLE_APS.fetch_and(!(1u64 << cpu), Ordering::AcqRel);
             continue;
         }
         x86_64::instructions::interrupts::disable();
-        if !reserved && crate::sched::workers::pending() {
+        // With interrupts off, so that whoever asks something of this CPU from
+        // here on wakes it from the sleep: what came before is looked for now.
+        let asked = !reserved && (crate::sched::workers::pending() || IDLE_APS.load(Ordering::Acquire) & (1u64 << cpu) == 0);
+        if asked || crate::sys::sleep::freeze_requested() {
             x86_64::instructions::interrupts::enable();
         } else {
             let t0 = unsafe { core::arch::x86_64::_rdtsc() };
-            crate::arch::cpupower::idle();
+            crate::arch::cpupower::idle(None);
             crate::sched::kthread::note_idle(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
         }
         IDLE_APS.fetch_and(!(1u64 << cpu), Ordering::AcqRel);
@@ -1325,6 +1334,11 @@ pub fn wake_idle_ap() {
             wake_cpu(cpu);
         }
     }
+}
+
+/// Is there an AP with nothing to do?
+pub fn any_idle_ap() -> bool {
+    IDLE_APS.load(Ordering::Acquire) != 0
 }
 
 /// Wake every other CPU from `hlt` (fixed IPI on the AP timer vector, whose
@@ -1427,6 +1441,16 @@ static FLUSH_DONE: [core::sync::atomic::AtomicU64; MAX_CPUS] = [const { core::sy
 /// them, before this returns. False if one never answered.
 #[must_use]
 pub fn flush_others(cr3: u64) -> bool {
+    flush_those(|cpu| crate::mm::address_space::loaded_on(cpu, cr3))
+}
+
+/// Every other CPU, whatever page tables it's on: for the kernel's pages.
+#[must_use]
+pub fn flush_all_others() -> bool {
+    flush_those(|_| true)
+}
+
+fn flush_those(on: impl Fn(usize) -> bool) -> bool {
     core::sync::atomic::fence(Ordering::SeqCst);
     let online = CPU_ONLINE.load(Ordering::Acquire);
     if online.count_ones() <= 1 {
@@ -1436,7 +1460,7 @@ pub fn flush_others(cr3: u64) -> bool {
     let mut waiting = 0u64;
     let mut ticket = [0u64; MAX_CPUS];
     for cpu in (0..MAX_CPUS).filter(|&c| c != me && online & (1 << c) != 0) {
-        if crate::mm::address_space::loaded_on(cpu, cr3) {
+        if on(cpu) {
             ticket[cpu] = FLUSH_ASKED[cpu].fetch_add(1, Ordering::SeqCst) + 1;
             waiting |= 1 << cpu;
             let id = unsafe { (*percpu_ptr(cpu)).apic_id } as u32;
@@ -1763,12 +1787,44 @@ pub fn start_bsp_tick() -> bool {
     if LAPIC_BASE.load(Ordering::Relaxed) == 0 {
         return false;
     }
+    unsafe { lapic_write(LAPIC_TIMER_DIVIDE, LAPIC_DIVIDE_16) };
+    timer_every_ms();
+    true
+}
+
+/// The BSP's LAPIC timer off (masked): the PIT ticks after all.
+pub fn stop_bsp_tick() {
     unsafe {
-        lapic_write(LAPIC_TIMER_DIVIDE, LAPIC_DIVIDE_16);
-        lapic_write(LAPIC_TIMER_LVT, 0x20000 | crate::arch::interrupts::InterruptIndex::Timer as u32); // periodic
+        lapic_write(LAPIC_TIMER_LVT, 1 << 16 | timer_vector());
+        lapic_write(LAPIC_TIMER_INITIAL, 0);
+    }
+}
+
+/// The LAPIC timer's rate was measured.
+pub fn lapic_timer_calibrated() -> bool {
+    LAPIC_TICKS_PER_MS.load(Ordering::Relaxed) != 0
+}
+
+/// The vector of this CPU's timer interrupt.
+fn timer_vector() -> u32 {
+    if cpu_index() == 0 { crate::arch::interrupts::InterruptIndex::Timer as u32 } else { crate::arch::interrupts::AP_TIMER_VECTOR as u32 }
+}
+
+/// This CPU's timer interrupt every millisecond.
+pub fn timer_every_ms() {
+    unsafe {
+        lapic_write(LAPIC_TIMER_LVT, 0x20000 | timer_vector()); // periodic
         lapic_write(LAPIC_TIMER_INITIAL, lapic_timer_ticks_per_ms());
     }
-    true
+}
+
+/// This CPU's timer interrupt once, in `us` microseconds (arch/rest.rs).
+pub fn timer_once(us: u64) {
+    let counts = (us * lapic_timer_ticks_per_ms() as u64).div_ceil(1000).clamp(1, u32::MAX as u64);
+    unsafe {
+        lapic_write(LAPIC_TIMER_LVT, timer_vector()); // one-shot
+        lapic_write(LAPIC_TIMER_INITIAL, counts as u32);
+    }
 }
 
 /// Send an EOI to the LAPIC on the current CPU.

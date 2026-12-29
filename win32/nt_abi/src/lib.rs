@@ -209,6 +209,7 @@ pub mod status {
     pub const NO_MEMORY: NtStatus = 0xC000_0017u32 as i32;
     pub const ACCESS_DENIED: NtStatus = 0xC000_0022u32 as i32;
     pub const BUFFER_TOO_SMALL: NtStatus = 0xC000_0023u32 as i32;
+    pub const NO_MORE_ENTRIES: NtStatus = 0x8000_001Au32 as i32;
     pub const OBJECT_TYPE_MISMATCH: NtStatus = 0xC000_0024u32 as i32;
     pub const OBJECT_NAME_INVALID: NtStatus = 0xC000_0033u32 as i32;
     pub const OBJECT_NAME_NOT_FOUND: NtStatus = 0xC000_0034u32 as i32;
@@ -660,7 +661,73 @@ pub mod sys {
     pub const NT_MAP_VIEW_OF_SECTION_EX: u32 = BASE + 157;
     /// NtUnmapViewOfSectionEx(process, base, flags).
     pub const NT_UNMAP_VIEW_OF_SECTION_EX: u32 = BASE + 158;
-    pub const END: u32 = BASE + 159;
+    /// VEIL_FILE_PICKER(op, dialog, arg*): Open, Save As and Select Folder
+    /// shown as the File Manager (`picker`).
+    pub const VEIL_FILE_PICKER: u32 = BASE + 159;
+    pub const END: u32 = BASE + 160;
+}
+
+/// VEIL_FILE_PICKER: a comdlg32 dialog shown as a File Manager window, its
+/// face. `dialog` is a window of the caller's.
+pub mod picker {
+    /// arg: State*. What the face shows. The first one makes it and takes the
+    /// dialog off the screen (NOT_SUPPORTED: it can't, the dialog stays).
+    pub const SET: u64 = 0;
+    /// arg: Action*. What the user did next (NO_MORE_ENTRIES: nothing).
+    pub const TAKE: u64 = 1;
+    /// arg: 1 while the dialog asks something in a window of its own, else 0.
+    pub const BUSY: u64 = 2;
+
+    /// Posted to the dialog when there's something to TAKE.
+    pub const MESSAGE: u32 = 0x0400 + 0x5056;
+
+    pub const FOLDERS: u32 = 1;
+    pub const MULTI: u32 = 2;
+    pub const SAVE: u32 = 4;
+
+    /// Strings end with a NUL. `filters` is `filter_count` pairs of them: what
+    /// a filter is called, and its patterns; `filter` counts from 0.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct State {
+        pub size: u32,
+        pub flags: u32,
+        /// The last Action the dialog has taken (0: none).
+        pub seq: u32,
+        pub filter: u32,
+        pub filter_count: u32,
+        pub reserved: u32,
+        pub title: *const u16,
+        pub ok: *const u16,
+        pub label: *const u16,
+        pub folder: *const u16,
+        pub name: *const u16,
+        pub filters: *const u16,
+    }
+
+    /// `chars`: in, the room at `text`; out, how much of it was used, or is
+    /// needed (BUFFER_TOO_SMALL).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Action {
+        pub kind: u32,
+        pub seq: u32,
+        pub index: u32,
+        pub chars: u32,
+        pub text: *mut u16,
+    }
+
+    /// The folder `text` was gone into.
+    pub const FOLDER: u32 = 1;
+    /// The filter `index` was chosen.
+    pub const TYPE: u32 = 2;
+    /// `"one" "two"` were selected (their names are in the name box now).
+    pub const SELECT: u32 = 3;
+    /// The name box has `text` in it.
+    pub const NAME: u32 = 4;
+    /// The button that opens or saves, with `text` in the name box.
+    pub const OK: u32 = 5;
+    pub const CANCEL: u32 = 6;
 }
 
 /// VEIL_USER_SENT's ops: SendMessage to another process's window, and the
