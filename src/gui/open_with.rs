@@ -7,7 +7,7 @@
 //!    kept in their home folder (`/home/<user>/file_types.cfg`).
 //! 3. A program registered for it in the registry, as Windows installers do
 //!    (`HKCR\.ext` names a ProgID; its `shell\open\command` is run).
-//! 4. VEILOS's own: text in the Text Editor, pictures in the viewer, sound
+//! 4. VEILOS's own: an .msi package in Windows Installer, text in the Text Editor, pictures in the viewer, sound
 //!    in Music, a PDF in the PDF viewer, a batch file in /cmd.exe if the
 //!    user has put one there (VEILOS has none), else in the Text Editor.
 //! 5. A file with no extension whose start reads as text: the Text Editor.
@@ -59,6 +59,8 @@ const TEXT_MAX: u64 = 8 << 20;
 const VIEW_MAX: u64 = 32 << 20;
 /// How much of a file is read to tell whether it's text, and shown by Bytes.
 const SNIFF: usize = 4096;
+/// Windows Installer (win32/msi), which installs an .msi package.
+const MSIEXEC: &str = "/system/msiexec.exe";
 /// What the viewer decodes (MediaViewer::prepare and its paint).
 const VIEWER_EXTS: &[&str] = &["BMP", "TGA", "PNG", "JPG", "JPEG", "GIF", "VMV"];
 
@@ -126,6 +128,7 @@ fn handler_label(h: &Handler) -> String {
         Handler::Pdf => String::from("PDF Viewer"),
         Handler::Zip => String::from("Zip archives"),
         Handler::Bytes => String::from("Bytes (hex view)"),
+        Handler::Program { exe, .. } if exe.eq_ignore_ascii_case(MSIEXEC) => String::from("Windows Installer"),
         Handler::Program { exe, .. } => program_label(exe),
     }
 }
@@ -147,6 +150,7 @@ fn builtin(ext: &str) -> Option<Handler> {
             Some(Handler::Program { exe: String::from("/cmd.exe"), args: String::from("/c \"%1\"") })
         }
         "BAT" | "CMD" | "VSH" | "SH" | "PS1" => Some(Handler::Editor),
+        "MSI" if is_file(MSIEXEC) => Some(Handler::Program { exe: String::from(MSIEXEC), args: String::from("/i \"%1\"") }),
         _ if crate::gui::file_icons::kind_of(&format!("x.{}", ext), false) == crate::gui::file_icons::Kind::Text => {
             Some(Handler::Editor)
         }
