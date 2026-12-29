@@ -130,8 +130,10 @@ Since 2026-12-29. `sys/cooling.rs` looks every 2 s, from CPU 0's executor; `sys/
 
 Not done: `_PSV` (slowing the processor before a fan is needed), fans with speeds (`_FSL`), AMD,
 Intel Arc and later NVIDIA cards' temperatures, and fan speeds. `tools/hosttests` tests the rules, and
-`tools/thermal_test/run.py` all of it in QEMU, on made-up firmware. No AMD processor or NVIDIA card
-has been read on real hardware yet.
+`tools/thermal_test/run.py` all of it in QEMU, on made-up firmware. On the test PC (2026-12-29)
+the GTX 745 reads 24 C at start and 44 to 49 C after; its two zones are placeholders (no controller
+behind them, so `_TMP` gives a constant 27.8 and 29.8 C, and `_ON` of their fans reaches nothing). No AMD
+processor has been read yet.
 
 ### Sleep, network cards and Wake-on-LAN
 
