@@ -4069,6 +4069,8 @@ pub struct TerminalEmulator {
     background: bool,
     /// Hosted and on show: where its text is on the screen.
     text_at: Option<Rect>,
+    /// The cursor blinked, and terminal_app hasn't marked it yet.
+    blinked: bool,
 }
 
 /// Where a terminal's output is on screen (TerminalEmulator::sel_geometry).
@@ -4188,6 +4190,7 @@ impl TerminalEmulator {
             hosted: None,
             background: false,
             text_at: None,
+            blinked: false,
         }
     }
 
@@ -4616,7 +4619,7 @@ impl TerminalEmulator {
 
     /// The cursor blinked: the command line's strip (a console program's
     /// cursor may be anywhere in the window).
-    fn draw_cursor_again(&self) {
+    fn draw_cursor_again(&mut self) {
         use crate::gui::damage;
         if self.live_console().is_some() {
             return damage::window(self.window_id);
@@ -4624,7 +4627,9 @@ impl TerminalEmulator {
         // In the VSH window (terminal_app) the command line may be on any
         // line, and a tab that isn't shown has none.
         if self.hosted.is_some() {
-            if let Some(at) = self.text_at { damage::window_part(self.window_id, damage::irect(at)); }
+            // Its window marks it, once it knows where that is now: `text_at`
+            // is where it was, if the window just opened or moved.
+            self.blinked = true;
             return;
         }
         let rect = DESKTOP_WM.try_lock().and_then(|wm| wm.windows.iter().find(|w| w.id == self.window_id).map(|w| w.rect));
