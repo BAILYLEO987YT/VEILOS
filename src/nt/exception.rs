@@ -386,7 +386,7 @@ extern "C" fn deliver(r: &mut Registers) {
     }
     let pid = proc.as_ref().map_or(0, |p| p.pid);
 
-    let base = (t.rsp.wrapping_sub(FRAME_SIZE)) & !0xF;
+    let base = frame_place(t);
     if dispatcher == 0 || !crate::mm::memory::user_ptr_writable(base, FRAME_SIZE as usize) {
         // Why it can't take it: a native app (no ntdll) has no dispatcher.
         let why = if dispatcher == 0 {
@@ -430,11 +430,23 @@ extern "C" fn deliver(r: &mut Registers) {
     write_frame(fx, t, base, dispatcher, code, address, params, nparams);
 }
 
+/// Where the exception's frame goes: below the interrupted code's stack, or,
+/// for 32-bit code, on the 64-bit stack it was entered from (nt_abi::wow).
+fn frame_place(t: &Trap) -> u64 {
+    let mut rsp = t.rsp;
+    if t.cs as u16 == nt_abi::wow::CODE32 {
+        // (GS is still the program's: nothing on the way from ring 3 here
+        // changes it.)
+        unsafe { core::arch::asm!("mov {}, gs:[{at}]", out(reg) rsp, at = const nt_abi::wow::TEB_STACK, options(nostack, readonly)) };
+    }
+    rsp.wrapping_sub(FRAME_SIZE) & !0xF
+}
+
 /// Send exception `code`, raised where `r` is, to the running program. False:
 /// it has nobody to take it, or no room.
 pub fn send(r: &mut Registers, code: u32) -> bool {
     let dispatcher = crate::sched::process::PROCESSOR.lock().get_active().map_or(0, |p| p.exception_dispatcher.load(Ordering::Acquire));
-    let base = r.trap.rsp.wrapping_sub(FRAME_SIZE) & !0xF;
+    let base = frame_place(&r.trap);
     if dispatcher == 0 || !crate::mm::memory::user_ptr_writable(base, FRAME_SIZE as usize) {
         return false;
     }
@@ -483,6 +495,7 @@ fn write_frame(fx: &[u8; 512], t: &mut Trap, base: u64, dispatcher: u64, code: u
     // Back to user mode in the dispatcher, single-stepping off, and strings
     // going forwards, as compiled code takes for granted.
     t.rip = dispatcher;
+    t.cs = nt_abi::wow::CODE64 as u64;
     t.rsp = base;
     t.rflags &= !0x500;
 }

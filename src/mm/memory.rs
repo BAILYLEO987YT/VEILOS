@@ -98,7 +98,7 @@ pub fn map_page_checked(
     // A user page in a slot shared with the kernel would appear in the kernel
     // and in every process (see address_space).
     if flags.contains(x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE)
-        && crate::mm::address_space::is_kernel_slot(page.start_address().as_u64())
+        && crate::mm::address_space::is_shared(crate::mm::address_space::active(), page.start_address().as_u64())
     {
         crate::serial_println!(
             "[MEM] refusing user mapping at {:#X}: shared kernel slot",
@@ -405,7 +405,7 @@ pub fn map_large(addr: u64, phys: u64, flags: x86_64::structures::paging::PageTa
     if addr & (LARGE_PAGE - 1) != 0 || phys & (LARGE_PAGE - 1) != 0 {
         return Err("not 2 MiB aligned");
     }
-    if crate::mm::address_space::is_kernel_slot(addr) {
+    if crate::mm::address_space::is_shared(crate::mm::address_space::active(), addr) {
         return Err("user mapping in a kernel-shared slot");
     }
     let mut mapper = unsafe { get_mapper() };

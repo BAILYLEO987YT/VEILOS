@@ -171,6 +171,13 @@ pub fn apply_relocs(file: &impl ImageFile, sections: &[Sec], relocs: &Relocs, de
                 let v = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()).wrapping_add(delta as u32);
                 bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
             }
+            // (The four bytes after the value may be past the end of the file.)
+            HIGHLOW => {
+                if let Some(v) = moved_dword(file, sections, rva + off as u32, delta) {
+                    let n = bytes.len() - off;
+                    bytes[off..].copy_from_slice(&v.to_le_bytes()[..n]);
+                }
+            }
             _ => {}
         }
     }
@@ -184,6 +191,12 @@ pub fn apply_relocs(file: &impl ImageFile, sections: &[Sec], relocs: &Relocs, de
                 bytes[..n].copy_from_slice(&v.to_le_bytes()[8 - n..]);
             }
         }
+        if e >> 12 == HIGHLOW && off + 4 > PAGE as usize {
+            if let Some(v) = moved_dword(file, sections, before + off as u32, delta) {
+                let n = off + 4 - PAGE as usize;
+                bytes[..n].copy_from_slice(&v.to_le_bytes()[4 - n..]);
+            }
+        }
     }
 }
 
@@ -192,6 +205,13 @@ fn moved_value(file: &impl ImageFile, sections: &[Sec], rva: u32, delta: u64) ->
     let mut b = [0u8; 8];
     let from = rva_to_file(sections, rva)?;
     matches!(file.read_at(from, &mut b), Some(8)).then(|| u64::from_le_bytes(b).wrapping_add(delta))
+}
+
+/// The same for a 32-bit image's.
+fn moved_dword(file: &impl ImageFile, sections: &[Sec], rva: u32, delta: u64) -> Option<u32> {
+    let mut b = [0u8; 4];
+    let from = rva_to_file(sections, rva)?;
+    matches!(file.read_at(from, &mut b), Some(4)).then(|| u32::from_le_bytes(b).wrapping_add(delta as u32))
 }
 
 // -----| tables, in the mapped image |-----
@@ -270,7 +290,9 @@ impl Mapped {
 
     /// (rva, size) of data directory `index`.
     pub fn data_dir(&self, index: u64) -> Option<(u32, u32)> {
-        let d = self.u32(0x3C)? as u64 + 24 + 112 + index * 8;
+        let opt = self.u32(0x3C)? as u64 + 24;
+        // (A 32-bit image's optional header is shorter before them.)
+        let d = opt + if self.u16(opt)? == 0x10B { 96 } else { 112 } + index * 8;
         Some((self.u32(d)?, self.u32(d + 4)?))
     }
 
