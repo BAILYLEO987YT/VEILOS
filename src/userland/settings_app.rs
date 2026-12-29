@@ -73,6 +73,7 @@ const NARROW: i32 = 620;
 /// is made again. (Not what changes by itself while something is typed.)
 const LAID_OUT_BY: &[&str] = &[
     "admin", "confirmed", "wifi", "dhcp", "dns_auto", "many_displays", "scales", "sound", "text_sizes", "my_lock_own", "update_next",
+    "update_back",
 ];
 const SECOND: u64 = 1000;
 const SLOW: u64 = 10 * SECOND;
@@ -499,6 +500,11 @@ impl Settings {
             "stop" => "Stop",
             _ => "Look for updates",
         });
+        // Test builds, and the way back from one. Asked for already: the
+        // button is Restart now.
+        self.put("update_test", VValue::Boolean(crate::sys::update::wants_test()));
+        let back = if next == "restart" { None } else { crate::sys::update::previous() };
+        self.say("update_back", back.unwrap_or_default());
     }
 
     // -----| showing |-----
@@ -750,6 +756,8 @@ impl Settings {
                 next => { call("update_step", &[text(next)]); }
             },
             "update_cancel" => { call("update_step", &[text("cancel")]); }
+            "update_test" => { call("update_step", &[text(if crate::sys::update::wants_test() { "test-off" } else { "test-on" })]); }
+            "update_back" => { call("update_step", &[text("back")]); }
 
             // Everyone's accounts and rules (administrators).
             "confirm" => { call("request_elevation", &[]); }

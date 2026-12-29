@@ -647,6 +647,14 @@ function page_system() {
     } else {
         add element.label(Help, parent: u, help: "An administrator can look for updates.");
     }
+    if (now[admin]) {
+        var t = setting(c, "Test builds", "Newer and less tested than releases. The VEILOS from before one is kept, to go back to.");
+        switch(t, "update_test", "update_test", "");
+        if (now[update_back] != "") {
+            var b = setting(c, "The VEILOS from before this test build", "Your files, programs and settings stay.");
+            button(b, "Go back to " + now[update_back], "update_back", "");
+        }
+    }
 
     c = card("How it runs");
     var m = setting(c, "Performance Mode", "Faster, with fewer checks between programs. Off is Security Mode.");
