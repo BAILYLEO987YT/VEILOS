@@ -1116,10 +1116,32 @@ struct ScaleCache {
     /// Keys seen once but not yet cached (see the policy note above). Two entries, round-robin.
     seen: [Option<ScaleKey>; 2],
     seen_next: usize,
+    /// `scale_cache_tick`: when it last looked, and `clock` then.
+    looked_ms: u64,
+    looked_clock: u64,
 }
 
 static SCALE_CACHE: Mutex<ScaleCache> =
-    Mutex::new(ScaleCache { slots: [None, None], clock: 0, seen: [None, None], seen_next: 0 });
+    Mutex::new(ScaleCache { slots: [None, None], clock: 0, seen: [None, None], seen_next: 0, looked_ms: 0, looked_clock: 0 });
+
+/// Let go of scaled copies not drawn for ten seconds (a picture viewer closed:
+/// one stayed until two other pictures were drawn). From the desktop's loop.
+pub fn scale_cache_tick(ms: u64) {
+    let Some(mut cache) = SCALE_CACHE.try_lock() else { return };
+    let cache = &mut *cache;
+    if ms.wrapping_sub(cache.looked_ms) < 10_000 {
+        return;
+    }
+    cache.looked_ms = ms;
+    let since = core::mem::replace(&mut cache.looked_clock, cache.clock);
+    if cache.slots.iter().flatten().any(|i| i.stamp <= since) {
+        // A recorded copy may still point into one.
+        crate::gfx::lgpu::dl_flush();
+        for s in cache.slots.iter_mut().filter(|s| s.as_ref().is_some_and(|i| i.stamp <= since)) {
+            *s = None;
+        }
+    }
+}
 
 fn scale_key(pixels: &[u8], width: i32, height: i32, channels: usize, tw: i32, th: i32) -> ScaleKey {
     let n = pixels.len();
@@ -1182,7 +1204,7 @@ fn build_scaled(pixels: &[u8], width: i32, height: i32, channels: usize, tw: i32
 
 /// Copy the visible part of a cached image into `dst` (a screen_w() x screen_h() back buffer),
 /// honouring the clip rectangle exactly like the per-pixel path.
-fn blit_scaled(img: &ScaledImage, x: i32, y: i32, tw: i32, th: i32,
+fn blit_scaled(px: &[u32], opaque: bool, x: i32, y: i32, tw: i32, th: i32,
                cx: i32, cy: i32, cx2: i32, cy2: i32, dst: &mut [u32]) {
     let left  = cx.max(x).max(0);
     let right = cx2.min(x + tw).min(screen_w() as i32);
@@ -1193,10 +1215,10 @@ fn blit_scaled(img: &ScaledImage, x: i32, y: i32, tw: i32, th: i32,
         let py = y + r;
         if py < cy || py >= cy2 || py >= screen_h() as i32 { continue; }
         let s0 = (r as usize) * (tw as usize) + c0;
-        let src = &img.px[s0..s0 + n];
+        let src = &px[s0..s0 + n];
         let d0 = (py as usize) * screen_w() + left as usize;
         let d = &mut dst[d0..d0 + n];
-        if img.opaque {
+        if opaque {
             d.copy_from_slice(src);
         } else {
             for (dp, &sp) in d.iter_mut().zip(src.iter()) {
@@ -1271,6 +1293,13 @@ fn draw_scaled_cached(pixels: &[u8], width: i32, height: i32, channels: usize,
         None => return false,
     };
 
+    draw_copy(&img.px, img.opaque, x, y, tw, th, cx, cy, cx2, cy2)
+}
+
+/// Draw `px`, `tw` x `th` pixels ready to be copied, at (x, y) inside the clip.
+/// `opaque`: none of them is `SCALED_TRANSPARENT`. False if there's nothing to
+/// draw into.
+fn draw_copy(px: &[u32], opaque: bool, x: i32, y: i32, tw: i32, th: i32, cx: i32, cy: i32, cx2: i32, cy2: i32) -> bool {
     // Same destination selection as the per-pixel path.
     let direct = PAINTER_ACTIVE.load(AtomicOrd::Acquire);
     if direct {
@@ -1283,14 +1312,14 @@ fn draw_scaled_cached(pixels: &[u8], width: i32, height: i32, channels: usize,
         let y1 = cy2.min(y + th).min(screen_h() as i32);
         if x0 < x1 && y0 < y1 {
             let src = crate::gfx::lgpu::Surface {
-                ptr: img.px.as_ptr() as *mut u32, width: tw as usize, height: th as usize, stride: tw as usize,
+                ptr: px.as_ptr() as *mut u32, width: tw as usize, height: th as usize, stride: tw as usize,
             };
             let op = crate::gfx::lgpu::Op::Copy {
                 src,
                 src_x: (x0 - x) as usize,
                 src_y: (y0 - y) as usize,
                 dst: crate::gfx::lgpu::Rect::new(x0 as usize, y0 as usize, x1 as usize, y1 as usize),
-                transparent: if img.opaque { None } else { Some(SCALED_TRANSPARENT) },
+                transparent: if opaque { None } else { Some(SCALED_TRANSPARENT) },
             };
             if !crate::gfx::lgpu::dl_record(op) {
                 crate::gfx::lgpu::execute(&[op], &target);
@@ -1301,11 +1330,87 @@ fn draw_scaled_cached(pixels: &[u8], width: i32, height: i32, channels: usize,
     let mut bb_lock = BACK_BUFFER.lock();
     if let Some(ref mut v) = *bb_lock {
         if v.len() >= screen_w() * screen_h() {
-            blit_scaled(img, x, y, tw, th, cx, cy, cx2, cy2, &mut v[..]);
+            blit_scaled(px, opaque, x, y, tw, th, cx, cy, cx2, cy2, &mut v[..]);
             return true;
         }
     }
     false
+}
+
+// -----| the wallpaper, as it is on a display |-----
+
+/// A picture fitted to a display once, so that drawing it is a copy and the
+/// picture itself needn't stay in memory (gui/desktop.rs): 3 MB on a
+/// 1024 x 768 display, where the wallpaper VEILOS comes with is 14.5 MB.
+pub struct Fitted {
+    pub w: u32,
+    pub h: u32,
+    opaque: bool,
+    px: alloc::vec::Vec<u32>,
+}
+
+impl Fitted {
+    /// What a `w` x `h` display shows of a decoded picture: `places` is asked
+    /// to give each place (x, y, width, height) it's drawn at. The pixels are
+    /// those `draw_decoded_rgb_ext` would draw there. None if it would take
+    /// more than both 16 MiB and what the picture does, or there's no memory.
+    pub fn new(pixels: &[u8], width: i32, height: i32, channels: usize, w: u32, h: u32,
+               places: impl FnOnce(&mut dyn FnMut(i32, i32, i32, i32))) -> Option<Self> {
+        let total = (w as usize).checked_mul(h as usize)?;
+        if width <= 0 || height <= 0 || channels < 3 || total == 0 || (total > SCALE_CACHE_MAX_PIXELS && total * 4 > pixels.len()) {
+            return None;
+        }
+        let mut px: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        px.try_reserve_exact(total).ok()?;
+        px.resize(total, SCALED_TRANSPARENT);
+        let mut columns: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
+        columns.try_reserve_exact(w as usize).ok()?;
+        let row_bytes = width as usize * channels;
+        places(&mut |x, y, tw, th| {
+            let (x0, x1) = (x.max(0), (x + tw).min(w as i32));
+            let (y0, y1) = (y.max(0), (y + th).min(h as i32));
+            if x0 >= x1 || y0 >= y1 {
+                return;
+            }
+            // Where each column comes from: one division a column, not one a pixel.
+            columns.clear();
+            columns.extend((x0..x1).map(|c| ((c - x) as i64 * width as i64 / tw as i64) as usize * channels));
+            for r in y0..y1 {
+                let from = ((r - y) as i64 * height as i64 / th as i64) as usize * row_bytes;
+                let Some(src) = pixels.get(from..from + row_bytes) else { break };
+                let at = r as usize * w as usize + x0 as usize;
+                for (d, &c) in px[at..at + columns.len()].iter_mut().zip(&columns) {
+                    let p = &src[c..c + channels];
+                    if channels >= 4 && p[3] < 128 {
+                        continue;
+                    }
+                    // Framebuffer is BGRX.
+                    *d = p[2] as u32 | (p[1] as u32) << 8 | (p[0] as u32) << 16;
+                }
+            }
+        });
+        let opaque = !px.contains(&SCALED_TRANSPARENT);
+        Some(Self { w, h, opaque, px })
+    }
+
+    /// As a decoded picture with 4 channels: for when the file it came from
+    /// can't be read any more.
+    pub fn to_rgba(&self) -> alloc::vec::Vec<u8> {
+        self.px.iter().flat_map(|&p| [(p >> 16) as u8, (p >> 8) as u8, p as u8, if p == SCALED_TRANSPARENT { 0 } else { 255 }]).collect()
+    }
+
+    /// Draw it with its top left corner at (x, y), inside the clip.
+    pub fn draw(&self, x: i32, y: i32) {
+        let clip = |c: &core::sync::atomic::AtomicI32| c.load(AtomicOrd::Relaxed).max(0);
+        draw_copy(&self.px, self.opaque, x, y, self.w as i32, self.h as i32, clip(&CLIP_X), clip(&CLIP_Y), clip(&CLIP_X2), clip(&CLIP_Y2));
+    }
+}
+
+impl Drop for Fitted {
+    fn drop(&mut self) {
+        // A recorded copy may still point into it.
+        crate::gfx::lgpu::dl_flush();
+    }
 }
 
 pub fn draw_decoded_rgb_ext(pixels: &[u8], width: i32, height: i32, channels: usize, x: i32, y: i32, tw: i32, th: i32) {
