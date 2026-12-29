@@ -656,9 +656,22 @@ pub fn init_frame_allocator(memory_map: &'static [bootloader_api::info::MemoryRe
         let start = (r.start + 4095) & !4095;
         let end = r.end & !4095;
         if end <= start { continue; }
+        // One after another is one range. UEFI firmware describes memory in
+        // many small pieces: an 8 GB PC's filled the table before the 6 GB
+        // above 4 GiB came up, and they were never used.
+        if let Some(last) = usable[..usable_count].last_mut().filter(|l| l.1 == start) {
+            last.1 = end;
+            continue;
+        }
         if usable_count == MAX_USABLE_RANGES {
+            // Go without the smallest.
+            let least = (0..MAX_USABLE_RANGES).min_by_key(|&i| usable[i].1 - usable[i].0).unwrap_or(0);
+            let mut out = (start, end);
+            if usable[least].1 - usable[least].0 < end - start {
+                core::mem::swap(&mut usable[least], &mut out);
+            }
             crate::serial_println!("[MEM] WARN: more than {} usable regions; ignoring {:#X}..{:#X}",
-                MAX_USABLE_RANGES, start, end);
+                MAX_USABLE_RANGES, out.0, out.1);
             continue;
         }
         usable[usable_count] = (start, end);
