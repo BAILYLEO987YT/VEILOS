@@ -1,0 +1,239 @@
+//! What fingers on a touchpad mean: one moves the pointer, two scroll, a tap
+//! clicks (two fingers: the right button), a tap and then a touch drags, and
+//! the pad's own button clicks (with two fingers on it, or in its right
+//! corner: the right button). As Windows' touchpads do by default, the page
+//! goes with the fingers: moved down, they show what's further up.
+//!
+//! Whole numbers only (micrometres and milliseconds); no hardware here, so
+//! that the host tests can move fingers.
+
+pub const FINGERS: usize = 5;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Contact {
+    /// The same as long as this finger stays down.
+    pub id: i32,
+    /// From the pad's left and top edges, in micrometres.
+    pub x: i32,
+    pub y: i32,
+    pub down: bool,
+    /// False: the pad takes it for a palm.
+    pub sure: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Frame {
+    pub now: u64,
+    pub contacts: [Option<Contact>; FINGERS],
+    pub button: bool,
+}
+
+/// What a mouse would have said. `scroll`: 120ths of a wheel's notch, towards
+/// the user positive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Said {
+    pub dx: i32,
+    pub dy: i32,
+    pub scroll: i32,
+    pub left: bool,
+    pub right: bool,
+}
+
+/// A tap is no longer than this (ms), and moves no further (micrometres).
+const TAP_MS: u64 = 180;
+const TAP_UM: i32 = 1500;
+/// After a tap the button stays down so long, for a touch to drag with it.
+const DRAG_MS: u64 = 180;
+/// Two fingers move so far before they scroll.
+const SCROLL_FROM_UM: i32 = 1000;
+/// So far is one step: a third of a notch, which is a line in most programs.
+/// (Many scroll at least a line for each message, however little it says.)
+const STEP_UM: i32 = 2700;
+const STEP: i32 = 40;
+/// Nothing heard for so long: nobody's touching it any more. (A finger that
+/// stays is reported all the time.)
+const SILENCE_MS: u64 = 250;
+/// Pointer pixels for each millimetre: slowly moved, and at most. It grows
+/// with the speed (micrometres in a millisecond, about mm in a hundredth).
+const SLOW: i32 = 6;
+const FAST: i32 = 30;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Drag {
+    No,
+    /// Tapped: the button is down until then, or a touch.
+    Until(u64),
+    /// Touched again after a tap: down until that ends.
+    Held,
+}
+
+#[derive(Clone, Copy)]
+struct Seen {
+    id: i32,
+    x: i32,
+    y: i32,
+}
+
+pub struct Gestures {
+    seen: [Option<Seen>; FINGERS],
+    heard: u64,
+    /// This touch: since when, the most fingers, how far in all, and whether
+    /// it can still be a tap.
+    since: u64,
+    most: usize,
+    moved: i32,
+    tap: bool,
+    scrolling: bool,
+    /// Below a pixel, and below a step.
+    rest: (i32, i32),
+    rest_scroll: i32,
+    /// The pad's button: which it is while it's down.
+    pressed: Option<bool>,
+    drag: Drag,
+    /// A tap with two fingers: the right button, until then.
+    right_until: Option<u64>,
+    /// The pad's width and height.
+    size: (i32, i32),
+}
+
+impl Gestures {
+    /// For a pad so wide and high (micrometres).
+    pub fn new(size: (i32, i32)) -> Self {
+        Gestures {
+            seen: [None; FINGERS], heard: 0, since: 0, most: 0, moved: 0, tap: false, scrolling: false, rest: (0, 0), rest_scroll: 0,
+            pressed: None, drag: Drag::No, right_until: None, size,
+        }
+    }
+
+    /// Is something going on: a finger down, or a button to let go?
+    pub fn busy(&self) -> bool {
+        self.fingers() > 0 || self.pressed.is_some() || matches!(self.drag, Drag::Until(_)) || self.right_until.is_some()
+    }
+
+    fn fingers(&self) -> usize {
+        self.seen.iter().flatten().count()
+    }
+
+    fn said(&self) -> Said {
+        Said {
+            left: self.pressed == Some(false) || self.drag != Drag::No,
+            right: self.pressed == Some(true) || self.right_until.is_some(),
+            ..Default::default()
+        }
+    }
+
+    /// Time has passed with nothing from the pad.
+    pub fn quiet(&mut self, now: u64) -> Said {
+        if (self.fingers() > 0 || self.pressed.is_some()) && now.saturating_sub(self.heard) > SILENCE_MS {
+            self.tap = false;
+            return self.frame(&Frame { now, ..Default::default() });
+        }
+        self.pass(now);
+        self.said()
+    }
+
+    fn pass(&mut self, now: u64) {
+        if matches!(self.drag, Drag::Until(t) if now >= t) {
+            self.drag = Drag::No;
+        }
+        if self.right_until.is_some_and(|t| now >= t) {
+            self.right_until = None;
+        }
+    }
+
+    pub fn frame(&mut self, f: &Frame) -> Said {
+        let took = f.now.saturating_sub(self.heard).clamp(5, 50) as i32;
+        self.heard = f.now;
+        self.pass(f.now);
+        let was = self.seen;
+        let before = self.fingers();
+        let mut n = 0;
+        self.seen = [None; FINGERS];
+        for c in f.contacts.iter().flatten().filter(|c| c.down && c.sure) {
+            self.seen[n] = Some(Seen { id: c.id, x: c.x, y: c.y });
+            n += 1;
+        }
+
+        if before == 0 && n > 0 {
+            (self.since, self.most, self.moved, self.tap, self.scrolling) = (f.now, 0, 0, true, false);
+            (self.rest, self.rest_scroll) = ((0, 0), 0);
+            if self.drag != Drag::No {
+                self.drag = Drag::Held;
+            }
+        }
+        self.most = self.most.max(n);
+
+        // The button: which one is decided as it goes down.
+        match (f.button, self.pressed) {
+            (true, None) => {
+                let corner = n == 1 && self.seen[0].is_some_and(|s| s.x > self.size.0 / 2 && s.y > self.size.1 * 4 / 5);
+                self.pressed = Some(n >= 2 || corner);
+                (self.tap, self.drag) = (false, Drag::No);
+            }
+            (false, Some(_)) => self.pressed = None,
+            _ => {}
+        }
+
+        // How far the fingers that were there before went, on average. One
+        // that has just come or gone moves nothing.
+        let (mut dx, mut dy, mut same) = (0, 0, 0);
+        if n == before {
+            for s in self.seen.iter().flatten() {
+                if let Some(o) = was.iter().flatten().find(|o| o.id == s.id) {
+                    dx += s.x - o.x;
+                    dy += s.y - o.y;
+                    same += 1;
+                }
+            }
+        }
+        let mut out = Said::default();
+        if same > 0 {
+            (dx, dy) = (dx / same, dy / same);
+            let far = dx.abs().max(dy.abs());
+            self.moved = self.moved.saturating_add(far);
+            if self.moved > TAP_UM {
+                self.tap = false;
+            }
+            // While the button's down a second finger only presses it.
+            if n == 1 || self.pressed.is_some() || self.drag == Drag::Held {
+                let gain = (SLOW + far / took / 4).min(FAST);
+                let one = |rest: &mut i32, d: i32| {
+                    let t = *rest + d * gain;
+                    *rest = t % 1000;
+                    t / 1000
+                };
+                (out.dx, out.dy) = (one(&mut self.rest.0, dx), one(&mut self.rest.1, dy));
+            } else if n == 2 {
+                if !self.scrolling && self.moved > SCROLL_FROM_UM {
+                    self.scrolling = true;
+                    self.tap = false;
+                } else if self.scrolling {
+                    let t = self.rest_scroll - dy;
+                    self.rest_scroll = t % STEP_UM;
+                    out.scroll = t / STEP_UM * STEP;
+                }
+            }
+        }
+
+        if n == 0 && before > 0 {
+            let tapped = self.tap && f.now.saturating_sub(self.since) <= TAP_MS;
+            self.drag = match (tapped, self.most) {
+                // After a tap and a drag that was none, this is the second of
+                // two: up for a moment, or it'd be one long press.
+                (true, 1) if self.drag == Drag::Held => {
+                    out.right = self.pressed == Some(true) || self.right_until.is_some();
+                    self.drag = Drag::Until(f.now + DRAG_MS);
+                    return out;
+                }
+                (true, 1) => Drag::Until(f.now + DRAG_MS),
+                _ => Drag::No,
+            };
+            if tapped && self.most == 2 {
+                self.right_until = Some(f.now + 30);
+            }
+        }
+        let buttons = self.said();
+        (out.left, out.right) = (buttons.left, buttons.right);
+        out
+    }
+}

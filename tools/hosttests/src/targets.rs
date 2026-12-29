@@ -28,7 +28,10 @@ pub static TARGETS: &[Target] = &[
     Target { name: "kept", files: &["src/security/kept.rs"], run: kept, seeds: || vec![sys_kept_seed()], words: &["@crc=", "\n"], max_len: 1 << 11, fixed: false },
     Target { name: "browser", files: &["src/sys/browser/pgp.rs", "src/sys/browser/release.rs"], run: browser, seeds: browser_seeds, words: &["-----BEGIN PGP SIGNATURE-----\n\n", "=", "tag/v", "VEILOS browser 1\n"], max_len: 1 << 11, fixed: false },
     Target { name: "wpa", files: &["src/drivers/net/wpa.rs"], run: wpa, seeds: wpa_seeds, words: &[], max_len: 1 << 11, fixed: false },
+    Target { name: "hidreport", files: &["src/drivers/usb/hid_report.rs"], run: hid_report, seeds: || MOUSE_REPORTS.iter().map(|d| [&[d.len() as u8], *d, &[1, 2, 3, 4, 5, 6]].concat()).collect(), words: &[], max_len: 1 << 9, fixed: false },
+    Target { name: "touchpad", files: &["src/drivers/touchpad/device.rs", "src/drivers/touchpad/gestures.rs"], run: touchpad, seeds: touchpad_seeds, words: &[], max_len: 1 << 10, fixed: false },
     Target { name: "sbc", files: &["src/drivers/usb/sbc.rs"], run: sbc, seeds: || vec![[&[2, 1, 0, 53][..], &[0x55; 512]].concat(), vec![0, 0, 1, 250]], words: &[], max_len: 1 << 11, fixed: false },
+    Target { name: "meshmap", files: &["src/net/mesh_map.rs"], run: meshmap, seeds: || vec![crate::mesh_map::encode(Some([1; 8]), &[([2; 8], crate::mesh_map::Kind::Cable), ([3; 8], crate::mesh_map::Kind::Through)])], words: &[], max_len: 1 << 11, fixed: false },
     Target { name: "pci", files: &["src/hal/pci.rs"], run: pci, seeds: pci_seeds, words: &[], max_len: 1 << 13, fixed: true },
 ];
 
@@ -761,6 +764,117 @@ pub fn wpa(d: &[u8]) {
     }
 }
 
+/// Report descriptors: a mouse as they come from the shop (five buttons, 12
+/// bits of movement, a wheel, report 1), and QEMU's.
+pub const MOUSE_REPORTS: &[&[u8]] = &[
+    &[
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x85, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01,
+        0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0xF8, 0x26,
+        0xFF, 0x07, 0x75, 0x0C, 0x95, 0x02, 0x81, 0x06, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0, 0xC0,
+    ],
+    &[
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x95, 0x05,
+        0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F,
+        0x75, 0x08, 0x95, 0x03, 0x81, 0x06, 0xC0, 0xC0,
+    ],
+];
+
+pub fn hid_report(d: &[u8]) {
+    use crate::drivers::usb::hid_report::{Descriptor, Mouse};
+    // A descriptor, and after a byte that says how long it is, a report.
+    let Some((&n, d)) = d.split_first() else { return };
+    let (desc, report) = d.split_at((n as usize).min(d.len()));
+    let d = Descriptor::parse(desc);
+    for f in &d.fields {
+        assert!(f.at + f.bits <= d.bits(f.kind, f.report));
+        f.size_um();
+        if let Some(v) = f.get(report) {
+            assert!(f.bits <= 32 && (f.at + f.bits) as usize <= report.len() * 8);
+            assert!(f.min < 0 || f.bits == 32 || v >= 0);
+        }
+    }
+    if let Some(m) = Mouse::from_descriptor(desc) {
+        if let Some(r) = m.read(report) {
+            assert!(r.buttons < 32 && r.wheel.abs() <= 127);
+        }
+    }
+}
+
+/// Two fingers in a report, no mouse; settings in feature 3; then reports.
+fn touchpad_seeds() -> Vec<Vec<u8>> {
+    let mut d = vec![0x05, 0x0D, 0x09, 0x05, 0xA1, 0x01, 0x85, 0x04];
+    for _ in 0..2 {
+        d.extend([
+            0x05, 0x0D, 0x09, 0x22, 0xA1, 0x02, 0x15, 0x00, 0x25, 0x01, 0x09, 0x47, 0x09, 0x42, 0x95, 0x02, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75,
+            0x06, 0x25, 0x3F, 0x09, 0x51, 0x81, 0x02, 0x05, 0x01, 0x26, 0xB8, 0x0B, 0x75, 0x10, 0x55, 0x0E, 0x65, 0x11, 0x09, 0x30, 0x46, 0xE8, 0x03,
+            0x81, 0x02, 0x09, 0x31, 0x81, 0x02, 0xC0,
+        ]);
+    }
+    d.extend([
+        0x05, 0x0D, 0x09, 0x54, 0x25, 0x7F, 0x75, 0x08, 0x81, 0x02, 0x05, 0x09, 0x09, 0x01, 0x25, 0x01, 0x75, 0x08, 0x81, 0x02, 0x85, 0x03, 0x05, 0x0D,
+        0x09, 0x52, 0xB1, 0x02, 0x09, 0x57, 0xB1, 0x02, 0xC0,
+    ]);
+    let mut out = (d.len() as u16).to_le_bytes().to_vec();
+    out.extend(d);
+    for n in 0..6u8 {
+        out.extend([10, 15, 0, 4, 3, n * 9, 4, n * 30, 3, 7, n * 9, 8, n * 30, 3, 2, 0]);
+    }
+    vec![out]
+}
+
+/// A touchpad that says anything: how long its report descriptor is, that,
+/// and then for each report how long after the last it comes, and what a
+/// read of it gives.
+pub fn touchpad(d: &[u8]) {
+    use crate::drivers::touchpad::{device::{Device, Said}, gestures::Gestures, Bus};
+    struct Anything<'a> {
+        desc: &'a [u8],
+        reports: Bytes<'a>,
+    }
+    impl Bus for Anything<'_> {
+        fn transfer(&mut self, send: &[u8], receive: &mut [u8]) -> Result<(), &'static str> {
+            let said: &[u8] = match send {
+                [0x20, 0] => &[30, 0, 0, 1, self.desc.len() as u8, (self.desc.len() >> 8) as u8, 0x21, 0, 0x24, 0, 32, 0, 0, 0, 0, 0, 0x25, 0, 0x26, 0],
+                [0x21, 0] => self.desc,
+                [] => {
+                    let r = self.reports.0;
+                    self.reports.take(r.first().map_or(0, |n| (*n as usize).clamp(2, 32)))
+                }
+                _ => return Ok(()),
+            };
+            receive.fill(0);
+            for (to, b) in receive.iter_mut().zip(said) {
+                *to = *b;
+            }
+            Ok(())
+        }
+        fn sleep_ms(&mut self, _: u64) {}
+    }
+    let mut b = Bytes(d);
+    let n = b.u16() as usize;
+    let desc = b.take(n);
+    let Ok(mut t) = Device::new(Anything { desc, reports: Bytes(&[]) }, 0x20) else { return };
+    t.bus().reports = b;
+    let mut g = Gestures::new(t.size());
+    let mut now = 0;
+    while !t.bus().reports.0.is_empty() {
+        now += t.bus().reports.u8() as u64;
+        let said = match t.poll(now) {
+            Ok(Some(Said::Fingers(f))) => g.frame(&f),
+            _ => g.quiet(now),
+        };
+        // No more than across the pad at its fastest, and no more scrolling
+        // than its height.
+        assert!(said.dx.abs() <= 12_000 && said.dy.abs() <= 12_000 && said.scroll.abs() <= 6_000, "{said:?}");
+    }
+    // Left alone, nothing stays pressed.
+    for _ in 0..3 {
+        now += 300;
+        g.quiet(now);
+    }
+    assert!(!g.busy());
+}
+
 pub fn sbc(d: &[u8]) {
     use crate::drivers::usb::sbc::Encoder;
     let mut b = Bytes(d);
@@ -843,4 +957,25 @@ pub fn pci(d: &[u8]) {
     }
     verify_present();
     assert!(x86_64::config::accesses() < 1_000_000);
+}
+
+/// Another PC's NodeLinks message: read whole and written back the same, and
+/// a mesh of what it says drawn.
+fn meshmap(d: &[u8]) {
+    use crate::mesh_map::*;
+    let Some((under, links, n)) = decode(d) else { return };
+    assert_eq!(encode(under, &links), d[..n]);
+    let nodes: Vec<Node> = links.iter().enumerate().map(|(i, l)| Node {
+        id: l.0,
+        name: String::new(),
+        role: [Role::Controller, Role::Hub, Role::Member, Role::Member][i % 4],
+        label: String::new(),
+        state: [State::Up, State::Asleep, State::Unpaired][l.0[0] as usize % 3],
+        under: links.get(i + 1).map(|l| l.0).or(under),
+        links: Some(links.clone()),
+    }).collect();
+    assert_eq!(layout(&nodes).len(), nodes.len());
+    for e in edges(&nodes, true) {
+        assert!(e.from < nodes.len() && e.to < nodes.len() && e.from != e.to);
+    }
 }

@@ -99,6 +99,7 @@ pub fn load() {
                     "keyboard" => Input::Keyboards,
                     _ => Input::All,
                 } as u32, Ordering::Release),
+                Some(("under", v)) => crate::net::mesh_links::load_line(v),
                 Some(("asleep", v)) => crate::net::mesh_sleep::load_line(v),
                 Some(("app", v)) if c.apps.len() < APPS_MAX => {
                     let (exe, id) = v.split_once(' ').unwrap_or(("", v));
@@ -151,7 +152,7 @@ pub fn service() {
         }
         t
     };
-    let text = text + &crate::net::mesh_sleep::config_lines();
+    let text = text + &crate::net::mesh_links::config_line() + &crate::net::mesh_sleep::config_lines();
     let vfs = &crate::fs::vfs::VFS;
     let _ = vfs.create_dir("/etc");
     let _ = vfs.create_dir("/etc/keys");

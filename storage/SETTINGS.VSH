@@ -328,6 +328,7 @@ var RtcBtn:           element.button = { ...SettingsButton, label: "Change", on_
 var KbdBtn:           element.button = { ...SettingsSmall, on_click: settings_kbd_click };
 var KbdSigninBtn:     element.button = { ...SettingsButton, label: "Use mine", on_click: settings_kbd_signin };
 var TimeSetBtn:       element.button = { ...SettingsButton, label: "Set the time...", on_click: settings_time_set };
+var NetWifiBtn:       element.button = { ...SettingsButton, label: "Wi-Fi and network...", on_click: settings_wifi };
 var NetDhcpBtn:       element.button = { ...SettingsButton, label: "Use DHCP", on_click: settings_net_dhcp };
 var NetAddrBtn:       element.button = { ...SettingsButton, label: "Set address...", on_click: settings_net_address };
 var NetDnsBtn:        element.button = { ...SettingsButton, label: "Set DNS...", on_click: settings_net_dns };
@@ -666,6 +667,12 @@ function settings_net_dhcp() {
     settings_refresh();
 }
 
+// The network flyout: Wi-Fi networks to join, for every user.
+function settings_wifi() {
+    SETTINGS_OPEN = false;
+    launch("network_settings");
+}
+
 function settings_net_address() {
     SETTINGS_OPEN = false;
     net_dialog("address");
@@ -848,6 +855,9 @@ function settings_build(parent) {
     add element.label(ScaleText, parent: sc);
     add element.button(ScaleBtn, parent: sc, label: "<", delta: -1);
     add element.button(ScaleBtn, parent: sc, label: ">", delta: 1);
+    var nw: element_ref = add element.row(SettingsRow, parent: sys);
+    add element.label(NetText, parent: nw);
+    add element.button(NetWifiBtn, parent: nw);
     var md: element_ref = add element.row(SettingsRow, parent: sys);
     add element.label(ModeText, parent: md);
     add element.button(ModeBtn, parent: md);

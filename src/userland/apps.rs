@@ -148,10 +148,6 @@ fn click_in<T: Scrollable>(pool: &[Mutex<T>], id: u32, rect: Rect, x: i32, y: i3
     false
 }
 
-/// A drag selection changed while the pointer may be standing still (it
-/// scrolled the text): the next frame repaints (needs_animation_refresh).
-static SELECTION_MOVED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
 /// The wheel and scroll bar thumbs, from the input poll. May run in the timer
 /// interrupt: try_lock only, and nothing is held across the two kinds.
 pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
@@ -166,7 +162,7 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
             // Logs' details pane scrolls by itself.
             let details = crate::userland::log_viewer::owns(id)
                 && crate::userland::log_viewer::LOG_VIEWER_POOL[0].try_lock().is_some_and(|mut lv| lv.wheel_details(rect, x, y, by));
-            let _ = details
+            let scrolled = details
                 || crate::userland::pdf_viewer::wheel(id, wheel)
                 || wheel_in(&FILE_MANAGER_POOL, id, rect, by)
                 || wheel_in(&TEXT_EDITOR_POOL, id, rect, by)
@@ -177,6 +173,9 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
                 || wheel_in(&crate::userland::task_manager::TASK_MANAGER_POOL, id, rect, by)
                 || wheel_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, id, rect, by)
                 || wheel_in(&crate::userland::installer::INSTALLER_POOL, id, rect, by);
+            if scrolled {
+                crate::gui::damage::window(id);
+            }
         }
     }
     drag_in(&FILE_MANAGER_POOL, y, left);
@@ -192,8 +191,9 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
         } else {
             Rect::new(0, 0, 0, 0) // Not used once the button is up.
         };
+        // (The pointer may be standing still: the drag scrolls the text.)
         if ed.drag_select(rect, x, y, left) {
-            SELECTION_MOVED.store(true, core::sync::atomic::Ordering::Release);
+            crate::gui::damage::window(id);
         }
     }
     drag_in(&TERMINAL_POOL, y, left);
@@ -210,7 +210,7 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
             None
         };
         if term.drag_select(rect, x, y) {
-            SELECTION_MOVED.store(true, core::sync::atomic::Ordering::Release);
+            crate::gui::damage::window(id);
         }
     }
     drag_in(&CLIPBOARD_VIEWER_POOL, y, left);
@@ -385,6 +385,12 @@ pub fn pointer_over_text(id: u32, rect: Rect, x: i32, y: i32) -> Option<bool> {
         if term.window_id != id {
             continue;
         }
+        if term.hosted.is_some() {
+            if term.text_at.is_some_and(|a| a.contains(x, y)) {
+                return Some(true);
+            }
+            continue;
+        }
         // The output (selectable) and the command line.
         let a = term.area(rect);
         return Some(y >= a.y && !on_bar(&*term, a, x, y));
@@ -400,11 +406,11 @@ pub fn pointer_over_text(id: u32, rect: Rect, x: i32, y: i32) -> Option<bool> {
     }
     if let Some(idx) = fm_slot_for_window(id) {
         let fm = FILE_MANAGER_POOL[idx].try_lock()?;
-        if FileManagerState::path_rect(rect).contains(x, y) {
+        if fm.pick_name_rect(rect).contains(x, y) || fm.path_rect(rect).contains(x, y) && fm.crumb_at(rect, x, y).is_none() {
             return Some(true);
         }
         let list = fm.area(rect);
-        let lw = FileManagerState::list_win(rect);
+        let lw = fm.list_win(rect);
         let renaming = fm.rename.is_some()
             && fm.rename_row().and_then(|row| fm.rename_rect(lw, &list, row)).is_some_and(|f| f.contains(x, y));
         return Some(renaming);
@@ -490,7 +496,24 @@ impl MediaViewer {
     
     /// Paint the current media content.  For animated media, also advances the
     /// frame if enough time has passed since the last advance.
-    pub fn paint(&mut self, ms: u64) {
+    /// The next frame, if this one has been shown long enough. True if it
+    /// moved on.
+    fn advance(&mut self, ms: u64) -> bool {
+        if !self.is_animated || self.frame_count == 0 || ms.wrapping_sub(self.last_tick_ms) < self.frame_delay_ms as u64 {
+            return false;
+        }
+        self.current_frame = (self.current_frame + 1) % self.frame_count;
+        self.last_tick_ms = ms;
+        // Update per-frame delay for GIF (each frame can have different timing)
+        if let Some(ref frames) = self.gif_frames {
+            if let Some(f) = frames.get(self.current_frame as usize) {
+                if f.delay_ms > 0 { self.frame_delay_ms = f.delay_ms; }
+            }
+        }
+        true
+    }
+
+    pub fn paint(&mut self) {
         let wm = crate::gui::desktop::DESKTOP_WM.lock();
         let win = match wm.windows.iter().find(|w| w.id == self.window_id) {
             Some(w) => w, None => return,
@@ -505,21 +528,6 @@ impl MediaViewer {
         let r = crate::gui::gui_toolkit::Renderer::new(0);
         r.fill_rect(Rect::new(cx, cy, cw, ch), Color { r: 10, g: 10, b: 10 });
 
-        // Advance frame for animated media
-        if self.is_animated && self.frame_count > 0 {
-            if ms.wrapping_sub(self.last_tick_ms) >= self.frame_delay_ms as u64 {
-                self.current_frame = (self.current_frame + 1) % self.frame_count;
-                self.last_tick_ms = ms;
-
-                // Update per-frame delay for GIF (each frame can have different timing)
-                if let Some(ref frames) = self.gif_frames {
-                    if let Some(f) = frames.get(self.current_frame as usize) {
-                        if f.delay_ms > 0 { self.frame_delay_ms = f.delay_ms; }
-                    }
-                }
-            }
-        }
-        
         if !self.media_data.is_empty() {
             let target_w = Some(cw.saturating_sub(8) as i32);
             let target_h = Some(ch.saturating_sub(8) as i32);
@@ -636,31 +644,51 @@ pub fn media_viewer_slot_for_window(id: u32) -> Option<usize> {
     None
 }
 
-/// Checks if the currently focused window is an animated media viewer that needs a new frame.
 /// Set when a program writes to its console window (console.rs), so the
-/// desktop repaints.
+/// desktop draws the terminals again (tick_animations).
 pub static TERMINAL_OUTPUT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-pub fn needs_animation_refresh(ms: u64) -> bool {
+/// Each pass of the desktop's loop: what terminals were sent since the last,
+/// and the next frame of animated pictures (the focused viewer's in time, the
+/// others' twice a second: `half`). A hidden one waits.
+pub fn tick_animations(ms: u64, half: bool) {
+    use crate::gui::damage;
     if TERMINAL_OUTPUT.swap(false, core::sync::atomic::Ordering::AcqRel) {
-        return true;
-    }
-    if SELECTION_MOVED.swap(false, core::sync::atomic::Ordering::AcqRel) {
-        return true;
-    }
-    let focused_id = crate::gui::desktop::DESKTOP_WM.lock().focused_id;
-    if let Some(fid) = focused_id {
-        for slot in MEDIA_VIEWER_POOL.iter() {
-            if let Some(mv) = slot.try_lock() {
-                if mv.window_id == fid && mv.is_animated && mv.frame_count > 0 {
-                    if ms.wrapping_sub(mv.last_tick_ms) >= mv.frame_delay_ms as u64 {
-                        return true;
-                    }
-                }
+        for slot in &TERMINAL_POOL {
+            match slot.try_lock() {
+                Some(t) if t.window_id != 0 => damage::window(t.window_id),
+                Some(_) => {}
+                // Being written to: whichever window it is.
+                None => damage::all(),
             }
         }
     }
-    false
+    let focused = DESKTOP_WM.lock().focused_id;
+    for slot in MEDIA_VIEWER_POOL.iter() {
+        let Some(mut mv) = slot.try_lock() else { continue };
+        if mv.window_id != 0 && mv.is_animated && (half || focused == Some(mv.window_id))
+            && damage::window_shown(mv.window_id) && mv.advance(ms)
+        {
+            damage::window(mv.window_id);
+        }
+    }
+}
+
+/// The open windows of apps that show something that changes by itself and
+/// don't say when (the mesh's PCs, the logs, the clipboard, the volume, an
+/// archive being read): drawn twice a second where they can be seen
+/// (gui::damage).
+pub fn live_windows() -> Vec<u32> {
+    fn ids<T>(pool: &[Mutex<T>], id: impl Fn(&T) -> u32, out: &mut Vec<u32>) {
+        out.extend(pool.iter().filter_map(|s| s.try_lock().map(|a| id(&a))).filter(|id| *id != 0));
+    }
+    let mut out = Vec::new();
+    ids(&APP_LAUNCHER_POOL, |a| a.window_id, &mut out);
+    ids(&CLIPBOARD_VIEWER_POOL, |a| a.window_id, &mut out);
+    ids(&MESH_MANAGER_POOL, |a| a.window_id, &mut out);
+    ids(&crate::userland::log_viewer::LOG_VIEWER_POOL, |a| a.window_id(), &mut out);
+    ids(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, |a| a.window_id(), &mut out);
+    out
 }
 
 // =====================================================================
@@ -717,6 +745,63 @@ pub struct FileManagerState {
     /// icons a line of the icon view holds, for Scrollable::total, which
     /// isn't given the window.
     view_w: core::cell::Cell<u32>,
+    /// In a window VSH lays out (userland::files_app): where its parts are,
+    /// from the window's top left. None: this draws all of its window itself.
+    pub embed: core::cell::Cell<Option<Embed>>,
+    /// A program is choosing files here (userland::file_picker).
+    pub pick: Option<Pick>,
+    /// The icon being chosen for something here.
+    pub icon_panel: Option<crate::userland::icon_panel::IconPanel>,
+}
+
+/// Where a File Manager's parts are in a window it doesn't draw all of,
+/// from the window's top left. An empty one isn't shown.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Embed {
+    pub files: Rect,
+    pub places: Rect,
+    pub address: Rect,
+    /// The box for the name of the file a program opens or saves (Pick).
+    pub name: Rect,
+}
+
+/// What a program's Open or Save As lets be chosen (userland::file_picker).
+pub struct Pick {
+    /// Only folders are listed, and one is chosen.
+    pub folders: bool,
+    /// More than one file may be.
+    pub multi: bool,
+    /// The kinds of file offered: what each is called, and the names listed
+    /// ("*.png"; none: all). `filter` is the one chosen.
+    pub filters: Vec<(String, Vec<String>)>,
+    pub filter: usize,
+    /// The file's name, and whether typing goes there.
+    pub name: NameEdit,
+    pub name_focus: bool,
+    /// A file was opened (a double-click, Enter): it's the answer.
+    pub opened: bool,
+}
+
+impl Pick {
+    fn lists(&self, name: &str, is_dir: bool) -> bool {
+        let patterns = self.filters.get(self.filter).map_or(&[][..], |f| &f.1);
+        is_dir || !self.folders && (patterns.is_empty() || patterns.iter().any(|p| crate::gui::icon_rules::glob(p, name)))
+    }
+}
+
+/// One of a File Manager's parts (FileManagerState::paint_part).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Part { Files, Places, Address, Name }
+
+/// Where a File Manager's list and sidebar are on the screen.
+struct Frame {
+    /// The list's part of the window: only its left, and its width with a
+    /// pixel of border either side, count.
+    list: Rect,
+    /// From the headings' (or the icons') top to the list's bottom.
+    top: i32,
+    bottom: i32,
+    side: Option<Rect>,
 }
 
 /// Files going into a folder (a paste or a drop), for
@@ -732,6 +817,10 @@ pub struct Transfer {
     pub clashes: Vec<String>,
 }
 
+/// Room either side of a folder's name in the address bar, and between two.
+const CRUMB_PAD: i32 = 6;
+const CRUMB_GAP: i32 = 10;
+
 /// How many folders Back remembers.
 const FM_HISTORY: usize = 50;
 
@@ -744,9 +833,11 @@ pub struct NameEdit {
     pub chars: Vec<char>,
     pub caret: usize,
     pub anchor: usize,
-    /// A path typed in the address bar: '/' is allowed, and '\' is
-    /// taken as '/'.
+    /// A path typed in the address bar: '/', '\' and ':' are allowed.
     pub path: bool,
+    /// What a program is asked to open: a name, a path, several names in
+    /// quotes or "*.png". Every character is allowed.
+    pub free: bool,
 }
 
 /// Characters a file name can't hold (FAT, as on Windows).
@@ -762,7 +853,7 @@ pub fn bad_name_notice() {
 pub fn refused_notice(path: bool) {
     if path {
         crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "File Manager",
-            "A path can't contain any of these characters: : * ? \" < > |");
+            "A path can't contain any of these characters: * ? \" < > |");
     } else {
         bad_name_notice();
     }
@@ -774,13 +865,18 @@ impl NameEdit {
     pub fn new(name: &str, is_dir: bool) -> Self {
         let chars: Vec<char> = name.chars().collect();
         let stem = if is_dir { chars.len() } else { chars.iter().rposition(|&c| c == '.').filter(|&i| i > 0).unwrap_or(chars.len()) };
-        NameEdit { original: String::from(name), chars, caret: stem, anchor: 0, path: false }
+        NameEdit { original: String::from(name), chars, caret: stem, anchor: 0, path: false, free: false }
     }
 
     /// The address bar's path, all of it selected (typing replaces it).
     pub fn for_path(path: &str) -> Self {
         let chars: Vec<char> = path.chars().collect();
-        NameEdit { original: String::from(path), caret: chars.len(), chars, anchor: 0, path: true }
+        NameEdit { original: String::from(path), caret: chars.len(), chars, anchor: 0, path: true, free: false }
+    }
+
+    /// A box that takes anything (`free`), holding `text`, all of it selected.
+    pub fn for_anything(text: &str) -> Self {
+        NameEdit { free: true, ..Self::for_path(text) }
     }
 
     pub fn text(&self) -> String { self.chars.iter().collect() }
@@ -804,8 +900,7 @@ impl NameEdit {
         let mut clean = true;
         let limit = if self.path { 1024 } else { 255 };
         for c in s.chars() {
-            let c = if self.path && c == '\\' { '/' } else { c };
-            if c.is_control() || (BAD_NAME_CHARS.contains(&c) && !(self.path && c == '/')) {
+            if c.is_control() || (!self.free && BAD_NAME_CHARS.contains(&c) && !(self.path && matches!(c, '/' | '\\' | ':'))) {
                 clean = false;
                 continue;
             }
@@ -866,7 +961,7 @@ impl NameEdit {
             let d = (r.text_width(&self.chars[..i].iter().collect::<String>()) - at).abs();
             if d < best.1 { best = (i, d); }
         }
-        let shift = crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed);
+        let shift = crate::native::builtin::held().1;
         self.move_to(best.0, shift);
     }
 
@@ -888,7 +983,7 @@ impl NameEdit {
     /// A key without a character: the caret keys (Shift selects), Delete.
     pub fn raw_key(&mut self, key: pc_keyboard::KeyCode) {
         use pc_keyboard::KeyCode as K;
-        let shift = crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed);
+        let shift = crate::native::builtin::held().1;
         match key {
             K::ArrowLeft => {
                 let (lo, hi) = self.selection();
@@ -909,23 +1004,50 @@ impl NameEdit {
 }
 
 /// A text box being typed in, at `f`: the text, its selection and the
-/// caret, scrolled so the caret shows. The clip is reset after (a window's
-/// caller sets its own again).
+/// caret, scrolled so the caret shows.
 pub fn paint_edit_box(r: &Renderer, edit: &NameEdit, f: Rect, p: crate::gui::gui_toolkit::ColorPalette) {
+    paint_text_box(r, edit, f, true, p);
+}
+
+/// The same; without `focused`, as a box typing doesn't go to.
+fn paint_text_box(r: &Renderer, edit: &NameEdit, f: Rect, focused: bool, p: crate::gui::gui_toolkit::ColorPalette) {
     r.fill_rect(f, p.background);
-    r.stroke_rect(f, p.accent);
+    r.stroke_rect(f, if focused { p.accent } else { p.border });
     let x0 = f.x + 4 - edit.scroll(f.w as i32);
+    let text_y = f.y + ((f.h as i32 - 9) / 2).max(0);
     let width_to = |i: usize| r.text_width(&edit.chars[..i].iter().collect::<String>());
     // The text stays inside the box.
-    crate::gui::ui::clip_set(f.x + 2, f.y, f.w.saturating_sub(4), f.h);
+    let clip = ClipTo::new(Rect::new(f.x + 2, f.y, f.w.saturating_sub(4), f.h));
     let (lo, hi) = edit.selection();
-    if lo != hi {
+    if lo != hi && focused {
         let (a, b) = (x0 + width_to(lo), x0 + width_to(hi));
         r.fill_rect(Rect::new(a, f.y + 2, (b - a).max(1) as u32, f.h.saturating_sub(4)), p.selection);
     }
-    r.draw_text(&edit.text(), x0, f.y + 5, p.text_primary);
-    r.fill_rect(Rect::new(x0 + width_to(edit.caret), f.y + 3, 1, f.h.saturating_sub(6)), p.cursor);
-    crate::gui::ui::clip_reset();
+    r.draw_text(&edit.text(), x0, text_y, p.text_primary);
+    if focused { r.fill_rect(Rect::new(x0 + width_to(edit.caret), f.y + 3, 1, f.h.saturating_sub(6)), p.cursor); }
+    drop(clip);
+}
+
+/// While it lives, drawing is kept to a rectangle as well as to what it was
+/// kept to before.
+struct ClipTo([i32; 4]);
+
+impl ClipTo {
+    fn new(to: Rect) -> Self {
+        use crate::gui::ui::{CLIP_X, CLIP_X2, CLIP_Y, CLIP_Y2};
+        use core::sync::atomic::Ordering::Relaxed;
+        let old = [CLIP_X.load(Relaxed), CLIP_Y.load(Relaxed), CLIP_X2.load(Relaxed), CLIP_Y2.load(Relaxed)];
+        Self::set([old[0].max(to.x), old[1].max(to.y), old[2].min(to.x + to.w as i32), old[3].min(to.y + to.h as i32)]);
+        ClipTo(old)
+    }
+
+    fn set(c: [i32; 4]) {
+        crate::gui::ui::clip_set(c[0], c[1], (c[2] - c[0]).max(0) as u32, (c[3] - c[1]).max(0) as u32);
+    }
+}
+
+impl Drop for ClipTo {
+    fn drop(&mut self) { Self::set(self.0); }
 }
 
 // -----| Questions and panels (a File Manager's, and the desktop's) |-----
@@ -1481,7 +1603,7 @@ pub fn properties_of(paths: Vec<String>, cwd: &str) -> (String, Vec<(String, Str
                 None => {}
             }
         }
-        row(&mut rows, "Location", String::from(cwd));
+        row(&mut rows, "Location", crate::userland::file_prefs::show_path(cwd));
         row(&mut rows, "Contains", alloc::format!("{}, {}", count(files, "file", "files"), count(dirs, "folder", "folders")));
         row(&mut rows, "Size", alloc::format!("{}{}", size_text(bytes), if cut { " or more" } else { "" }));
     } else {
@@ -1500,7 +1622,7 @@ pub fn properties_of(paths: Vec<String>, cwd: &str) -> (String, Vec<(String, Str
             }
         };
         row(&mut rows, "Type", kind);
-        if path != "/" { row(&mut rows, "Location", parent(&path)); }
+        if path != "/" { row(&mut rows, "Location", crate::userland::file_prefs::show_path(&parent(&path))); }
         if is_dir {
             let (f, d, b, cut) = tally(&path);
             row(&mut rows, "Size", alloc::format!("{}{}", size_text(b), if cut { " or more" } else { "" }));
@@ -1599,7 +1721,8 @@ pub fn refresh_changed(button_down: bool) -> bool {
     LAST.store(now, Ordering::Relaxed);
     let mut stale = STALE.lock();
     let (new, more) = crate::fs::vfs::take_changed();
-    stale.1 |= more;
+    // (How files are listed changed: every window's are.)
+    stale.1 |= more | crate::userland::file_prefs::take_changed();
     for d in new {
         if !stale.0.iter().any(|s| s.eq_ignore_ascii_case(&d)) { stale.0.push(d); }
     }
@@ -1667,17 +1790,20 @@ struct Cols {
     name_w: i32,
     date_x: Option<i32>,
     type_x: Option<i32>,
+    owner_x: Option<i32>,
     size_x: i32,
     size_r: i32,
 }
 
 impl Cols {
     /// For content from `cx`, `cw` wide, less `bar_room` for the scroll bar,
-    /// the list sorted by `sorted`.
-    fn new(cx: i32, cw: u32, bar_room: i32, sorted: SortBy) -> Self {
+    /// the list sorted by `sorted`. With `owner`, whose each file is, where
+    /// there's room for that too.
+    fn new(cx: i32, cw: u32, bar_room: i32, sorted: SortBy, owner: bool) -> Self {
         const SIZE_W: i32 = 76;
         const TYPE_W: i32 = 176;
         const DATE_W: i32 = 132;
+        const OWNER_W: i32 = 96;
         let size_r = cx + cw as i32 - 8 - bar_room;
         let size_x = size_r - SIZE_W;
         let name_x = cx + 30;
@@ -1691,18 +1817,20 @@ impl Cols {
         } else {
             (room - DATE_W >= 120, both)
         };
-        let type_x = show_type.then_some(size_x - TYPE_W);
+        let owner_x = (owner && room - DATE_W - TYPE_W - OWNER_W >= 180).then_some(size_x - OWNER_W);
+        let type_x = show_type.then_some(owner_x.unwrap_or(size_x) - TYPE_W);
         let date_x = show_date.then(|| type_x.unwrap_or(size_x) - DATE_W);
         let name_end = date_x.or(type_x).unwrap_or(size_x) - 8;
-        Cols { name_x, name_w: (name_end - name_x).max(40), date_x, type_x, size_x, size_r }
+        Cols { name_x, name_w: (name_end - name_x).max(40), date_x, type_x, owner_x, size_x, size_r }
     }
 
-    /// The column a heading click at x is on.
-    fn at(&self, x: i32) -> SortBy {
-        if x >= self.size_x { SortBy::Size }
+    /// The column a heading click at x is on (None: one that isn't sorted by).
+    fn at(&self, x: i32) -> Option<SortBy> {
+        Some(if x >= self.size_x { SortBy::Size }
+        else if self.owner_x.is_some_and(|o| x >= o) { return None }
         else if self.type_x.is_some_and(|t| x >= t) { SortBy::Type }
         else if self.date_x.is_some_and(|d| x >= d) { SortBy::Date }
-        else { SortBy::Name }
+        else { SortBy::Name })
     }
 }
 
@@ -1711,11 +1839,12 @@ impl Scrollable for FileManagerState {
     /// In the icon view a "row" is a line of cells.
     fn area(&self, win: Rect) -> ScrollArea {
         // The list's width: the window's, less the sidebar.
-        self.view_w.set(FileManagerState::list_win(win).w);
-        let header = if self.icons_view { 0 } else { FM_HEADER_H };
-        let h = win.h.saturating_sub(38 + FM_ADDRESS_H + header + FM_STATUS_H);
+        let f = self.frame(win);
+        self.view_w.set(f.list.w);
+        let header = if self.icons_view { 0 } else { FM_HEADER_H as i32 };
+        let h = (f.bottom - f.top - header).max(0) as u32;
         let line_h = if self.icons_view { FM_CELL_H } else { FM_ROW_H };
-        ScrollArea { right: win.x + win.w as i32 - 1, y: win.y + 36 + (FM_ADDRESS_H + header) as i32, h, rows: ((h as i32 / line_h) as usize).max(1) }
+        ScrollArea { right: f.list.x + f.list.w as i32 - 1, y: f.top + header, h, rows: ((h as i32 / line_h) as usize).max(1) }
     }
     fn total(&self) -> usize {
         let per = self.per_line();
@@ -1920,6 +2049,9 @@ impl FileManagerState {
             sort_desc: false,
             icons_view: false,
             view_w: core::cell::Cell::new(0),
+            embed: core::cell::Cell::new(None),
+            pick: None,
+            icon_panel: None,
         }
     }
 
@@ -2005,7 +2137,9 @@ impl FileManagerState {
             sort_entries(&mut self.entries, self.sort, self.sort_desc);
             return;
         }
-        if self.cwd != "/" {
+        let prefs = crate::userland::file_prefs::get();
+        // Windows has no row for the folder above (Up is in the bar).
+        if self.cwd != "/" && !prefs.windows {
             self.entries.push(FileEntry { name: String::from(".."), size: 0, is_dir: true, mtime: 0, bin: None });
         }
         // Another user's folder (security::access): shown as no access.
@@ -2019,8 +2153,13 @@ impl FileManagerState {
                 let list: Vec<_> = list.into_iter()
                     .filter(|e| !(e.name.eq_ignore_ascii_case(".recycle") && crate::userland::recycle::in_bin_folder(&self.join(&e.name))))
                     .collect();
-                if list.is_empty() { self.notice = Some("This folder is empty"); }
+                let any = !list.is_empty();
+                if !any { self.notice = Some("This folder is empty"); }
                 for e in list {
+                    if !prefs.hidden && e.name.starts_with('.') { continue; }
+                    // What a program can't use isn't offered to it.
+                    let is_dir = e.file_type == crate::fs::vfs::FileType::Directory;
+                    if self.pick.as_ref().is_some_and(|k| !k.lists(&e.name, is_dir)) { continue; }
                     self.entries.push(FileEntry {
                         name:   e.name.clone(),
                         size:   e.size,
@@ -2028,6 +2167,9 @@ impl FileManagerState {
                         mtime:  e.mtime,
                         bin:    None,
                     });
+                }
+                if any && !self.entries.iter().any(|e| e.name != "..") {
+                    self.notice = Some(if self.pick.is_some() { "Nothing here is of this kind" } else { "Everything in this folder is hidden" });
                 }
                 sort_entries(&mut self.entries, self.sort, self.sort_desc);
             }
@@ -2074,6 +2216,9 @@ impl FileManagerState {
         }
     }
 
+    /// Show folder `path`, as a program wants (userland::file_picker).
+    pub fn show_folder(&mut self, path: &str) { self.go_to(String::from(path), true); }
+
     /// Back (Backspace, Alt+Left, the < button).
     pub fn go_back(&mut self) {
         let Some(to) = self.back.pop() else { return };
@@ -2090,6 +2235,16 @@ impl FileManagerState {
         self.go_to(to, false);
     }
 
+    /// Whether there's somewhere to go: Back, Forward and Up.
+    pub fn can_go(&self) -> [bool; 3] {
+        [!self.back.is_empty(), !self.forward.is_empty(), self.cwd != "/" && !self.in_bin()]
+    }
+
+    /// The wheel over the files.
+    pub fn wheel(&mut self, by: i32) {
+        if let Some((_, list)) = self.geometry() { self.scroll_rows(by * WHEEL_ROWS, list.rows); }
+    }
+
     /// Up to the parent folder (Alt+Up, the ^ button).
     pub fn go_up(&mut self) {
         if self.cwd != "/" && !self.in_bin() {
@@ -2101,17 +2256,23 @@ impl FileManagerState {
     /// The text box that has the keyboard: the rename box or the address
     /// bar (clipboard keys edit its text).
     pub fn edit_box(&mut self) -> Option<&mut NameEdit> {
-        if self.rename.is_some() { self.rename.as_mut() } else { self.path_edit.as_mut() }
+        if self.rename.is_some() {
+            self.rename.as_mut()
+        } else if self.path_edit.is_some() {
+            self.path_edit.as_mut()
+        } else {
+            self.pick.as_mut().filter(|k| k.name_focus).map(|k| &mut k.name)
+        }
     }
 
     pub fn edit_box_ref(&self) -> Option<&NameEdit> {
-        self.rename.as_ref().or(self.path_edit.as_ref())
+        self.rename.as_ref().or(self.path_edit.as_ref()).or(self.pick.as_ref().filter(|k| k.name_focus).map(|k| &k.name))
     }
 
     /// Alt+D, F4, or a click on the address bar: type a path there.
     pub fn begin_path_edit(&mut self) {
         if self.modal() { return; }
-        self.path_edit = Some(NameEdit::for_path(&self.cwd));
+        self.path_edit = Some(NameEdit::for_path(&crate::userland::file_prefs::show_path(&self.cwd)));
     }
 
     /// Enter in the address bar: go to the folder typed, or open the file;
@@ -2119,37 +2280,47 @@ impl FileManagerState {
     fn commit_path(&mut self) {
         let Some(edit) = self.path_edit.as_ref() else { return };
         let typed = edit.text();
-        let typed = typed.trim();
-        if typed.is_empty() || typed == self.cwd {
-            self.path_edit = None;
-            return;
-        }
+        if self.go_typed(&typed) { self.path_edit = None; }
+    }
+
+    /// Go to the path typed (as either style writes it), or open the file it
+    /// is. False if there's no such thing (said so).
+    pub fn go_typed(&mut self, typed: &str) -> bool {
+        let typed = crate::userland::file_prefs::typed_path(typed);
+        let typed = typed.as_str();
+        if typed.is_empty() || typed == self.cwd { return true; }
         if typed.eq_ignore_ascii_case(crate::userland::recycle::BIN) {
             self.go_to(String::from(crate::userland::recycle::BIN), true);
-            return;
+            return true;
         }
         // A path typed in the bin starts from the top.
         let base = if self.in_bin() { String::from("/") } else { self.cwd.clone() };
         match resolve_path(&base, typed) {
             Some((path, true)) => {
                 // user_may says why not, and the box stays.
-                if crate::security::access::user_may(&path, crate::security::access::Op::Read) {
-                    self.go_to(path, true);
-                }
+                let may = crate::security::access::user_may(&path, crate::security::access::Op::Read);
+                if may { self.go_to(path, true); }
+                may
             }
             Some((path, false)) => {
-                self.path_edit = None;
                 let name = String::from(path.rsplit('/').next().unwrap_or(&path));
                 open_file_absolute(&path, &name);
+                true
             }
             None => {
                 crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "File Manager",
                     &alloc::format!("Can't find \"{}\". Check the spelling and try again.", typed));
+                false
             }
         }
     }
 
-    pub fn paint(&self) {
+    /// All of the window.
+    pub fn paint(&self) { self.paint_part(None, None); }
+
+    /// The window, or with `part`, that part of it where VSH has put it
+    /// (embed), in `palette`'s colours.
+    pub fn paint_part(&self, part: Option<Part>, palette: Option<crate::gui::gui_toolkit::ColorPalette>) {
         let wm = DESKTOP_WM.lock();
         let win = match wm.windows.iter().find(|w| w.id == self.window_id) {
             Some(w) => w, None => return,
@@ -2157,7 +2328,7 @@ impl FileManagerState {
         let rect = win.rect;
         let list = self.area(rect);
         // The list's part of the window (right of the sidebar).
-        let lw = Self::list_win(rect);
+        let lw = self.list_win(rect);
         // Files being dragged over this window: the folder they'd go into
         // is outlined (drop_files), in the list or the sidebar.
         let (mx, my) = {
@@ -2172,14 +2343,27 @@ impl FileManagerState {
             None
         };
         let (drop_row, drop_place) = match sources {
-            Some(src) if mx < lw.x => (None, self.place_at(rect, &list, mx, my).filter(|pl| Self::place_takes(pl, &src))),
+            Some(src) if self.in_side(rect, mx, my) => (None, self.place_at(rect, mx, my).filter(|pl| Self::place_takes(pl, &src))),
             Some(src) => (self.drop_row(lw, &list, mx, my, &src), None),
             None => (None, None),
         };
         let r  = Renderer::new(0);
         let t  = ACTIVE_THEME.lock();
-        let p  = t.palette;
+        let p  = palette.unwrap_or(t.palette);
         drop(t);
+
+        // One of its parts, in a window VSH draws the rest of.
+        if let Some(part) = part {
+            match part {
+                Part::Files => self.paint_list(&r, lw, &list, drop_row, p),
+                Part::Places => self.paint_side(&r, rect, drop_place.as_ref(), p),
+                Part::Address => self.paint_address(&r, rect, p),
+                Part::Name => if let Some(pick) = self.pick.as_ref() {
+                    paint_text_box(&r, &pick.name, self.pick_name_rect(rect), pick.name_focus && self.path_edit.is_none() && !self.modal(), p);
+                }
+            }
+            return;
+        }
 
         let cx = rect.x + 1;
         let cy = rect.y + 36;
@@ -2189,7 +2373,7 @@ impl FileManagerState {
         // paint_edit while path_edit is open), and the view button.
         r.fill_rect(Rect::new(cx, cy, cw, FM_ADDRESS_H), p.surface);
         r.stroke_rect(Rect::new(cx, cy, cw, FM_ADDRESS_H), p.border);
-        let can = [!self.back.is_empty(), !self.forward.is_empty(), self.cwd != "/" && !self.in_bin()];
+        let can = self.can_go();
         for (i, label) in ["<", ">", "^"].iter().enumerate() {
             let b = Self::nav_button(rect, i as i32);
             r.fill_rect(b, p.background);
@@ -2207,33 +2391,132 @@ impl FileManagerState {
             let w = r.text_width(label);
             r.draw_text(label, b.x + (b.w as i32 - w) / 2, b.y + 5, p.text_primary);
         }
-        let field = Self::path_rect(rect);
+        self.paint_address(&r, rect, p);
+
+        self.paint_side(&r, rect, drop_place.as_ref(), p);
+        self.paint_list(&r, lw, &list, drop_row, p);
+
+        r.fill_rect(Rect::new(cx, list.y + list.h as i32, cw, FM_STATUS_H), p.surface);
+        r.draw_text(&alloc::format!("  {}", self.status()), cx + 4, list.y + list.h as i32 + 4, p.text_secondary);
+    }
+
+    /// The address bar's box: the path being typed, or the folder shown. In
+    /// the Windows style each folder on the way there is a place to click.
+    fn paint_address(&self, r: &Renderer, win: Rect, p: crate::gui::gui_toolkit::ColorPalette) {
+        let field = self.path_rect(win);
+        if let Some(edit) = self.path_edit.as_ref() {
+            paint_edit_box(r, edit, field, p);
+            return;
+        }
         r.fill_rect(field, p.background);
         r.stroke_rect(field, p.border);
-        if self.path_edit.is_none() {
-            // A long path shows its end, the folder you're in.
-            let room = field.w as i32 - 12;
-            let mut shown: &str = &self.cwd;
-            let mut cut = false;
-            while r.text_width(shown) + if cut { r.text_width("...") } else { 0 } > room && !shown.is_empty() {
-                let next = shown.char_indices().nth(1).map_or(shown.len(), |(i, _)| i);
-                shown = &shown[next..];
-                cut = true;
+        let _clip = ClipTo::new(Rect::new(field.x + 1, field.y, field.w.saturating_sub(2), field.h));
+        let y = field.y + ((field.h as i32 - 9) / 2).max(0);
+        let crumbs = self.crumbs(win);
+        if !crumbs.is_empty() {
+            let (mx, my) = {
+                let m = crate::task::mouse::MOUSE_STATE.lock();
+                (m.x as i32, m.y as i32)
+            };
+            if parent_dir(&crumbs[0].1) != crumbs[0].1 {
+                // More on the way than fits.
+                r.draw_text("...", field.x + 6, y, p.text_secondary);
             }
-            let text = if cut { alloc::format!("...{}", shown) } else { String::from(shown) };
-            r.draw_text(&text, field.x + 6, field.y + 5, p.text_primary);
+            for (i, (label, _, at)) in crumbs.iter().enumerate() {
+                if at.contains(mx, my) { r.fill_rect(Rect::new(at.x, at.y + 2, at.w, at.h.saturating_sub(4)), p.selection); }
+                r.draw_text(label, at.x + CRUMB_PAD, y, p.text_primary);
+                if i + 1 < crumbs.len() {
+                    // A small arrow, pointing on.
+                    let (ax, ay) = (at.x + at.w as i32 + CRUMB_GAP / 2 - 2, field.y + field.h as i32 / 2);
+                    for k in 0..4 { r.fill_rect(Rect::new(ax + k, ay - 3 + k, 1, (7 - 2 * k) as u32), p.text_secondary); }
+                }
+            }
+            return;
         }
+        // A long path shows its end, the folder you're in.
+        let room = field.w as i32 - 12;
+        let path = crate::userland::file_prefs::show_path(&self.cwd);
+        let mut shown: &str = &path;
+        let mut cut = false;
+        while r.text_width(shown) + if cut { r.text_width("...") } else { 0 } > room && !shown.is_empty() {
+            let next = shown.char_indices().nth(1).map_or(shown.len(), |(i, _)| i);
+            shown = &shown[next..];
+            cut = true;
+        }
+        let text = if cut { alloc::format!("...{}", shown) } else { String::from(shown) };
+        r.draw_text(&text, field.x + 6, y, p.text_primary);
+    }
 
-        r.fill_rect(Rect::new(cx, list.y, cw, list.h), p.background);
-        self.paint_side(&r, rect, &list, drop_place.as_ref(), p);
+    /// The folders from the disk to the one shown, as the Windows style's
+    /// address bar has them: name, path and place. The last ones, if they
+    /// don't all fit; none in the Unix style and the Recycle Bin.
+    fn crumbs(&self, win: Rect) -> Vec<(String, String, Rect)> {
+        if self.in_bin() || !crate::userland::file_prefs::get().windows { return Vec::new(); }
+        let r = Renderer::new(0);
+        let field = self.path_rect(win);
+        let mut all = alloc::vec![(String::from("C:"), String::from("/"))];
+        let mut path = String::new();
+        for part in self.cwd.split('/').filter(|x| !x.is_empty()) {
+            path.push('/');
+            path.push_str(part);
+            all.push((String::from(part), path.clone()));
+        }
+        // From the end, as many as there's room for (with "..." before them).
+        let cut_w = r.text_width("...") + 8;
+        let most = (field.w as i32 - 24).max(40);
+        let widths: Vec<i32> = all.iter().map(|c| r.text_width(&c.0).min(most - 2 * CRUMB_PAD) + 2 * CRUMB_PAD).collect();
+        let mut first = all.len() - 1;
+        let mut used = widths[first];
+        while first > 0 {
+            let more = used + widths[first - 1] + CRUMB_GAP;
+            if more + if first > 1 { cut_w } else { 0 } > most { break; }
+            used = more;
+            first -= 1;
+        }
+        let mut x = field.x + 2 + if first > 0 { cut_w } else { 0 };
+        let mut out = Vec::new();
+        for (i, (label, path)) in all.into_iter().enumerate().skip(first) {
+            let label = r.fit_text(&label, widths[i] - 2 * CRUMB_PAD);
+            out.push((label, path, Rect::new(x, field.y + 1, widths[i] as u32, field.h.saturating_sub(2))));
+            x += widths[i] + CRUMB_GAP;
+        }
+        out
+    }
+
+    /// The folder at (x, y) in the address bar, if its folders are there to
+    /// click.
+    fn crumb_at(&self, win: Rect, x: i32, y: i32) -> Option<String> {
+        if self.path_edit.is_some() { return None; }
+        self.crumbs(win).into_iter().find(|c| c.2.contains(x, y)).map(|c| c.1)
+    }
+
+    /// The box for the name of the file a program opens or saves.
+    fn pick_name_rect(&self, win: Rect) -> Rect {
+        let n = self.embed.get().map_or(Rect::new(0, 0, 0, 0), |e| e.name);
+        Rect::new(win.x + n.x, win.y + n.y, n.w, n.h)
+    }
+
+    /// "12 items", and how many are selected (".." isn't an item in the
+    /// folder).
+    pub fn status(&self) -> String {
+        let real = |i: &usize| self.entries[*i].name != "..";
+        let count = (0..self.entries.len()).filter(real).count();
+        let chosen = (0..self.entries.len()).filter(real).filter(|&i| self.is_selected(i)).count();
+        let mut status = if count == 1 { String::from("1 item") } else { alloc::format!("{} items", count) };
+        if chosen > 0 { status.push_str(&alloc::format!("     {} selected", chosen)); }
+        status
+    }
+
+    /// The list (or icons), what's being asked over it, and its scroll bar,
+    /// for a list at `lw`.
+    fn paint_list(&self, r: &Renderer, lw: Rect, list: &ScrollArea, drop_row: Option<usize>,
+                  p: crate::gui::gui_toolkit::ColorPalette) {
+        r.fill_rect(Rect::new(lw.x + 1, list.y, lw.w.saturating_sub(2), list.h), p.background);
         let rename_row = self.rename_row();
         if self.icons_view {
-            self.paint_icons(&r, lw, &list, drop_row, rename_row, p);
-            // Back to the window's content area (desktop::clip_to_window).
-            let title_h = ACTIVE_THEME.lock().titlebar_height as i32;
-            crate::gui::ui::clip_set(rect.x + 1, rect.y + title_h, rect.w.saturating_sub(2), rect.h.saturating_sub(title_h as u32));
+            self.paint_icons(r, lw, list, drop_row, rename_row, p);
         } else {
-            self.paint_details(&r, lw, &list, drop_row, rename_row, p);
+            self.paint_details(r, lw, list, drop_row, rename_row, p);
         }
 
         if let Some(notice) = self.notice {
@@ -2246,33 +2529,17 @@ impl FileManagerState {
             r.draw_text(notice, lw.x + 17, ny, p.text_secondary);
         }
 
-        // Scrollbar
-        self.draw_bar(&r, list, p.surface, p.border, p.accent);
-
-        // Status bar: ".." isn't an item in the folder.
-        let sb_y = list.y + list.h as i32;
-        let count = self.entries.iter().filter(|e| e.name != "..").count();
-        let mut status = if count == 1 { String::from("  1 item") } else { alloc::format!("  {} items", count) };
-        let chosen = (0..self.entries.len()).filter(|&i| self.is_selected(i) && self.entries[i].name != "..").count();
-        if chosen > 0 {
-            status.push_str(&alloc::format!("     {} selected", chosen));
+        self.draw_bar(r, *list, p.surface, p.border, p.accent);
+        if let (Some(edit), Some(f)) = (self.rename.as_ref(), rename_row.and_then(|row| self.rename_rect(lw, list, row))) {
+            paint_edit_box(r, edit, f, p);
         }
-        r.fill_rect(Rect::new(cx, sb_y, cw, FM_STATUS_H), p.surface);
-        r.draw_text(&status, cx + 4, sb_y + 4, p.text_secondary);
-
-        if let (Some(edit), Some(f)) = (self.rename.as_ref(), self.rename_row().and_then(|row| self.rename_rect(lw, &list, row))) {
-            Self::paint_edit(&r, edit, f, rect, p);
-        }
-        if let Some(edit) = self.path_edit.as_ref() {
-            Self::paint_edit(&r, edit, Self::path_rect(rect), rect, p);
-        }
-        self.paint_panels(&r, lw, &list, p);
+        self.paint_panels(r, lw, list, p);
     }
 
     /// The list's columns, for a window at `win`.
     fn cols(&self, win: Rect, list: &ScrollArea) -> Cols {
         let bar_room = if self.thumb(*list).is_some() { BAR_W } else { 0 };
-        Cols::new(win.x + 1, win.w.saturating_sub(2), bar_room, self.sort)
+        Cols::new(win.x + 1, win.w.saturating_sub(2), bar_room, self.sort, !self.in_bin() && !crate::userland::file_prefs::get().windows)
     }
 
     /// The details view: headings to sort by, then a row for each entry
@@ -2296,6 +2563,10 @@ impl FileManagerState {
         if let Some(x) = cols.date_x { heads.push((SortBy::Date, if bin { "Date deleted" } else { "Date modified" }, x)); }
         if let Some(x) = cols.type_x { heads.push((SortBy::Type, if bin { "Original location" } else { "Type" }, x)); }
         heads.push((SortBy::Size, size_label, size_lx));
+        if let Some(x) = cols.owner_x {
+            r.fill_rect(Rect::new(x - 6, hy + 4, 1, FM_HEADER_H - 8), p.border);
+            r.draw_text("Owner", x, hy + 5, p.text_secondary);
+        }
         for &(by, label, x) in heads.iter() {
             if by != SortBy::Name {
                 // A divider before each column but the first.
@@ -2325,7 +2596,7 @@ impl FileManagerState {
             if drop_row == Some(i) {
                 r.stroke_rect(Rect::new(cx + 1, ey, cw.saturating_sub(2), FM_ROW_H as u32), p.accent);
             }
-            crate::gui::file_icons::draw(r, crate::gui::file_icons::kind_of(&entry.name, entry.is_dir), cx + 8, ey + 3, 16, p);
+            crate::gui::file_icons::draw_entry(r, || self.entry_path(i), &entry.name, entry.is_dir, entry.size, entry.mtime, false, cx + 8, ey + 3, 16, p);
             // The rename box covers the name while renaming.
             if rename_row != Some(i) {
                 let name = r.fit_text(&entry.name, cols.name_w);
@@ -2342,8 +2613,13 @@ impl FileManagerState {
                     Some(item) => item.folder(),
                     None => crate::gui::file_icons::type_label(&entry.name, entry.is_dir),
                 };
-                let ty = r.fit_text(&label, cols.size_x - x - 8);
+                let ty = r.fit_text(&label, cols.owner_x.unwrap_or(cols.size_x) - x - 8);
                 r.draw_text(&ty, x, ey + 6, p.text_secondary);
+            }
+            if let Some(x) = cols.owner_x {
+                let (owner, _) = crate::security::access::describe(&self.entry_path(i));
+                let owner = owner.split(" (").next().unwrap_or("");
+                r.draw_text(&r.fit_text(owner, cols.size_x - x - 8), x, ey + 6, p.text_secondary);
             }
             // A folder's size is known in the bin (counted when deleted).
             if !entry.is_dir || entry.bin.is_some() {
@@ -2358,9 +2634,8 @@ impl FileManagerState {
     /// off at the bottom shows as far as it fits.
     fn paint_icons(&self, r: &Renderer, win: Rect, list: &ScrollArea, drop_row: Option<usize>,
                    rename_row: Option<usize>, p: crate::gui::gui_toolkit::ColorPalette) {
-        // Drawing is kept to the list (the part-shown line); paint sets
-        // the window's content area again (desktop::clip_to_window).
-        crate::gui::ui::clip_set(win.x + 1, list.y, win.w.saturating_sub(2), list.h);
+        // Drawing is kept to the list (the part-shown line).
+        let _clip = ClipTo::new(Rect::new(win.x + 1, list.y, win.w.saturating_sub(2), list.h));
         let per = self.per_line();
         let first = self.top(list.rows) * per;
         let shown = (list.rows + 1) * per;
@@ -2370,13 +2645,7 @@ impl FileManagerState {
             if self.is_selected(i) { r.fill_rect(inner, p.selection); }
             if drop_row == Some(i) { r.stroke_rect(inner, p.accent); }
             let (ix, iy) = (c.x + (FM_CELL_W - FM_BIG_ICON) / 2, c.y + 4);
-            let thumb = (!entry.is_dir && crate::gui::thumbs::is_picture(&entry.name))
-                .then(|| crate::gui::thumbs::get(&self.entry_path(i), entry.size, entry.mtime))
-                .flatten();
-            match thumb {
-                Some(t) => crate::gui::thumbs::draw(&t, ix, iy, FM_BIG_ICON),
-                None => crate::gui::file_icons::draw(r, crate::gui::file_icons::kind_of(&entry.name, entry.is_dir), ix, iy, FM_BIG_ICON, p),
-            }
+            crate::gui::file_icons::draw_entry(r, || self.entry_path(i), &entry.name, entry.is_dir, entry.size, entry.mtime, true, ix, iy, FM_BIG_ICON, p);
             if rename_row == Some(i) { continue; }
             let (one, two) = label_lines(r, &entry.name, FM_CELL_W - 8);
             let ly = iy + FM_BIG_ICON + 4;
@@ -2385,7 +2654,6 @@ impl FileManagerState {
                 r.draw_text(&two, c.x + (FM_CELL_W - r.text_width(&two)) / 2, ly + LABEL_LINE_H, p.text_primary);
             }
         }
-        // paint sets the clip back to the whole window.
     }
 
     /// Icons on a line of the icon view (1 in the details view): as many
@@ -2470,16 +2738,6 @@ impl FileManagerState {
         if let Some(i) = self.cursor.or(self.selected) { self.scroll_to(i); }
     }
 
-    /// A text box being typed in (the rename box at `f`, or the address
-    /// bar): the text, its selection and the caret, scrolled so the caret
-    /// shows.
-    fn paint_edit(r: &Renderer, edit: &NameEdit, f: Rect, win: Rect, p: crate::gui::gui_toolkit::ColorPalette) {
-        paint_edit_box(r, edit, f, p);
-        // Back to the window's content area (desktop::clip_to_window).
-        let title_h = ACTIVE_THEME.lock().titlebar_height as i32;
-        crate::gui::ui::clip_set(win.x + 1, win.y + title_h, win.w.saturating_sub(2), win.h.saturating_sub(title_h as u32));
-    }
-
     /// The delete question and the Properties panel, over the list.
     fn paint_panels(&self, r: &Renderer, win: Rect, list: &ScrollArea, p: crate::gui::gui_toolkit::ColorPalette) {
         if let Some(ask) = self.confirm_delete.as_ref() {
@@ -2492,6 +2750,9 @@ impl FileManagerState {
         if let Some((title, rows)) = self.properties.as_ref() {
             paint_properties_panel(r, self.properties_rect(win, list), title, rows, p);
         }
+        if let Some(panel) = self.icon_panel.as_ref() {
+            panel.paint(r, Self::panel_rect(win, list, panel.height(list.h.saturating_sub(8))), p);
+        }
     }
 
     pub fn handle_click(&mut self, x: i32, y: i32) {
@@ -2501,7 +2762,7 @@ impl FileManagerState {
         };
         let rect = win.rect;
         let list = self.area(rect);
-        let lw = Self::list_win(rect);
+        let lw = self.list_win(rect);
         drop(wm);
         // A rename, the delete question or Properties takes the click.
         if self.modal_click(x, y, lw, &list) {
@@ -2509,32 +2770,41 @@ impl FileManagerState {
             return;
         }
         self.cursor = None;
-        let address_end = rect.y + 36 + FM_ADDRESS_H as i32;
-        if y >= rect.y + 36 && y < address_end {
+        let address_end = self.frame(rect).top;
+        if if self.embed.get().is_some() { self.path_rect(rect).contains(x, y) } else { y >= rect.y + 36 && y < address_end } {
             *GLOBAL_DRAG_DROP.lock() = None;
             self.address_click(x, y, rect);
             return;
         }
         // A click anywhere else leaves the path typed unused, as in Explorer.
         self.path_edit = None;
-        if x < lw.x {
+        let name_rect = self.pick_name_rect(rect);
+        if let Some(pick) = self.pick.as_mut() {
+            // Typing goes to the name while it was the last thing clicked.
+            pick.name_focus = name_rect.contains(x, y);
+            if pick.name_focus {
+                *GLOBAL_DRAG_DROP.lock() = None;
+                pick.name.place_caret(name_rect, x);
+                return;
+            }
+        }
+        if self.in_side(rect, x, y) {
             // The sidebar: go to the place clicked.
             *GLOBAL_DRAG_DROP.lock() = None;
-            if let Some(place) = self.place_at(rect, &list, x, y) { self.go_place(&place.path); }
+            if let Some(place) = self.place_at(rect, x, y) { self.go_place(&place.path); }
             return;
         }
         if y >= address_end && y < list.y {
             // A column's heading: sort by it.
             *GLOBAL_DRAG_DROP.lock() = None;
             if !self.icons_view {
-                let by = self.cols(lw, &list).at(x);
-                self.set_sort(by);
+                if let Some(by) = self.cols(lw, &list).at(x) { self.set_sort(by); }
             }
             return;
         }
         let Some(row) = self.index_at(lw, &list, x, y) else { return };
-        let ctrl = crate::CTRL_HELD.load(core::sync::atomic::Ordering::Relaxed);
-        let shift = crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed);
+        let ctrl = crate::native::builtin::held().0;
+        let shift = crate::native::builtin::held().1;
         let now = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
 
         if row >= self.entries.len() {
@@ -2605,7 +2875,8 @@ impl FileManagerState {
         if !in_multi { self.multi_selected.clear(); }
         self.selected = Some(row);
         // What's in the Recycle Bin isn't dragged out: Restore puts it back.
-        let sources = if self.in_bin() {
+        // Nor anything out of a program's Open or Save As.
+        let sources = if self.in_bin() || self.pick.is_some() {
             Vec::new()
         } else if in_multi {
             self.selected_paths()
@@ -2644,8 +2915,12 @@ impl FileManagerState {
         Rect::new(win.x + 8 + i * 28, win.y + 36 + 3, 26, FM_ADDRESS_H - 6)
     }
 
-    /// The address bar's path box, between the Up and view buttons.
-    fn path_rect(win: Rect) -> Rect {
+    /// The address bar's path box: between the Up and view buttons, or where
+    /// VSH has put it.
+    fn path_rect(&self, win: Rect) -> Rect {
+        if let Some(e) = self.embed.get() {
+            return Rect::new(win.x + e.address.x, win.y + e.address.y, e.address.w, e.address.h);
+        }
         let x = win.x + 8 + 3 * 28 + 2;
         Rect::new(x, win.y + 36 + 3, (Self::view_button(win).x - 4 - x).max(40) as u32, FM_ADDRESS_H - 6)
     }
@@ -2658,8 +2933,12 @@ impl FileManagerState {
     /// A click on the address bar: Back, Forward, Up, or the path box to
     /// type in.
     fn address_click(&mut self, x: i32, y: i32, win: Rect) {
-        let field = Self::path_rect(win);
+        let field = self.path_rect(win);
         if field.contains(x, y) {
+            if let Some(path) = self.crumb_at(win, x, y) {
+                if path != self.cwd { self.go_place(&path); }
+                return;
+            }
             match self.path_edit.as_mut() {
                 Some(edit) => edit.place_caret(field, x),
                 None => self.begin_path_edit(),
@@ -2667,6 +2946,7 @@ impl FileManagerState {
             return;
         }
         self.path_edit = None;
+        if self.embed.get().is_some() { return; }
         if Self::nav_button(win, 0).contains(x, y) {
             self.go_back();
         } else if Self::nav_button(win, 1).contains(x, y) {
@@ -2682,40 +2962,68 @@ impl FileManagerState {
 
     // -----| The Quick Access sidebar |-----
 
-    /// The part of a window at `win` that the list (and its headings and
-    /// panels) has: right of the sidebar, if the window shows one.
-    pub fn list_win(win: Rect) -> Rect {
+    /// Where everything is, for a window at `win`: the list right of the
+    /// sidebar, if the window is wide enough for one, or both where VSH has
+    /// put them.
+    fn frame(&self, win: Rect) -> Frame {
+        if let Some(e) = self.embed.get() {
+            let at = |r: Rect| Rect::new(win.x + r.x, win.y + r.y, r.w, r.h);
+            let (files, places) = (at(e.files), at(e.places));
+            return Frame {
+                list: Rect::new(files.x - 1, files.y, files.w + 2, files.h),
+                top: files.y,
+                bottom: files.y + files.h as i32,
+                side: (places.w > 0 && places.h > 0).then_some(places),
+            };
+        }
         let side = if win.w >= FM_SIDE_MIN { FM_SIDE_W } else { 0 };
-        Rect::new(win.x + side, win.y, win.w - side as u32, win.h)
+        let top = win.y + 36 + FM_ADDRESS_H as i32;
+        let bottom = (win.y + win.h as i32 - 2 - FM_STATUS_H as i32).max(top);
+        Frame {
+            list: Rect::new(win.x + side, win.y, win.w - side as u32, win.h),
+            top,
+            bottom,
+            side: (side > 0).then(|| Rect::new(win.x, top, side as u32, (bottom - top) as u32)),
+        }
+    }
+
+    /// The part of a window at `win` that the list (and its headings and
+    /// panels) has.
+    pub fn list_win(&self, win: Rect) -> Rect { self.frame(win).list }
+
+    /// Is (x, y) in the sidebar?
+    fn in_side(&self, win: Rect, x: i32, y: i32) -> bool {
+        self.frame(win).side.is_some_and(|s| s.contains(x, y))
     }
 
     /// The sidebar's places and where each is drawn (those that fit), for
-    /// a window at `win` with list `list`.
-    fn place_rects(&self, win: Rect, list: &ScrollArea) -> Vec<(crate::userland::quick_access::Place, Rect)> {
+    /// a window at `win`.
+    fn place_rects(&self, win: Rect) -> Vec<(crate::userland::quick_access::Place, Rect)> {
         use crate::userland::quick_access::{self, Kind};
-        let lw = Self::list_win(win);
-        if lw.x == win.x { return Vec::new(); }
+        let Some(side) = self.frame(win).side else { return Vec::new() };
         let desktop = crate::gui::desktop::DESKTOP_BG.try_lock()
             .map(|bg| bg.get_desktop_dir())
             .unwrap_or_else(|| String::from("/desktop"));
-        let bottom = list.y + list.h as i32;
-        let mut y = win.y + 36 + FM_ADDRESS_H as i32 + 6;
+        let bottom = side.y + side.h as i32;
+        let mut y = side.y + 6;
         let mut out = Vec::new();
         let mut last = None;
         for place in quick_access::places(&desktop) {
+            // Nothing in the bin is a file for a program.
+            if self.pick.is_some() && place.kind == Kind::Bin { continue; }
             // A gap before the Recycle Bin and before the disks.
             if last.is_some_and(|k| k != place.kind) && matches!(place.kind, Kind::Bin | Kind::Disk) { y += 8; }
             if y + FM_PLACE_H > bottom { break; }
             last = Some(place.kind);
-            out.push((place, Rect::new(win.x + 4, y, (lw.x - win.x - 8) as u32, FM_PLACE_H as u32)));
+            out.push((place, Rect::new(side.x + 4, y, side.w.saturating_sub(8), FM_PLACE_H as u32)));
             y += FM_PLACE_H;
         }
         out
     }
 
     /// The place at (x, y) in the sidebar, if any.
-    fn place_at(&self, win: Rect, list: &ScrollArea, x: i32, y: i32) -> Option<crate::userland::quick_access::Place> {
-        self.place_rects(win, list).into_iter().find(|(_, r)| r.contains(x, y)).map(|(p, _)| p)
+    fn place_at(&self, win: Rect, x: i32, y: i32) -> Option<crate::userland::quick_access::Place> {
+        self.place_rects(win).into_iter().find(|(_, r)| r.contains(x, y)).map(|(p, _)| p)
     }
 
     /// Can files being dragged (`sources`) be dropped on `place`? Into the
@@ -2749,17 +3057,17 @@ impl FileManagerState {
 
     /// The sidebar: each place (the one shown highlighted, the one files
     /// dragged would go into outlined: `drop`).
-    fn paint_side(&self, r: &Renderer, win: Rect, list: &ScrollArea, drop: Option<&crate::userland::quick_access::Place>,
+    fn paint_side(&self, r: &Renderer, win: Rect, drop: Option<&crate::userland::quick_access::Place>,
                   p: crate::gui::gui_toolkit::ColorPalette) {
         use crate::userland::quick_access::Kind;
         use crate::gui::file_icons::{self, Kind as Icon};
-        let lw = Self::list_win(win);
-        if lw.x == win.x { return; }
-        let top = win.y + 36 + FM_ADDRESS_H as i32;
-        let h = (list.y + list.h as i32 - top).max(0) as u32;
-        r.fill_rect(Rect::new(win.x + 1, top, (lw.x - win.x - 1) as u32, h), p.surface);
-        r.fill_rect(Rect::new(lw.x - 1, top, 1, h), p.border);
-        for (place, rect) in self.place_rects(win, list) {
+        let Some(side) = self.frame(win).side else { return };
+        // (Not over the window's own border.)
+        let x = if self.embed.get().is_some() { side.x } else { side.x + 1 };
+        let end = side.x + side.w as i32;
+        r.fill_rect(Rect::new(x, side.y, (end - x) as u32, side.h), p.surface);
+        r.fill_rect(Rect::new(end - 1, side.y, 1, side.h), p.border);
+        for (place, rect) in self.place_rects(win) {
             if place.path.eq_ignore_ascii_case(&self.cwd) { r.fill_rect(rect, p.selection); }
             if drop.is_some_and(|d| d.path == place.path) { r.stroke_rect(rect, p.accent); }
             let (ix, iy) = (rect.x + 4, rect.y + 4);
@@ -2772,7 +3080,10 @@ impl FileManagerState {
                     for k in 0..2 { r.fill_rect(Rect::new(ix + 6 + k * 3, iy + 7, 1, 7), p.text_secondary); }
                 }
                 Kind::Disk => file_icons::draw(r, Icon::Disk, ix, iy, 16, p),
-                _ => file_icons::draw(r, Icon::Folder, ix, iy, 16, p),
+                _ => {
+                    let name = place.path.rsplit('/').next().unwrap_or("");
+                    file_icons::draw_entry(r, || place.path.clone(), name, true, 0, 0, false, ix, iy, 16, p);
+                }
             }
             let label = r.fit_text(&place.label, rect.w as i32 - 30);
             r.draw_text(&label, rect.x + 26, rect.y + 7, p.text_primary);
@@ -2789,7 +3100,7 @@ impl FileManagerState {
         let wm = DESKTOP_WM.lock();
         let win = wm.windows.iter().find(|w| w.id == self.window_id)?;
         // The list's part of the window, right of the sidebar.
-        Some((Self::list_win(win.rect), self.area(win.rect)))
+        Some((self.list_win(win.rect), self.area(win.rect)))
     }
 
     /// `name` in the folder shown.
@@ -2807,7 +3118,7 @@ impl FileManagerState {
     /// A rename, a question or the Properties panel has this window's input.
     pub fn modal(&self) -> bool {
         self.rename.is_some() || self.confirm_delete.is_some() || self.properties.is_some()
-            || self.confirm_replace.is_some()
+            || self.confirm_replace.is_some() || self.icon_panel.is_some()
     }
 
     // -----| Pasting and dropping files in |-----
@@ -2871,10 +3182,10 @@ impl FileManagerState {
     /// The folder a drop at (x, y) goes into.
     pub fn drop_folder(&self, x: i32, y: i32, sources: &[String]) -> Option<String> {
         let (win, list) = self.geometry()?;
-        if x < win.x {
+        if self.win_rect().is_some_and(|full| self.in_side(full, x, y)) {
             // A place in the sidebar (recycle::BIN for the Recycle Bin).
             let full = self.win_rect()?;
-            return self.place_at(full, &list, x, y).filter(|pl| Self::place_takes(pl, sources)).map(|pl| pl.path);
+            return self.place_at(full, x, y).filter(|pl| Self::place_takes(pl, sources)).map(|pl| pl.path);
         }
         Some(match self.drop_row(win, &list, x, y, sources) {
             Some(row) if self.entries[row].name == ".." => parent_dir(&self.cwd),
@@ -2948,7 +3259,8 @@ impl FileManagerState {
     pub fn context_menu(&mut self, x: i32, y: i32) -> Option<Vec<crate::gui::desktop::ContextMenuItem>> {
         use crate::gui::desktop::{ContextAction as A, ContextMenuItem};
         use crate::security::access::{user_may_quiet, Op};
-        if self.confirm_delete.is_some() || self.properties.is_some() || self.confirm_replace.is_some() { return None; }
+        use crate::userland::file_prefs::Menu;
+        if self.confirm_delete.is_some() || self.properties.is_some() || self.confirm_replace.is_some() || self.icon_panel.is_some() { return None; }
         self.path_edit = None;
         self.cursor = None;
         // A right click away from the rename box ends it, as a left click
@@ -2959,11 +3271,11 @@ impl FileManagerState {
         }
         let (win, list) = self.geometry()?;
         let item = |label: &str, action: A, enabled: bool| ContextMenuItem { label: String::from(label), action, enabled };
-        if x < win.x {
+        let full = self.win_rect()?;
+        if self.in_side(full, x, y) {
             // A place in the sidebar.
             use crate::userland::quick_access::Kind;
-            let full = self.win_rect()?;
-            let place = self.place_at(full, &list, x, y)?;
+            let place = self.place_at(full, x, y)?;
             *GLOBAL_DRAG_DROP.lock() = None;
             let mut items = alloc::vec![
                 item("Open", A::GoTo(place.path.clone()), true),
@@ -3059,6 +3371,7 @@ impl FileManagerState {
             }
             items.push(item("Rename", A::Rename, single.is_some() && may_delete));
             items.push(item("Delete", A::Delete, may_delete));
+            items.push(item("Change icon...", A::Files(Menu::Icon), single.is_some()));
             items.push(item("Properties", A::Properties, true));
         } else {
             let may_write = user_may_quiet(&self.cwd, Op::Write);
@@ -3069,6 +3382,9 @@ impl FileManagerState {
             items.push(item("Select all", A::SelectAll, self.entries.iter().any(|e| e.name != "..")));
             items.extend(pin_item(self.cwd.clone()));
             items.push(item(if self.icons_view { "View as details" } else { "View as icons" }, A::FmView(!self.icons_view), true));
+            let prefs = crate::userland::file_prefs::get();
+            items.push(item(if prefs.windows { "Unix style" } else { "Windows style" }, A::Files(Menu::Windows(!prefs.windows)), true));
+            items.push(item(if prefs.hidden { "Hide names starting with a dot" } else { "Show names starting with a dot" }, A::Files(Menu::Hidden(!prefs.hidden)), true));
             // The order sorted by now, and which way a click on it would go.
             for (by, label, up, down) in [
                 (SortBy::Name, "Sort by name", "A to Z", "Z to A"),
@@ -3113,8 +3429,27 @@ impl FileManagerState {
             A::SelectAll => self.select_all(),
             A::FmSort(by) => self.set_sort(*by),
             A::FmView(icons) => self.set_view(*icons),
+            A::Files(menu) => self.run_prefs(menu),
             _ => {}
         }
+    }
+
+    /// How files look (userland::file_prefs::Menu).
+    fn run_prefs(&mut self, menu: &crate::userland::file_prefs::Menu) {
+        use crate::userland::file_prefs::{self, Menu};
+        match menu {
+            Menu::Windows(on) => file_prefs::set_windows(*on),
+            Menu::Hidden(on) => file_prefs::set_hidden(*on),
+            Menu::Type(i) => if let Some(k) = self.pick.as_mut() { k.filter = *i; },
+            Menu::Icon => {
+                if self.modal() || self.in_bin() { return; }
+                let Some(i) = self.single_selected() else { return };
+                self.icon_panel = Some(crate::userland::icon_panel::IconPanel::new(self.entry_path(i), self.entries[i].name.clone(), self.entries[i].is_dir));
+                return;
+            }
+        }
+        // The others read theirs again soon (refresh_changed).
+        self.refresh();
     }
 
     fn open_selected(&mut self) {
@@ -3229,6 +3564,10 @@ impl FileManagerState {
     /// A click while a rename, the question or the panel is open. True:
     /// it was theirs.
     fn modal_click(&mut self, x: i32, y: i32, win: Rect, list: &ScrollArea) -> bool {
+        if let Some(panel) = self.icon_panel.as_mut() {
+            if panel.click(Self::panel_rect(win, list, panel.height(list.h.saturating_sub(8))), x, y) { self.icon_panel = None; }
+            return true;
+        }
         if self.confirm_replace.is_some() {
             use crate::gui::clipboard::Clash;
             let (_, b) = Self::replace_layout(win, list);
@@ -3273,6 +3612,10 @@ impl FileManagerState {
 
     /// A typed key (desktop::dispatch_key).
     pub fn on_key(&mut self, ch: char) {
+        if let Some(panel) = self.icon_panel.as_mut() {
+            if panel.key(ch) { self.icon_panel = None; }
+            return;
+        }
         if self.confirm_replace.is_some() {
             use crate::gui::clipboard::Clash;
             let pick = match ch {
@@ -3311,13 +3654,13 @@ impl FileManagerState {
             }
             return;
         }
-        let alt = crate::ALT_HELD.load(core::sync::atomic::Ordering::Relaxed);
+        let alt = crate::native::builtin::held().2;
         match ch {
             '\n' | '\r' => self.open_selection(),
             // Backspace is Back, as in Explorer.
             '\x08' => self.go_back(),
             // Shift+Delete: for good (in the bin, Delete always is).
-            '\x7f' => self.ask_delete(crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed)),
+            '\x7f' => self.ask_delete(crate::native::builtin::held().1),
             'd' | 'D' if alt => self.begin_path_edit(),
             c if !alt && !c.is_control() => self.find_typed(c),
             _ => {}
@@ -3327,9 +3670,9 @@ impl FileManagerState {
     /// A key without a character (desktop::dispatch_raw_key).
     pub fn on_raw(&mut self, key: pc_keyboard::KeyCode) {
         use pc_keyboard::KeyCode as K;
-        let shift = crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed);
-        let alt = crate::ALT_HELD.load(core::sync::atomic::Ordering::Relaxed);
-        if self.properties.is_some() || self.confirm_delete.is_some() || self.confirm_replace.is_some() { return; }
+        let shift = crate::native::builtin::held().1;
+        let alt = crate::native::builtin::held().2;
+        if self.properties.is_some() || self.confirm_delete.is_some() || self.confirm_replace.is_some() || self.icon_panel.is_some() { return; }
         if let Some(edit) = self.edit_box() {
             edit.raw_key(key);
             return;
@@ -3470,7 +3813,12 @@ impl FileManagerState {
 
     /// Open a file by reading it from VFS and displaying its contents
     /// in a new terminal window.
-    fn open_file(&self, name: &str) {
+    fn open_file(&mut self, name: &str) {
+        if let Some(pick) = self.pick.as_mut() {
+            // Chosen, for the program that asked.
+            pick.opened = true;
+            return;
+        }
         // Build the full VFS path.
         let path = if self.cwd == "/" {
             alloc::format!("/{}", name)
@@ -3590,42 +3938,47 @@ pub static FILE_MANAGER: Mutex<FileManagerState> = Mutex::new(FileManagerState::
 // -----| File Manager Pool |-----
 // =====================================================================
 
-pub const MAX_FILE_MANAGERS: usize = 4;
+pub const MAX_FILE_MANAGERS: usize = 6;
 
 pub static FILE_MANAGER_POOL: [Mutex<FileManagerState>; MAX_FILE_MANAGERS] = [
     Mutex::new(FileManagerState::new_const()),
     Mutex::new(FileManagerState::new_const()),
     Mutex::new(FileManagerState::new_const()),
     Mutex::new(FileManagerState::new_const()),
+    Mutex::new(FileManagerState::new_const()),
+    Mutex::new(FileManagerState::new_const()),
 ];
 
-/// Open a new File Manager window and bind it to a free pool slot.
+/// A pool slot no window has.
+pub fn free_file_manager() -> Option<usize> {
+    let live_ids: alloc::vec::Vec<u32> = DESKTOP_WM.lock().windows.iter().map(|win| win.id).collect();
+    FILE_MANAGER_POOL.iter().position(|slot| slot.try_lock().is_some_and(|fm| fm.window_id == 0 || !live_ids.contains(&fm.window_id)))
+}
+
+/// Open a new File Manager window and bind it to a free pool slot: the one
+/// VSH lays out (userland::files_app), or if that can't be made, the plain
+/// one at (x, y).
 pub fn open_file_manager(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
-    let id = DESKTOP_WM.lock().open_cascaded("files", "File Manager", x, y, w, h, z);
+    // The user's own files, not VEILOS's.
     let home = crate::userland::recycle::home().filter(|h| VFS.stat(h).is_some_and(|s| s.is_dir));
-    let live_ids: alloc::vec::Vec<u32> = {
-        let wm = DESKTOP_WM.lock();
-        wm.windows.iter().map(|win| win.id).collect()
-    };
-    for (idx, slot) in FILE_MANAGER_POOL.iter().enumerate() {
-        if let Some(mut fm) = slot.try_lock() {
-            if fm.window_id == 0 || !live_ids.contains(&fm.window_id) {
-                *fm = FileManagerState::new_const();
-                fm.window_id = id;
-                // The user's own files, not VEILOS's.
-                fm.cwd = home.unwrap_or_else(|| String::from("/"));
-                fm.refresh();
-                return Some((id, idx));
-            }
-        }
-    }
-    pool_full(id, "File managers")
+    open_file_manager_at(&home.unwrap_or_else(|| String::from("/")), x, y, w, h, z)
+}
+
+fn open_file_manager_at(cwd: &str, x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
+    if let Some(made) = crate::userland::files_app::open(cwd) { return Some(made); }
+    let id = DESKTOP_WM.lock().open_cascaded("files", "File Manager", x, y, w, h, z);
+    let Some(idx) = free_file_manager() else { return pool_full(id, "File managers") };
+    let mut fm = FILE_MANAGER_POOL[idx].lock();
+    *fm = FileManagerState::new_const();
+    fm.window_id = id;
+    fm.cwd = String::from(cwd);
+    fm.refresh();
+    Some((id, idx))
 }
 
 /// A File Manager window showing folder `path`.
 pub fn open_folder(path: &str) {
-    let Some((_id, idx)) = open_file_manager(50, 60, 480, 360, 0) else { return };
-    FILE_MANAGER_POOL[idx].lock().go_to(String::from(path), false);
+    open_file_manager_at(path, 50, 60, 480, 360, 0);
 }
 
 /// Find the pool slot whose `window_id` matches `id`.
@@ -3641,6 +3994,11 @@ pub fn fm_slot_for_window(id: u32) -> Option<usize> {
 // =====================================================================
 // -----| Terminal Emulator |-----
 // =====================================================================
+
+/// The Terminal with tabs, defined by VSH (/system/apps/terminal): it shows
+/// these same terminals. The window here is the fallback.
+#[path = "terminal_app.rs"]
+pub mod terminal_app;
 
 pub struct TerminalEmulator {
     pub window_id:    u32,
@@ -3686,6 +4044,13 @@ pub struct TerminalEmulator {
     /// Asking for passwords (PASSWD, USERADD, KEYS RELINK): typed input is
     /// shown as `*` and never reaches the history.
     secret: Option<SecretPrompt>,
+    /// Shown by terminal_app, in a grid of this many columns and rows: its
+    /// window's other terminals have the same `window_id`.
+    hosted: Option<(usize, usize)>,
+    /// Hosted, and another of its window's terminals has the keyboard.
+    background: bool,
+    /// Hosted and on show: where its text is on the screen.
+    text_at: Option<Rect>,
 }
 
 /// Where a terminal's output is on screen (TerminalEmulator::sel_geometry).
@@ -3739,7 +4104,8 @@ fn shown_cell(b: &crate::nt::conbuf::ScreenBuffer, x: usize, y: usize, left: usi
 const TERM_RESERVED_H: u32 = 28;
 
 impl Scrollable for TerminalEmulator {
-    fn window_id(&self) -> u32 { self.window_id }
+    // One terminal_app shows is scrolled there: 0 is no window's id.
+    fn window_id(&self) -> u32 { if self.hosted.is_some() { 0 } else { self.window_id } }
     // While a console program runs, scrolling is through its buffer: the
     // lines down to its window's last, its history above.
     fn area(&self, win: Rect) -> ScrollArea {
@@ -3801,6 +4167,9 @@ impl TerminalEmulator {
             console_view: None,
             grid: (0, 0),
             secret: None,
+            hosted: None,
+            background: false,
+            text_at: None,
         }
     }
 
@@ -3852,6 +4221,9 @@ impl TerminalEmulator {
 
     /// Columns and rows of a console's grid in this terminal's window.
     pub fn grid_size(&self) -> (usize, usize) {
+        if let Some(size) = self.hosted {
+            return size;
+        }
         let wm = DESKTOP_WM.lock();
         let Some(win) = wm.windows.iter().find(|w| w.id == self.window_id) else {
             return (crate::nt::console::DEFAULT_COLUMNS, crate::nt::console::DEFAULT_ROWS);
@@ -4160,9 +4532,13 @@ impl TerminalEmulator {
 
     pub fn tick(&mut self, ms: u64) {
         // A DRIVER LOAD finished in the background (terminal.rs).
-        let mut done = crate::task::terminal::take_driver_output();
-        // A PKG INFO or INSTALL finished (native/package.rs).
-        done.extend(crate::native::package::take_lines());
+        // (Not into a tab nobody sees.)
+        let mut done = Vec::new();
+        if !self.background {
+            done = crate::task::terminal::take_driver_output();
+            // A PKG INFO or INSTALL finished (native/package.rs).
+            done.extend(crate::native::package::take_lines());
+        }
         if !done.is_empty() {
             self.history.extend(done);
             TERMINAL_OUTPUT.store(true, core::sync::atomic::Ordering::Release);
@@ -4171,6 +4547,7 @@ impl TerminalEmulator {
         if ms.wrapping_sub(self.blink_tick) > 500 {
             self.cursor_blink = !self.cursor_blink;
             self.blink_tick   = ms;
+            self.draw_cursor_again();
         }
         // The window was resized: the console follows (and its program hears
         // of it, WINDOW_BUFFER_SIZE_EVENT).
@@ -4187,8 +4564,32 @@ impl TerminalEmulator {
         }
     }
 
+    /// The cursor blinked: the command line's strip (a console program's
+    /// cursor may be anywhere in the window).
+    fn draw_cursor_again(&self) {
+        use crate::gui::damage;
+        if self.live_console().is_some() {
+            return damage::window(self.window_id);
+        }
+        // In the VSH window (terminal_app) the command line may be on any
+        // line, and a tab that isn't shown has none.
+        if self.hosted.is_some() {
+            if let Some(at) = self.text_at { damage::window_part(self.window_id, damage::irect(at)); }
+            return;
+        }
+        let rect = DESKTOP_WM.try_lock().and_then(|wm| wm.windows.iter().find(|w| w.id == self.window_id).map(|w| w.rect));
+        match rect {
+            Some(r) => damage::window_part(self.window_id,
+                crate::gfx::render2d::IRect::new(r.x + 1, r.y + r.h as i32 - 2 - TERM_ROW_H - 4, r.w as i32 - 2, TERM_ROW_H + 2)),
+            None => damage::window(self.window_id),
+        }
+    }
+
     /// grid_size, without waiting for the window manager.
     fn try_grid_size(&self) -> Option<(usize, usize)> {
+        if self.hosted.is_some() {
+            return self.hosted;
+        }
         let wm = DESKTOP_WM.try_lock()?;
         let win = wm.windows.iter().find(|w| w.id == self.window_id)?;
         let cols = (win.rect.w.saturating_sub(2 + 16 + 12) / TERM_CELL_W as u32) as usize;
@@ -4652,8 +5053,8 @@ impl TerminalEmulator {
     }
 }
 
-/// Maximum number of terminal windows that can be open simultaneously.
-pub const MAX_TERMINALS: usize = 4;
+/// The most terminals open at once: windows, and terminal_app's tabs.
+pub const MAX_TERMINALS: usize = 16;
 
 /// Pool of independent terminal instances.
 /// Each call to `open_terminal()` claims a free slot (none if all are taken:
@@ -4688,12 +5089,8 @@ pub fn clear_session_apps() {
     release_closed();
 }
 
-pub static TERMINAL_POOL: [Mutex<TerminalEmulator>; MAX_TERMINALS] = [
-    Mutex::new(TerminalEmulator::new_const()),
-    Mutex::new(TerminalEmulator::new_const()),
-    Mutex::new(TerminalEmulator::new_const()),
-    Mutex::new(TerminalEmulator::new_const()),
-];
+pub static TERMINAL_POOL: [Mutex<TerminalEmulator>; MAX_TERMINALS] =
+    [const { Mutex::new(TerminalEmulator::new_const()) }; MAX_TERMINALS];
 
 /// Legacy alias kept so existing callers that reference `TERMINAL_EMU` still
 /// compile. They operate on slot 0, which is the initial/boot terminal.
@@ -4712,30 +5109,47 @@ pub fn open_terminal_with(line: &str, run: bool) {
     }
 }
 
+/// A new terminal: a tab of the Terminal window (or a new one of those), or
+/// the plain window if its scripts can't be used (terminal_app).
 pub fn open_terminal(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
-    let id = crate::gui::desktop::DESKTOP_WM.lock().open_cascaded("terminal", "Terminal", x, y, w, h, z);
+    match terminal_app::open() {
+        Ok(opened) => opened,
+        Err(_) => open_plain_terminal(x, y, w, h, z),
+    }
+}
 
-    // Try to find a slot that has no live window (window_id == 0 or window no
-    // longer exists in the WM).
+/// The plain terminal window: one terminal, drawn here.
+pub fn open_plain_terminal(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
+    let id = crate::gui::desktop::DESKTOP_WM.lock().open_cascaded("terminal", "Terminal", x, y, w, h, z);
+    match claim_terminal(id, None) {
+        Some(idx) => Some((id, idx)),
+        None => pool_full(id, "Terminals"),
+    }
+}
+
+/// Take a free TERMINAL_POOL slot (never used, or its window has gone) for
+/// window `id`. The plain window's lines come with it; `hosted`: shown by
+/// terminal_app, in the background until it says otherwise.
+fn claim_terminal(id: u32, hosted: Option<(usize, usize)>) -> Option<usize> {
     let live_ids: alloc::vec::Vec<u32> = {
         let wm = crate::gui::desktop::DESKTOP_WM.lock();
         wm.windows.iter().map(|w| w.id).collect()
     };
-
     for (idx, slot) in TERMINAL_POOL.iter().enumerate() {
         if let Some(mut term) = slot.try_lock() {
             let owned = term.window_id;
             if owned == 0 || !live_ids.contains(&owned) {
-                // Claim this slot for the new window.
                 *term = TerminalEmulator::new_const();
                 term.window_id = id;
                 term.slot = idx;
+                term.hosted = hosted;
+                term.background = hosted.is_some();
                 term.populate_welcome();
-                return Some((id, idx));
+                return Some(idx);
             }
         }
     }
-    pool_full(id, "Terminals")
+    None
 }
 
 /// Find the pool index whose `window_id` matches `id`, if any.
@@ -4755,7 +5169,10 @@ pub fn console_key(key: pc_keyboard::KeyCode, state: pc_keyboard::KeyState, deco
     // These wait rather than try: a program drawing holds the terminal's lock
     // often, and a key that doesn't get through here is lost.
     let Some(id) = crate::gui::desktop::DESKTOP_WM.lock().focused_id else { return false };
-    let Some(idx) = TERMINAL_POOL.iter().position(|slot| slot.lock().window_id == id) else { return false };
+    let Some(idx) = TERMINAL_POOL.iter().position(|slot| {
+        let term = slot.lock();
+        term.window_id == id && !term.background
+    }) else { return false };
     let Some(console) = TERMINAL_POOL[idx].lock().console.clone().filter(|c| c.is_live()) else { return false };
     let Some((vk, scan, ext)) = crate::nt::user::console_key_code(key) else { return true };
     let mods = crate::nt::user::control_key_state(ext);
@@ -4823,14 +5240,15 @@ pub fn console_has_keyboard() -> bool {
     let Some(id) = crate::gui::desktop::DESKTOP_WM.lock().focused_id else { return false };
     TERMINAL_POOL.iter().any(|slot| {
         let term = slot.lock();
-        term.window_id == id && term.live_console().is_some()
+        term.window_id == id && !term.background && term.live_console().is_some()
     })
 }
 
+/// The terminal of window `id` that has its keyboard.
 pub fn terminal_slot_for_window(id: u32) -> Option<usize> {
     for (idx, slot) in TERMINAL_POOL.iter().enumerate() {
         if let Some(term) = slot.try_lock() {
-            if term.window_id == id {
+            if term.window_id == id && !term.background {
                 return Some(idx);
             }
         }
@@ -5375,7 +5793,7 @@ pub fn clipboard_viewer_slot_for_window(id: u32) -> Option<usize> {
 // =====================================================================
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum MeshButton {
+pub enum MeshButton {
     Scan,
     Pair,
     Disconnect,
@@ -5453,7 +5871,7 @@ impl MeshManagerState {
         })
     }
 
-    fn press(&mut self, b: MeshButton) {
+    pub fn press(&mut self, b: MeshButton) {
         use crate::net::distributed::NODE_MESH;
         use crate::sched::scheduler::OffloadPolicy;
         if matches!(b, MeshButton::Role(_) | MeshButton::Share | MeshButton::Gain | MeshButton::Sleep) {
@@ -5675,6 +6093,10 @@ pub static MESH_MANAGER_POOL: [Mutex<MeshManagerState>; MAX_MESH_MANAGERS] = [
 ];
 
 pub fn open_mesh_manager(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
+    // The map (mesh_manager.rs); this plain window when it can't be made.
+    if let Some(id) = crate::userland::mesh_manager::open() {
+        return Some((id, usize::MAX));
+    }
     let id = DESKTOP_WM.lock().open_cascaded("mesh", "Mesh Manager", x, y, w, h, z);
     let live_ids: alloc::vec::Vec<u32> = {
         let wm = DESKTOP_WM.lock();

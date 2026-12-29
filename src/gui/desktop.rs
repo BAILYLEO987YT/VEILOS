@@ -44,6 +44,7 @@ use core::sync::atomic::{AtomicU32, AtomicU8, AtomicBool, Ordering};
 use crate::println;
 use crate::gui::ui::screen_w;
 use crate::gfx::graphics::Color;
+use crate::gfx::render2d::IRect;
 use crate::gui::gui_toolkit::{Widget, Renderer, Rect, ThemeKind, ACTIVE_THEME};
 use crate::net::distributed::NodeId;
 use smoltcp::wire::Ipv4Address;
@@ -320,6 +321,16 @@ impl DesktopWindow {
     pub fn set_content(&mut self, widget: Box<dyn Widget>) {
         self.root = Some(widget);
         self.dirty = true;
+    }
+
+    /// Tell a Windows program where its content is: `paint` does, and this is
+    /// for a window left out of a frame because others hide it.
+    fn place_content(&self) {
+        let c = if self.frameless || self.scripted_frame { self.rect } else {
+            let title_h = ACTIVE_THEME.lock().titlebar_height;
+            Rect::new(self.rect.x + 1, self.rect.y + title_h as i32, self.rect.w - 2, self.rect.h.saturating_sub(title_h))
+        };
+        crate::nt::user::set_content_rect(self.id, c.x, c.y, c.w, c.h);
     }
 
     pub fn paint(&self, r: &Renderer) {
@@ -1678,7 +1689,7 @@ impl DesktopBackground {
             }
         }
 
-        if ms - self.last_refresh < 2000 { return; } // refresh file list every 2 seconds
+        if ms.saturating_sub(self.last_refresh) < DESKTOP_REFRESH_MS { return; }
         self.last_refresh = ms;
         self.reload();
     }
@@ -1845,13 +1856,8 @@ impl DesktopBackground {
             }
             // The icon, or a picture's thumbnail once it's made.
             let ix = x + (spacing_x - icon_size) / 2;
-            let thumb = (!entry.is_dir && crate::gui::thumbs::is_picture(&entry.name))
-                .then(|| crate::gui::thumbs::get(&crate::userland::apps::join_in(&self.listed_dir, &entry.name), entry.size, entry.mtime))
-                .flatten();
-            match thumb {
-                Some(t) => crate::gui::thumbs::draw(&t, ix, y, icon_size),
-                None => crate::gui::file_icons::draw(&r, crate::gui::file_icons::kind_of(&entry.name, entry.is_dir), ix, y, icon_size, p),
-            }
+            crate::gui::file_icons::draw_entry(&r, || crate::userland::apps::join_in(&self.listed_dir, &entry.name), &entry.name, entry.is_dir,
+                entry.size, entry.mtime, true, ix, y, icon_size, p);
             // The name being typed, in place of the label.
             if self.rename.as_ref().is_some_and(|e| e.original == entry.name) { continue; }
 
@@ -1881,6 +1887,8 @@ impl DesktopBackground {
 const DESK_CELL_W: i32 = 80;
 const DESK_CELL_H: i32 = 100;
 const DESK_ICON: i32 = 48;
+/// How often the desktop's folder is read again.
+const DESKTOP_REFRESH_MS: u64 = 2000;
 pub static DESKTOP_BG: Mutex<DesktopBackground> = Mutex::new(DesktopBackground::new());
 
 // =====================================================================
@@ -2246,6 +2254,11 @@ impl NotificationSystem {
         self.toast_at(x, y).is_some()
     }
 
+    /// Each toast up now, and where (gui::damage).
+    pub fn shown(&self) -> Vec<(u64, Rect)> {
+        self.layout().into_iter().map(|(i, r, _)| (self.toasts[i].id, r)).collect()
+    }
+
     fn toast_at(&self, x: i32, y: i32) -> Option<u64> {
         self.layout().into_iter()
             .find(|(_, r, _)| r.contains(x, y))
@@ -2343,6 +2356,8 @@ pub enum ContextAction {
     /// sorted by already: the other way); the icon view (true) or details.
     FmSort(crate::userland::apps::SortBy),
     FmView(bool),
+    /// How files look: the style, and icons (userland::file_prefs).
+    Files(crate::userland::file_prefs::Menu),
     /// The Recycle Bin: put what's selected back; delete everything in it
     /// (asked first); show it (in a File Manager).
     Restore,
@@ -3143,7 +3158,9 @@ pub fn dispatch_pending_click(click: PendingClick) {
     // A native app's window (native/ui.rs): its elements take the press;
     // it has no Copy/Cut/Paste menu of the desktop's.
     if crate::native::ui::owns(window_id) {
-        if !is_right {
+        if is_right {
+            crate::native::ui::right_press(window_id, x, y);
+        } else {
             crate::native::ui::press(window_id, x, y);
         }
         return;
@@ -3240,7 +3257,7 @@ fn run_context_action(action: ContextAction, source: Option<u32>) {
         ContextAction::Open | ContextAction::OpenWith | ContextAction::Rename | ContextAction::Delete
         | ContextAction::NewFolder | ContextAction::NewFile | ContextAction::Properties
         | ContextAction::SelectAll | ContextAction::PasteInto(_)
-        | ContextAction::FmSort(_) | ContextAction::FmView(_)
+        | ContextAction::FmSort(_) | ContextAction::FmView(_) | ContextAction::Files(_)
         | ContextAction::Restore | ContextAction::EmptyBin | ContextAction::OpenBin
         | ContextAction::GoTo(_) | ContextAction::OpenNewWindow(_)
         | ContextAction::Pin(_) | ContextAction::Unpin(_) => {
@@ -3283,10 +3300,10 @@ pub fn poll_input() {
         }
     }
 
-    let (mx, my, wheel) = {
+    let (mx, my, wheel, scroll) = {
         let mut state = crate::task::mouse::MOUSE_STATE.lock();
         state.catch_up();
-        (state.x as usize, state.y as usize, core::mem::replace(&mut state.wheel, 0))
+        (state.x as usize, state.y as usize, core::mem::take(&mut state.wheel), core::mem::take(&mut state.scroll))
     };
     // A press since the last poll is a press now, even if the button is up
     // again already (a click shorter than one turn of the loop) or the
@@ -3294,15 +3311,23 @@ pub fn poll_input() {
     let (held_l, held_r) = crate::task::mouse::buttons();
     let (mb, last_mb) = button_this_poll(true, held_l, LAST_MB.load(Ordering::Relaxed));
     let (rmb, last_rmb) = button_this_poll(false, held_r, LAST_RMB.load(Ordering::Relaxed));
+    // A press or release may do anything.
+    if mb != last_mb || rmb != last_rmb {
+        crate::gui::damage::all();
+    }
     // Windows programs' windows follow the pointer themselves.
     // The notification centre's list, or the volume flyout, if the pointer
     // is over it.
-    let wheel = if crate::gui::notif_center::wheel(mx as i32, my as i32, wheel)
-        || crate::gui::flyout::wheel(mx as i32, my as i32, wheel) { 0 } else { wheel };
-    crate::nt::user::mouse_tick(mx as i32, my as i32, mb, rmb, wheel);
+    let (wheel, scroll) = if crate::gui::notif_center::wheel(mx as i32, my as i32, wheel)
+        || crate::gui::flyout::wheel(mx as i32, my as i32, wheel) {
+        if wheel != 0 { crate::gui::damage::all(); }
+        (0, 0)
+    } else { (wheel, scroll) };
+    crate::nt::user::mouse_tick(mx as i32, my as i32, mb, rmb, wheel, scroll);
     // Native apps' windows (native/ui.rs): hover, and a held press's moves
     // and release, before anything below can return.
     crate::native::ui::pointer_tick(mx as i32, my as i32, held_l);
+    let wheel = if crate::native::ui::wheel(mx as i32, my as i32, wheel) { 0 } else { wheel };
     crate::userland::apps::scroll_pointer(mx as i32, my as i32, mb, wheel);
 
     let last_mx = LAST_MX.load(Ordering::Relaxed);
@@ -3843,7 +3868,7 @@ pub fn menu_open() -> bool {
 /// go to it, not to the focused window (a Windows program's included).
 pub fn dialog_has_keys() -> bool {
     menu_open() || crate::gui::desktop_files::panel_open() || crate::gui::open_with::is_open()
-        || crate::userland::task_manager::asking()
+        || crate::userland::task_manager::asking() || crate::gui::wifi_panel::has_keys()
 }
 
 /// An open context menu has the keyboard, as on Windows: Up/Down pick an
@@ -3890,7 +3915,7 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
                 crate::gui::search::on_raw(key);
                 return;
             }
-            if menu_key(None, Some(key)) { return; }
+            if menu_key(None, Some(key)) || crate::gui::wifi_panel::has_keys() { return; }
             // "How do you want to open this file?" (open_with).
             if crate::gui::open_with::on_raw(key) { return; }
             // The desktop's panel, rename box or icons (desktop_files).
@@ -3943,7 +3968,7 @@ pub fn editor_ctrl(c: char) {
             Some(id) => if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
                 let waiting = {
                     let fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
-                    fm.modal() || fm.path_edit.is_some()
+                    fm.modal() || fm.edit_box_ref().is_some()
                 };
                 if !waiting { crate::gui::file_ops::undo(); }
                 return;
@@ -4061,6 +4086,8 @@ pub fn dispatch_key(ch: char) {
             // "... isn't responding": Enter ends it, Esc waits.
             if crate::userland::task_manager::question_key(ch) { return; }
             if menu_key(Some(ch), None) { return; }
+            // A Wi-Fi network's password (the network flyout).
+            if crate::gui::wifi_panel::on_key(ch) { return; }
             // "How do you want to open this file?" (open_with).
             if crate::gui::open_with::on_key(ch) { return; }
             // The desktop's panel, rename box or icons (desktop_files).
@@ -4107,7 +4134,10 @@ pub fn dispatch_key(ch: char) {
                 }
                 if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
                     // Typing a new name, answering the delete question, Delete.
-                    crate::userland::apps::FILE_MANAGER_POOL[idx].lock().on_key(ch);
+                    // (In a window VSH lays out, files_app has the key.)
+                    if !crate::native::ui::key(id, ch) {
+                        crate::userland::apps::FILE_MANAGER_POOL[idx].lock().on_key(ch);
+                    }
                     return;
                 }
                 // A native app's window: a KEY event (native/ui.rs).
@@ -4168,312 +4198,277 @@ pub fn init() {
     println!("[DE]   Settings UI: Appearance / Display / Security / About tabs");
 }
 
-/// Called from the vsync tick — repaint the full desktop scene.
-/// Cheap per-second clock refresh.
-///
-/// Only the panel strip (top `PANEL_HEIGHT` rows) is repainted and flushed.
-/// This avoids the full 1024×768 back-buffer clear + window repaint cycle
-/// that `paint_desktop` triggers, which was the source of the once-per-second
-/// visible stutter.
-///
-/// Must only be called when the desktop phase is `Desktop` and no other
-/// `ui_dirty` event is pending (gui_refresh_task handles the guard).
-pub fn repaint_panel_only(ms: u64) {
-    use crate::gui::ui::{screen_w, commit_dirty_rect};
-    // Only meaningful on the desktop.
-    let phase = DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire));
-    if phase != DesktopPhase::Desktop { return; }
-    // The VSH shell replaces the panel and refreshes its own clock in pump().
-    if crate::vsh::shell::is_active() { return; }
-
-    // Re-tick the panel (updates the clock field) then repaint just its strip.
-    let mut panel = PANEL.lock();
-    panel.tick(ms);
-    let wm = DESKTOP_WM.lock();
-    panel.sync_windows(&wm);
-    drop(wm);
-    panel.paint(); // writes into the back-buffer, clipped to the panel strip
-
-    // Flush only the panel rows to hardware — ~40 rows × 1024 px.
-    commit_dirty_rect(0, 0, screen_w(), PANEL_HEIGHT);
-    // Re-draw cursor if it overlaps the panel area.
-    {
-        let wm = crate::gui::ui::WINDOW_MANAGER.lock();
-        if wm.cursor_y < PANEL_HEIGHT + 16 {
-            wm.draw_cursor_hw();
-        }
+/// The wallpaper and the icons, each pass of the desktop's loop: a wallpaper
+/// asked for is loaded, an animated one moves on, and the desktop's folder is
+/// read again every two seconds. What changed is drawn (gui::damage).
+fn tick_background(ms: u64) {
+    let Some(mut bg) = DESKTOP_BG.try_lock() else { return };
+    let load = bg.pending_wallpaper_path.is_some();
+    let step = bg.is_animated && bg.frame_count > 0 && ms.wrapping_sub(bg.last_tick_ms) >= bg.frame_delay_ms as u64;
+    if load || step || ms.saturating_sub(bg.last_refresh) >= DESKTOP_REFRESH_MS {
+        bg.refresh(ms);
+    }
+    if load || step {
+        crate::gui::damage::background();
     }
 }
 
-pub fn needs_wallpaper_refresh(ms: u64) -> bool {
-    if let Some(bg) = DESKTOP_BG.try_lock() {
-        if bg.pending_wallpaper_path.is_some() {
-            return true;
-        }
-        if bg.is_animated && bg.frame_count > 0 {
-            if ms.wrapping_sub(bg.last_tick_ms) >= bg.frame_delay_ms as u64 {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-pub fn paint_desktop(ms: u64) {
-    // A display added or taken away (maximize and the tiles go by them).
-    refresh_displays();
-    let phase = DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire));
-
-    // Check idle timeout — may transition Desktop → Locked.
-    if phase == DesktopPhase::Desktop {
+/// Each pass of the desktop's loop in the Desktop phase, before it draws:
+/// what goes on whether or not anything is drawn. `half`: another half second
+/// began. False if the session was locked instead (idle too long).
+pub fn tick(ms: u64, half: bool) -> bool {
+    if half {
+        // A display added or taken away (maximize and the tiles go by them).
+        refresh_displays();
+        // Check idle timeout — may transition Desktop → Locked.
         let should_lock = crate::security::users::SESSION.lock().tick();
         if should_lock {
             let name = crate::security::users::SESSION.lock().username.clone();
             crate::gui::notif_center::close();
             crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Locked(name));
             crate::gui::login::enter_lock();
+            crate::gui::login::mark_dirty();
             DESKTOP_PHASE.store(DesktopPhase::Locked as u8, Ordering::Release);
             crate::nt::raw_input::forget();
-            crate::gui::login::paint(ms);
-            return;
+            return false;
         }
+        PENDING_ROLE_DIALOG.lock().check_timeout();
+    }
+    tick_background(ms);
+    crate::gui::damage::watch(ms, half);
+    true
+}
+
+/// The sign-in or lock screen.
+pub fn paint_login(ms: u64) {
+    // A display added or taken away (maximize and the tiles go by them).
+    refresh_displays();
+    crate::gui::login::paint(ms);
+    // Still show pending role dialog here (on top)
+    PENDING_ROLE_DIALOG.lock().check_timeout();
+    PENDING_ROLE_DIALOG.lock().paint();
+}
+
+/// The desktop, from its background up, inside `ui::limit`: all of the screen
+/// or one part that changed. The caller holds a BackBufferGuard and commits.
+pub fn paint_all(ms: u64) {
+    use crate::gui::{damage, ui};
+    let part = ui::limit();
+    // What is shown of each window, back to front, and of the wallpaper:
+    // what others hide isn't drawn.
+    let (bare, shown) = {
+        let layers = damage::layers(&DESKTOP_WM.lock());
+        let hide = damage::skip_hidden();
+        let seen = |r: IRect, above: usize| if hide { damage::uncovered(r, layers[above..].iter()) } else { r };
+        let shown: Vec<(u32, IRect)> = layers.iter().enumerate().map(|(i, l)| (l.id, seen(l.bounds.intersect(&part), i + 1))).collect();
+        (seen(part, 0), shown)
+    };
+    if !bare.is_empty() {
+        ui::limit_set(bare);
+        ui::draw_rect_atomic(0, 0, ui::screen_w(), ui::screen_h(), Color { r: 20, g: 20, b: 35 });
+        // Root shell elements are the desktop surface: under the wallpaper.
+        crate::vsh::shell::paint_desktop_layer();
+        DESKTOP_BG.lock().paint();
+        ui::limit_set(part);
+    }
+    // Panel tick + paint (writes into back buffer via Renderer).
+    // Skipped while a VSH shell is running: the shell draws its own taskbar.
+    if !crate::vsh::shell::is_active() {
+        let mut panel = PANEL.lock();
+        panel.tick(ms);
+        let wm = DESKTOP_WM.lock();
+        panel.sync_windows(&wm);
+        drop(wm);
+        panel.paint();
     }
 
-    match phase {
-        DesktopPhase::Login => {
-            crate::gui::login::paint(ms);
-            // Still show pending role dialog during login (on top)
-            PENDING_ROLE_DIALOG.lock().check_timeout();
-            PENDING_ROLE_DIALOG.lock().paint();
-        }
-        DesktopPhase::Locked => {
-            crate::gui::login::paint(ms);
-            // Still show pending role dialog during lock screen (on top)
-            PENDING_ROLE_DIALOG.lock().check_timeout();
-            PENDING_ROLE_DIALOG.lock().paint();
-        }
-        DesktopPhase::Desktop => {
-            // Poll input before painting — handle clicks that might change Z-order or close windows.
-            poll_input();
+    // Paint all windows in Z-order: for each window, draw its WM
+    // chrome (title bar, border, background) then immediately draw
+    // the owning app's content clipped to the content area.
+    // This ensures a higher-Z window's content always appears above
+    // a lower-Z window's content — not just its chrome.
+    {
+        // Snapshot all live pool slots for each app type.
+        // Using try_lock + collect means we never hold a lock across the paint loop.
+        let term_slots: alloc::vec::Vec<(u32, usize)> = crate::userland::apps::TERMINAL_POOL
+            .iter().enumerate()
+            .filter_map(|(idx, slot)| slot.try_lock().and_then(|t|
+                if t.window_id != 0 { Some((t.window_id, idx)) } else { None }))
+            .collect();
+        let fm_slots: alloc::vec::Vec<(u32, usize)> = crate::userland::apps::FILE_MANAGER_POOL
+            .iter().enumerate()
+            .filter_map(|(idx, slot)| slot.try_lock().and_then(|t|
+                if t.window_id != 0 { Some((t.window_id, idx)) } else { None }))
+            .collect();
+        let text_editor_slots: alloc::vec::Vec<(u32, usize)> = crate::userland::apps::TEXT_EDITOR_POOL
+            .iter().enumerate()
+            .filter_map(|(idx, slot)| slot.try_lock().and_then(|t|
+                if t.window_id != 0 { Some((t.window_id, idx)) } else { None }))
+            .collect();
+        let launcher_slots: alloc::vec::Vec<(u32, usize)> = crate::userland::apps::APP_LAUNCHER_POOL
+            .iter().enumerate()
+            .filter_map(|(idx, slot)| slot.try_lock().and_then(|t|
+                if t.window_id != 0 { Some((t.window_id, idx)) } else { None }))
+            .collect();
+        let media_slots: alloc::vec::Vec<(u32, usize)> = crate::userland::apps::MEDIA_VIEWER_POOL
+            .iter().enumerate()
+            .filter_map(|(idx, slot)| slot.try_lock().and_then(|t|
+                if t.window_id != 0 { Some((t.window_id, idx)) } else { None }))
+            .collect();
+        let clip_slots: alloc::vec::Vec<(u32, usize)> = crate::userland::apps::CLIPBOARD_VIEWER_POOL
+            .iter().enumerate()
+            .filter_map(|(idx, slot)| slot.try_lock().and_then(|t|
+                if t.window_id != 0 { Some((t.window_id, idx)) } else { None }))
+            .collect();
+        let mesh_slots: alloc::vec::Vec<(u32, usize)> = crate::userland::apps::MESH_MANAGER_POOL
+            .iter().enumerate()
+            .filter_map(|(idx, slot)| slot.try_lock().and_then(|t|
+                if t.window_id != 0 { Some((t.window_id, idx)) } else { None }))
+            .collect();
 
-            // Background is already cleared by ui::WINDOW_MANAGER.draw_to_backbuffer()
-            // which runs before paint_desktop in gui_refresh_task.
-            // Root shell elements are the desktop surface: under the wallpaper.
-            crate::vsh::shell::paint_desktop_layer();
-            {
-                let mut bg = DESKTOP_BG.lock();
-                bg.refresh(ms);
-                bg.paint();
+        for (win_id, seen) in shown {
+            if seen.is_empty() {
+                if let Some(w) = DESKTOP_WM.lock().windows.iter().find(|w| w.id == win_id) {
+                    w.place_content();
+                }
+                continue;
             }
-
-            // Panel tick + paint (writes into back buffer via Renderer).
-            // Skipped while a VSH shell is running: the shell draws its own taskbar.
-            if !crate::vsh::shell::is_active() {
-                let mut panel = PANEL.lock();
-                panel.tick(ms);
+            ui::limit_set(seen);
+            // 1. Draw window chrome (frame, title bar, background).
+            //    A shaped window (gui::shape): what is under the parts
+            //    it covers only partly is kept first.
+            let shaped = {
                 let wm = DESKTOP_WM.lock();
-                panel.sync_windows(&wm);
-                drop(wm);
-                panel.paint();
-            }
+                let mut shaped = None;
+                if let Some(win) = wm.windows.iter().find(|w| w.id == win_id) {
+                    if let Some(shape) = win.effective_shape() {
+                        // A system frame's border follows the corners.
+                        let border = (!win.scripted_frame).then(|| {
+                            win.palette.unwrap_or_else(|| ACTIVE_THEME.lock().palette).border
+                        });
+                        crate::gui::shape::save(win.rect, shape);
+                        shaped = Some((win.rect, shape.clone(), border));
+                    }
+                    win.paint(&wm.renderer);
+                }
+                shaped
+            };
 
-            // Paint all windows in Z-order: for each window, draw its WM
-            // chrome (title bar, border, background) then immediately draw
-            // the owning app's content clipped to the content area.
-            // This ensures a higher-Z window's content always appears above
-            // a lower-Z window's content — not just its chrome.
-            {
-                // Collect window ids sorted by z-order (lowest first = back to front).
-                let sorted_ids: Vec<u32> = {
-                    let mut wm = DESKTOP_WM.lock();
-                    wm.windows.sort_by_key(|w| w.z_order);
-                    wm.windows.iter()
-                        .filter(|w| w.state != WindowState::Minimized)
-                        .map(|w| w.id)
-                        .collect()
+            // 2. Draw app content clipped to the window's content area.
+            clip_to_window(win_id);
+            if crate::native::ui::paint(win_id) {
+                // A native app's window, drawn from its scripts, or a
+                // built-in app's drawn the same way (its terminal or
+                // file manager slot has the same window).
+            } else if let Some(&(_, idx)) = term_slots.iter().find(|(id, _)| *id == win_id) {
+                crate::userland::apps::TERMINAL_POOL[idx].lock().paint();
+            } else if let Some(&(_, idx)) = text_editor_slots.iter().find(|(id, _)| *id == win_id) {
+                crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().paint();
+            } else if let Some(&(_, idx)) = fm_slots.iter().find(|(id, _)| *id == win_id) {
+                crate::userland::apps::FILE_MANAGER_POOL[idx].lock().paint();
+            } else if let Some(&(_, idx)) = launcher_slots.iter().find(|(id, _)| *id == win_id) {
+                crate::userland::apps::APP_LAUNCHER_POOL[idx].lock().paint();
+            } else if let Some(&(_, idx)) = media_slots.iter().find(|(id, _)| *id == win_id) {
+                crate::userland::apps::MEDIA_VIEWER_POOL[idx].lock().paint();
+            } else if let Some(&(_, idx)) = clip_slots.iter().find(|(id, _)| *id == win_id) {
+                crate::userland::apps::CLIPBOARD_VIEWER_POOL[idx].lock().paint();
+            } else if let Some(&(_, idx)) = mesh_slots.iter().find(|(id, _)| *id == win_id) {
+                crate::userland::apps::MESH_MANAGER_POOL[idx].lock().paint();
+            } else if crate::userland::log_viewer::owns(win_id) {
+                crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().paint();
+            } else if crate::userland::music_player::owns(win_id) {
+                crate::userland::music_player::MUSIC_POOL[0].lock().paint();
+            } else if let Some(idx) = crate::userland::pdf_viewer::slot(win_id) {
+                crate::userland::pdf_viewer::PDF_POOL[idx].lock().paint();
+            } else if crate::userland::task_manager::owns(win_id) {
+                crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().paint();
+            } else if crate::userland::installer::owns(win_id) {
+                crate::userland::installer::INSTALLER_POOL[0].lock().paint();
+            } else if let Some(zip) = crate::userland::zip_viewer::of(win_id) {
+                zip.lock().paint();
+            }
+            crate::gui::ui::clip_reset();
+            // 3. A shaped window's edge, cut-away parts and shadow.
+            if let Some((rect, shape, border)) = shaped {
+                crate::gui::shape::composite(rect, &shape, border);
+            }
+        }
+        ui::limit_set(part);
+    }
+    // Everything else in the shell: above windows, below notifications/menus.
+    crate::vsh::shell::paint_overlay_layer();
+    // The desktop's question or Properties panel (desktop_files).
+    crate::gui::desktop_files::paint_panel();
+    // "How do you want to open this file?" (open_with).
+    crate::gui::open_with::paint();
+    // Copies and moves under way (file_ops), with notifications
+    // above them.
+    crate::gui::file_ops::paint();
+    // Notifications (topmost layer, writes into back buffer): the
+    // notification centre if open, the toasts otherwise.
+    // (They come and go in damage::watch.)
+    if !crate::gui::notif_center::is_open() {
+        NOTIF_SYS.lock().paint();
+    }
+    crate::gui::notif_center::paint();
+    // The tray's flyouts (volume, network); Search.
+    crate::gui::flyout::paint();
+    crate::gui::search::paint();
+
+    // A sign-out or shutdown waiting for programs (session_end).
+    crate::gui::session_end::paint();
+    // "... isn't responding" (task_manager).
+    crate::userland::task_manager::paint_question();
+
+    // Context Menu (absolute topmost)
+    {
+        CONTEXT_MENU.lock().paint();
+    }
+    // Alt+Tab's window list.
+    crate::gui::switcher::paint();
+
+    // Pending Role Dialog (mesh confirmation, above drag indicator)
+    {
+        PENDING_ROLE_DIALOG.lock().check_timeout();
+        PENDING_ROLE_DIALOG.lock().paint();
+    }
+    // A mesh pairing's code (gui::pair_dialog).
+    crate::gui::pair_dialog::paint();
+    // A package's install dialog (gui::install_dialog).
+    crate::gui::install_dialog::paint();
+    // "Get a browser" (gui::browser_dialog).
+    crate::gui::browser_dialog::paint();
+    // The follow-or-stay popup after a mode switch.
+    crate::gui::mode_dialog::paint();
+
+    // Drag and drop visual indicator
+    {
+        let dd = crate::userland::apps::GLOBAL_DRAG_DROP.lock();
+        if let Some(state) = &*dd {
+            if state.is_dragging {
+                let state_mouse = crate::task::mouse::MOUSE_STATE.lock();
+                let mx = state_mouse.x as i32;
+                let my = state_mouse.y as i32;
+                drop(state_mouse);
+                let r = crate::gui::gui_toolkit::Renderer::new(0);
+                let what = match state.sources.as_slice() {
+                    [one] => alloc::string::String::from(one.rsplit('/').next().unwrap_or(one)),
+                    many => alloc::format!("{} items", many.len()),
                 };
-
-                // Snapshot all live pool slots for each app type.
-                // Using try_lock + collect means we never hold a lock across the paint loop.
-                let term_slots: alloc::vec::Vec<(u32, usize)> = crate::userland::apps::TERMINAL_POOL
-                    .iter().enumerate()
-                    .filter_map(|(idx, slot)| slot.try_lock().and_then(|t|
-                        if t.window_id != 0 { Some((t.window_id, idx)) } else { None }))
-                    .collect();
-                let fm_slots: alloc::vec::Vec<(u32, usize)> = crate::userland::apps::FILE_MANAGER_POOL
-                    .iter().enumerate()
-                    .filter_map(|(idx, slot)| slot.try_lock().and_then(|t|
-                        if t.window_id != 0 { Some((t.window_id, idx)) } else { None }))
-                    .collect();
-                let text_editor_slots: alloc::vec::Vec<(u32, usize)> = crate::userland::apps::TEXT_EDITOR_POOL
-                    .iter().enumerate()
-                    .filter_map(|(idx, slot)| slot.try_lock().and_then(|t|
-                        if t.window_id != 0 { Some((t.window_id, idx)) } else { None }))
-                    .collect();
-                let launcher_slots: alloc::vec::Vec<(u32, usize)> = crate::userland::apps::APP_LAUNCHER_POOL
-                    .iter().enumerate()
-                    .filter_map(|(idx, slot)| slot.try_lock().and_then(|t|
-                        if t.window_id != 0 { Some((t.window_id, idx)) } else { None }))
-                    .collect();
-                let media_slots: alloc::vec::Vec<(u32, usize)> = crate::userland::apps::MEDIA_VIEWER_POOL
-                    .iter().enumerate()
-                    .filter_map(|(idx, slot)| slot.try_lock().and_then(|t|
-                        if t.window_id != 0 { Some((t.window_id, idx)) } else { None }))
-                    .collect();
-                let clip_slots: alloc::vec::Vec<(u32, usize)> = crate::userland::apps::CLIPBOARD_VIEWER_POOL
-                    .iter().enumerate()
-                    .filter_map(|(idx, slot)| slot.try_lock().and_then(|t|
-                        if t.window_id != 0 { Some((t.window_id, idx)) } else { None }))
-                    .collect();
-                let mesh_slots: alloc::vec::Vec<(u32, usize)> = crate::userland::apps::MESH_MANAGER_POOL
-                    .iter().enumerate()
-                    .filter_map(|(idx, slot)| slot.try_lock().and_then(|t|
-                        if t.window_id != 0 { Some((t.window_id, idx)) } else { None }))
-                    .collect();
-
-                for win_id in sorted_ids {
-                    // 1. Draw window chrome (frame, title bar, background).
-                    //    A shaped window (gui::shape): what is under the parts
-                    //    it covers only partly is kept first.
-                    let shaped = {
-                        let wm = DESKTOP_WM.lock();
-                        let mut shaped = None;
-                        if let Some(win) = wm.windows.iter().find(|w| w.id == win_id) {
-                            if let Some(shape) = win.effective_shape() {
-                                // A system frame's border follows the corners.
-                                let border = (!win.scripted_frame).then(|| {
-                                    win.palette.unwrap_or_else(|| ACTIVE_THEME.lock().palette).border
-                                });
-                                crate::gui::shape::save(win.rect, shape);
-                                shaped = Some((win.rect, shape.clone(), border));
-                            }
-                            win.paint(&wm.renderer);
-                        }
-                        shaped
-                    };
-
-                    // 2. Draw app content clipped to the window's content area.
-                    clip_to_window(win_id);
-                    if let Some(&(_, idx)) = term_slots.iter().find(|(id, _)| *id == win_id) {
-                        crate::userland::apps::TERMINAL_POOL[idx].lock().paint();
-                    } else if let Some(&(_, idx)) = text_editor_slots.iter().find(|(id, _)| *id == win_id) {
-                        crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().paint();
-                    } else if let Some(&(_, idx)) = fm_slots.iter().find(|(id, _)| *id == win_id) {
-                        crate::userland::apps::FILE_MANAGER_POOL[idx].lock().paint();
-                    } else if let Some(&(_, idx)) = launcher_slots.iter().find(|(id, _)| *id == win_id) {
-                        crate::userland::apps::APP_LAUNCHER_POOL[idx].lock().paint();
-                    } else if let Some(&(_, idx)) = media_slots.iter().find(|(id, _)| *id == win_id) {
-                        crate::userland::apps::MEDIA_VIEWER_POOL[idx].lock().paint(ms);
-                    } else if let Some(&(_, idx)) = clip_slots.iter().find(|(id, _)| *id == win_id) {
-                        crate::userland::apps::CLIPBOARD_VIEWER_POOL[idx].lock().paint();
-                    } else if let Some(&(_, idx)) = mesh_slots.iter().find(|(id, _)| *id == win_id) {
-                        crate::userland::apps::MESH_MANAGER_POOL[idx].lock().paint();
-                    } else if crate::userland::log_viewer::owns(win_id) {
-                        crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().paint();
-                    } else if crate::userland::music_player::owns(win_id) {
-                        crate::userland::music_player::MUSIC_POOL[0].lock().paint();
-                    } else if let Some(idx) = crate::userland::pdf_viewer::slot(win_id) {
-                        crate::userland::pdf_viewer::PDF_POOL[idx].lock().paint();
-                    } else if crate::userland::task_manager::owns(win_id) {
-                        crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().paint();
-                    } else if crate::userland::installer::owns(win_id) {
-                        crate::userland::installer::INSTALLER_POOL[0].lock().paint();
-                    } else if let Some(zip) = crate::userland::zip_viewer::of(win_id) {
-                        zip.lock().paint();
-                    } else if crate::native::ui::paint(win_id) {
-                        // A native app's window, drawn from its scripts.
-                    }
-                    crate::gui::ui::clip_reset();
-                    // 3. A shaped window's edge, cut-away parts and shadow.
-                    if let Some((rect, shape, border)) = shaped {
-                        crate::gui::shape::composite(rect, &shape, border);
-                    }
-                }
-            }
-            // Everything else in the shell: above windows, below notifications/menus.
-            crate::vsh::shell::paint_overlay_layer();
-            // The desktop's question or Properties panel (desktop_files).
-            crate::gui::desktop_files::paint_panel();
-            // "How do you want to open this file?" (open_with).
-            crate::gui::open_with::paint();
-            // Copies and moves under way (file_ops), with notifications
-            // above them.
-            crate::gui::file_ops::paint();
-            // Notifications (topmost layer, writes into back buffer): the
-            // notification centre if open, the toasts otherwise.
-            {
-                let pointer = {
-                    let m = crate::task::mouse::MOUSE_STATE.lock();
-                    (m.x as i32, m.y as i32)
+                // With what letting go here would do.
+                let label = match &state.hint {
+                    Some(h) => alloc::format!("{}: {}", h, what),
+                    None => what,
                 };
-                let mut ns = NOTIF_SYS.lock();
-                ns.tick(ms, pointer);
-                if !crate::gui::notif_center::is_open() {
-                    ns.paint();
-                }
+                let filename = label.as_str();
+                let w = (r.text_width(filename) + 16) as u32;
+                r.fill_rect(crate::gui::gui_toolkit::Rect::new(mx + 10, my + 10, w, 24), crate::gfx::graphics::Color { r: 60, g: 100, b: 200 });
+                r.stroke_rect(crate::gui::gui_toolkit::Rect::new(mx + 10, my + 10, w, 24), crate::gfx::graphics::Color { r: 255, g: 255, b: 255 });
+                r.draw_text(filename, mx + 18, my + 16, crate::gfx::graphics::Color { r: 255, g: 255, b: 255 });
             }
-            crate::gui::notif_center::paint();
-            // The tray's flyouts (volume, network); Search.
-            crate::gui::flyout::paint();
-            crate::gui::search::paint();
-
-            // A sign-out or shutdown waiting for programs (session_end).
-            crate::gui::session_end::paint();
-            // "... isn't responding" (task_manager).
-            crate::userland::task_manager::paint_question();
-
-            // Context Menu (absolute topmost)
-            {
-                CONTEXT_MENU.lock().paint();
-            }
-            // Alt+Tab's window list.
-            crate::gui::switcher::paint();
-
-            // Pending Role Dialog (mesh confirmation, above drag indicator)
-            {
-                PENDING_ROLE_DIALOG.lock().check_timeout();
-                PENDING_ROLE_DIALOG.lock().paint();
-            }
-            // A mesh pairing's code (gui::pair_dialog).
-            crate::gui::pair_dialog::paint();
-            // A package's install dialog (gui::install_dialog).
-            crate::gui::install_dialog::paint();
-            // "Get a browser" (gui::browser_dialog).
-            crate::gui::browser_dialog::paint();
-            // The follow-or-stay popup after a mode switch.
-            crate::gui::mode_dialog::paint();
-
-            // Drag and drop visual indicator
-            {
-                let dd = crate::userland::apps::GLOBAL_DRAG_DROP.lock();
-                if let Some(state) = &*dd {
-                    if state.is_dragging {
-                        let state_mouse = crate::task::mouse::MOUSE_STATE.lock();
-                        let mx = state_mouse.x as i32;
-                        let my = state_mouse.y as i32;
-                        drop(state_mouse);
-                        let r = crate::gui::gui_toolkit::Renderer::new(0);
-                        let what = match state.sources.as_slice() {
-                            [one] => alloc::string::String::from(one.rsplit('/').next().unwrap_or(one)),
-                            many => alloc::format!("{} items", many.len()),
-                        };
-                        // With what letting go here would do.
-                        let label = match &state.hint {
-                            Some(h) => alloc::format!("{}: {}", h, what),
-                            None => what,
-                        };
-                        let filename = label.as_str();
-                        let w = (r.text_width(filename) + 16) as u32;
-                        r.fill_rect(crate::gui::gui_toolkit::Rect::new(mx + 10, my + 10, w, 24), crate::gfx::graphics::Color { r: 60, g: 100, b: 200 });
-                        r.stroke_rect(crate::gui::gui_toolkit::Rect::new(mx + 10, my + 10, w, 24), crate::gfx::graphics::Color { r: 255, g: 255, b: 255 });
-                        r.draw_text(filename, mx + 18, my + 16, crate::gfx::graphics::Color { r: 255, g: 255, b: 255 });
-                    }
-                }
-            }
-            crate::gfx::render2d_kernel::paint_test_card_if_enabled();
-            crate::sys::recovery::paint_marker();
-            // NOTE: no commit_back_buffer() or draw_cursor_hw() here.
-            // gui_refresh_task does ONE commit + cursor draw after this returns.
         }
     }
+    crate::gfx::render2d_kernel::paint_test_card_if_enabled();
+    crate::sys::recovery::paint_marker();
+    // NOTE: no commit or cursor here: gui_refresh_task does them after this.
 }

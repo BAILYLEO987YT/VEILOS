@@ -53,7 +53,7 @@ Most of this is checked in QEMU. VEILOS also runs on one real "test PC" (i7-6700
 | Area | What works |
 |---|---|
 | **Desktop** | Window snapping and tiling, Alt+Tab, a Start menu with pins, search, a notification centre, themes, per-user personalisation, several displays, 100/200/300% scaling, and a magnifier and high contrast |
-| **Apps** | File Manager (copy, move, drag and drop, thumbnails, Recycle Bin, *Open with*), Text Editor, Terminal, Task Manager, Settings, image viewer, clipboard history, screenshots and a log viewer |
+| **Apps** | File Manager (copy, move, drag and drop, thumbnails, Recycle Bin, *Open with*, your own icons, a Unix or Windows style, a look you can restyle in VSH), Text Editor, Terminal, Task Manager, Settings, image viewer, clipboard history, screenshots and a log viewer |
 | **Windows programs** | `cmd.exe`, Notepad, regedit, Git Bash, git, cargo, curl, OpenTTD and more, unchanged (you bring the programs; none are included). A real registry, GDI with TrueType text, common controls, dialogs, sockets and TLS, and clipboard and drag and drop with the desktop |
 | **3D graphics** | Direct3D 9, Direct3D 11 (feature level 11_0) and OpenGL 1.1 on a multi-core CPU renderer. Direct3D 11 on the GPU through NVIDIA's own driver is **in progress**: programs opt in, on the test PC ([WDDM_DESIGN.md](WDDM_DESIGN.md)) |
 | **Native apps** | Programs written for VEILOS in C or Rust ([`sdk/README.md`](sdk/README.md)): a manifest saying what each may do, threads and crews across every CPU, windows laid out by VSH scripts, a Security or Performance mode per program with its own grants, work sent to paired machines, and signed packages each user installs |
@@ -62,7 +62,7 @@ Most of this is checked in QEMU. VEILOS also runs on one real "test PC" (i7-6700
 | **Accounts and security** | A first-boot wizard, account tiles and a lock screen, passwords, PINs, plug-in sign-in methods, saved keys with a recovery key, file ownership, and security and audit logs ([ACCOUNTS_DESIGN.md](ACCOUNTS_DESIGN.md)) |
 | **Storage** | SATA (AHCI), NVMe and USB drives, GPT and MBR, FAT32 read/write with a journal, exFAT read-only until an administrator turns writing on, NTFS read-only, `INSTALL` to an internal disk (UEFI) |
 | **Devices** | USB keyboards, mice and hubs with hot-plug, Intel HD Audio, Bluetooth headphones, PCIe hot-plug |
-| **Networking** | DHCP or static IPv4, TCP/UDP, DNS and TLS over virtio-net, Intel and Realtek (RTL8106E, RTL8168G) Ethernet, and WPA2 Wi-Fi on Intel 7265/3165 and Qualcomm QCA9377 cards. A cable and Wi-Fi work at the same time, each with its own address |
+| **Networking** | DHCP or static IPv4, TCP/UDP, DNS and TLS over virtio-net, Intel and Realtek (RTL8106E, RTL8168G) Ethernet, and WPA2 Wi-Fi on Intel 7265/3165 and Qualcomm QCA9377 cards, joined from the taskbar's network flyout. A cable and Wi-Fi work at the same time, each with its own address |
 
 **The biggest gaps:** web pages are drawn by the CPU, not the GPU (Chrome, Edge and Brave run, with their sandbox and sound, and VEILOS can get Brave for you), and ordinary Windows installers are untested (programs that only need copying do run).
 
@@ -96,6 +96,8 @@ bash tools/package_release.sh
 The kernel targets `x86_64-unknown-none` with `build-std`, linked in the top 2 GiB; see [`.cargo/config.toml`](.cargo/config.toml). It boots through [`bootloader` 0.11](https://github.com/rust-osdev/bootloader), on BIOS and UEFI alike, and draws on the framebuffer the firmware sets up until a display driver takes over. The QEMU options are in [`tools/run.sh`](tools/run.sh). VEILOS mounts as `/` only a volume with `VEILOS.VOL` at its root (other volumes are read-only); `tools/mkdisk.py` adds it, and `tools/addmarker.py IMAGE` adds it to an older disk image.
 
 To test the mesh/cluster networking, [`run_dual.ps1`](run_dual.ps1) starts two VEILOS VMs connected by a socket network (Windows PowerShell). Mesh nodes only work with nodes they're paired with: `MESH PAIR peerN` in the terminal (or Pair in the mesh manager) shows the same code on both machines, and once both people confirm, DFS and remote exec between them are authenticated and encrypted (Noise); `PEERS` shows which nodes are paired. A paired node's DFS only reaches the other's `/mesh` folder (`DFSGET peer1 /notes.txt` reads its `/mesh/notes.txt`), and paired nodes keep that folder the same: a file saved in `/mesh` on one appears on the others (`MESH SYNC` shows how it stands). A native app with the `mesh` ability can send work to paired nodes that accept it (a Compute or Delegate node, not a Tenant) when `MESH_OFFLOAD_POLICY` is `always`, or under `ask` once someone at the machine runs `MESH ALLOW <app id>` (for that boot); `MESH JOBS` shows the jobs going out and the kernels running here.
+
+The Mesh Manager draws the mesh as a map: the Controller, the Hubs under it (a Hub is the controller of a smaller group), and the other PCs under a Hub or the Controller. Drag a PC onto a Hub to put it under it (or `MESH LINK <hub> <node>`). This arranges the mesh; it doesn't change which PC work is sent to. Its look is `/system/apps/mesh/ui.vsh`, which says how to restyle it. `python3 tools/mesh_test/run.py target/x86_64-unknown-none/debug/veilos-bios.img OUTDIR` (Linux) starts six PCs, five of them paired, and moves one under a Hub from the map.
 
 ### Trying a change on a real PC
 
@@ -153,7 +155,7 @@ The build scripts run on Linux and in Git Bash on Windows (C needs LLVM; Rust li
 | Path | Contents |
 |---|---|
 | [`main.rs`](src/main.rs) | Entry point, boot sequence, the print and serial macros |
-| [`arch/`](src/arch) | GDT, interrupts, I/O APIC, SMP bring-up, CPU power and temperature, the timebase |
+| [`arch/`](src/arch) | GDT, interrupts, I/O APIC, SMP bring-up, CPU power and temperature, resting when idle, the timebase |
 | [`mm/`](src/mm) | Physical memory, the kernel heap, per-process address spaces, ASLR |
 | [`sched/`](src/sched) | Processes, kernel threads, the scheduler, the worker pool |
 | [`hal/`](src/hal) | The device model and driver binding, PCI, PCIe hot-plug, the IOMMU (VT-d) |

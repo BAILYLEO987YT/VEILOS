@@ -17,5 +17,13 @@ To change how VEILOS looks and behaves, read these scripts:
   /SHELL.VSH       the taskbar, menus and the rest of the shell
   /SETTINGS.VSH    the Settings panel
 
+The Terminal's window is a script too, /system/apps/terminal/ui.vsh. Restyle
+it with your own file, /home/<you>/apps/org.veilos.terminal.vsh; copy
+example_override.vsh from the same folder to start.
+
+So is the File Manager's, which programs also open and save files with:
+/system/apps/files/ui.vsh. Your own file for it is
+/home/<you>/apps/org.veilos.files.vsh.
+
 Start with /desktop/Welcome.txt for the basics, or type HELP in the
 Terminal for its commands.

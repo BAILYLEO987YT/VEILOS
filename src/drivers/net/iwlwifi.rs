@@ -251,6 +251,7 @@ fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
         dev.bus, dev.device, dev.function, dev.vendor_id, dev.device_id, subsystem, base,
         iwl.hw_rev, iwl.model());
     *WIFI.lock() = Some(iwl);
+    super::wifi::found();
     // Bring the firmware up now, so DMESG WIFI shows how far it got; a
     // failure leaves the card for WIFI UP to retry.
     let mut guard = WIFI.lock();
@@ -2847,7 +2848,7 @@ static ATTACHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool
 /// The first time a network is joined, the card joins the network stack
 /// as a NIC (the logical NIC fails over to it while the wired NIC has no
 /// link; the interface takes its MAC and DHCP restarts).
-fn attach_to_network(mac: [u8; 6], base: u64) {
+pub(super) fn attach_to_network(mac: [u8; 6], base: u64) {
     if ATTACHED.swap(true, core::sync::atomic::Ordering::AcqRel) {
         return;
     }
@@ -2893,7 +2894,9 @@ impl crate::net::network::Nic for WifiNic {
     }
 
     fn transmit(&mut self, frame: &[u8]) {
-        let mut guard = WIFI.lock();
+        // Busy scanning or joining, for seconds (wifi.rs): waiting here would
+        // stop the desktop.
+        let Some(mut guard) = WIFI.try_lock() else { return };
         if let Some(iwl) = guard.as_mut() {
             iwl.transmit_eth(frame);
             self.tx += 1;
@@ -2924,24 +2927,41 @@ impl crate::net::network::Nic for WifiNic {
     }
 }
 
+impl super::wifi::Card for Iwl {
+    fn running(&self) -> bool {
+        self.running
+    }
+    fn up(&mut self) -> Result<(), String> {
+        Iwl::up(self)
+    }
+    fn scan(&mut self) -> Result<usize, String> {
+        Iwl::scan(self)
+    }
+    fn switched_off(&self) -> bool {
+        self.rf_kill()
+    }
+    fn heard(&self) -> &[Bss] {
+        &self.scan_results
+    }
+    fn on(&self) -> Option<Vec<u8>> {
+        self.link.as_ref().filter(|l| l.authorized && self.running).map(|l| l.bss.ssid.clone())
+    }
+    fn connect(&mut self, ssid: &[u8], pass: Option<&[u8]>) -> Result<(), String> {
+        Iwl::connect(self, ssid, pass)
+    }
+    fn leave(&mut self) {
+        self.disconnect("by request");
+    }
+    fn identity(&self) -> ([u8; 6], u64) {
+        (self.mac, self.base)
+    }
+}
+
 pub fn mac_text(m: &[u8; 6]) -> String {
     format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5])
 }
 
 // ---- terminal ---------------------------------------------------------------------
-
-/// The Wi-Fi card in a few words, for the network flyout: None with no
-/// card; Some((connected, text)). None also if it's busy right now.
-pub fn summary() -> Option<Option<(bool, String)>> {
-    let guard = WIFI.try_lock()?;
-    let Some(iwl) = guard.as_ref() else { return super::ath10k::summary() };
-    Some(Some(match &iwl.link {
-        Some(l) if l.authorized => (true, format!("Connected to {}", l.bss.ssid_text())),
-        Some(l) => (false, format!("Joining {}", l.bss.ssid_text())),
-        None if iwl.rf_kill() => (false, String::from("Off (the wireless switch)")),
-        None => (false, format!("{}: not connected", iwl.model())),
-    }))
-}
 
 /// Before S3: the firmware dies with the power; the card is down until
 /// WIFI UP starts it again.
@@ -2985,7 +3005,18 @@ pub fn list_networks(results: &[Bss], out: &mut Vec<String>) {
 pub fn command(args: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     let sub = args.first().map(|s| s.to_ascii_uppercase()).unwrap_or_else(|| String::from("STATUS"));
-    let mut guard = WIFI.lock();
+    // Held for seconds while the desktop's Wi-Fi panel looks for networks or
+    // joins one (wifi.rs): say so rather than hold up the desktop.
+    let until = crate::arch::time::now_ms() + 300;
+    let mut guard = loop {
+        match WIFI.try_lock() {
+            Some(g) => break g,
+            None if crate::arch::time::now_ms() > until => {
+                return vec![String::from("  Wi-Fi is busy (looking for networks or joining one); try again in a few seconds.")];
+            }
+            None => core::hint::spin_loop(),
+        }
+    };
     let Some(iwl) = guard.as_mut() else {
         drop(guard);
         return super::ath10k::command(args)

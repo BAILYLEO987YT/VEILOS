@@ -598,6 +598,11 @@ pub fn profiler_tick(_tick: u64) {
     PROFILER_ISR_TICKS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// The profiler is on: it counts timer ticks.
+pub fn profiling() -> bool {
+    PROFILER.try_lock().is_none_or(|p| p.enabled)
+}
+
 /// Called from task context (gui_refresh_task) every frame.
 /// Drains accumulated ISR ticks and runs the real sampling logic,
 /// which is allowed to take locks because we are not in an interrupt.

@@ -3,7 +3,8 @@
 //! - Volume (the "Vol" label): a slider to click or drag (or the wheel over
 //!   it, or the arrow keys while it's open), Mute, and the device played on.
 //! - Network (the "Net" label): the wired connection, its address and
-//!   gateway, the adapters, and the Wi-Fi card's state.
+//!   gateway, and the adapters. On a PC with a Wi-Fi card, the networks
+//!   around too, to join one (gui/wifi_panel.rs).
 //! - Battery (its percentage, on a laptop): the charge, the time left, the
 //!   charger, and a slider for the screen's brightness.
 //!
@@ -65,7 +66,9 @@ pub fn is_open() -> bool {
 }
 
 pub fn close() {
-    OPEN.store(0, Ordering::Release);
+    if OPEN.swap(0, Ordering::AcqRel) == Flyout::Network as u8 {
+        crate::gui::wifi_panel::reset();
+    }
     DRAGGING.store(false, Ordering::Relaxed);
 }
 
@@ -81,13 +84,18 @@ pub fn toggle(f: Flyout) {
     // One thing over the tray at a time.
     crate::gui::notif_center::close();
     crate::gui::search::close();
+    close();
     OPEN.store(f as u8, Ordering::Release);
+    if f == Flyout::Network && crate::drivers::net::wifi::present() {
+        crate::gui::wifi_panel::opened();
+    }
 }
 
 /// Where it is: above the tray, at the right.
 fn rect(f: Flyout) -> Rect {
     let (w, h) = match f {
         Flyout::Volume => (VOLUME_W, VOLUME_H),
+        Flyout::Network if crate::drivers::net::wifi::present() => (crate::gui::wifi_panel::W, crate::gui::wifi_panel::H),
         Flyout::Network => (NETWORK_W, NETWORK_H),
         Flyout::Battery => (BATTERY_W, BATTERY_H),
     };
@@ -170,6 +178,8 @@ pub fn pointer_press(x: i32, y: i32) -> bool {
             set_brightness(volume_at(track, x) as i32);
             DRAGGING.store(true, Ordering::Relaxed);
         }
+    } else if crate::drivers::net::wifi::present() {
+        crate::gui::wifi_panel::press(r, x, y);
     }
     true
 }
@@ -198,13 +208,19 @@ pub fn pointer_drag(x: i32, held: bool) -> bool {
 /// down, as apps::scroll_pointer takes it). True if it was over a flyout.
 pub fn wheel(x: i32, y: i32, delta: i32) -> bool {
     let Some(f) = open_now() else { return false };
-    if delta == 0 || !rect(f).contains(x, y) {
+    if !rect(f).contains(x, y) {
         return false;
+    }
+    if delta == 0 {
+        return true;
     }
     if f == Flyout::Volume {
         set_volume(crate::drivers::audio::get_volume() as i32 - delta * STEP);
     } else if f == Flyout::Battery {
         set_brightness(crate::gui::desktop::BRIGHTNESS.load(Ordering::Relaxed) - delta * STEP);
+    } else {
+        crate::gui::wifi_panel::wheel(delta);
+        crate::gui::ui::request_full_repaint();
     }
     true
 }
@@ -213,6 +229,9 @@ pub fn wheel(x: i32, y: i32, delta: i32) -> bool {
 /// volume. True if it was the flyout's.
 pub fn key(code: u16) -> bool {
     let Some(f) = open_now() else { return false };
+    if f == Flyout::Network && crate::gui::wifi_panel::key(code) {
+        return true;
+    }
     match code {
         0x01 => close(),
         // Up and Right louder, Down and Left quieter.
@@ -234,6 +253,7 @@ pub fn paint() {
     r.stroke_rect(b, p.border);
     match f {
         Flyout::Volume => paint_volume(&r, b, p),
+        Flyout::Network if crate::drivers::net::wifi::present() => crate::gui::wifi_panel::paint(&r, b, p),
         Flyout::Network => paint_network(&r, b, p),
         Flyout::Battery => paint_battery(&r, b, p),
     }
@@ -346,11 +366,7 @@ fn paint_network(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette
     } else {
         lines.push((String::from("Wired: not connected"), p.warning));
     }
-    match crate::drivers::net::iwlwifi::summary() {
-        Some(None) => lines.push((String::from("Wi-Fi: no adapter"), p.text_secondary)),
-        Some(Some((up, text))) => lines.push((format!("Wi-Fi: {}", text), if up { p.success } else { p.text_secondary })),
-        None => lines.push((String::from("Wi-Fi: busy"), p.text_secondary)),
-    }
+    lines.push((String::from("Wi-Fi: no card VEILOS can use"), p.text_secondary));
     let room = b.w as i32 - 28;
     let max_lines = ((b.h as i32 - 44 - 26) / 20).max(1) as usize;
     for (i, (text, colour)) in lines.iter().take(max_lines).enumerate() {
