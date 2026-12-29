@@ -1,0 +1,8 @@
+[package]
+name = "msi"
+version = "0.1.0"
+edition = "2021"
+description = "VEILOS msi.dll: Windows Installer: what .msi files say is installed, changed and removed"
+
+[lib]
+crate-type = ["cdylib"]

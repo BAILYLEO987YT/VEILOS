@@ -69,11 +69,19 @@ fn combine(a: &[Rect], b: &[Rect], keep: impl Fn(bool, bool) -> bool) -> Vec<Rec
     out
 }
 
-fn get(h: Handle) -> Option<Vec<Rect>> {
+pub(crate) fn get(h: Handle) -> Option<Vec<Rect>> {
     match TABLE.lock().get(h) {
         Some(Obj::Region(r)) => Some(r.clone()),
         _ => None,
     }
+}
+
+/// What of `r` is within `w` pixels of its left or right side, or `h` of its
+/// top or bottom.
+pub(crate) fn edge(r: &[Rect], w: i32, h: i32) -> Vec<Rect> {
+    let moved = |x: i32, y: i32| -> Vec<Rect> { r.iter().map(|r| [r[0] + x, r[1] + y, r[2] + x, r[3] + y]).collect() };
+    let inside = [moved(w, 0), moved(-w, 0), moved(0, h), moved(0, -h)].iter().fold(r.to_vec(), |a, b| combine(&a, b, |a, b| a && b));
+    combine(r, &inside, |a, b| a && !b)
 }
 
 /// Put `r` in region `h`; what kind it is, ERROR if `h` isn't a region.
@@ -265,10 +273,11 @@ macro_rules! missing {
 missing! {
     // Paths.
     BeginPath -> 0, EndPath -> 0, CloseFigure -> 0, FillPath -> 0, StrokePath -> 0, StrokeAndFillPath -> 0, WidenPath -> 0, SelectClipPath -> 0,
-    PolyBezierTo -> 0, SetArcDirection -> 0, SetMiterLimit -> 0, SetBrushOrgEx -> 0,
+    SetArcDirection -> 0, SetMiterLimit -> 0,
     // Metafiles.
     CreateEnhMetaFileW -> 0, CloseEnhMetaFile -> 0, DeleteEnhMetaFile -> 0, EnumEnhMetaFile -> 0, GdiComment -> 0, GetEnhMetaFileBits -> 0,
     GetEnhMetaFileHeader -> 0, PlayEnhMetaFile -> 0, PlayEnhMetaFileRecord -> 0, SetEnhMetaFileBits -> 0,
+    CopyEnhMetaFileW -> 0, GetEnhMetaFileDescriptionW -> 0, GetEnhMetaFilePaletteEntries -> 0, GetWinMetaFileBits -> 0, SetWinMetaFileBits -> 0,
     // GDI_ERROR.
     GetFontData -> u32::MAX as i64,
 }

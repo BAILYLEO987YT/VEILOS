@@ -482,16 +482,25 @@ unsafe extern "system" fn perform(this: This) -> HResult {
 
 // -----| the class |-----
 
-static FACTORY: Kind = Kind::of::<(), 5>(&[IID_CLASS_FACTORY], &FACTORY_V);
+/// Whether it makes shortcuts, not file operations.
+static FACTORY: Kind = Kind::of::<bool, 5>(&[IID_CLASS_FACTORY], &FACTORY_V);
 static FACTORY_V: Vtbl<5> = vtbl!(create_instance, lock_server);
 
-unsafe extern "system" fn create_instance(_this: *mut Obj<()>, outer: usize, iid: *const Guid, out: *mut *mut Head) -> HResult {
+unsafe extern "system" fn create_instance(this: *mut Obj<bool>, outer: usize, iid: *const Guid, out: *mut *mut Head) -> HResult {
     if out.is_null() {
         return E_POINTER;
     }
     unsafe { *out = null_mut() };
     if outer != 0 {
         return CLASS_E_NOAGGREGATION;
+    }
+    if unsafe { (*this).body } {
+        let made = crate::shortcut::make();
+        return unsafe {
+            let hr = method::<unsafe extern "system" fn(*mut Head, *const Guid, *mut *mut Head) -> HResult>(made as *const (), 0)(made, iid, out);
+            release(made);
+            hr
+        };
     }
     // Windows starts with FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR.
     let state = State { steps: Vec::new(), sinks: Vec::new(), next_cookie: 0, flags: FOF_ALLOWUNDO | 0x200, owner: 0, aborted: false };
@@ -509,14 +518,116 @@ pub unsafe extern "system" fn DllGetClassObject(clsid: *const Guid, iid: *const 
     }
     unsafe {
         *out = null_mut();
-        if *clsid != CLSID {
+        let shortcut = *clsid == crate::shortcut::CLSID;
+        if *clsid != CLSID && !shortcut {
             return CLASS_E_CLASSNOTAVAILABLE;
         }
-        item::answer(new(&FACTORY, ()), iid, out)
+        item::answer(new(&FACTORY, shortcut), iid, out)
     }
 }
 
 #[no_mangle]
 pub extern "system" fn DllCanUnloadNow() -> HResult {
     S_FALSE
+}
+
+// -----| SHFileOperation |-----
+
+/// SHFILEOPSTRUCTW: a window, what to do (FO_MOVE 1, COPY 2, DELETE 3, RENAME
+/// 4), the paths and where they go (lists: a NUL after each, one more after the
+/// last; a `*` in the last name is all that match), flags, and whether anything
+/// was left undone. 0, or an error's number.
+#[no_mangle]
+pub unsafe extern "system" fn SHFileOperationW(op: *mut u8) -> i32 {
+    const FOF_MULTIDESTFILES: u32 = 1;
+    const FOF_SILENT: u32 = 4;
+    const FOF_NOCONFIRMMKDIR: u32 = 0x200;
+    const FOF_NOERRORUI: u32 = 0x400;
+    const DE_INVALIDFILES: i32 = 0x7C;
+    if op.is_null() {
+        return ERROR_INVALID_PARAMETER as i32;
+    }
+    let list = |mut p: *const u16| -> Vec<Path> {
+        let mut out = Vec::new();
+        while !p.is_null() {
+            let s = unsafe { wstr(p) };
+            if s.is_empty() {
+                break;
+            }
+            p = unsafe { p.add(s.len() + 1) };
+            out.push(item::full(&s));
+        }
+        out
+    };
+    unsafe {
+        let at = |o: usize| (op.add(o) as *const u64).read_unaligned();
+        let owner = at(0);
+        let what = (op.add(8) as *const u32).read_unaligned();
+        let flags = (op.add(32) as *const u16).read_unaligned() as u32;
+        let (from, to) = (list(at(16) as *const u16), list(at(24) as *const u16));
+        let _ = (FOF_SILENT, FOF_NOCONFIRMMKDIR);
+        if from.is_empty() || !(1..=4).contains(&what) || what != 3 && to.is_empty() {
+            return DE_INVALIDFILES;
+        }
+        let mut undone = false;
+        let mut error = 0;
+        for (i, path) in from.iter().enumerate() {
+            let start = item::name_start(path);
+            let several = path[start..].iter().any(|&c| c == b'*' as u16 || c == b'?' as u16);
+            let found: Vec<Path> = if several {
+                match matching(&path[..start], &path[start..]) {
+                    Ok(names) => names.into_iter().map(|n| join(&path[..start], &n)).collect(),
+                    Err(_) => Vec::new(),
+                }
+            } else {
+                alloc::vec![path.clone()]
+            };
+            for path in found {
+                let name = item::name_start(&path);
+                // To a folder that's there (or for more than one thing), into
+                // it; else under that very name.
+                let target = to.get(if flags & FOF_MULTIDESTFILES != 0 { i } else { 0 }).cloned().unwrap_or_default();
+                let into = what != 4 && flags & FOF_MULTIDESTFILES == 0 && (several || from.len() > 1 || attributes(&target) != NONE && attributes(&target) & FOLDER != 0);
+                let (folder, name) = if into { (target, path[name..].to_vec()) } else { let n = item::name_start(&target).min(target.len()); (target[..n.saturating_sub(1)].to_vec(), target[n..].to_vec()) };
+                if matches!(what, 1 | 2) && attributes(&folder) == NONE {
+                    crate::SHCreateDirectoryExW(0, z(&folder).as_ptr(), 0);
+                }
+                let what = match what {
+                    1 | 4 => What::Move,
+                    2 => What::Copy,
+                    _ => What::Delete,
+                };
+                let step = Step { what, item: None, folder: None, name: Some(name), sink: None };
+                match carry_out(&step, &path, &folder, flags, owner) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        undone = true;
+                        error = if e == ERROR_CANCELLED { error } else { e as i32 };
+                    }
+                }
+            }
+        }
+        (op.add(36) as *mut i32).write_unaligned(undone as i32);
+        if error != 0 && flags & FOF_NOERRORUI == 0 {
+            let text = alloc::format!("Some of the files couldn't be moved, copied or deleted (error {error}).");
+            crate::MessageBoxW(owner, crate::wide(&text).as_ptr(), crate::wide("Files").as_ptr(), 0x10);
+        }
+        error
+    }
+}
+
+/// The names in a folder that match a pattern.
+fn matching(folder: &[u16], pattern: &[u16]) -> Result<Vec<Path>, u32> {
+    fn fits(name: &[u16], pattern: &[u16]) -> bool {
+        match pattern.split_first() {
+            None => name.is_empty(),
+            Some((&p, rest)) if p == b'*' as u16 => (0..=name.len()).any(|i| fits(&name[i..], rest)),
+            Some((&p, rest)) => name.split_first().is_some_and(|(&n, more)| {
+                let low = |c: u16| if (65..=90).contains(&c) { c + 32 } else { c };
+                (p == b'?' as u16 || low(p) == low(n)) && fits(more, rest)
+            }),
+        }
+    }
+    let every: Path = "*.*".encode_utf16().collect();
+    Ok(contents(folder)?.into_iter().map(|c| c.0).filter(|n| pattern == every || fits(n, pattern)).collect())
 }

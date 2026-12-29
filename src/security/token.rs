@@ -68,6 +68,7 @@ fn user() -> Sid { USER_SID.to_vec() }
 fn everyone() -> Sid { sid(1, &[0]) }
 fn system() -> Sid { sid(5, &[18]) }
 fn users() -> Sid { sid(5, &[32, 545]) }
+fn administrators() -> Sid { sid(5, &[32, 544]) }
 fn authenticated() -> Sid { sid(5, &[11]) }
 /// Restricted code: what an access list names to let restricted tokens in.
 fn restricted() -> Sid { sid(5, &[12]) }
@@ -283,6 +284,7 @@ impl Descriptor {
 
 /// SE_GROUP_*: always on, on by default, on, and only for keeping out.
 const GROUP_ON: u32 = 7;
+const GROUP_OWNER: u32 = 8;
 const GROUP_ENABLED: u32 = 4;
 const GROUP_DENY_ONLY: u32 = 0x10;
 const GROUP_LOGON: u32 = 0xC000_0000;
@@ -413,6 +415,11 @@ impl Token {
         self.user_deny_only || self.container.is_some() || self.restricting.is_some() || self.integrity() < MEDIUM || self.groups.iter().any(|g| g.1 & GROUP_DENY_ONLY != 0)
     }
 
+    /// Does it have an administrator's groups (`raise`)?
+    pub fn raised(&self) -> bool {
+        self.groups.iter().any(|(g, how)| *g == administrators() && how & GROUP_DENY_ONLY == 0)
+    }
+
     /// Whether `sid` is one it has, for being let in or being kept out.
     fn has(&self, sid: &Sid, deny: bool) -> bool {
         if sid[..] == USER_SID {
@@ -531,6 +538,28 @@ pub fn start(process: &Process, given: Option<Arc<Token>>, parent: Option<&Proce
         crate::serial_println!("[SANDBOX] pid {} is in container {}{} with {} capabilities", process.pid, sid_text(&c.sid), how, c.capabilities.len());
     }
     *process.token.lock() = token;
+}
+
+/// Whether the user a process runs as is an administrator, whose programs may
+/// say so if they need to (`raise`).
+pub fn may_raise(uid: u32) -> bool {
+    let who = crate::security::access::Actor::of_uid(uid);
+    who.admin || who.root
+}
+
+/// Give a process being made an administrator's token, if its user is one and
+/// its token isn't a reduced one: it asks for that in its manifest, or was
+/// started so ("runas"). An administrator's programs may change what's the
+/// system's with either token; this one says so, which installers look for.
+pub fn raise(process: &Process) {
+    let mut token = process.token.lock();
+    if token.reduced() || token.raised() || !may_raise(process.uid.load(Ordering::Acquire)) {
+        return;
+    }
+    let mut new = token.copy(None);
+    new.groups.push((administrators(), GROUP_ON | GROUP_OWNER));
+    *token = Arc::new(new);
+    crate::serial_println!("[SECURITY] pid {} runs as an administrator", process.pid);
 }
 
 /// Will a process that's given `token`, or else its parent's, be confined?
@@ -860,7 +889,7 @@ pub fn gate(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, _a2: u64, _a3: u64) 
         // Files by name: security::mode::require_access and nt/file.rs ask
         // `may_file`; the loader, `may_load`.
         sys::NT_CREATE_FILE | sys::NT_OPEN_FILE | sys::NT_SET_INFORMATION_FILE | sys::NT_QUERY_ATTRIBUTES_FILE
-        | sys::NT_QUERY_FULL_ATTRIBUTES_FILE | sys::NT_DELETE_FILE
+        | sys::NT_QUERY_FULL_ATTRIBUTES_FILE | sys::NT_DELETE_FILE | sys::VEIL_AT_RESTART
         | sys::VEIL_LOAD_DLL | sys::VEIL_CREATE_PROCESS => Ok(()),
         // A file's or token's list by its handle: checked below.
         sys::NT_QUERY_SECURITY_OBJECT | sys::NT_SET_SECURITY_OBJECT => Ok(()),
@@ -1511,8 +1540,11 @@ fn query(proc: &Process, h: u64, class: u32, out: u64, length: usize) -> Result<
             let id = [t.id as u32, (t.id >> 32) as u32];
             Answer::numbers(&[id[0], id[1], 0x3E7, 0, u32::MAX, 0x7FFF_FFFF, kind, t.level.unwrap_or(0), 0, 0, t.groups.len() as u32, t.privileges.len() as u32, id[0], id[1]])
         }
-        // TokenSessionId, TokenElevationType (default).
-        12 | 18 => Answer::numbers(&[1]),
+        // TokenSessionId.
+        12 => Answer::numbers(&[1]),
+        // TokenElevationType: default, or full; TokenElevation.
+        18 => Answer::numbers(&[if t.raised() { 2 } else { 1 }]),
+        20 => Answer::numbers(&[t.raised() as u32]),
         // TokenIsAppContainer, TokenCapabilities, TokenAppContainerSid (none:
         // null), TokenAppContainerNumber, TokenIsLessPrivilegedAppContainer.
         29 => Answer::numbers(&[t.container.is_some() as u32]),
@@ -1523,9 +1555,9 @@ fn query(proc: &Process, h: u64, class: u32, out: u64, length: usize) -> Result<
         },
         32 => Answer::numbers(&[t.container.as_ref().map_or(0, |c| c.number)]),
         46 => Answer::numbers(&[t.container.as_ref().is_some_and(|c| c.less) as u32]),
-        // TokenSandBoxInert, TokenElevation, TokenVirtualizationAllowed and
-        // Enabled, TokenUIAccess: no.
-        15 | 20 | 23 | 24 | 26 => Answer::numbers(&[0]),
+        // TokenSandBoxInert, TokenVirtualizationAllowed and Enabled,
+        // TokenUIAccess: no.
+        15 | 23 | 24 | 26 => Answer::numbers(&[0]),
         // TokenHasRestrictions: whether it was ever filtered.
         21 => Answer::numbers(&[t.reduced() as u32]),
         // TokenIntegrityLevel.

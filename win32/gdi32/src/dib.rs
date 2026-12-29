@@ -680,6 +680,23 @@ pub unsafe extern "system" fn CreatePalette(lp: *const u8) -> Handle {
     crate::table().add(Obj::Palette(colors))
 }
 
+/// The colours 256-colour pictures are shown in.
+#[no_mangle]
+pub extern "system" fn CreateHalftonePalette(_hdc: Handle) -> Handle {
+    crate::table().add(Obj::Palette(default_palette(256)))
+}
+
+#[no_mangle]
+pub extern "system" fn ResizePalette(pal: Handle, n: u32) -> Bool {
+    match crate::table().get(pal) {
+        Some(Obj::Palette(colors)) if n > 0 && n <= 1024 => {
+            colors.resize(n as usize, 0);
+            1
+        }
+        _ => 0,
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn SelectPalette(hdc: Handle, pal: Handle, _background: Bool) -> Handle {
     let mut t = crate::table();

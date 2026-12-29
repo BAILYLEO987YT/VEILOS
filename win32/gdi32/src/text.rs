@@ -732,6 +732,12 @@ pub extern "system" fn GetGlyphOutlineW(hdc: Handle, ch: u32, format: u32, gm: *
     need as u32
 }
 
+/// Fonts a program adds stay as long as it runs.
+#[no_mangle]
+pub extern "system" fn RemoveFontResourceW(name: *const u16) -> Bool {
+    RemoveFontResourceExW(name, 0, 0)
+}
+
 #[no_mangle]
 pub extern "system" fn RemoveFontResourceExW(_name: *const u16, _flags: u32, _r: usize) -> Bool {
     0

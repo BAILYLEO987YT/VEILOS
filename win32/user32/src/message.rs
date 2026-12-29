@@ -69,12 +69,27 @@ const PM_REMOVE: u32 = 1;
 
 /// Call `hwnd`'s procedure with a message from a caller using Unicode
 /// (`unicode`) or ANSI strings, converting text messages for a procedure of
-/// the other kind.
+/// the other kind. On the thread the window is of.
 pub fn call(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, unicode: bool) -> i64 {
-    let (proc, wnd_unicode) = match state().get(hwnd) {
-        Some(w) => (w.proc, w.unicode),
-        None => return 0,
+    call_within(hwnd, msg, wp, lp, unicode, 0, None).unwrap_or(0)
+}
+
+/// `call`, waiting for another thread as SendMessageTimeout's `flags` and `ms`
+/// say. The error if it didn't answer.
+fn call_within(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, unicode: bool, flags: u32, ms: Option<u32>) -> Result<i64, u32> {
+    let (proc, wnd_unicode, tid) = match state().get(hwnd) {
+        Some(w) => (w.proc, w.unicode, w.tid),
+        None => return Ok(0),
     };
+    if tid != unsafe { crate::GetCurrentThreadId() } {
+        if let Some(r) = crate::sent::send_thread(tid, hwnd, msg, wp, lp, unicode, flags, ms) {
+            return r;
+        }
+    }
+    Ok(call_here(proc, wnd_unicode, hwnd, msg, wp, lp, unicode))
+}
+
+fn call_here(proc: usize, wnd_unicode: bool, hwnd: Hwnd, msg: u32, wp: u64, lp: i64, unicode: bool) -> i64 {
     call_proc(proc, wnd_unicode, hwnd, msg, wp, lp, unicode)
 }
 
@@ -208,7 +223,7 @@ fn convert_str(p: u64, from_unicode: bool) -> Vec<u8> {
 /// delivered.
 fn send_any(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, unicode: bool, flags: u32, ms: Option<u32>) -> Result<i64, u32> {
     if state().get(hwnd).is_some() {
-        return Ok(call(hwnd, msg, wp, lp, unicode));
+        return call_within(hwnd, msg, wp, lp, unicode, flags, ms);
     }
     crate::sent::send(hwnd, msg, wp, lp, flags, ms)
 }
@@ -231,8 +246,11 @@ pub extern "system" fn SendMessageA(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) -> i
 }
 
 fn send_notify(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, unicode: bool) -> Bool {
-    if state().get(hwnd).is_some() {
-        call(hwnd, msg, wp, lp, unicode);
+    let tid = state().get(hwnd).map(|w| w.tid);
+    if let Some(tid) = tid {
+        if tid == unsafe { crate::GetCurrentThreadId() } || !crate::sent::notify_thread(tid, hwnd, msg, wp, lp, unicode) {
+            call(hwnd, msg, wp, lp, unicode);
+        }
         return 1;
     }
     if hwnd == HWND_BROADCAST {

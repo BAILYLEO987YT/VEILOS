@@ -204,6 +204,27 @@ pub unsafe extern "system" fn CLSIDFromString(s: *const u16, out: *mut [u8; 16])
     S_OK
 }
 
+/// A class by its name: what HKEY_CLASSES_ROOT\\<name>\\CLSID says.
+#[no_mangle]
+pub unsafe extern "system" fn CLSIDFromProgID(name: *const u16, out: *mut [u8; 16]) -> HResult {
+    const CO_E_CLASSSTRING: HResult = 0x8004_01F3u32 as i32;
+    const HKEY_CLASSES_ROOT: Handle = 0xFFFF_FFFF_8000_0000;
+    if name.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { *out = [0; 16] };
+    let key: alloc::vec::Vec<u16> = unsafe { wstr(name) }.iter().copied().chain("\\CLSID\0".encode_utf16()).collect();
+    let mut text = [0u16; 40];
+    let mut size = 80u32;
+    let r = unsafe { crate::registry::RegGetValueW(HKEY_CLASSES_ROOT, key.as_ptr(), core::ptr::null(), 2, core::ptr::null_mut(), text.as_mut_ptr() as *mut u8, &mut size) };
+    if r != 0 { CO_E_CLASSSTRING } else { unsafe { CLSIDFromString(text.as_ptr(), out) } }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn IsEqualGUID(a: *const [u8; 16], b: *const [u8; 16]) -> Bool {
+    unsafe { *a == *b }.into()
+}
+
 /// StringFromGUID2, in memory for CoTaskMemFree.
 #[no_mangle]
 pub unsafe extern "system" fn StringFromCLSID(g: *const [u8; 16], out: *mut *mut u16) -> HResult {
@@ -258,6 +279,8 @@ const CLASSES: &[([u8; 16], &str)] = &[
     ([0xF3, 0xE2, 0xB4, 0xC0, 0x21, 0xBA, 0x73, 0x47, 0x8D, 0xBA, 0x33, 0x5E, 0xC9, 0x46, 0xEB, 0x8B], "comdlg32.dll"),
     // FileOperation {3AD05575-8857-4850-9277-11B85BDB8E09}
     ([0x75, 0x55, 0xD0, 0x3A, 0x57, 0x88, 0x50, 0x48, 0x92, 0x77, 0x11, 0xB8, 0x5B, 0xDB, 0x8E, 0x09], "shell32.dll"),
+    // ShellLink {00021401-0000-0000-C000-000000000046}
+    ([0x01, 0x14, 0x02, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46], "shell32.dll"),
     // The Text Services Framework: TF_ThreadMgr {529A9E6B-6587-4F23-AB9E-9C7D683E3C50},
     // TF_InputProcessorProfiles {33C53A50-F456-4884-B049-85FD643ECFED},
     // TF_CategoryMgr {A4B544A1-438D-4B41-9325-869523E2D6C7} and

@@ -488,3 +488,15 @@ pub fn show_caret_after_paint(hwnd: Hwnd) {
         update();
     }
 }
+
+/// The layout with this name ("00000409"), if VEILOS has it: another program's
+/// choice doesn't change the user's, so what's in use otherwise.
+#[no_mangle]
+pub unsafe extern "system" fn LoadKeyboardLayoutW(name: *const u16, _flags: u32) -> u64 {
+    if name.is_null() {
+        return 0;
+    }
+    let name = unsafe { crate::wstr(name) };
+    let i = LAYOUTS.iter().position(|l| l.klid.encode_utf16().eq(name.iter().copied()));
+    hkl(i.unwrap_or_else(active))
+}

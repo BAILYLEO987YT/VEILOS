@@ -223,6 +223,7 @@ fn thread_stopped(process: &Arc<Process>, thread: &Arc<ThreadObj>) {
             vad.forget(thread.teb);
         }
         thread.done.store(true, Ordering::Release);
+        crate::nt::sent::thread_exited(thread.tid);
         crate::sched::futex::wake(done_key(thread), u32::MAX);
         crate::exec::loader::invalidate_exec_context();
         crate::serial_println!("[NT] pid {}: thread {} exited with {}", process.pid, thread.tid, code as i32);
@@ -1287,6 +1288,10 @@ fn create(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus {
     if let Err(s) = crate::security::token::may_file(proc, &path, crate::security::access::Op::Read) {
         return s;
     }
+    let as_admin = p.flags & nt_abi::AS_ADMINISTRATOR != 0;
+    if as_admin && (crate::security::token::confined(proc) || !crate::security::token::may_raise(proc.uid.load(Ordering::Relaxed))) {
+        return status::ELEVATION_REQUIRED;
+    }
     let token = match p.token {
         0 => None,
         h => match crate::security::token::for_child(proc, h, p.less_privileged != 0) {
@@ -1311,6 +1316,7 @@ fn create(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus {
         suspended: p.flags & CREATE_SUSPENDED != 0,
         priority_class: crate::nt::priority::class_for_child(p.flags as u32, proc.priority_class.load(Ordering::Relaxed)),
         parent_pid: proc.pid,
+        as_admin,
         inherited,
         startup_flags: p.startup_flags as u32,
         runtime_data,

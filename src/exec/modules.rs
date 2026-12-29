@@ -204,6 +204,8 @@ pub struct Linker {
     exe_dir: String,
     /// Its private assemblies' DLLs (exec/sxs.rs): (name, path).
     private: Vec<(String, String)>,
+    /// Its manifest asks for an administrator's rights, if the user has them.
+    pub wants_admin: bool,
     /// Which folders the DLL being loaded, and what it needs, may come from
     /// (nt_abi::dll_dirs; 0: the system's and the program's), and the folder
     /// of the DLL itself, if that's one of them.
@@ -296,11 +298,11 @@ fn api_set_ordinal(dll: &str, ordinal: u16) -> Option<&'static str> {
 }
 
 /// Whether a module's ordinals are Windows' own: a program's own DLLs, and
-/// those of ours numbered to match (comctl32, ws2_32, wsock32, oleaut32, shlwapi, uxtheme, shell32, winspool, d3d12, d2d1, mmdevapi,
+/// those of ours numbered to match (comctl32, ws2_32, wsock32, oleaut32, shlwapi, uxtheme, shell32, winspool, d3d12, d2d1, mmdevapi, msi,
 /// xinput1_4, xinput1_3).
 fn ordinals_are_windows(m: &Module) -> bool {
     !m.path.to_ascii_lowercase().starts_with("/system/")
-        || matches!(m.name.as_str(), "comctl32.dll" | "ws2_32.dll" | "wsock32.dll" | "oleaut32.dll" | "shlwapi.dll" | "uxtheme.dll" | "shell32.dll" | "winspool.drv" | "d3d12.dll" | "d2d1.dll" | "mmdevapi.dll" | "dsound.dll" | "xinput1_4.dll" | "xinput1_3.dll")
+        || matches!(m.name.as_str(), "comctl32.dll" | "ws2_32.dll" | "wsock32.dll" | "oleaut32.dll" | "shlwapi.dll" | "uxtheme.dll" | "shell32.dll" | "winspool.drv" | "d3d12.dll" | "d2d1.dll" | "mmdevapi.dll" | "dsound.dll" | "msi.dll" | "xinput1_4.dll" | "xinput1_3.dll")
 }
 
 /// Lower-case, with ".dll" added when there's no extension.
@@ -363,6 +365,7 @@ impl Linker {
             modules: Vec::new(),
             exe_dir,
             private: Vec::new(),
+            wants_admin: false,
             dirs: 0,
             dll_dir: None,
             vouched: None,
@@ -445,7 +448,7 @@ impl Linker {
 
     /// What the manifest of the program mapped at `image` says of DLLs in
     /// folders of their own: the one inside it, else the one beside it.
-    fn private_dlls(&self, path: &str, image: &Mapped) -> Vec<(String, String)> {
+    fn private_dlls(&mut self, path: &str, image: &Mapped) -> Vec<(String, String)> {
         let file = |path: &str| {
             let there = VFS.stat(path).is_some_and(|s| !s.is_dir && s.size <= sxs::MAX_MANIFEST as u64);
             there.then(|| VFS.read_file(path).ok()).flatten()
@@ -453,6 +456,7 @@ impl Linker {
         let dir = image.data_dir(2).filter(|d| d.0 != 0);
         let inside = dir.and_then(|(rva, _)| sxs::embedded(rva, &|rva, len| image.bytes(rva as u64, len)));
         let Some(text) = inside.or_else(|| file(&format!("{path}.manifest"))) else { return Vec::new() };
+        self.wants_admin = sxs::wants_admin(&text);
         let dlls = sxs::private_dlls(&self.exe_dir, &sxs::parse(&text), &file);
         for (name, path) in &dlls {
             crate::serial_println!("[MODULES] {} is {} (the program's manifest)", name, path);

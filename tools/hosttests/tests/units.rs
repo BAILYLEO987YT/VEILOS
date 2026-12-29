@@ -736,6 +736,95 @@ fn private_assemblies() {
     assert_eq!(embedded(0, &read).unwrap(), b"<abc>");
 }
 
+// -----| Windows Installer |-----
+
+#[test]
+fn an_msi_package() {
+    use hosttests::msi::*;
+    let db = table::Database::open(Memory(SMALL), ascii).ok().unwrap();
+    assert_eq!(db.find("Property", "Property", "ProductVersion").unwrap().text("Value"), "1.2.3");
+    let f = db.rows("File").next().unwrap();
+    assert!(f.text("FileName").ends_with("a small file.txt"));
+    assert_eq!(f.int("FileSize"), 1000);
+    assert_eq!(db.rows("File").count(), 1);
+    let about = db.stream("\u{5}SummaryInformation").unwrap();
+    assert_eq!(table::summary(&about, 7, ascii).unwrap(), "x64;1033");
+    let media = db.rows("Media").next().unwrap().text("Cabinet");
+    let mut got = Files::default();
+    cab::unpack(&db.open_stream(media.trim_start_matches('#')).unwrap(), &mut got).unwrap();
+    assert_eq!(got.done.values().next().unwrap()[..], b"A small file to install. ".repeat(40)[..]);
+}
+
+#[test]
+fn an_lzx_cabinet() {
+    use hosttests::msi::*;
+    let (cabinet, text) = lzx_cabinet();
+    let mut got = Files::default();
+    cab::unpack(&Memory(&cabinet), &mut got).unwrap();
+    assert_eq!(got.done["lzx.txt"], text);
+    // Cut short anywhere, it's said to be damaged.
+    for n in 0..cabinet.len() - 2 {
+        assert!(cab::unpack(&Memory(&cabinet[..n]), &mut Files::default()).is_err(), "{n}");
+    }
+}
+
+#[test]
+fn msi_conditions() {
+    use hosttests::msi::{expr::*, Some5};
+    for (condition, want) in [
+        ("", Some(true)),
+        ("A", Some(true)),
+        ("Q", Some(false)),
+        ("NOT Q", Some(true)),
+        ("A=5", Some(true)),
+        ("A = \"5\"", Some(true)),
+        ("A>10", Some(false)),
+        ("B=\"ABC\"", Some(false)),
+        ("B~=\"ABC\"", Some(true)),
+        ("Q=5", Some(false)),
+        ("Q<>5", Some(true)),
+        ("(A=5) AND (NOT Q OR B)", Some(true)),
+        ("1 OR 0 AND 0", Some(true)),
+        ("VersionNT > 400 OR (VersionNT = 400 AND ServicePackLevel > 3)", Some(true)),
+        ("Installed OR (VersionNT >= 603) OR (VersionNT >= 602 AND MsiNTProductType <> 1)", Some(true)),
+        ("&F=3", Some(true)),
+        ("!F=2 and $C=-1", Some(true)),
+        ("$Z=2", Some(false)),
+        ("$Z<>2", Some(true)),
+        ("B >< \"b\"", Some(true)),
+        ("B<<\"ab\"", Some(true)),
+        ("B>>\"ab\"", Some(false)),
+        ("%X=\"envX\"", Some(true)),
+        ("A AND", None),
+        ("A B", None),
+        ("NOT A=5", Some(false)),
+        ("0 IMP 1", Some(true)),
+        ("NOT WIX_DOWNGRADE_DETECTED", Some(true)),
+        ("REMOVE~=\"ALL\"", Some(false)),
+    ] {
+        assert_eq!(holds(condition, &Some5), want, "{condition}");
+    }
+    for (text, want) in [
+        ("[DIR]a.exe", "C:\\x\\a.exe"),
+        ("x[Q]y", "xy"),
+        ("{a[Q]b}c", "c"),
+        ("{a[A]b}c", "a5bc"),
+        ("{ab}", "{ab}"),
+        ("[[N]]", "abc"),
+        ("[\\[]Q[\\]]", "[Q]"),
+        ("a[~]b", "a\0b"),
+        ("[#k] [$C] [%P]", "C:\\k C:\\c\\ envP"),
+        ("[1] x", "[1] x"),
+        ("un[closed", "un[closed"),
+        ("[[Q]]", ""),
+    ] {
+        assert_eq!(format(text, &Some5), want, "{text}");
+    }
+    let code = "{8D7F1234-ABCD-EF01-2345-6789ABCDEF01}";
+    assert_eq!(packed(code).unwrap(), "4321F7D8DCBA10FE32547698BADCFE10");
+    assert_eq!(unpacked("4321F7D8DCBA10FE32547698BADCFE10").unwrap(), code);
+}
+
 /// The icons users choose for files (gui/icon_rules.rs): rules read from a
 /// script's options, which of them a file goes by, and written back.
 #[test]

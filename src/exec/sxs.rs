@@ -54,6 +54,16 @@ pub fn embedded(dir: u32, read: &dyn Fn(u32, usize) -> Option<Vec<u8>>) -> Optio
     read(rva, size)
 }
 
+/// Does it ask to run as an administrator (requestedExecutionLevel), or as
+/// one if the user is one? Installers do.
+pub fn wants_admin(text: &[u8]) -> bool {
+    let has = |t: &[u8], what: &[u8]| t.windows(what.len()).position(|w| w == what);
+    let Some(at) = has(text, b"requestedExecutionLevel") else { return false };
+    let rest = &text[at..];
+    let element = &rest[..rest.iter().position(|&b| b == b'>').unwrap_or(rest.len())];
+    has(element, b"requireAdministrator").or_else(|| has(element, b"highestAvailable")).is_some()
+}
+
 /// An assembly, as a manifest names one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Identity {

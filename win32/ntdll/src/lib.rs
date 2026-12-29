@@ -78,6 +78,7 @@ syscall_stubs! {
     NtQueryDirectoryFile, ZwQueryDirectoryFile => sys::NT_QUERY_DIRECTORY_FILE;
     NtQueryAttributesFile, ZwQueryAttributesFile => sys::NT_QUERY_ATTRIBUTES_FILE;
     NtDeleteFile, ZwDeleteFile => sys::NT_DELETE_FILE;
+    VeilAtRestart, ZwVeilAtRestart => sys::VEIL_AT_RESTART;
     NtFlushBuffersFile, ZwFlushBuffersFile => sys::NT_FLUSH_BUFFERS_FILE;
     NtDeviceIoControlFile, ZwDeviceIoControlFile => sys::NT_DEVICE_IO_CONTROL_FILE;
     NtCreateEvent, ZwCreateEvent => sys::NT_CREATE_EVENT;
@@ -337,6 +338,7 @@ pub extern "system" fn RtlNtStatusToDosError(s: NtStatus) -> u32 {
         status::ACCESS_VIOLATION => 998,        // ERROR_NOACCESS
         status::END_OF_FILE => 38,              // ERROR_HANDLE_EOF
         status::NO_MEMORY => 8,                 // ERROR_NOT_ENOUGH_MEMORY
+        status::ELEVATION_REQUIRED => 740,      // ERROR_ELEVATION_REQUIRED
         status::ACCESS_DENIED => 5,             // ERROR_ACCESS_DENIED
         status::BUFFER_TOO_SMALL => 122,        // ERROR_INSUFFICIENT_BUFFER
         status::OBJECT_NAME_INVALID => 123,     // ERROR_INVALID_NAME

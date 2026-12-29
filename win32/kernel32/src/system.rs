@@ -10,6 +10,7 @@ use crate::{check, fail, Bool, Handle};
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_NOT_SUPPORTED: u32 = 50;
 
 // -----| volumes and drives |-----
@@ -249,18 +250,30 @@ pub unsafe extern "system" fn CopyFileExW(from: *const u16, to: *const u16, _pro
 
 const MOVEFILE_REPLACE_EXISTING: u32 = 1;
 const MOVEFILE_COPY_ALLOWED: u32 = 2;
+const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 4;
 const STATUS_NOT_SAME_DEVICE: NtStatus = 0xC000_00D4u32 as NtStatus;
 
 #[no_mangle]
 pub unsafe extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> Bool {
+    let replace = flags & MOVEFILE_REPLACE_EXISTING != 0;
+    if flags & MOVEFILE_DELAY_UNTIL_REBOOT != 0 {
+        // (Windows can't copy to another volume then either.)
+        if flags & MOVEFILE_COPY_ALLOWED != 0 {
+            crate::SetLastError(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let to = (!to.is_null()).then(|| unsafe { wstr(to) });
+        return check(crate::file::at_restart(unsafe { wstr(from) }, to, replace));
+    }
     let attrs = unsafe { crate::file::GetFileAttributesW(from) };
     if attrs == u32::MAX {
         return 0;
     }
     if to.is_null() {
-        return unsafe { crate::file::DeleteFileW(from) };
+        // Only a move that waits for a restart may name nowhere.
+        crate::SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
     }
-    let replace = flags & MOVEFILE_REPLACE_EXISTING != 0;
     let s = crate::file::rename_path(unsafe { wstr(from) }, unsafe { wstr(to) }, replace);
     // Between volumes a file is copied, if the caller allows it.
     if s == STATUS_NOT_SAME_DEVICE && attrs & 0x10 == 0 && flags & MOVEFILE_COPY_ALLOWED != 0 {

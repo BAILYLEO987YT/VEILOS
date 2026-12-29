@@ -486,10 +486,146 @@ pub extern "system" fn LookupPrivilegeValueA(system: *const u8, _name: *const u8
     LookupPrivilegeValueW(system as *const u16, core::ptr::null(), luid)
 }
 
+/// The names of the SIDs every Windows PC has, and the user's own: name,
+/// domain, SID_NAME_USE. Installers ask for them to say who may use what
+/// they put in.
 #[no_mangle]
-pub extern "system" fn LookupAccountSidW(_system: *const u16, _sid: *const u8, _name: *mut u16, _n: *mut u32, _dom: *mut u16, _d: *mut u32, _use: *mut u32) -> Bool {
-    crate::SetLastError(ERROR_NONE_MAPPED);
-    0
+pub unsafe extern "system" fn LookupAccountSidW(_system: *const u16, sid: *const u8, name: *mut u16, n: *mut u32, dom: *mut u16, d: *mut u32, kind: *mut u32) -> Bool {
+    if sid.is_null() || n.is_null() || d.is_null() {
+        crate::SetLastError(87);
+        return 0;
+    }
+    let count = unsafe { *sid.add(1) } as usize;
+    let sid = unsafe { core::slice::from_raw_parts(sid, 8 + 4 * count.min(15)) };
+    let part = |i: usize| u32::from_le_bytes(sid[8 + 4 * i..][..4].try_into().unwrap());
+    let mut own = [0u16; 257];
+    let mut text = |s: &str| {
+        for (o, c) in own.iter_mut().zip(s.encode_utf16()) {
+            *o = c;
+        }
+        s.len()
+    };
+    let (len, domain, what) = match (sid[7], count) {
+        _ if *sid == nt_abi::USER_SID => (crate::support::account(&mut own, &mut [0; 260]).0, "VEILOS", 1),
+        (1, 1) if part(0) == 0 => (text("Everyone"), "", 5),
+        (5, 1) => match part(0) {
+            4 => (text("INTERACTIVE"), "NT AUTHORITY", 5),
+            11 => (text("Authenticated Users"), "NT AUTHORITY", 5),
+            18 => (text("SYSTEM"), "NT AUTHORITY", 5),
+            19 => (text("LOCAL SERVICE"), "NT AUTHORITY", 5),
+            20 => (text("NETWORK SERVICE"), "NT AUTHORITY", 5),
+            _ => (0, "", 0),
+        },
+        (5, 2) if part(0) == 32 => match part(1) {
+            544 => (text("Administrators"), "BUILTIN", 4),
+            545 => (text("Users"), "BUILTIN", 4),
+            546 => (text("Guests"), "BUILTIN", 4),
+            _ => (0, "", 0),
+        },
+        _ => (0, "", 0),
+    };
+    if len == 0 {
+        crate::SetLastError(ERROR_NONE_MAPPED);
+        return 0;
+    }
+    unsafe {
+        let room = !name.is_null() && *n as usize > len && !dom.is_null() && *d as usize > domain.len();
+        if !room {
+            (*n, *d) = (len as u32 + 1, domain.len() as u32 + 1);
+            crate::SetLastError(122); // ERROR_INSUFFICIENT_BUFFER
+            return 0;
+        }
+        core::ptr::copy_nonoverlapping(own.as_ptr(), name, len);
+        name.add(len).write(0);
+        for (i, c) in domain.bytes().chain([0]).enumerate() {
+            dom.add(i).write(c as u16);
+        }
+        (*n, *d) = (len as u32, domain.len() as u32);
+        if !kind.is_null() {
+            *kind = what;
+        }
+    }
+    1
 }
 
+// -----| old string calls |-----
+//
+// Each answers the buffer, or 0 if it can't be read or written (where Windows
+// catches the fault, only a null pointer is caught here).
 
+#[no_mangle]
+pub unsafe extern "system" fn lstrcpyW(to: *mut u16, from: *const u16) -> *mut u16 {
+    if to.is_null() || from.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe { core::ptr::copy(from, to, crate::util::wlen(from) + 1) };
+    to
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn lstrcpyA(to: *mut u8, from: *const u8) -> *mut u8 {
+    if to.is_null() || from.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe { core::ptr::copy(from, to, crate::util::alen(from) + 1) };
+    to
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn lstrcatW(to: *mut u16, from: *const u16) -> *mut u16 {
+    if to.is_null() || from.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe { core::ptr::copy(from, to.add(crate::util::wlen(to)), crate::util::wlen(from) + 1) };
+    to
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn lstrcatA(to: *mut u8, from: *const u8) -> *mut u8 {
+    if to.is_null() || from.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe { core::ptr::copy(from, to.add(crate::util::alen(to)), crate::util::alen(from) + 1) };
+    to
+}
+
+/// At most `cap` characters, the NUL among them; no more of `from` is read.
+#[no_mangle]
+pub unsafe extern "system" fn lstrcpynW(to: *mut u16, from: *const u16, cap: i32) -> *mut u16 {
+    if to.is_null() || from.is_null() {
+        return core::ptr::null_mut();
+    }
+    let mut i = 0;
+    while (i as i64) < cap as i64 - 1 && unsafe { *from.add(i) } != 0 {
+        unsafe { *to.add(i) = *from.add(i) };
+        i += 1;
+    }
+    if cap > 0 {
+        unsafe { *to.add(i) = 0 };
+    }
+    to
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn lstrcpynA(to: *mut u8, from: *const u8, cap: i32) -> *mut u8 {
+    if to.is_null() || from.is_null() {
+        return core::ptr::null_mut();
+    }
+    let mut i = 0;
+    while (i as i64) < cap as i64 - 1 && unsafe { *from.add(i) } != 0 {
+        unsafe { *to.add(i) = *from.add(i) };
+        i += 1;
+    }
+    if cap > 0 {
+        unsafe { *to.add(i) = 0 };
+    }
+    to
+}
+
+/// There are no 32-bit programs, so no folder of their system files: what
+/// Windows answers where that's so.
+#[no_mangle]
+pub extern "system" fn GetSystemWow64DirectoryW(_out: *mut u16, _cap: u32) -> u32 {
+    crate::SetLastError(120); // ERROR_CALL_NOT_IMPLEMENTED
+    0
+}

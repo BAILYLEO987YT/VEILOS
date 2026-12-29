@@ -130,6 +130,8 @@ class Target:
     desktop: object = None
     network: bool = True  # there's a network card
     role: str = "Admin"
+    # Its user is an administrator, as with --admin: installers want one.
+    admin: bool = False
 
 
 # The account the programs run as: an ordinary user with no password, signed in
@@ -160,7 +162,67 @@ CONTAINED = dict(logged=(r"\[SANDBOX\] pid \d+ is in container ",), unwanted=(r"
 SITE = " --ignore-certificate-errors-spki-list={key} https://10.0.2.2:{port}"
 NODE_CHECKS = ("console.log", "jit", "wasm", "fs", "timer", "worker", "tcp", "pipe", "fork")
 
+
+
+def steps(*all):
+    """win32/tests/w83/inst2.c's arguments."""
+    return " ".join('"%s"' % s.replace('"', '\\"') for s in all)
+
+
+MENU = r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs"
+NSIS_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\HelloNSIS"
+MSI_ONE = (r"+C:\Program Files\HelloMSI\hello.exe", "+" + MENU + r"\Hello MSI.lnk", r"=7 C:\Program Files\HelloMSI\hello.exe")
+
 TARGETS = {
+    "wx1": Target(
+        "memory that is writable and executable, and files that go at the next start (win32/tests/w83)",
+        "/tests/wx1.exe", expect=(r"wx1: all passed",)),
+    "install-nsis": Target(
+        "an NSIS installer, the program it installs, and its uninstaller (tools/rig/installers)",
+        "/tests/inst2.exe", args=steps(
+            r"=0 C:\rig\installers\hello-nsis.exe /S",
+            r"+C:\Program Files\HelloNSIS\hello.exe",
+            "+" + MENU + r"\Hello NSIS.lnk",
+            "?" + NSIS_KEY + "|DisplayName|Hello NSIS",
+            r"=7 C:\Program Files\HelloNSIS\hello.exe",
+            r'=0 "C:\Program Files\HelloNSIS\uninstall.exe" /S',
+            r"~C:\Program Files\HelloNSIS",
+            "-" + MENU + r"\Hello NSIS.lnk",
+            "!" + NSIS_KEY),
+        expect=(r"inst2: all passed",), admin=True),
+    "install-msi": Target(
+        "an MSI package, the next version over it, one that fails and is undone, and removing it (tools/rig/installers)",
+        "/tests/inst2.exe", args=steps(
+            r"=0 msiexec /i C:\rig\installers\hello-1.msi /qn",
+            *MSI_ONE, r"+C:\Program Files\HelloMSI\sub\v1.0.0.txt",
+            r"?Software\HelloMSI|Version|1.0.0",
+            r"=0 msiexec /i C:\rig\installers\hello-2.msi /qn",
+            *MSI_ONE, r"-C:\Program Files\HelloMSI\sub\v1.0.0.txt", r"+C:\Program Files\HelloMSI\sub\v2.0.0.txt",
+            r"?Software\HelloMSI|Version|2.0.0",
+            r"=1603 msiexec /i C:\rig\installers\hello-3.msi /qn",
+            *MSI_ONE, r"-C:\Program Files\HelloMSI\sub\v3.0.0.txt", r"+C:\Program Files\HelloMSI\sub\v2.0.0.txt",
+            r"?Software\HelloMSI|Version|2.0.0"),
+        # (Started afresh, it has what the package added to Path.)
+        then=(steps(
+            "=7 hello.exe",
+            r"=0 msiexec /x C:\rig\installers\hello-2.msi /qn",
+            r"-C:\Program Files\HelloMSI", "-" + MENU + r"\Hello MSI.lnk", r"!Software\HelloMSI",
+            r"=1605 msiexec /x C:\rig\installers\hello-2.msi /qn"),),
+        expect=(r"(?s)inst2: all passed.*inst2: all passed",), admin=True),
+    "install-window": Target(
+        "both through their windows, with the Enter key only (tools/rig/installers)",
+        "/tests/inst2.exe", args=steps(
+            r"=0 C:\rig\installers\hello-nsis.exe",
+            r"+C:\Program Files\HelloNSIS\hello.exe",
+            r"=0 msiexec /i C:\rig\installers\hello-1.msi",
+            r"+C:\Program Files\HelloMSI\hello.exe"),
+        drive=lambda hands: press_enter(hands), expect=(r"inst2: all passed",), admin=True),
+    "install-refused": Target(
+        "installers for everyone, started by someone who isn't an administrator (tools/rig/installers)",
+        "/tests/inst2.exe", args=steps(
+            r"=1925 msiexec /i C:\rig\installers\hello-1.msi /qn",
+            r"-C:\Program Files\HelloMSI", "-" + MENU + r"\Hello MSI.lnk", r"!Software\HelloMSI"),
+        expect=(r"inst2: all passed",)),
     "ptr1": Target(
         "bad addresses given to the kernel (win32/tests/w57): the rig's own check",
         "/tests/ptr1.exe", expect=(r"ptr1: pass",)),
@@ -464,11 +526,11 @@ def fetch(name):
     return result
 
 
-def make_disk(needs, adds):
-    disk = os.path.join(RIG, "disk.img")
+def make_disk(needs, adds, admin=False):
+    disk = os.path.join(RIG, "disk-admin.img" if admin else "disk.img")
     accounts = os.path.join(RIG, "users2.vdb")
     with open(accounts, "w", newline="\n") as f:
-        f.write(ACCOUNTS)
+        f.write(ACCOUNTS.replace("role=Standard", "role=Admin") if admin else ACCOUNTS)
     access = os.path.join(RIG, "access.vdb")
     with open(access, "w", newline="\n") as f:
         f.write(ACCESS)
@@ -963,6 +1025,17 @@ def use_keys1(hands):
     """keys1.exe: keys typed while it's busy."""
     hands.wait(r"keys1: type", 120)
     hands.type("abcdefgh")
+
+
+def press_enter(hands):
+    """An installer's pages one after another, by their default buttons."""
+    hands.wait(r"hello-nsis\.exe at 0x", 120)
+    for _ in range(40):
+        time.sleep(2)
+        hands.key("ret")
+        if re.search(r"inst2: (all passed|failed)", hands.log()):
+            return
+    raise Stuck("the installers' windows didn't come to an end")
 
 
 def usb_pointer(hands):
@@ -1531,6 +1604,7 @@ def main():
     ap.add_argument("--add", action="append", default=[], metavar="HOST=GUEST", help="also put this file or folder on the disk")
     ap.add_argument("--from", action="append", default=[], metavar="NAME=DIR", dest="here", help="take this download's files from a folder here (names: %s)" % ", ".join(DOWNLOADS))
     ap.add_argument("--trace", action="store_true", help="log its system calls")
+    ap.add_argument("--admin", action="store_true", help="its user is an administrator, not an ordinary one")
     ap.add_argument("--performance", action="store_true", help="hold it in Performance Mode")
     ap.add_argument("--zero", action="store_true", help="missing functions return 0 instead of ending it")
     ap.add_argument("--timeout", type=int, metavar="SECONDS", help="for each target, boot included")
@@ -1585,11 +1659,15 @@ def main():
     if not options.no_build:
         build_kernel()
     programs = [t for t in chosen.values() if not t.desktop]
-    disk = make_disk(sorted({t.needs for t in programs if t.needs}), options.add) if programs else None
+    # One disk for the ordinary users' programs, one for administrators'.
+    disks = {}
+    for t in programs:
+        disks.setdefault(options.admin or t.admin, set()).add(t.needs)
+    disks = {admin: make_disk(sorted(needs - {None}), options.add, admin) for admin, needs in disks.items()}
 
     def one(item):
         name, target = item
-        ok, report = judge(name, target, *boot(name, target, disk, options))
+        ok, report = judge(name, target, *boot(name, target, disks.get(options.admin or target.admin), options))
         say(report + "\n  log:      " + os.path.relpath(os.path.join(RIG, "runs", name, "serial.log")))
         return ok
 

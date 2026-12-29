@@ -207,6 +207,7 @@ pub mod status {
     pub const INVALID_PARAMETER: NtStatus = 0xC000_000Du32 as i32;
     pub const END_OF_FILE: NtStatus = 0xC000_0011u32 as i32;
     pub const NO_MEMORY: NtStatus = 0xC000_0017u32 as i32;
+    pub const ELEVATION_REQUIRED: NtStatus = 0xC000_042Cu32 as i32;
     pub const ACCESS_DENIED: NtStatus = 0xC000_0022u32 as i32;
     pub const BUFFER_TOO_SMALL: NtStatus = 0xC000_0023u32 as i32;
     pub const NO_MORE_ENTRIES: NtStatus = 0x8000_001Au32 as i32;
@@ -664,7 +665,10 @@ pub mod sys {
     /// VEIL_FILE_PICKER(op, dialog, arg*): Open, Save As and Select Folder
     /// shown as the File Manager (`picker`).
     pub const VEIL_FILE_PICKER: u32 = BASE + 159;
-    pub const END: u32 = BASE + 160;
+    /// VEIL_AT_RESTART(from: attributes*, to: attributes* or 0, replace): when
+    /// the PC next starts, move the file (or delete it, or an empty folder).
+    pub const VEIL_AT_RESTART: u32 = BASE + 160;
+    pub const END: u32 = BASE + 161;
 }
 
 /// VEIL_FILE_PICKER: a comdlg32 dialog shown as a File Manager window, its
@@ -755,6 +759,9 @@ pub mod sent {
     pub const RESULT: u64 = 8;
     /// (token): nobody waits for the answer any more.
     pub const FORGET: u64 = 9;
+    /// (hwnd, message: *const Sent, token: *mut u64 or 0, thread): ASK, for a
+    /// window of another thread of the caller's. Its `data` isn't looked at.
+    pub const ASK_THREAD: u64 = 10;
 
     /// A private message to user32: another program sends window `hwnd` a
     /// message (wParam: the token, lParam: the length of its data).
@@ -762,11 +769,18 @@ pub mod sent {
     /// ... and an answer has come, or won't (wParam: the token).
     pub const VEIL_ANSWERED: u32 = 0x7FFF_0007;
 
+    /// Sent::flags: from another thread of the program, so `lparam` is what was
+    /// sent, a pointer included...
+    pub const OWN: u32 = 1;
+    /// ...and its strings are ANSI ones.
+    pub const ANSI: u32 = 2;
+
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     pub struct Sent {
         pub message: u32,
-        pub pad: u32,
+        /// Which of these it is: `OWN`, `ANSI`.
+        pub flags: u32,
         pub wparam: u64,
         /// WM_COPYDATA: COPYDATASTRUCT's dwData.
         pub lparam: u64,
@@ -1077,6 +1091,10 @@ pub struct ThreadResult {
     pub handle: u64,
     pub tid: u64,
 }
+
+/// In ProcessParams::flags, above Windows' own: the program is to have an
+/// administrator's token (ShellExecute's "runas"), or not to start.
+pub const AS_ADMINISTRATOR: u64 = 1 << 32;
 
 /// VEIL_CREATE_PROCESS's parameters. Strings are NUL-terminated UTF-16
 /// (0: none).

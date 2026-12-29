@@ -1477,6 +1477,28 @@ fn look_up(proc: &crate::sched::process::Process, oa: u64) -> Result<(String, bo
     }
 }
 
+/// VEIL_AT_RESTART(from ObjectAttributes*, to ObjectAttributes* or 0, replace):
+/// MoveFileEx's MOVEFILE_DELAY_UNTIL_REBOOT (nt/restart.rs).
+pub fn at_restart(proc: &crate::sched::process::Process, from: u64, to: u64, replace: bool) -> NtStatus {
+    let path = |oa: u64| read_object_name(oa).ok_or(status::ACCESS_VIOLATION).and_then(|n| vfs_path(&n).ok_or(status::OBJECT_NAME_INVALID));
+    let (from, to) = match (path(from), if to == 0 { Ok(None) } else { path(to).map(Some) }) {
+        (Ok(f), Ok(t)) => (f, t),
+        (Err(s), _) | (_, Err(s)) => return s,
+    };
+    for (path, op) in [Some((&from, Op::Delete)), to.as_ref().map(|t| (t, Op::Write))].into_iter().flatten() {
+        if let Err(s) = require_access(proc, path, op) {
+            return s;
+        }
+    }
+    if stat(&from).is_none() {
+        return status::OBJECT_NAME_NOT_FOUND;
+    }
+    if to.as_ref().is_some_and(|t| !VFS.same_volume(&from, t)) {
+        return STATUS_NOT_SAME_DEVICE;
+    }
+    crate::nt::restart::add(process_actor(proc).uid, &from, to.as_deref(), replace)
+}
+
 /// NtDeleteFile(ObjectAttributes*): a file, or an empty directory.
 pub fn delete(proc: &crate::sched::process::Process, oa: u64) -> NtStatus {
     let Some(name) = read_object_name(oa) else { return status::ACCESS_VIOLATION };

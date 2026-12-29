@@ -1,0 +1,32 @@
+<?xml version="1.0"?>
+<!-- A package with files, a folder in its folder, a registry value, a
+     shortcut and a place on Path. Each version replaces the one before. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Hello MSI" Language="1033" Version="@VERSION@" Manufacturer="VEILOS tests" UpgradeCode="{5C0F2C7E-52B1-4F0E-9C43-6B7F0A1D0001}">
+    <Package InstallerVersion="200" Compressed="yes" InstallScope="perMachine"/>
+    <Media Id="1" Cabinet="hello.cab" EmbedCab="yes"/>
+    <Upgrade Id="{5C0F2C7E-52B1-4F0E-9C43-6B7F0A1D0001}">
+      <UpgradeVersion Minimum="0.0.1" Maximum="@VERSION@" IncludeMinimum="yes" IncludeMaximum="no" Property="OLDER"/>
+    </Upgrade>
+    <InstallExecuteSequence><RemoveExistingProducts After="InstallInitialize"/></InstallExecuteSequence>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="HelloMSI"><Directory Id="SUB" Name="sub"/></Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder"/>
+    </Directory>
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="Program" Guid="{5C0F2C7E-52B1-4F0E-9C43-6B7F0A1D0002}" Win64="yes">
+        <File Id="Hello" Source="build/hello.exe" KeyPath="yes"/>
+        <RegistryValue Root="HKLM" Key="Software\HelloMSI" Name="Version" Type="string" Value="@VERSION@"/>
+        <Shortcut Id="Menu" Directory="ProgramMenuFolder" Name="Hello MSI" Target="[INSTALLDIR]hello.exe" WorkingDirectory="INSTALLDIR"/>
+      </Component>
+    </DirectoryRef>
+    <DirectoryRef Id="SUB">
+      <Component Id="Text" Guid="{5C0F2C7E-52B1-4F0E-9C43-6B7F0A1D0003}" Win64="yes">
+        <File Id="Version" Source="build/v@VERSION@.txt" Name="v@VERSION@.txt" KeyPath="yes"/>
+      </Component>
+    </DirectoryRef>
+    <Feature Id="Main" Level="1"><ComponentRef Id="Program"/><ComponentRef Id="Text"/></Feature>
+  </Product>
+</Wix>

@@ -620,6 +620,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::security::signin::load_installed();
     crate::sys::recovery::step("the desktop's parts");
     crate::security::access::init();
+    // What programs asked to have deleted or moved at the next start.
+    crate::nt::restart::at_start();
     // The browser VEILOS got, and what was left half done of getting one.
     crate::sys::browser::at_start();
     serial_println!("[BOOT] >> gui::gui_toolkit::init ...");

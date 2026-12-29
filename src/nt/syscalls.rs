@@ -118,6 +118,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             r
         }
         sys::NT_DELETE_FILE => crate::nt::file::delete(proc, a0),
+        sys::VEIL_AT_RESTART => crate::nt::file::at_restart(proc, a0, a1, a2 as u32 != 0),
         sys::NT_CREATE_JOB_OBJECT => crate::nt::job::create(proc, a0, a1, a2, false),
         sys::NT_OPEN_JOB_OBJECT => crate::nt::job::create(proc, a0, a1, a2, true),
         sys::NT_ASSIGN_PROCESS_TO_JOB_OBJECT => crate::nt::job::assign(proc, a0, a1),
@@ -361,16 +362,23 @@ fn permitted(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, a2: u64, a3: u64) -
     };
     if let Some(p) = protect {
         // (Whose memory it is counts, not who asks.)
+        let allowed = |target: &Process| -> Result<(), NtStatus> {
+            crate::security::mitigation::code_allowed(target, p as u32)?;
+            if crate::security::mode::wx_kept_apart(target, p as u32) {
+                crate::nt::demand::set_either(target.cr3);
+            }
+            Ok(())
+        };
         match object(proc, a0) {
-            Some(KernelObjectRef::Process(target)) => crate::security::mitigation::code_allowed(&target, p as u32)?,
-            _ => crate::security::mitigation::code_allowed(proc, p as u32)?,
+            Some(KernelObjectRef::Process(target)) => allowed(&target)?,
+            _ => allowed(proc)?,
         }
-        crate::security::mode::wx_check(proc, p as u32)?;
     }
     match id {
         // Whose file it is, these check themselves (nt/file.rs), on the name
         // they then use: read here as well, it could change in between.
         sys::NT_DELETE_FILE => require(proc, C::FsModify, "deleting a file"),
+        sys::VEIL_AT_RESTART => require(proc, C::FsModify, "deleting or moving a file at the next start"),
         sys::NT_SET_INFORMATION_FILE => match stack(4).unwrap_or(0) as u32 {
             // Rename or link.
             10 | 11 | 65 | 72 => require(proc, C::FsModify, "renaming or deleting a file"),

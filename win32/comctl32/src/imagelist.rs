@@ -337,3 +337,75 @@ pub unsafe extern "system" fn ImageList_LoadImageW(inst: u64, name: *const u16, 
     unsafe { crate::DeleteObject(img) };
     il
 }
+
+#[no_mangle]
+pub extern "system" fn ImageList_SetOverlayImage(h: u64, image: i32, overlay: i32) -> Bool {
+    // Overlays (INDEXTOOVERLAYMASK in a drawing's style) aren't drawn.
+    get(h).is_some_and(|il| (0..il.images.len() as i32).contains(&image) && (1..=15).contains(&overlay)) as Bool
+}
+
+/// Moves (ILCF_MOVE, 0) an image over another in the list, or swaps them (1).
+#[no_mangle]
+pub extern "system" fn ImageList_Copy(to: u64, i: i32, from: u64, j: i32, flags: u32) -> Bool {
+    let Some(il) = get(to).filter(|_| to == from) else { return 0 };
+    let n = il.images.len() as i32;
+    if !(0..n).contains(&i) || !(0..n).contains(&j) {
+        return 0;
+    }
+    if flags & 1 != 0 {
+        il.images.swap(i as usize, j as usize);
+    } else {
+        il.images[i as usize] = il.images[j as usize].clone();
+    }
+    1
+}
+
+/// IMAGEINFO: the bitmaps with the list's images and masks, which are made
+/// for each image and stay until the list goes on Windows: there are none to
+/// give here, so only where the image would be.
+#[no_mangle]
+pub unsafe extern "system" fn ImageList_GetImageInfo(h: u64, i: i32, out: *mut u8) -> Bool {
+    let Some(il) = get(h).filter(|_| !out.is_null()) else { return 0 };
+    if !(0..il.images.len() as i32).contains(&i) {
+        return 0;
+    }
+    unsafe {
+        core::ptr::write_bytes(out, 0, 40);
+        (out.add(24) as *mut [i32; 4]).write_unaligned([0, i * il.cy, il.cx, (i + 1) * il.cy]);
+    }
+    1
+}
+
+/// IMAGELISTDRAWPARAMS.
+#[no_mangle]
+pub unsafe extern "system" fn ImageList_DrawIndirect(p: *const u8) -> Bool {
+    if p.is_null() {
+        return 0;
+    }
+    let at = |o: usize| unsafe { (p.add(o) as *const i32).read_unaligned() };
+    let handle = |o: usize| unsafe { (p.add(o) as *const u64).read_unaligned() };
+    draw(handle(8), at(16), handle(24), at(32), at(36), at(40), at(44), at(56) as u32, at(64) as u32)
+}
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn OutputDebugStringA(text: *const u8);
+}
+
+macro_rules! missing {
+    ($($name:ident),* $(,)?) => {
+        $(
+            #[no_mangle]
+            pub extern "system" fn $name() -> i64 {
+                unsafe { OutputDebugStringA(concat!("[COMCTL32] ", stringify!($name), " isn't implemented yet\n\0").as_ptr()) };
+                0
+            }
+        )*
+    };
+}
+
+// Images that follow the pointer, and lists in streams.
+missing! {
+    ImageList_BeginDrag, ImageList_DragEnter, ImageList_DragLeave, ImageList_DragMove, ImageList_DragShowNolock, ImageList_EndDrag,
+    ImageList_GetDragImage, ImageList_Read, ImageList_Write,
+}

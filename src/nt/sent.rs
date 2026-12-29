@@ -8,6 +8,10 @@
 // (VEIL_ANSWERED). The kernel carries the data of a WM_COPYDATA. Every other
 // message goes as two numbers, so user32 sends only those without pointers.
 //
+// A message to a window of another thread of the same program goes the same
+// way (ASK_THREAD), pointers and all: a window's procedure runs on the thread
+// that made it, whose message queue it reads.
+//
 // A message-only window (HWND_MESSAGE) is user32's own, but others find it by
 // its class and title: a second Chrome finds the first by its profile folder
 // this way and asks it for a window, rather than starting on the same profile.
@@ -56,6 +60,8 @@ struct Pending {
     token: u32,
     /// The window's process.
     to: u32,
+    /// The window's thread.
+    to_tid: u32,
     /// Who's waiting for the answer: (pid, tid), if anyone.
     from: Option<(u32, u32)>,
     message: Sent,
@@ -87,6 +93,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
             None => status::INVALID_HANDLE,
         },
         sent::ASK => ask(pid, a, b, c),
+        sent::ASK_THREAD => ask_thread(proc, a, b, c, stack(4).unwrap_or(0) as u32),
         sent::TAKE => take(pid, a, b, c),
         sent::ANSWER => answer(pid, a, b),
         sent::RESULT => result(pid, a, b),
@@ -147,6 +154,8 @@ fn ask(pid: u32, hwnd: u64, message: u64, token_out: u64) -> NtStatus {
         crate::security::secure_input::refused(pid, "sending to the program taking a password");
         return status::ACCESS_DENIED;
     }
+    // (Which would have a pointer of this program's taken for one of its own.)
+    let message = Sent { flags: 0, ..message };
     let len = message.len as usize;
     if len > MAX_DATA {
         return status::INVALID_PARAMETER;
@@ -155,6 +164,30 @@ fn ask(pid: u32, hwnd: u64, message: u64, token_out: u64) -> NtStatus {
     if len > 0 && !(ptr_ok(message.data, len) && usercopy::read(message.data, &mut data)) {
         return status::ACCESS_VIOLATION;
     }
+    put_to(pid, (to, tid), hwnd, message, data, token_out)
+}
+
+/// ASK_THREAD.
+fn ask_thread(proc: &Process, hwnd: u64, message: u64, token_out: u64, tid: u32) -> NtStatus {
+    if !ptr_ok(message, core::mem::size_of::<Sent>()) {
+        return status::ACCESS_VIOLATION;
+    }
+    let Some(message) = usercopy::get::<Sent>(message) else { return status::ACCESS_VIOLATION };
+    if !proc.threads.lock().iter().any(|t| t.tid == tid && !t.done.load(Ordering::Acquire)) {
+        return status::INVALID_HANDLE;
+    }
+    let pid = proc.pid as u32;
+    let st = put_to(pid, (pid, tid), hwnd, message, Vec::new(), token_out);
+    // (It may have ended in between, and been too early for `thread_exited`.)
+    if !proc.threads.lock().iter().any(|t| t.tid == tid && !t.done.load(Ordering::Acquire)) {
+        thread_exited(tid);
+    }
+    st
+}
+
+/// Put `message` in that thread's queue.
+fn put_to(pid: u32, (to, tid): (u32, u32), hwnd: u64, message: Sent, data: Vec<u8>, token_out: u64) -> NtStatus {
+    let len = data.len();
     let mut token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     if token == 0 {
         token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
@@ -166,7 +199,7 @@ fn ask(pid: u32, hwnd: u64, message: u64, token_out: u64) -> NtStatus {
         }
     }
     let from = (token_out != 0).then(|| (pid, user::current_tid()));
-    PENDING.lock().push(Pending { token, to, from, message, data, stage: Stage::Waiting });
+    PENDING.lock().push(Pending { token, to, to_tid: tid, from, message, data, stage: Stage::Waiting });
     user::post_to(tid, hwnd, sent::VEIL_SENT, token as u64, len as u64);
     status::SUCCESS
 }
@@ -221,6 +254,21 @@ fn result(pid: u32, token: u64, out: u64) -> NtStatus {
         }
     };
     put(out, answer)
+}
+
+/// Thread `tid` has ended: who waits for an answer from it needn't.
+pub fn thread_exited(tid: u32) {
+    let mut wake = Vec::new();
+    PENDING.lock().retain(|p| {
+        let gone = p.to_tid == tid && matches!(p.stage, Stage::Waiting);
+        if gone {
+            wake.extend(p.from.map(|f| (f.1, p.token)));
+        }
+        !gone
+    });
+    for (tid, token) in wake {
+        user::post_to(tid, 0, sent::VEIL_ANSWERED, token as u64, 0);
+    }
 }
 
 /// Process `pid` has ended: its windows are gone, and who waits for an answer

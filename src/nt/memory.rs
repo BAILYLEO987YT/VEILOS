@@ -890,6 +890,9 @@ pub fn flags_to_protect(flags: PageTableFlags) -> u32 {
     if !flags.contains(PageTableFlags::PRESENT) {
         return PAGE_NOACCESS;
     }
+    if flags.contains(crate::nt::demand::EITHER) {
+        return PAGE_EXECUTE_RW;
+    }
     let w = flags.contains(PageTableFlags::WRITABLE);
     let x = !flags.contains(PageTableFlags::NO_EXECUTE);
     match (w, x) {

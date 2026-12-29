@@ -1565,6 +1565,9 @@ switch protocol are native-only.
   - `mode_win.exe` is a Windows program that tries an RWX page, listens on
     port 47100 and writes 64 KiB to a file.
   Checked in QEMU:
+  - (Since 2026-12-29 a Windows program isn't refused an RWX page in
+    Security Mode: it gets one that is writable or executable, one at a
+    time. Native programs are still refused.)
   - On a Performance system, `RUN SECURITY mode_win.exe` was refused W^X
     and listening, and wrote through (104 KiB), while a second copy
     following the system got both and cached its writes.
