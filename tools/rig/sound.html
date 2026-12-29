@@ -1,0 +1,54 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>VEILOS test rig: sound</title>
+<p>Sound.</p>
+<script src="rig.js"></script>
+<script>
+  // A second made here (440 Hz), which is also recorded as Opus. Then the
+  // recording, given to a <video> piece by piece (Media Source Extensions), as
+  // a video site plays. Without a sound device a browser plays both in silence
+  // and says nothing: the rig listens to the sound card.
+  const played = async (context, frequency, seconds, ...to) => {
+    const tone = context.createOscillator(), quieter = context.createGain();
+    tone.frequency.value = frequency;
+    quieter.gain.value = 0.5;
+    tone.connect(quieter);
+    to.forEach(t => quieter.connect(t));
+    tone.start();
+    tone.stop(context.currentTime + seconds);
+    await new Promise(done => tone.onended = done);
+  };
+  (async () => {
+    // The browser starts a process for sound when it's first asked for. A page
+    // waits 10 seconds for it (kMaxAuthorizationTimeout), then plays in
+    // silence, and a machine that emulates the CPU may take longer.
+    const first = new AudioContext();
+    first.resume();
+    await new Promise(done => setTimeout(done, 25000));
+    await first.close();
+    const TYPE = 'audio/webm; codecs="opus"', context = new AudioContext();
+    await context.resume();
+    await played(context, 440, 1.5, context.destination);
+    say('played a tone');
+    const recorded = context.createMediaStreamDestination(), recorder = new MediaRecorder(recorded.stream, { mimeType: TYPE }), pieces = [];
+    recorder.ondataavailable = e => pieces.push(e.data);
+    recorder.start();
+    await played(context, 1000, 3, recorded);
+    const stopped = new Promise(done => recorder.onstop = done);
+    recorder.stop();
+    await stopped;
+    say('recorded', pieces.length);
+    const source = new MediaSource(), video = document.body.appendChild(document.createElement('video'));
+    video.src = URL.createObjectURL(source);
+    await new Promise(done => source.onsourceopen = done);
+    const buffer = source.addSourceBuffer(TYPE);
+    video.onerror = () => say('no sound:', video.error.message);
+    buffer.appendBuffer(await new Blob(pieces).arrayBuffer());
+    await new Promise(done => buffer.onupdateend = done);
+    source.endOfStream();
+    const ended = new Promise((done, no) => { video.onended = done; video.onerror = () => no(video.error) });
+    await video.play();
+    await ended;
+    say('played a stream');
+  })().catch(e => say('no sound:', e.message));
+</script>
