@@ -2759,8 +2759,19 @@ impl PendingRoleDialog {
         crate::println!("[MESH] Role request dialog shown for {:?}", proposed);
     }
 
+    /// Whether it's on the screen. On the sign-in and lock screens nobody who
+    /// may answer is there: the question waits for the desktop (or runs out).
+    fn shown(&self) -> bool {
+        self.visible && DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire)) == DesktopPhase::Desktop
+    }
+
     pub fn confirm(&mut self) {
-        if !self.visible { return; }
+        if !self.shown() { return; }
+        // As for changing a role here (MESH ROLE, the mesh manager).
+        if let Err(e) = crate::net::mesh_pair::may_manage() {
+            crate::gui::desktop::notify(NotifCategory::Warning, "Mesh", &alloc::format!("Can't accept that: {}.", e));
+            return;
+        }
         self.visible = false;
 
         if self.proposed_type == crate::net::distributed::NodeType::Controller {
@@ -2783,7 +2794,7 @@ impl PendingRoleDialog {
     }
 
     pub fn deny(&mut self) {
-        if !self.visible { return; }
+        if !self.shown() { return; }
         self.visible = false;
         // Send denial to the requester
         crate::net::distributed::NODE_MESH.lock().send_cluster_role_response(
@@ -2820,7 +2831,7 @@ impl PendingRoleDialog {
     }
 
     pub fn paint(&self) {
-        if !self.visible { return; }
+        if !self.shown() { return; }
         
         use crate::gui::ui::{draw_rect_atomic, commit_dirty_rect};
         let sw = crate::gui::ui::screen_w();
@@ -2887,7 +2898,7 @@ impl PendingRoleDialog {
     }
 
     pub fn handle_click(&mut self, mx: i32, my: i32) -> bool {
-        if !self.visible { return false; }
+        if !self.shown() { return false; }
         let dlg_w: i32 = 300;
         let dlg_h: i32 = 120;
         let (dx0, dw, dh) = main_display();
@@ -4244,9 +4255,7 @@ pub fn paint_login(ms: u64) {
     // A display added or taken away (maximize and the tiles go by them).
     refresh_displays();
     crate::gui::login::paint(ms);
-    // Still show pending role dialog here (on top)
     PENDING_ROLE_DIALOG.lock().check_timeout();
-    PENDING_ROLE_DIALOG.lock().paint();
 }
 
 /// The desktop, from its background up, inside `ui::limit`: all of the screen

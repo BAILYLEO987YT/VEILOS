@@ -1370,19 +1370,11 @@ async fn gui_refresh_task() {
         // ----------------------------------------------------------------
         // LOGIN / LOCK phases — full-screen takeover.
         // Skip the WM entirely, paint directly to hardware, no cursor.
-        // Still handle pending role dialog clicks though.
         // ----------------------------------------------------------------
         if phase != crate::gui::desktop::DesktopPhase::Desktop {
-            // Handle dialog clicks during login/lock phases
-            use crate::gui::desktop::PENDING_ROLE_DIALOG;
             // Presses here are this screen's (not replayed on the desktop).
             let pressed = crate::gui::desktop::take_press(true) | (mb && !last_mb);
-            if mb && PENDING_ROLE_DIALOG.try_lock().map(|d| d.visible).unwrap_or(false) {
-                let mut d = PENDING_ROLE_DIALOG.lock();
-                if d.handle_click(mx as i32, my as i32) {
-                    ui_dirty = true; // Repaint to remove dialog
-                }
-            } else if crate::gui::login::pointer(mx as i32, my as i32, pressed) {
+            if crate::gui::login::pointer(mx as i32, my as i32, pressed) {
                 // The login and lock screens use the mouse (gui::login).
                 ui_dirty = true;
             }
