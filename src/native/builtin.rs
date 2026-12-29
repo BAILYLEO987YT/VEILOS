@@ -329,19 +329,28 @@ pub fn open(def: &'static Def, mut program: Box<dyn Program>) -> Result<u32, Str
 }
 
 /// Load a built-in app's scripts, the user's too; if theirs have a mistake,
-/// say so and use the shipped ones alone. What's wrong with those, if they
-/// can't be used either.
+/// say so and leave them out: their own script first (what they chose in the
+/// app, its options file, still counts), then the options too. What's wrong
+/// with the shipped ones, if they can't be used either.
 pub(super) fn load_checked(win: &AppWindow) -> Option<String> {
     OPTIONS_GEN.fetch_add(1, Ordering::AcqRel);
-    let scripts = gather_scripts(win, true);
-    let theirs = scripts.len() > win.app.ui_scripts.len();
-    let mut wrong = first_wrong(win, load_scripts(win, scripts));
-    if let (Some(e), true) = (&wrong, theirs) {
-        crate::serial_println!("[APPUI] {}: without the user's script: {}", win.app.id, e);
-        let text = format!("Your changes aren't used: {}", e);
-        let scripts = gather_scripts(win, false);
-        wrong = first_wrong(win, load_scripts(win, scripts));
-        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, &win.app.name, &text);
+    let mut scripts = gather_scripts(win, true);
+    let first = first_wrong(win, load_scripts(win, scripts.clone()))?;
+    let mut wrong = Some(first.clone());
+    // (Shipped, then the options, then their script: ui.rs.)
+    while wrong.is_some() && scripts.len() > win.app.ui_scripts.len() {
+        if let Some((path, _)) = scripts.pop() {
+            crate::serial_println!("[APPUI] {}: without {}: {}", win.app.id, path, wrong.unwrap_or_default());
+        }
+        wrong = first_wrong(win, load_scripts(win, scripts.clone()));
+        if wrong.is_none() {
+            // The file's name is enough: a notification is narrow.
+            let e = match user_apps_folder() {
+                Some(f) => first.replace(&format!("{}/", f), ""),
+                None => first.clone(),
+            };
+            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, &win.app.name, &format!("Your changes aren't used: {}", e));
+        }
     }
     wrong
 }
