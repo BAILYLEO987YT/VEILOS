@@ -281,6 +281,12 @@ TARGETS = {
         **CONTAINED, needs="chrome", stdout=True, expect=(r"RIG went to #there", r"RIG hidden"), timeout=400, drive=lambda hands: use_chrome(hands),
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"RIG ready"), ("typing", r"RIG entered"),
                ("clicking", r"RIG went to"), ("scrolling", r"RIG scrolled to 0"), ("minimizing", r"RIG hidden"))),
+    "chrome-sandbox-sound": Target(
+        "Chromium in a window, with its sandbox: a tone, and a stream as video sites play, are heard",
+        "/rig/chrome/chrome.exe", "--autoplay-policy=no-user-gesture-required " + SANDBOX_FLAGS + " file:///C:/rig/sound.html",
+        logged=CONTAINED["logged"], unwanted=(*CONTAINED["unwanted"], r"refused sound", r"RIG no sound"),
+        needs="chrome", stdout=True, expect=(r"RIG played a stream",), stays=True, timeout=400, check=lambda home: heard(home),
+        steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("a tone", r"RIG played a tone"), ("a stream", r"RIG played a stream"))),
     "chrome-daily": Target(
         "Chromium as people use it: sound, opening, saving and downloading files, tabs, and what's kept for the next time",
         "/rig/chrome/chrome.exe", CHROME_FLAGS + SITE + "/daily.html", then=(CHROME_FLAGS + SITE + "/daily.html",),
@@ -649,11 +655,16 @@ def kept(home, saved=b"saved by the page\n"):
         with open(path, "rb") as f:
             if f.read() != want:
                 wrong.append(name + " isn't what it should be")
-    # A second of each; the quarters at its ends aren't whole.
-    heard = tones(os.path.join(home, "sound.wav"), 440, 1000)
-    if min(heard) < 3:
-        wrong.append("sound.wav: quarter seconds of 440 and 1000 Hz: %s, not 3 or 4 of each" % heard)
-    return wrong
+    return wrong + heard(home)
+
+
+def heard(home):
+    """What's wrong with what the sound card played: a second or more of 440
+    Hz, then of 1000 Hz. The quarters at a tone's ends aren't whole."""
+    counts = tones(os.path.join(home, "sound.wav"), 440, 1000)
+    if min(counts) >= 3:
+        return []
+    return ["sound.wav: quarter seconds of 440 and 1000 Hz: %s, not 3 or more of each" % counts]
 
 
 class Stuck(Exception):
