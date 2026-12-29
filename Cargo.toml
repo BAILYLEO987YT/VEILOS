@@ -18,6 +18,9 @@ heap-trace = []
 update-test-panic = []
 # And one that stops there without a word.
 update-test-stall = []
+# A made-up Wi-Fi card, for the desktop's Wi-Fi panel in QEMU
+# (src/drivers/net/wifi_test.rs, tools/wifi_test). Never shipped.
+wifi-test = []
 
 # -----| dependencies |-----
 [dependencies]
