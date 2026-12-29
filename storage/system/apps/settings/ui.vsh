@@ -603,15 +603,15 @@ function page_admin() {
     var c = card("");
     for u in lists.accounts {
         var l = line(c);
-        var t: element_ref = add element.column(LineTextWide, parent: l, size: if(narrow, ("100%", "auto"), ("100% - 320", "auto")));
+        var t: element_ref = add element.column(LineTextWide, parent: l, size: if(narrow, ("100%", "auto"), ("100% - 330", "auto")));
         add element.label(Name, parent: t, title: u.name);
-        add element.label(Help, parent: t, help: u.role + if(u.mine, ", you", "") + if(u.on, "", ", turned off"));
+        add element.label(Help, parent: t, help: u.role + if(u.mine, ", you", "") + if(u.on, "", ", turned off") + if(u.deleting, ". Press again to delete it", ""));
         // Your own is changed on the Account page.
         if (not u.mine) {
             var p: element_ref = add element.row(ControlsNarrow, parent: l, size: ("auto", "auto"));
             button(p, if(u.admin, "Make standard", "Make admin"), "account_role", u.name);
             button(p, if(u.on, "Turn off", "Turn on"), "account_on", u.name);
-            add element.button(BtnDanger, parent: p, label: if(u.deleting, "Really delete?", "Delete"), act: "account_delete", arg: u.name);
+            add element.button(BtnDanger, parent: p, label: if(u.deleting, "Sure?", "Delete"), act: "account_delete", arg: u.name);
         }
     }
     var n = setting(c, "Someone else", "You type a name and password for them in a terminal");
