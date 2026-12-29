@@ -27,7 +27,8 @@ HTTPS server on this machine. BUILDS is what build.sh made.
   github    the real release, from GitHub, as an installed VEILOS gets it (needs
             the internet without a proxy between: CI has it)
   full      no room to download; and the disk filled once it was ready
-  settings  the update started from Settings (pictures to look at)
+  settings  test builds turned on, one got and taken back again, with Settings'
+            buttons (pictures to look at)
 
 UEFI (OVMF), emulated CPU. Needs qemu-system-x86, ovmf, mtools, dosfstools and
 openssl. The PC's firmware can't reach GitHub here: only this server is tested.
@@ -741,7 +742,7 @@ class Test:
             for n in range(1 + i % 3):
                 pc = Pc(self, "cut%d.%d" % (i, n))
                 pc.wait("holds the running kernel", 200)
-                time.sleep(random.uniform(0, 6))
+                time.sleep(random.uniform(0, 2.5))
                 done = "went back from" in pc.text()
                 pc.cut()
                 cut["after" if done else "before"] += 1
@@ -1064,25 +1065,50 @@ class Test:
         self.fails(pc, 0, "the disk is too full")
         print("  full when it was to be installed: the old system goes on")
 
-    def settings(self, at=(300, 433)):
-        """Look for an update and download it with Settings' button (at `at`)."""
-        self.install()
-        self.release()
-        pc = Pc(self, "1")
-        pc.desktop()
-        pc.key("meta_l-s")
-        time.sleep(2)
-        pc.line("storage")
-        time.sleep(4)
-        pc.picture("settings")
-        pc.move(at[0] - 512, at[1] - 384)  # it starts in the middle
-        for step, says in (("check", "is available"), ("download", "is ready. Nothing"), ("install", "is installed when VEILOS next starts")):
-            after = len(pc.text())
-            pc.press()
-            pc.wait(says, 200, after)
-            time.sleep(3)
-            pc.picture(step)
+    def settings(self, update=(325, 470), test=(427, 530), back=(540, 586)):
+        """Test builds turned on, one got, and the way back asked for, all with
+        Settings' buttons (at these places)."""
+        self.key("right")
+        self.install(build="signed")
+        self.release(TEST1, "test", test=True)
+
+        def opened(name):
+            pc = Pc(self, name)
+            pc.desktop()
+            pc.key("meta_l-s")
+            time.sleep(2)
+            pc.line("storage")
+            time.sleep(4)
+            pc.picture("settings" + name)
+            at = [512, 384]  # the pointer starts in the middle
+
+            def click(to, says, picture):
+                after = len(pc.text())
+                pc.move(to[0] - at[0], to[1] - at[1])
+                at[:] = to
+                pc.press()
+                pc.wait(says, 200, after)
+                time.sleep(3)
+                pc.picture(picture)
+            return pc, click
+        pc, click = opened("1")
+        click(test, "Test builds are on", "on")
+        click(update, "is available", "check")
+        click(update, "is ready. Nothing", "download")
+        click(update, "is installed when VEILOS next starts", "install")
         pc.cut()
+        pc = Pc(self, "2")
+        pc.wait("VEILOS was updated from bbbbbbb to fffffff", 400)
+        time.sleep(5)
+        pc.cut()
+        pc, click = opened("3")
+        click(back, "goes back to bbbbbbb when it next starts", "back")
+        pc.cut()
+        pc = Pc(self, "4")
+        pc.wait("VEILOS went back from fffffff to bbbbbbb.*as you asked", 200)
+        pc.desktop()
+        pc.cut()
+        self.judge(False)
 
 
 def main():

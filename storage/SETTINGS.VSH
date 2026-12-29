@@ -349,7 +349,7 @@ var UpdateBtn:        element.button = { ...SettingsButton, visible: S_ADMIN and
     on_click: settings_update_step };
 var UpdateCancelBtn:  element.button = { ...SettingsButton, label: "Cancel", visible: S_ADMIN and (UPDATE_NEXT == "install" or UPDATE_NEXT == "restart"), on_click: settings_update_cancel };
 // Test builds, and the way back from one.
-var UpdateTestText:   element.label  = { ...SettingsText, text: if(UPDATE_TEST, "Test builds: on (newer, less tested)", "Test builds: off") };
+var UpdateTestText:   element.label  = { ...SettingsText, text: if(UPDATE_TEST, "Test builds: on", "Test builds: off") };
 var UpdateTestBtn:    element.button = { ...SettingsButton, visible: S_ADMIN, label: if(UPDATE_TEST, "Turn off", "Turn on"), on_click: settings_update_test };
 var UpdateBackBtn:    element.button = { ...SettingsButton, visible: S_ADMIN and UPDATE_BACK != "", label: "Go back to {UPDATE_BACK}", on_click: settings_update_back };
 // Get one, or a newer version (sys/browser).
