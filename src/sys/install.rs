@@ -992,6 +992,62 @@ pub(crate) fn its_own(path: &str) -> bool {
         .any(|k| k.path.eq_ignore_ascii_case(path) || k.copy.eq_ignore_ascii_case(path))
 }
 
+/// Files bigger than this are copied in pieces: a whole one may not fit in
+/// the kernel's memory (a browser's main DLL is some 300 MB).
+const IN_PIECES: u64 = 16 << 20;
+
+/// Copy the big file `path` in pieces of CHUNK: its bytes, or None if it has
+/// gone. One that is there already is replaced by a finished copy; only when
+/// there's no room for both is it written over.
+fn copy_big(from: Side, to: Side, disk: &str, path: &str) -> Result<Option<u64>, String> {
+    if to.fs.stat(to.dev, path).is_none() {
+        return copy_pieces(from, to, disk, path, path);
+    }
+    let part = format!("{}.part", path);
+    let replace = |e| writing(disk, path, e);
+    match copy_pieces(from, to, disk, path, &part) {
+        Ok(Some(n)) => {
+            to.fs.delete_file(to.dev, path).map_err(replace)?;
+            to.fs.rename(to.dev, &part, path).map_err(replace)?;
+            Ok(Some(n))
+        }
+        other => {
+            let _ = to.fs.delete_file(to.dev, &part);
+            match other {
+                Err(e) if e == writing(disk, &part, VfsError::NoSpace) => copy_pieces(from, to, disk, path, path),
+                other => other,
+            }
+        }
+    }
+}
+
+fn copy_pieces(from: Side, to: Side, disk: &str, path: &str, onto: &str) -> Result<Option<u64>, String> {
+    let mut src = match from.fs.open_file(from.dev, path) {
+        Ok(f) => f,
+        Err(VfsError::FileNotFound) => return Ok(None),
+        Err(e) => return Err(reading(path, e)),
+    };
+    let failed = |e| writing(disk, onto, e);
+    to.fs.write_file(to.dev, onto, &[]).map_err(failed)?;
+    let mut dst = to.fs.open_file(to.dev, onto).map_err(failed)?;
+    // As long as it is now, if it's being added to.
+    let size = from.fs.size(from.dev, &mut src);
+    let mut buf = vec![0u8; CHUNK];
+    let mut done = 0;
+    while done < size {
+        let want = (size - done).min(CHUNK as u64) as usize;
+        let n = from.fs.read_at(from.dev, &mut src, done, &mut buf[..want]).map_err(|e| reading(path, e))?;
+        if n == 0 {
+            break;
+        }
+        to.fs.write_at(to.dev, &mut dst, done, &buf[..n]).map_err(failed)?;
+        done += n as u64;
+        advance(n as u64)?;
+    }
+    to.fs.sync(to.dev, &mut dst).map_err(failed)?;
+    Ok(Some(done))
+}
+
 /// Copy directory `dir` of `from`, and everything in it, onto `to` (on the
 /// disk called `disk`).
 fn copy_tree(from: Side, to: Side, disk: &str, dir: &str, mode: Mode, updating: bool, n: &mut Counts) -> Result<(), String> {
@@ -1015,20 +1071,28 @@ fn copy_tree(from: Side, to: Side, disk: &str, dir: &str, mode: Mode, updating: 
             n.kept += 1;
             continue;
         }
-        let data = match from.fs.read_file(from.dev, &child) {
-            Ok(d) => d,
-            // The system is running: a log or temporary file can go
-            // between the listing and here.
-            Err(VfsError::FileNotFound) => continue,
-            Err(e) => return Err(reading(&child, e)),
+        // The system is running: a log or temporary file can go between the
+        // listing and here.
+        let (bytes, counted) = if entry.size > IN_PIECES {
+            match copy_big(from, to, disk, &child)? {
+                Some(bytes) => (bytes, bytes),
+                None => continue,
+            }
+        } else {
+            let data = match from.fs.read_file(from.dev, &child) {
+                Ok(d) => d,
+                Err(VfsError::FileNotFound) => continue,
+                Err(e) => return Err(reading(&child, e)),
+            };
+            to.fs.write_file(to.dev, &child, &data).map_err(|e| writing(disk, &child, e))?;
+            (data.len() as u64, 0)
         };
-        to.fs.write_file(to.dev, &child, &data).map_err(|e| writing(disk, &child, e))?;
         n.written += 1;
-        n.bytes += data.len() as u64;
+        n.bytes += bytes;
         if n.written % 50 == 0 {
             status(format!("copying files: {} ({} MiB)", n.written, n.bytes >> 20));
         }
-        advance(data.len() as u64 + PER_FILE)?;
+        advance(bytes - counted + PER_FILE)?;
     }
     if mode == Mode::Replace && dir != "/" {
         // Files of the old build the new one doesn't ship.
