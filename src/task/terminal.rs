@@ -1296,9 +1296,10 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                 Some("STORAGE") => NodeType::Storage,
                 Some("DELEGATE") => NodeType::Delegate,
                 Some("TENANT") => NodeType::Tenant,
+                Some("HUB") => NodeType::Hub,
                 Some("CONTROLLER") => NodeType::Controller,
                 Some(_) => {
-                    history.push(String::from("Usage: MESH ROLE [COMPUTE|STORAGE|DELEGATE|TENANT|CONTROLLER] [peerN|name] (no node: this PC)"));
+                    history.push(String::from("Usage: MESH ROLE [COMPUTE|STORAGE|DELEGATE|TENANT|HUB|CONTROLLER] [peerN|name] (no node: this PC)"));
                     return;
                 }
             };
@@ -1319,6 +1320,40 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
             };
             let r = mesh.change_role(target, role);
             drop(mesh);
+            history.push(match r {
+                Ok(m) => alloc::format!("  {}", m),
+                Err(e) => alloc::format!("Error: {}", e),
+            });
+        }
+        // Which Hub a PC is under (the Mesh Manager's map).
+        "LINK" => {
+            use crate::net::distributed::{NodeId, NODE_MESH};
+            let Some(to) = typed.get(2) else {
+                history.push(match crate::net::mesh_links::under() {
+                    None => String::from("  This PC is linked to the Controller."),
+                    Some(h) => {
+                        let mesh = NODE_MESH.lock();
+                        alloc::format!("  This PC is linked to {}.", mesh.peers.get(&h).map(|p| p.hostname.clone()).unwrap_or_else(|| h.to_hex()))
+                    }
+                });
+                return;
+            };
+            if let Err(e) = mesh_pair::may_manage() {
+                history.push(alloc::format!("Error: {}", e));
+                return;
+            }
+            let find = |s: &str| -> Result<NodeId, String> {
+                let mesh = NODE_MESH.lock();
+                if s.eq_ignore_ascii_case(&mesh.hostname) {
+                    return Ok(mesh.local_id);
+                }
+                mesh.resolve_target(s).ok_or_else(|| String::from("unknown node (a peerN alias, name or id from PEERS)"))
+            };
+            let r = (|| {
+                let hub = if to.eq_ignore_ascii_case("CONTROLLER") { None } else { Some(find(to)?) };
+                let target = typed.get(3).map(|t| find(t)).transpose()?;
+                crate::net::mesh_links::link(target, hub)
+            })();
             history.push(match r {
                 Ok(m) => alloc::format!("  {}", m),
                 Err(e) => alloc::format!("Error: {}", e),
@@ -1422,7 +1457,7 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                 history.push(alloc::format!("  {} wasn't allowed.", id));
             }
         }
-        _ => history.push(String::from("Usage: MESH [STATUS] | MESH PAIR [peerN|ip] | MESH PAIR CONFIRM|CANCEL|STATUS | MESH PAIRED | MESH UNPAIR [fingerprint] | MESH RESET | MESH SYNC [ON|OFF] | MESH ROLE [role] [node] | MESH JOBS | MESH SHARE [ASK|ALL|OFF] | MESH GAIN [ANY|per cent] | MESH SLEEP [OFF|minutes] | MESH WAKE [name] | MESH ALLOW [app id] [ONCE] | MESH DENY [app id]")),
+        _ => history.push(String::from("Usage: MESH [STATUS] | MESH PAIR [peerN|ip] | MESH PAIR CONFIRM|CANCEL|STATUS | MESH PAIRED | MESH UNPAIR [fingerprint] | MESH RESET | MESH SYNC [ON|OFF] | MESH ROLE [role] [node] | MESH LINK [hub|CONTROLLER] [node] | MESH JOBS | MESH SHARE [ASK|ALL|OFF] | MESH GAIN [ANY|per cent] | MESH SLEEP [OFF|minutes] | MESH WAKE [name] | MESH ALLOW [app id] [ONCE] | MESH DENY [app id]")),
     }
 }
 
@@ -1512,7 +1547,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from("          RECOVERY  RECOVERY SAFE  (restart in safe mode)  RECOVERY DRIVERS  RECOVERY DRIVER <name> ON|OFF"));
             history.push(String::from(" Mesh:    PING [ip]  EXEC [id/alias] [cmd] [args]  DFSGET [id/alias] [path] [local]  DFSPUT [local] [id/alias] [path]  (see PEERS for aliases like peer1)"));
             history.push(String::from("          MESH [STATUS]  MESH PAIR [peerN|ip]  MESH PAIR CONFIRM|CANCEL  MESH PAIRED  MESH UNPAIR [fingerprint]  MESH RESET  MESH SYNC [ON|OFF]"));
-            history.push(String::from("          MESH ROLE [role] [node]  MESH SHARE [ASK|ALL|OFF]  MESH GAIN [ANY|percent]  MESH ALLOW [app id] [ONCE]  MESH DENY <app id>"));
+            history.push(String::from("          MESH ROLE [role] [node]  MESH LINK [hub|CONTROLLER] [node]  MESH SHARE [ASK|ALL|OFF]  MESH GAIN [ANY|percent]  MESH ALLOW [app id] [ONCE]  MESH DENY <app id>"));
             history.push(String::from(" Offload: THREADS  BROKER STATUS  CHECKPOINT LIST"));
             history.push(String::from("          OFFLOAD <peer> <cmd>  CAPSULE TEST"));
             history.push(String::from("          MESH_OFFLOAD_APPROVE <job_hex>  MESH_OFFLOAD_DENY <job_hex>"));

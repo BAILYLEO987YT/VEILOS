@@ -29,6 +29,7 @@ pub static TARGETS: &[Target] = &[
     Target { name: "browser", files: &["src/sys/browser/pgp.rs", "src/sys/browser/release.rs"], run: browser, seeds: browser_seeds, words: &["-----BEGIN PGP SIGNATURE-----\n\n", "=", "tag/v", "VEILOS browser 1\n"], max_len: 1 << 11, fixed: false },
     Target { name: "wpa", files: &["src/drivers/net/wpa.rs"], run: wpa, seeds: wpa_seeds, words: &[], max_len: 1 << 11, fixed: false },
     Target { name: "sbc", files: &["src/drivers/usb/sbc.rs"], run: sbc, seeds: || vec![[&[2, 1, 0, 53][..], &[0x55; 512]].concat(), vec![0, 0, 1, 250]], words: &[], max_len: 1 << 11, fixed: false },
+    Target { name: "meshmap", files: &["src/net/mesh_map.rs"], run: meshmap, seeds: || vec![crate::mesh_map::encode(Some([1; 8]), &[([2; 8], crate::mesh_map::Kind::Cable), ([3; 8], crate::mesh_map::Kind::Through)])], words: &[], max_len: 1 << 11, fixed: false },
     Target { name: "pci", files: &["src/hal/pci.rs"], run: pci, seeds: pci_seeds, words: &[], max_len: 1 << 13, fixed: true },
 ];
 
@@ -843,4 +844,25 @@ pub fn pci(d: &[u8]) {
     }
     verify_present();
     assert!(x86_64::config::accesses() < 1_000_000);
+}
+
+/// Another PC's NodeLinks message: read whole and written back the same, and
+/// a mesh of what it says drawn.
+fn meshmap(d: &[u8]) {
+    use crate::mesh_map::*;
+    let Some((under, links, n)) = decode(d) else { return };
+    assert_eq!(encode(under, &links), d[..n]);
+    let nodes: Vec<Node> = links.iter().enumerate().map(|(i, l)| Node {
+        id: l.0,
+        name: String::new(),
+        role: [Role::Controller, Role::Hub, Role::Member, Role::Member][i % 4],
+        label: String::new(),
+        state: [State::Up, State::Asleep, State::Unpaired][l.0[0] as usize % 3],
+        under: links.get(i + 1).map(|l| l.0).or(under),
+        links: Some(links.clone()),
+    }).collect();
+    assert_eq!(layout(&nodes).len(), nodes.len());
+    for e in edges(&nodes, true) {
+        assert!(e.from < nodes.len() && e.to < nodes.len() && e.from != e.to);
+    }
 }
