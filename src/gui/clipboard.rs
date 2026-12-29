@@ -773,7 +773,7 @@ pub static SEQUENCE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU
 /// A question above the windows has the keyboard: its own Ctrl+C, X, V or
 /// A (open_with), or none (desktop_files' panel), not the focused window's.
 fn dialog_takes(key: char) -> bool {
-    crate::gui::open_with::clipboard_key(key) || crate::gui::desktop_files::panel_open()
+    crate::gui::open_with::clipboard_key(key) || crate::gui::desktop_files::panel_open() || crate::gui::wifi_panel::has_keys()
 }
 
 pub fn clipboard_copy() {
@@ -865,7 +865,8 @@ pub fn clipboard_paste_at(idx: usize) {
 }
 
 fn clipboard_paste_idx(opt_idx: Option<usize>) {
-    if dialog_takes('v') { return; }
+    // A Wi-Fi network's password.
+    if crate::gui::wifi_panel::paste() || dialog_takes('v') { return; }
     // Search has the keys: into its box.
     if crate::gui::search::is_open() {
         if let Some(text) = CLIPBOARD.lock().paste_text(0) {

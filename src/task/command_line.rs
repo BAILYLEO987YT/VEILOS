@@ -188,6 +188,7 @@ pub const HELP: &[(&str, &[&str])] = &[
         "MESH RESET",
         "MESH SYNC [ON|OFF]",
         "MESH ROLE [role] [node]",
+        "MESH LINK [hub|CONTROLLER] [node]",
         "MESH SHARE [ASK|ALL|OFF]",
         "MESH GAIN [ANY|percent]",
         "MESH ALLOW [app id] [ONCE]",

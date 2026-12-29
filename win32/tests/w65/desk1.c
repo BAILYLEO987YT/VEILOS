@@ -1,6 +1,6 @@
 // What a program of low integrity may do on the user's desktop (BROWSER_DESIGN.md,
-// B6): have windows of its own, and look where others are, as on Windows. Not
-// change others', close them, or see what's typed into them. Chrome's GPU process
+// B6): have windows of its own, look where others are, and play sound, as on Windows. Not
+// change others' windows, close them, or see what's typed into them. Chrome's GPU process
 // is one, and draws in Chrome's window. The rig presses K (tools/test_rig.py).
 // No C runtime and no SDK (build.sh).
 typedef unsigned long long U64;
@@ -95,13 +95,19 @@ static int left_alone(H theirs) {
     return alone;
 }
 
+// Is there a sound device? (VEIL_SOUND, op 4.)
+static U32 sound(U32 device[2]) { return raw(88, 4, (U64)device, 0); }
+
 static void child(W kind, H theirs) {
+    U32 device[2] = {0};
     int r[4] = {0}, before[4] = {0};
     if (kind == 'u') { // Untrusted, as renderers are: nothing of the desktop.
         who = "untrusted";
         check("no other window", !GetWindowRect(theirs, r), 0);
         check("no window", !CreateWindowExW(0, L"STATIC", L"u", 0, 0, 0, 50, 50, 0, 0, 0, 0), 0);
         check("no keys", !sees_key(), 0);
+        U32 not = sound(device);
+        check("no sound", not == DENIED, not);
         ExitProcess(failed);
     }
     who = kind == 'l' ? "low" : "the user's other";
@@ -109,6 +115,9 @@ static void child(W kind, H theirs) {
     check("where it is", GetWindowRect(theirs, before) && before[2] > before[0], before[2]);
     H own = CreateWindowExW(0, L"STATIC", L"desk1: own", 0x00CF0000, 500, 300, 200, 100, 0, 0, 0, 0);
     check("a window of its own", own && GetWindowRect(own, r) && r[2] > r[0], GetLastError());
+    // Browsers play from a process of low integrity.
+    U32 may = sound(device);
+    check("sound", !may && device[0], may);
     if (kind == 'l') {
         SetWindowPos(theirs, 0, 5, 5, 60, 60, 0x14);
         SetWindowTextW(theirs, L"taken");

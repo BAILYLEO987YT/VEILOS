@@ -13,11 +13,17 @@ fs-crash-test = []
 # Who allocated each heap block still in use, for the soak test's --trace
 # (src/mm/heap_trace.rs). Slow and never shipped.
 heap-trace = []
+# Draws the whole desktop again twice a second and logs what drawing only the
+# changed parts left stale (src/gui/damage.rs). Slow and never shipped.
+damage-check = []
 # A build that panics when it is started as an update's trial, for testing
 # the way back (tools/update_test). Never shipped.
 update-test-panic = []
 # And one that stops there without a word.
 update-test-stall = []
+# A made-up Wi-Fi card, for the desktop's Wi-Fi panel in QEMU
+# (src/drivers/net/wifi_test.rs, tools/wifi_test). Never shipped.
+wifi-test = []
 
 # -----| dependencies |-----
 [dependencies]

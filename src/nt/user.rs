@@ -610,7 +610,7 @@ fn close_desktop_window(vid: u32) {
     } else {
         crate::gui::desktop::schedule_close_silent(vid);
     }
-    crate::userland::apps::TERMINAL_OUTPUT.store(true, Ordering::Release);
+    crate::gui::damage::all();
 }
 
 // -----| from the desktop |-----
@@ -921,8 +921,10 @@ fn raw_mouse(before: (bool, bool), left: bool, right: bool, wheel: i32) {
     }
 }
 
-/// Every desktop poll: movement, button releases and the wheel.
-pub fn mouse_tick(x: i32, y: i32, left: bool, right: bool, wheel: i32) {
+/// Every desktop poll: movement, button releases and the wheel, in
+/// notches and in 120ths of one (a touchpad's are less), towards the user
+/// positive.
+pub fn mouse_tick(x: i32, y: i32, left: bool, right: bool, wheel: i32, scroll: i32) {
     // Another program came to the front: the pointer isn't kept in.
     let clipper = CLIPPER.load(Ordering::Acquire);
     if clipper != 0 && in_front().is_some_and(|p| p != clipper) {
@@ -967,11 +969,11 @@ pub fn mouse_tick(x: i32, y: i32, left: bool, right: bool, wheel: i32) {
     if moved && t.capture.is_none() {
         post_move(&win, buttons, x, y);
     }
-    if wheel != 0 {
+    if scroll != 0 {
         // One notch is WHEEL_DELTA (120); forward, away from the user, is
         // positive. lParam carries the window's pixels here; user32 puts the
         // screen position there, having found the child.
-        let delta = (-wheel * 120).clamp(-32768, 32767);
+        let delta = (-scroll).clamp(-32768, 32767);
         post_to(win.tid, win.hwnd as u64, WM_MOUSEWHEEL, ((delta as i16 as u16 as u64) << 16) | buttons, client_lparam(&win, x, y));
     }
 }
@@ -1524,7 +1526,7 @@ pub fn show_window(pid: u32, hwnd: u64, show: u64) -> NtStatus {
     if focus {
         wm.focus(win.vid);
     }
-    crate::userland::apps::TERMINAL_OUTPUT.store(true, Ordering::Release);
+    crate::gui::damage::all();
     status::SUCCESS
 }
 
@@ -1567,7 +1569,7 @@ pub fn set_text(pid: u32, hwnd: u64, text: u64) -> NtStatus {
         dw.title = title;
         dw.dirty = true;
     }
-    crate::userland::apps::TERMINAL_OUTPUT.store(true, Ordering::Release);
+    crate::gui::damage::all();
     status::SUCCESS
 }
 
@@ -1619,7 +1621,7 @@ pub fn set_pos(pid: u32, hwnd: u64, place: u64, flags: u64) -> NtStatus {
             }
         }
     }
-    crate::userland::apps::TERMINAL_OUTPUT.store(true, Ordering::Release);
+    crate::gui::damage::all();
     status::SUCCESS
 }
 
@@ -1765,7 +1767,7 @@ pub fn info(hwnd: u64, out: u64) -> NtStatus {
 pub fn set_layer(pid: u32, hwnd: u64, flags: u64, alpha: u64, key: u64) -> NtStatus {
     let Some(win) = by_hwnd(hwnd).filter(|w| w.pid == pid) else { return status::INVALID_HANDLE };
     *win.layer.lock() = (flags as u32, alpha as u8, key as u32 & 0xFF_FFFF);
-    crate::userland::apps::TERMINAL_OUTPUT.store(true, Ordering::Release);
+    crate::gui::damage::all();
     status::SUCCESS
 }
 
@@ -1781,13 +1783,18 @@ pub fn set_shape(pid: u32, hwnd: u64, rects: u64, count: u64) -> NtStatus {
     }
     let at = |i: usize| unsafe { core::ptr::read_unaligned((rects as *const [i32; 4]).add(i)) };
     *win.shape.lock() = (rects != 0).then(|| (0..n).map(at).collect());
-    crate::userland::apps::TERMINAL_OUTPUT.store(true, Ordering::Release);
+    crate::gui::damage::all();
     status::SUCCESS
 }
 
 /// Whether desktop window `vid` has a shape (SetWindowRgn).
 pub fn has_shape(vid: u32) -> bool {
     WINDOWS.try_lock().is_some_and(|ws| ws.iter().any(|w| w.vid == vid && w.shape.lock().is_some()))
+}
+
+/// Whether desktop window `vid` has a shape, or that can't be told now.
+pub fn may_have_shape(vid: u32) -> bool {
+    WINDOWS.try_lock().is_none_or(|ws| ws.iter().any(|w| w.vid == vid && w.shape.try_lock().is_none_or(|s| s.is_some())))
 }
 
 /// Whether desktop window `vid` takes the mouse at (x, y) on the screen: not
@@ -1900,12 +1907,11 @@ pub fn present(pid: u32, hwnd: u64, pixels: u64, stride: u64, rect: u64) -> NtSt
         unsafe { core::ptr::copy_nonoverlapping((pixels + (y * stride + x0) as u64 * 4) as *const u8, to.as_mut_ptr() as *mut u8, to.len() * 4) };
     }
     drop(s);
-    if let Some(mut wm) = crate::gui::desktop::DESKTOP_WM.try_lock() {
-        if let Some(dw) = wm.windows.iter_mut().find(|w| w.id == win.vid) {
-            dw.dirty = true;
-        }
-    }
-    crate::userland::apps::TERMINAL_OUTPUT.store(true, Ordering::Release);
+    // Just what was copied is drawn again. Its content is where the desktop
+    // last put it; a window moved since is drawn whole (damage::watch).
+    let at = [0, 1].map(|i| win.content[i].load(Ordering::Relaxed));
+    crate::gui::damage::window_part(win.vid,
+        crate::gfx::render2d::IRect::new(at[0] + x0 as i32, at[1] + y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32));
     status::SUCCESS
 }
 
@@ -1986,6 +1992,7 @@ fn report_changes(tid: u32) -> bool {
         drop(rep);
         if sized {
             w.surface.lock().resize(now.w, now.h);
+            crate::gui::damage::window(w.vid);
         }
         post_to(tid, w.hwnd as u64, VEIL_GEOMETRY, 0, 0);
     }

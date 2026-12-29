@@ -255,6 +255,11 @@ pub fn serial_tick() {
     }
 }
 
+/// Output is queued for the port (or being queued): the tick is to send it.
+pub fn serial_waiting() -> bool {
+    SERIAL_QUEUE.try_lock().is_none_or(|q| q.len > 0)
+}
+
 /// Send what is queued now, waiting for the port (queueing stays on): for
 /// a stretch without timer ticks, such as waking from sleep.
 pub fn serial_flush() {
@@ -466,7 +471,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     
     // Set up Global Allocator for Heap memory (Vec, Box, String)
     boot_assert!(
-        mm::allocator::init_heap(&mut mapper, &mut frame_allocator),
+        mm::allocator::init_heap(),
         "Heap initialization failed — cannot continue"
     );
 
@@ -638,6 +643,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Register Windows in WM
     crate::arch::interrupts::init_pit();
     crate::arch::interrupts::check_tick_source();
+    crate::arch::rest::init();
     crate::gui::ui::init_back_buffer();
 
     // Initialize Input Subsystems
@@ -658,6 +664,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     if !crate::sys::recovery::safe_mode() {
         crate::sys::acpi::start();
     }
+
+    // The Wi-Fi networks kept: on one, if it's around.
+    crate::drivers::net::wifi::start();
 
     let mut executor = task::executor::Executor::new();
     
@@ -767,8 +776,11 @@ fn win_shortcut(code: u16) -> bool {
 /// answers `true`, i.e. falls back to the old always-repaint behaviour.
 fn motion_needs_repaint() -> bool {
     use crate::gui::desktop::{CONTEXT_MENU, DESKTOP_WM, PENDING_ROLE_DIALOG};
-    // Any button held: window drag/resize, file drag-and-drop and in-app drags
-    // (text selection, scrollbars) all redraw on every move.
+    // A window being moved or resized: where it was and where it is now are
+    // drawn (gui::damage's watch).
+    if DESKTOP_WM.try_lock().is_some_and(|wm| wm.dragging_id.is_some() || wm.resizing_id.is_some()) { return false; }
+    // Any other button held: file drag-and-drop and in-app drags (text
+    // selection, scrollbars) all redraw on every move.
     {
         let s = crate::task::mouse::MOUSE_STATE.lock();
         if s.left_button || s.right_button { return true; }
@@ -779,12 +791,7 @@ fn motion_needs_repaint() -> bool {
     // panel.
     if crate::gui::notif_center::is_open() || crate::gui::flyout::is_open() || crate::gui::search::is_open() { return true; }
     // The role-confirmation dialog repaints (countdown / hit areas).
-    if PENDING_ROLE_DIALOG.try_lock().map(|d| d.visible).unwrap_or(true) { return true; }
-    // Defensive: a window drag/resize still active (e.g. a missed button-release).
-    DESKTOP_WM
-        .try_lock()
-        .map(|wm| wm.dragging_id.is_some() || wm.resizing_id.is_some())
-        .unwrap_or(true)
+    PENDING_ROLE_DIALOG.try_lock().map(|d| d.visible).unwrap_or(true)
 }
 
 async fn gui_refresh_task() {
@@ -803,7 +810,8 @@ async fn gui_refresh_task() {
     let mut last_mb = false;
     let mut last_mx = 512;
     let mut last_my = 384;
-    let mut last_blink = false;
+    let mut last_half: u64 = 0;
+    let mut last_phase = crate::gui::desktop::DesktopPhase::Login;
     let mut last_sec = 0;
     let mut last_mesh_debug_sec: u64 = 0;
     let mut last_mesh_peers: Option<usize> = None;
@@ -813,11 +821,15 @@ async fn gui_refresh_task() {
     let mut diag_tsc0: u64 = unsafe { core::arch::x86_64::_rdtsc() };
     let mut diag_ticks0: u64 = 0;
     let mut diag_iters: u64 = 0;
+    // Frames that drew all of the screen, and only parts of it; the pixels
+    // of both.
     let mut diag_full: u64 = 0;
+    let mut diag_part: u64 = 0;
+    let mut diag_pixels: u64 = 0;
     let mut diag_cursor: u64 = 0;
-    let mut diag_full_cycles: u64 = 0;
-    // Per-stage split of full frames: (clear, paint, flush) cycles.
-    let mut diag_stage: [u64; 3] = [0; 3];
+    let mut diag_cycles: u64 = 0;
+    // Per-stage split of frames: (paint, flush) cycles.
+    let mut diag_stage: [u64; 2] = [0; 2];
     // The longest time between two passes of the loop (ms): a stall the
     // averages above would hide, such as the desktop waiting out another
     // thread's time slice on this CPU.
@@ -857,19 +869,20 @@ async fn gui_refresh_task() {
         if crate::gui::session_end::tick() {
             ui_dirty = true;
         }
-        // Separate flag: only the panel clock needs repainting, not the whole scene.
-        let mut clock_dirty = false;
-
-        let blink = (ms / 500) % 2 == 0;
-        if blink != last_blink {
-            last_blink = blink;
-            ui_dirty = true;
-        }
+        // A key went to the desktop (damage::key works out what that changes).
+        let mut key_typed = false;
+        // Another half second began. Nothing is drawn just for that: what
+        // blinks or counts says so itself (gui::damage).
+        let half = ms / 500 != last_half;
+        last_half = ms / 500;
         let sec = ms / 1_000;
         if sec != last_sec {
             last_sec = sec;
-            // A new second only dirties the clock strip, not every window.
-            clock_dirty = true;
+            // The built-in panel's clock (the VSH shell has its own).
+            if !crate::vsh::shell::is_active() {
+                crate::gui::damage::rect(crate::gfx::render2d::IRect::new(
+                    0, 0, crate::gui::ui::screen_w() as i32, crate::gui::desktop::PANEL_HEIGHT as i32));
+            }
         }
 
         // Drain profiler ISR ticks from safe task context (no locks in ISR).
@@ -891,6 +904,8 @@ async fn gui_refresh_task() {
                     ));
                 }
             }
+            // A key held on a USB keyboard, pressed again when it's due.
+            crate::drivers::usb::hid::repeat();
             loop {
                 let sc = match crate::task::keyboard::pop_scancode() {
                     Some(s) => s,
@@ -1217,7 +1232,7 @@ async fn gui_refresh_task() {
                                 } else {
                                     crate::gui::clipboard::clipboard_paste();
                                 }
-                                ui_dirty = true;
+                                key_typed = true;
                                 continue;
                             }
                         }
@@ -1238,13 +1253,13 @@ async fn gui_refresh_task() {
                         }
                         if crate::userland::apps::console_key(ev.code, ev.state, decoded, before) {
                             crate::security::users::SESSION.lock().touch();
-                            ui_dirty = true;
+                            key_typed = true;
                             continue;
                         }
                     }
 
                     if let Some(key) = maybe_key {
-                        ui_dirty = true;
+                        key_typed = true;
                         match key {
                             DecodedKey::Unicode(ch) => {
                                 crate::security::users::SESSION.lock().touch();
@@ -1286,6 +1301,8 @@ async fn gui_refresh_task() {
         crate::net::network::poll();
         // Performance Mode's lazy writer (block.rs).
         crate::fs::block::tick(crate::arch::time::now_ms());
+        // Memory the heap has and nobody wants, given back.
+        crate::mm::allocator::tick(crate::arch::time::now_ms());
         crate::sched::scheduler::flush_if_due(crate::arch::time::now_ms());
         crate::security::mode::flush_audit(crate::arch::time::now_ms());
         crate::native::log::flush(crate::arch::time::now_ms());
@@ -1342,7 +1359,12 @@ async fn gui_refresh_task() {
         // are read now, once, and everything is drawn again with them.
         if crate::gfx::render2d_kernel::fallbacks_if_wanted() {
             ui_dirty = true;
-            crate::gui::desktop::DESKTOP_WM.lock().z_order_dirty = true;
+        }
+        // Signed in, or unlocked: the desktop is drawn whole.
+        if phase != last_phase {
+            last_phase = phase;
+            ui_dirty = true;
+            crate::gui::damage::all();
         }
 
         // ----------------------------------------------------------------
@@ -1374,15 +1396,15 @@ async fn gui_refresh_task() {
             // when it moves, the whole display shows the new part.
             let view_moved = (mx != last_mx || my != last_my)
                 && crate::gui::magnifier::follow(mx as i32, my as i32, false);
-            if ui_dirty {
-                crate::gui::desktop::paint_desktop(ms);
+            if ui_dirty | key_typed {
+                crate::gui::desktop::paint_login(ms);
             } else if cursor_moved && !view_moved {
                 crate::gui::pointer::erase();
             }
             if view_moved {
                 crate::gui::ui::commit_back_buffer();
             }
-            if ui_dirty || cursor_moved {
+            if ui_dirty || key_typed || cursor_moved {
                 let mut wm = crate::gui::ui::WINDOW_MANAGER.lock();
                 wm.cursor_x = mx;
                 wm.cursor_y = my;
@@ -1429,9 +1451,7 @@ async fn gui_refresh_task() {
             ui_dirty = true;
         }
         // Native apps' windows: their handlers, live values and layout.
-        if crate::native::ui::pump(ms) {
-            ui_dirty = true;
-        }
+        crate::native::ui::pump(ms);
         // Who has secure input (sec.input), as the frame leaves things: a
         // click may have moved the focus.
         crate::security::secure_input::refresh();
@@ -1442,17 +1462,11 @@ async fn gui_refresh_task() {
             ui_dirty = true;
         }
         // Install VEILOS: what was asked for there, and its progress.
-        if crate::userland::installer::tick(ms) {
-            ui_dirty = true;
-        }
+        crate::userland::installer::tick(ms);
         // Music: the time and what's playing.
-        if crate::userland::music_player::tick() {
-            ui_dirty = true;
-        }
+        crate::userland::music_player::tick();
         // A PDF's pages drawn, found or copied by its thread.
-        if crate::userland::pdf_viewer::tick(ms) {
-            ui_dirty = true;
-        }
+        crate::userland::pdf_viewer::tick();
         crate::userland::apps::release_closed_tick(ms);
         // Sound: headphones plugged in or out, the test tone, the settings
         // kept.
@@ -1497,15 +1511,33 @@ async fn gui_refresh_task() {
         if crate::gui::mode_dialog::changed() {
             ui_dirty = true;
         }
-        // Advance animations for focused windows or wallpaper
-        if !ui_dirty && (crate::userland::apps::needs_animation_refresh(ms) || crate::gui::desktop::needs_wallpaper_refresh(ms)) {
-            ui_dirty = true;
+        // Terminals' output and animated pictures.
+        crate::userland::apps::tick_animations(ms, half);
+        if key_typed {
+            crate::gui::damage::key();
         }
+        // The idle lock, the wallpaper, and what the desktop itself draws,
+        // compared with the last pass.
+        if !crate::gui::desktop::tick(ms, half) {
+            continue;
+        }
+        if ui_dirty {
+            crate::gui::damage::all();
+        }
+        // What to draw: everything, or the parts that changed.
+        let screen = crate::gui::damage::screen();
+        let parts = match crate::gui::damage::take() {
+            crate::gui::damage::Frame::Nothing => alloc::vec::Vec::new(),
+            crate::gui::damage::Frame::All => alloc::vec![screen],
+            crate::gui::damage::Frame::Parts(p) => p,
+        };
+        let drawn = !parts.is_empty();
+        let whole = parts.first() == Some(&screen);
 
         // The pointer's shape for what is under it (gui::pointer): worked
         // out again when it moves or something was drawn under it; a new
         // shape is drawn as a move would be.
-        let cursor_moved = if crate::gui::pointer::take_chosen() || cursor_moved || ui_dirty {
+        let cursor_moved = if crate::gui::pointer::take_chosen() || cursor_moved || drawn {
             crate::gui::pointer::update(mx as i32, my as i32) | cursor_moved
         } else {
             cursor_moved
@@ -1516,75 +1548,62 @@ async fn gui_refresh_task() {
 
         let frame_t0 = unsafe { core::arch::x86_64::_rdtsc() };
 
-        if ui_dirty {
+        // Whether the pointer has to be put back on the screen.
+        let mut pointer_gone = cursor_moved;
+        if drawn {
+            // A moved pointer's old place, unless all of it is drawn anyway.
+            if cursor_moved && !view_moved && !whole {
+                crate::gui::pointer::erase();
+            }
             // Acquire the back-buffer lock ONCE for the entire frame.
             // While _painter is live, every call to draw_rect_atomic,
-            // draw_string_atomic, and commit_back_buffer — including those
-            // made deep inside paint_desktop — bypasses the per-call Mutex
+            // draw_string_atomic, and commit_dirty_rect — including those
+            // made deep inside paint_all — bypasses the per-call Mutex
             // and writes directly through the guard's raw pointer.
             // This collapses ~30 lock/unlock round-trips per frame down to 1.
             let _painter = crate::gui::ui::BackBufferGuard::acquire();
 
             let rdtsc = || unsafe { core::arch::x86_64::_rdtsc() };
-            let t_a = rdtsc();
-            // (a) Clear the back buffer (through the logical GPU when the painter
-            //     fast path is up, which the guard above guarantees).
-            match crate::gui::ui::painter_surface() {
-                Some(target) => {
-                    let op = crate::gfx::lgpu::Op::Fill {
-                        rect: crate::gfx::lgpu::Rect::new(0, 0, crate::gui::ui::screen_w(), crate::gui::ui::screen_h()),
-                        color: 0x14_14_23, // r 20, g 20, b 35
-                    };
-                    if !crate::gfx::lgpu::dl_record(op) {
-                        crate::gfx::lgpu::execute(&[op], &target);
-                    }
-                }
-                None => crate::gui::ui::draw_rect_atomic(0, 0, crate::gui::ui::screen_w(), crate::gui::ui::screen_h(), crate::gfx::graphics::Color { r: 20, g: 20, b: 35 }),
+            for part in &parts {
+                let t_a = rdtsc();
+                // (a) The desktop from its background up, only inside the part.
+                crate::gui::ui::limit_set(*part);
+                crate::gui::desktop::paint_all(ms);
+                crate::gui::ui::limit_reset();
+                let t_b = rdtsc();
+
+                // (b) That part to hardware (also uses the fast path).
+                crate::gui::ui::commit_dirty_rect(part.x as usize, part.y as usize, part.w as usize, part.h as usize);
+                let t_c = rdtsc();
+                diag_stage[0] += t_b - t_a;
+                diag_stage[1] += t_c - t_b;
+
+                let (cx, cy, cw, ch) = crate::gui::pointer::drawn_area();
+                pointer_gone |= !part.intersect(&crate::gfx::render2d::IRect::new(cx as i32, cy as i32, cw as i32, ch as i32)).is_empty();
             }
-            let t_b = rdtsc();
-
-            // (b) Phase 18 DE (panel, app windows, notifs) composites on top.
-            crate::gui::desktop::paint_desktop(ms);
-            let t_c = rdtsc();
-
-            // (c) One full flush to hardware (also uses the fast path).
-            crate::gui::ui::commit_back_buffer();
-            let t_d = rdtsc();
-            diag_stage[0] += t_b - t_a;
-            diag_stage[1] += t_c - t_b;
-            diag_stage[2] += t_d - t_c;
-
-            // (d) Release the guard — restores normal per-call locking.
-            drop(_painter);
-
-            // (e) Cursor drawn directly on hardware — never in back buffer.
-            {
-                let mut wm = crate::gui::ui::WINDOW_MANAGER.lock();
-                wm.cursor_x = mx;
-                wm.cursor_y = my;
-                wm.draw_cursor_hw();
-            }
-        } else {
-            // Cheap per-second clock update: only the panel strip is repainted and flushed.
-            if clock_dirty {
-                crate::gui::desktop::repaint_panel_only(ms);
-            }
-            // Lightweight cursor movement: restore the pixels under the old cursor from the
-            // back buffer, then stamp the new cursor on the hardware framebuffer. Runs AFTER
-            // the panel repaint (which re-stamps the cursor at its previously stored position)
-            // and independently of it, so motion during a clock-update frame is never dropped
-            // (that would leave a ghost cursor behind).
-            if view_moved {
+            // The magnifier moved: the whole display shows another part.
+            if view_moved && !whole {
                 crate::gui::ui::commit_back_buffer();
-            } else if cursor_moved {
-                crate::gui::pointer::erase();
             }
-            if cursor_moved {
-                let mut wm = crate::gui::ui::WINDOW_MANAGER.lock();
-                wm.cursor_x = mx;
-                wm.cursor_y = my;
-                wm.draw_cursor_hw();
-            }
+            // The guard is dropped here, which restores normal per-call locking.
+        } else if view_moved {
+            crate::gui::ui::commit_back_buffer();
+        } else if cursor_moved {
+            // Lightweight cursor movement: restore the pixels under the old cursor from the
+            // back buffer, then stamp the new cursor on the hardware framebuffer.
+            crate::gui::pointer::erase();
+        }
+        // The cursor is drawn directly on hardware — never in the back buffer.
+        if pointer_gone {
+            let mut wm = crate::gui::ui::WINDOW_MANAGER.lock();
+            wm.cursor_x = mx;
+            wm.cursor_y = my;
+            wm.draw_cursor_hw();
+        }
+        #[cfg(feature = "damage-check")]
+        if half {
+            crate::gui::damage::check(ms);
+            crate::gui::ui::WINDOW_MANAGER.lock().draw_cursor_hw();
         }
 
         // Process GPU command batches queued since the last iteration.
@@ -1597,38 +1616,44 @@ async fn gui_refresh_task() {
         crate::nt::user::check_close_watch();
 
         // ---- frame-time diagnostics ----
-        if ui_dirty {
-            diag_full += 1;
-            diag_full_cycles += unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(frame_t0);
+        if drawn {
+            diag_full += whole as u64;
+            diag_part += !whole as u64;
+            diag_pixels += parts.iter().map(|p| p.w as u64 * p.h as u64).sum::<u64>();
+            diag_cycles += unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(frame_t0);
         } else if cursor_moved {
             diag_cursor += 1;
         }
         if sec >= diag_sec + 5 {
             let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
-            let avg_mc = if diag_full > 0 { diag_full_cycles / diag_full / 1_000_000 } else { 0 };
-            let per = |c: u64| if diag_full > 0 { c / diag_full / 100_000 } else { 0 }; // tenths of Mcycles
+            let frames = diag_full + diag_part;
+            let per = |c: u64| c / frames.max(1) / 100_000; // tenths of Mcycles
             let (dl_flushes, dl_ops, dl_cycles) = crate::gfx::lgpu::take_stats();
             let shell_cycles = crate::vsh::shell::take_paint_cycles();
+            // In tenths of a whole screen.
+            let screens = diag_pixels * 10 / (screen.w as u64 * screen.h as u64).max(1);
             serial_println!(
-                "[GUI] perf: {} loop iters, {} full frames (avg {} Mcycles each: clear {}.{} paint {}.{} flush {}.{}; display list {} flushes, {} ops, {}.{} rendering; shell {}.{}), {} cursor-only, longest gap {} ms; {} Mcycles elapsed over {} ticks",
-                diag_iters, diag_full, avg_mc,
+                "[GUI] perf: {} loop iters, {} full frames, {} partial ({}.{} screens drawn in all; avg {}.{} Mcycles each: paint {}.{} flush {}.{}; display list {} flushes, {} ops, {}.{} rendering; shell {}.{}), {} cursor-only, longest gap {} ms; {} Mcycles elapsed over {} ticks",
+                diag_iters, diag_full, diag_part, screens / 10, screens % 10,
+                per(diag_cycles) / 10, per(diag_cycles) % 10,
                 per(diag_stage[0]) / 10, per(diag_stage[0]) % 10,
                 per(diag_stage[1]) / 10, per(diag_stage[1]) % 10,
-                per(diag_stage[2]) / 10, per(diag_stage[2]) % 10,
-                dl_flushes / diag_full.max(1), dl_ops / diag_full.max(1),
+                dl_flushes / frames.max(1), dl_ops / frames.max(1),
                 per(dl_cycles) / 10, per(dl_cycles) % 10,
                 per(shell_cycles) / 10, per(shell_cycles) % 10,
                 diag_cursor, diag_max_gap,
                 now_tsc.wrapping_sub(diag_tsc0) / 1_000_000,
                 ms.wrapping_sub(diag_ticks0));
-            diag_stage = [0; 3];
+            diag_stage = [0; 2];
+            diag_part = 0;
+            diag_pixels = 0;
             diag_sec = sec;
             diag_tsc0 = now_tsc;
             diag_ticks0 = ms;
             diag_iters = 0;
             diag_full = 0;
             diag_cursor = 0;
-            diag_full_cycles = 0;
+            diag_cycles = 0;
             diag_max_gap = 0;
         }
 

@@ -8,8 +8,8 @@
 // timeout lasted anywhere from microseconds to seconds depending on the CPU
 // and accelerator.
 //
-// The PIT channel-0 interrupt (1 kHz) still drives the scheduler and
-// SleepFuture wakeups, but the time it publishes (`interrupts::TICKS`) is
+// The BSP's 1 kHz tick (the PIT's channel 0, or its LAPIC timer where CPUs can
+// rest: arch/rest.rs) drives the scheduler and SleepFuture wakeups, but the time it publishes (`interrupts::TICKS`) is
 // read from the TSC, so lost interrupts don't slow the clock. Channel 2 is
 // used here so channel 0 is never disturbed.
 //

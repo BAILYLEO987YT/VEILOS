@@ -16,6 +16,10 @@ pub struct MouseState {
     pub dy: i32,
     /// Wheel notches not yet delivered (positive: towards the user).
     pub wheel: i32,
+    /// The same, in 120ths of a notch: a touchpad scrolls by less than one.
+    /// What of it doesn't make a notch in `wheel` yet is in `part`.
+    pub scroll: i32,
+    part: i32,
     /// Who was last told where the pointer is (`tell`), and when.
     told: (u32, u64),
     /// The movement since (logical pixels), wherever the pointer could go.
@@ -49,7 +53,12 @@ impl MouseState {
     /// Do what the reports so far say.
     pub fn catch_up(&mut self) {
         let (dx, dy) = (PENDING_DX.swap(0, Ordering::Relaxed), PENDING_DY.swap(0, Ordering::Relaxed));
-        self.wheel += PENDING_WHEEL.swap(0, Ordering::Relaxed);
+        let notches = PENDING_WHEEL.swap(0, Ordering::Relaxed);
+        let fine = PENDING_SCROLL.swap(0, Ordering::Relaxed);
+        self.scroll += notches * 120 + fine;
+        self.part += fine;
+        self.wheel += notches + self.part / 120;
+        self.part %= 120;
         if (dx, dy) != (0, 0) {
             let (dx, dy) = to_logical(dx, dy);
             self.moved(dx, dy);
@@ -110,6 +119,8 @@ pub static MOUSE_STATE: Mutex<MouseState> = Mutex::new(MouseState {
     dx: 0,
     dy: 0,
     wheel: 0,
+    scroll: 0,
+    part: 0,
     told: (0, 0),
     since: (0, 0),
     at_move: (0, 0, (0, 0)),
@@ -152,8 +163,25 @@ pub fn presses() -> (u32, u32) {
 /// Bytes in a packet: 3, or 4 once the mouse says it has a wheel.
 static PACKET_SIZE: AtomicUsize = AtomicUsize::new(3);
 static PENDING_WHEEL: AtomicI32 = AtomicI32::new(0);
+/// A touchpad's scrolling, in 120ths of a notch.
+static PENDING_SCROLL: AtomicI32 = AtomicI32::new(0);
 /// Set after S3: the 8042 and the mouse lost their setup (sys/sleep.rs).
 static REINIT: AtomicBool = AtomicBool::new(false);
+
+/// The PS/2 mouse has been set up, or there is none.
+static SET_UP: AtomicBool = AtomicBool::new(false);
+/// Reports from it so far.
+static PACKETS: AtomicU32 = AtomicU32::new(0);
+
+/// Is setting the PS/2 mouse up over? That resets it, and a laptop's
+/// touchpad is both (drivers::touchpad).
+pub fn is_set_up() -> bool {
+    !REINIT.load(Ordering::Acquire) && SET_UP.load(Ordering::Acquire)
+}
+
+pub fn packets() -> u32 {
+    PACKETS.load(Ordering::Relaxed)
+}
 
 /// After waking from sleep: the mouse task sets the PS/2 mouse up again.
 pub fn after_wake() {
@@ -240,6 +268,7 @@ pub fn add_byte_and_process(byte: u8) {
         ISR_IDX += 1;
         if ISR_IDX < PACKET_SIZE.load(Ordering::Relaxed) { return; } // Packet not yet complete.
         ISR_IDX = 0;               // Reset for next packet.
+        PACKETS.fetch_add(1, Ordering::Relaxed);
         // A whole packet is movement, a button or the wheel: activity for
         // the idle lock (an atomic store, safe here in the interrupt).
         crate::security::users::note_input();
@@ -279,6 +308,17 @@ pub fn add_motion(dx: i32, dy: i32, left: bool, right: bool, wheel: i32) {
     }
     note_buttons(left, right);
     report(dx, dy, left, right, wheel);
+}
+
+/// Two fingers scroll on a touchpad (drivers::touchpad): 120ths of a wheel's
+/// notch, towards the user positive.
+pub fn add_scroll(scroll: i32) {
+    PENDING_SCROLL.fetch_add(scroll, Ordering::Relaxed);
+}
+
+/// Set the PS/2 mouse up again: the touchpad behind it was used otherwise.
+pub fn start_again() {
+    REINIT.store(true, Ordering::Release);
 }
 
 /// A mouse's report (mouse counts, screen directions), from an interrupt:
@@ -688,6 +728,7 @@ pub async fn mouse_tick() {
     // Run the full hardware init here, inside the executor, so kernel_main
     // is never blocked waiting for PS/2 responses.
     hw_init().await;
+    SET_UP.store(true, Ordering::Release);
 
     crate::serial_println!("[MOUSE] Entering packet loop.");
 
@@ -695,10 +736,13 @@ pub async fn mouse_tick() {
     let mut i = 0;
 
     loop {
-        if REINIT.swap(false, Ordering::AcqRel) {
+        if REINIT.load(Ordering::Acquire) {
+            SET_UP.store(false, Ordering::Release);
+            REINIT.store(false, Ordering::Release);
             while MOUSE_BYTE_QUEUE.pop().is_some() {}
             i = 0;
             hw_init().await;
+            SET_UP.store(true, Ordering::Release);
             if PS2_KEYBOARD.load(Ordering::Relaxed) {
                 wake_keyboard();
             }
@@ -723,10 +767,11 @@ pub async fn mouse_tick() {
             }
         }
         
-        // 2. Queue is now empty. Sleep for 1ms instead of `yield_now`.
-        // `yield_now()` immediately queues the task again, which would prevent
-        // the executor's `is_empty()` check from ever succeeding, keeping CPU at 100%.
-        crate::arch::interrupts::SleepFuture::new(1).await;
+        // 2. Movement and buttons don't come this way (`add_byte_and_process`
+        //    takes them in the interrupt): what is left for this loop is the
+        //    keyboard's lights and the set-up after sleep, so it needn't keep
+        //    the CPU awake looking for them.
+        crate::arch::interrupts::SleepFuture::new(50).await;
     }
 }
 

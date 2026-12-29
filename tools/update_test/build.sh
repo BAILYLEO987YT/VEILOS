@@ -1,7 +1,9 @@
 #!/bin/sh
 # build.sh OUT_DIR [NAME] -- the builds run.py needs, from this tree: "old"
 # (aaaaaaa), "new" (bbbbbbb, later) and "panics" (ccccccc) and "stalls"
-# (ddddddd), made to fail when they are tried. Or only NAME. About two minutes each.
+# (ddddddd), made to fail when they are tried. "signed" (bbbbbbb) and
+# "signed2" (eeeeeee, later still) take only updates signed with a key made
+# here for the test (OUT_DIR/keys). Or only NAME. About two minutes each.
 set -e
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 mkdir -p "$1"
@@ -14,7 +16,15 @@ build() {
   VEILOS_BUILD_ID=$2 sh "$repo/tools/build.sh" --uefi $3 $4
   cp "$t/VEIL-OS.boot" "$t/loader.efi" "$t/veilos-uefi.img" "$out/$1/"
 }
+keys="$out/keys"
+if [ ! -f "$keys/root.txt" ]; then
+  mkdir -p "$keys"
+  python3 "$repo/tools/release_key.py" root "$keys/root.pem" --root-key "$keys/root.txt" >/dev/null
+fi
 build panics ccccccc:1800000000:2027-01-15 --features update-test-panic
 build stalls ddddddd:1800000000:2027-01-15 --features update-test-stall
 build new bbbbbbb:1800000000:2027-01-15
 build old aaaaaaa:1700000000:2023-11-14
+export VEILOS_TEST_ROOT_KEY=$(cat "$keys/root.txt")
+build signed bbbbbbb:1800000000:2027-01-15
+build signed2 eeeeeee:1900000000:2030-03-17

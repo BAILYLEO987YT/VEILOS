@@ -6,6 +6,8 @@ pub mod https;
 pub mod mesh_config;
 pub mod mesh_sleep;
 pub mod mesh_kernel;
+pub mod mesh_links;
+pub mod mesh_map;
 pub mod mesh_link;
 pub mod mesh_pair;
 pub mod mesh_relay;

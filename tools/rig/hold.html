@@ -1,0 +1,17 @@
+<!doctype html>
+<title>VEILOS test rig: hold</title>
+<style>body { margin: 0; height: 5000px } textarea { display: block; width: 90%; height: 120px }</style>
+<textarea id="t"></textarea>
+<script>
+// A key held down in a text box, and the wheel over the page.
+const t = document.getElementById("t");
+t.value = "x".repeat(200);
+t.focus();
+let repeats = 0;
+t.addEventListener("keydown", e => { if (e.repeat) repeats++; });
+t.addEventListener("keyup", () => { console.log("RIG text " + t.value.length + " repeats " + repeats); repeats = 0; });
+let still;
+addEventListener("scroll", () => { clearTimeout(still); still = setTimeout(() => console.log("RIG scrolled to " + Math.round(scrollY)), 700); });
+addEventListener("focus", () => console.log("RIG has the keyboard"));
+addEventListener("load", () => setTimeout(() => console.log("RIG ready"), 1000));
+</script>

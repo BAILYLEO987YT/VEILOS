@@ -877,6 +877,15 @@ fn mix_tone(acc: &mut [i32]) {
     TONE_FRAMES.store(left, Ordering::Relaxed);
 }
 
+/// `tick` is needed every few ms: a program has a stream open, or something
+/// else plays. Silence is mixed 80 ms ahead, so without them the BSP's
+/// longest rest (arch/rest.rs) is soon enough.
+pub fn needs_tick() -> bool {
+    BLUETOOTH.load(Ordering::Relaxed)
+        || TONE_FRAMES.load(Ordering::Relaxed) != 0
+        || STREAMS.try_lock().is_none_or(|s| !s.is_empty())
+}
+
 /// From the timer interrupt: top the ring up every 4 ms or so.
 pub fn tick(now_ms: u64) {
     let last = LAST_MIX_MS.load(Ordering::Relaxed);

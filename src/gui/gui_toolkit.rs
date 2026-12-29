@@ -115,6 +115,11 @@ pub struct ColorPalette {
 }
 
 impl ColorPalette {
+    /// Every colour, to compare or hash.
+    pub fn all(&self) -> [Color; 16] {
+        [self.background, self.surface, self.border, self.accent, self.accent_hover, self.accent_press, self.danger, self.warning,
+            self.success, self.text_primary, self.text_secondary, self.text_disabled, self.titlebar, self.titlebar_text, self.selection, self.cursor]
+    }
     pub const fn dark() -> Self {
         Self {
             background:     Color { r: 18,  g: 18,  b: 28  },

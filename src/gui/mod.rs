@@ -2,6 +2,7 @@
 
 pub mod clipboard;
 pub mod compositor;
+pub mod damage;
 pub mod desktop;
 pub mod desktop_files;
 pub mod file_icons;
@@ -16,6 +17,7 @@ pub mod browser_dialog;
 pub mod install_dialog;
 pub mod pair_dialog;
 pub mod mode_dialog;
+pub mod wifi_panel;
 pub mod screenshot;
 pub mod shape;
 pub mod switcher;

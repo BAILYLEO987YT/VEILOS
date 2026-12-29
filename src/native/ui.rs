@@ -1312,13 +1312,14 @@ pub fn canvas_present(sub: &VeilSubsystem, h: Handle, id_ptr: u64, id_len: u64, 
 
 /// Handlers, live properties and layout for every app window (main loop,
 /// after the shell's pump). True if one needs drawing again.
-pub fn pump(ms: u64) -> bool {
+pub fn pump(ms: u64) {
     // The built-in apps' programs first: what they write shows this frame.
     builtin::run(ms);
     let wins: Vec<Arc<AppWindow>> = WINDOWS.lock().clone();
-    let mut changed = DIRTY.swap(false, Ordering::AcqRel);
+    // Something changed in one of them (not said which).
+    let any = DIRTY.swap(false, Ordering::AcqRel);
     if wins.is_empty() {
-        return changed;
+        return;
     }
     // Where each window's content is, and which has the keyboard.
     // Where each window's content is (None while minimized), whether it's
@@ -1348,6 +1349,7 @@ pub fn pump(ms: u64) -> bool {
 
     for win in &wins {
         let Some(&(area, maximized)) = content.get(&win.id()) else { continue };
+        let mut changed = any;
         let mut errs: Vec<String> = Vec::new();
         let mut canvas_events: Vec<Ev> = Vec::new();
         // Scripts first, with no font lock held (the shell's paint wants it).
@@ -1438,6 +1440,9 @@ pub fn pump(ms: u64) -> bool {
         }
         let actions = take_actions(win);
         run_actions(win, actions);
+        if changed {
+            crate::gui::damage::window(win.id());
+        }
     }
     if !palettes.is_empty() || !looks.is_empty() {
         let mut wm = crate::gui::desktop::DESKTOP_WM.lock();
@@ -1451,9 +1456,7 @@ pub fn pump(ms: u64) -> bool {
                 look.apply(w);
             }
         }
-        changed = true;
     }
-    changed
 }
 
 /// Draw an app window's content (desktop.rs's window loop, clipped to the

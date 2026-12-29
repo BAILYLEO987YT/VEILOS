@@ -807,11 +807,7 @@ impl Pc {
         );
         let has = !self.battery.is_empty();
         update(|s| s.has_battery = has);
-        for id in ["PNP0C50"] {
-            for n in self.i.devices(id) {
-                crate::serial_println!("[ACPI] touchpad or other I2C input: {}", self.i.path_of(n));
-            }
-        }
+        crate::drivers::touchpad::start(crate::drivers::touchpad::firmware::find(&mut self.i, |l| crate::serial_println!("[ACPI] I2C input {}", l)));
     }
 
     /// The embedded controller: its ports from `_CRS`, then `_REG` tells the

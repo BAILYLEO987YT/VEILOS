@@ -1296,9 +1296,10 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                 Some("STORAGE") => NodeType::Storage,
                 Some("DELEGATE") => NodeType::Delegate,
                 Some("TENANT") => NodeType::Tenant,
+                Some("HUB") => NodeType::Hub,
                 Some("CONTROLLER") => NodeType::Controller,
                 Some(_) => {
-                    history.push(String::from("Usage: MESH ROLE [COMPUTE|STORAGE|DELEGATE|TENANT|CONTROLLER] [peerN|name] (no node: this PC)"));
+                    history.push(String::from("Usage: MESH ROLE [COMPUTE|STORAGE|DELEGATE|TENANT|HUB|CONTROLLER] [peerN|name] (no node: this PC)"));
                     return;
                 }
             };
@@ -1319,6 +1320,40 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
             };
             let r = mesh.change_role(target, role);
             drop(mesh);
+            history.push(match r {
+                Ok(m) => alloc::format!("  {}", m),
+                Err(e) => alloc::format!("Error: {}", e),
+            });
+        }
+        // Which Hub a PC is under (the Mesh Manager's map).
+        "LINK" => {
+            use crate::net::distributed::{NodeId, NODE_MESH};
+            let Some(to) = typed.get(2) else {
+                history.push(match crate::net::mesh_links::under() {
+                    None => String::from("  This PC is linked to the Controller."),
+                    Some(h) => {
+                        let mesh = NODE_MESH.lock();
+                        alloc::format!("  This PC is linked to {}.", mesh.peers.get(&h).map(|p| p.hostname.clone()).unwrap_or_else(|| h.to_hex()))
+                    }
+                });
+                return;
+            };
+            if let Err(e) = mesh_pair::may_manage() {
+                history.push(alloc::format!("Error: {}", e));
+                return;
+            }
+            let find = |s: &str| -> Result<NodeId, String> {
+                let mesh = NODE_MESH.lock();
+                if s.eq_ignore_ascii_case(&mesh.hostname) {
+                    return Ok(mesh.local_id);
+                }
+                mesh.resolve_target(s).ok_or_else(|| String::from("unknown node (a peerN alias, name or id from PEERS)"))
+            };
+            let r = (|| {
+                let hub = if to.eq_ignore_ascii_case("CONTROLLER") { None } else { Some(find(to)?) };
+                let target = typed.get(3).map(|t| find(t)).transpose()?;
+                crate::net::mesh_links::link(target, hub)
+            })();
             history.push(match r {
                 Ok(m) => alloc::format!("  {}", m),
                 Err(e) => alloc::format!("Error: {}", e),
@@ -1422,7 +1457,7 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                 history.push(alloc::format!("  {} wasn't allowed.", id));
             }
         }
-        _ => history.push(String::from("Usage: MESH [STATUS] | MESH PAIR [peerN|ip] | MESH PAIR CONFIRM|CANCEL|STATUS | MESH PAIRED | MESH UNPAIR [fingerprint] | MESH RESET | MESH SYNC [ON|OFF] | MESH ROLE [role] [node] | MESH JOBS | MESH SHARE [ASK|ALL|OFF] | MESH GAIN [ANY|per cent] | MESH SLEEP [OFF|minutes] | MESH WAKE [name] | MESH ALLOW [app id] [ONCE] | MESH DENY [app id]")),
+        _ => history.push(String::from("Usage: MESH [STATUS] | MESH PAIR [peerN|ip] | MESH PAIR CONFIRM|CANCEL|STATUS | MESH PAIRED | MESH UNPAIR [fingerprint] | MESH RESET | MESH SYNC [ON|OFF] | MESH ROLE [role] [node] | MESH LINK [hub|CONTROLLER] [node] | MESH JOBS | MESH SHARE [ASK|ALL|OFF] | MESH GAIN [ANY|per cent] | MESH SLEEP [OFF|minutes] | MESH WAKE [name] | MESH ALLOW [app id] [ONCE] | MESH DENY [app id]")),
     }
 }
 
@@ -2813,14 +2848,14 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         }
         "COUNTERS" => history.extend(crate::sys::counters::command(&parts[1..])),
         "FREE" => {
-            // Report heap usage via the allocator stats if available.
-            // Fallback: report compile-time heap size constant.
-            history.push(String::from("  Memory use (approximate):"));
-            let heap_start = crate::mm::allocator::HEAP_START;
-            let heap_size  = crate::mm::allocator::heap_usage().1;
-            history.push(alloc::format!("  Heap base: {:#x}  size: {} KiB",
-                heap_start, heap_size / 1024));
-            history.push(String::from("  (per-allocation tracking not yet implemented)"));
+            let mib = |frames: usize| frames / 256;
+            let total = crate::mm::memory::total_frame_count();
+            let available = crate::mm::memory::available_frame_count();
+            let heap = crate::mm::allocator::heap_blocks();
+            history.push(alloc::format!("  Memory: {} MiB, {} in use, {} available ({} of it files kept until it's needed)",
+                mib(total), mib(total.saturating_sub(available)), mib(available), mib(crate::fs::file_cache::kept())));
+            history.push(alloc::format!("  The kernel's own: {} MiB in use, {} held, {} at most",
+                heap.pages_used >> 20, heap.memory >> 20, crate::mm::allocator::heap_size() >> 20));
         }
         "NET" => {
             // NET [STATUS]; NET SET DHCP; NET SET STATIC <ip/prefix>

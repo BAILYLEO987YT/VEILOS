@@ -105,7 +105,7 @@ const SETTINGS: &[(Setting, &str, &str, &str)] = &[
     (Setting::Volume, "Volume", "Sound level and mute", "volume sound audio mute speakers"),
     (Setting::Panel("time"), "Date and time", "Time zone, the clock", "date time clock time zone timezone rtc"),
     (Setting::Panel("time"), "Keyboard layout", "Settings: your layouts (Win+Space switches)", "keyboard layout language input azerty qwertz dvorak colemak german french uk japanese"),
-    (Setting::Network, "Network", "Wired and Wi-Fi connections", "network internet wifi wi-fi ethernet ip address"),
+    (Setting::Network, "Wi-Fi and network", "Join a Wi-Fi network, see how you're connected", "network internet wifi wi-fi ethernet ip address"),
     (Setting::Notifications, "Notifications", "History and Do not disturb", "notifications do not disturb dnd calendar date"),
     (Setting::Lock, "Lock the screen", "Win+L", "lock screen away"),
     (Setting::SignOut, "Sign out", "End your session", "sign out log out logout logoff"),
