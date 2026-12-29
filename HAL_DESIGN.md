@@ -128,8 +128,8 @@ Since 2026-12-29. `sys/cooling.rs` looks every 2 s, from CPU 0's executor; `sys/
 - `TEMPS` shows all of it; `TEMPS SAVE` also writes it and the firmware's tables to `/var/log`,
   without sleeping.
 
-Not done: `_PSV` (slowing the processor before a fan is needed), fans with speeds (`_FSL`), AMD and
-later NVIDIA cards' temperatures, and fan speeds. `tools/hosttests` tests the rules, and
+Not done: `_PSV` (slowing the processor before a fan is needed), fans with speeds (`_FSL`), AMD,
+Intel Arc and later NVIDIA cards' temperatures, and fan speeds. `tools/hosttests` tests the rules, and
 `tools/thermal_test/run.py` all of it in QEMU, on made-up firmware. No AMD processor or NVIDIA card
 has been read on real hardware yet.
 

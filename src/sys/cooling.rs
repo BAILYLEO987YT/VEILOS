@@ -89,7 +89,8 @@ fn card_temp(d: &crate::hal::pci::PciDevice) -> Result<i32, String> {
     use crate::hal::pci::PowerState;
     match d.vendor_id {
         0x10DE => {}
-        0x8086 => return Err(String::from("in the processor: see above")),
+        // Built-in graphics are always 00:02.0; an Arc card is behind a bridge.
+        0x8086 if d.bus == 0 => return Err(String::from("in the processor: see above")),
         _ => return Err(String::from("no reading (NVIDIA cards only)")),
     }
     if d.command() == 0xFFFF || d.command() & 2 == 0 || d.power_state().is_some_and(|p| p != PowerState::D0) {
