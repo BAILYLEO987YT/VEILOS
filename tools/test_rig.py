@@ -168,6 +168,9 @@ TARGETS = {
     "times1": Target(
         "how long threads and processes have run: GetThreadTimes, GetProcessTimes (win32/tests/w78)",
         "/tests/times1.exe", expect=(r"times1: all passed",)),
+    "begin1": Target(
+        "how soon a new thread runs while others keep the CPUs busy (win32/tests/w79)",
+        "/tests/begin1.exe", expect=(r"begin1: all passed",)),
     "node": Target(
         "Node 26: V8, workers, sockets, pipes and child processes, without a browser",
         "/rig/node/node.exe", "C:\\rig\\node.js", needs="node",

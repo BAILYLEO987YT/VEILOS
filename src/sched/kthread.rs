@@ -21,7 +21,8 @@
 // one that becomes Ready above the running thread's takes the CPU from it at the next
 // interrupt from ring 3 (the wake's own, `smp::wake_cpu`, or the 1 ms tick).
 // One kept waiting by higher ones for `STARVED_MS` gets a slice whatever its
-// level; for `FORGOTTEN_MS`, one is as urgent as any.
+// level; for `FORGOTTEN_MS`, one is as urgent as any. A program's new thread
+// goes ahead of ordinary ones for its first turns (`STARTING_LEVEL`).
 //
 // User threads. A thread running a Windows process carries what used to be
 // per CPU (`UserCtx`): the kernel stack that syscalls and ring-3 interrupts
@@ -154,6 +155,15 @@ const FORGOTTEN_MS: u64 = 1000;
 /// ... or this long, for a kernel thread: a CPU's own loop starts threads and
 /// helps draw the desktop.
 const KERNEL_STARVED_MS: u64 = 30;
+/// A program's new thread is this urgent, once it has waited a slice, until it
+/// has run for `STARTING_MS`: above ordinary threads, below those that play
+/// sound. Programs count on a thread they start being under way soon, as it is
+/// where a CPU is free. Kept waiting like any other that's outranked, it often
+/// had its first turn 300 ms later, after its creator's next: Chromium's main
+/// thread had by then half replaced a function the new thread calls, which
+/// went to address 0.
+const STARTING_LEVEL: u8 = URGENT_LEVEL - 1;
+const STARTING_MS: u64 = 30;
 /// From this level on a thread that wakes on a busy CPU goes to another at
 /// once (Windows' time-critical ones, and those that play sound)...
 const URGENT_LEVEL: u8 = 13;
@@ -292,8 +302,15 @@ impl Thread {
         match now.saturating_sub(self.since()) {
             waited if waited >= FORGOTTEN_MS => TOP_LEVEL,
             waited if waited >= limit => self.level.max(STARVED_LEVEL),
+            waited if waited >= USER_SLICE_MS && self.starting() => self.level.max(STARTING_LEVEL),
             _ => self.level,
         }
+    }
+
+    /// Is it a program's new thread, which hasn't run for long yet? (One that
+    /// is to run below normal can wait.)
+    fn starting(&self) -> bool {
+        self.user.pid != 0 && self.level >= NORMAL_LEVEL && self.cycles < crate::arch::time::tsc_hz() / 1000 * STARTING_MS
     }
 }
 
