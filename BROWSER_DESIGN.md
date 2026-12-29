@@ -223,6 +223,8 @@ It downloads the pinned builds the first time, about 1.3 GB. On 2026-12-22:
 
 The Chrome targets take 1 to 4 minutes each; `--cpus 4` helps. Each logs what it goes without, among them: sound devices (B5), changes to the network and to the hosts file, the system proxy settings, and USB and touch devices.
 
+Until 2026-12-26 `chrome-window` failed now and then: the page lost the keyboard once, 20 to 35 seconds in, and what the rig typed after that was lost. Nothing in VEILOS took the focus. Chromium draws its reload button as a page with a process of its own (`--top-chrome-webui`), and the settings that builds without Google's name are tested with (`WebUIReloadButtonRestartUnresponsive`) end that process when it hasn't answered for 5 seconds; the new one takes the keyboard. On Windows, holding that process does the same: a new one about 5 seconds later, and the page's blur. The rig gives it 120 seconds. Google's own Chrome doesn't use those settings.
+
 What a program's window still can't do, each failing and saying so: hot keys for the whole system (`RegisterHotKey`), input made up by a program (`SendInput`, which could press VEILOS's own buttons), touch and pens, a glass frame part of the way into a window, `RIDEV_NOLEGACY`, and hiding a window from screenshots. Only the program in front may move or hold the pointer.
 
 The imports:
