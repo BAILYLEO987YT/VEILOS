@@ -168,7 +168,8 @@ struct Owners {
 static OWNERS: Mutex<Owners> = Mutex::new(Owners { loaded: false, frozen: false, default: Owner::System, entries: Vec::new() });
 
 /// What VEILOS ships at the top of its volume (storage/): the system's on
-/// an install from before ownership, whatever the default.
+/// an install from before ownership, whatever the default. (/cmd.exe,
+/// /notepad.exe and /en-us it shipped once: install::RETIRED.)
 const SHIPPED: &[&str] = &[
     "/system", "/lib", "/fonts", "/themes", "/en-us", "/tests", "/shell.vsh", "/config.vsh",
     "/cmd.exe", "/notepad.exe", "/wallpapr.jpg", "/spin.gif", "/data.bin", "/large.txt",

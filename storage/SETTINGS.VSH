@@ -832,7 +832,7 @@ function settings_build(parent) {
     add element.label(SettingsText, parent: app,
         text: "Programs open as installed, text in the Text Editor, pictures");
     add element.label(SettingsText, parent: app,
-        text: "in Pictures, .bat in cmd.exe; anything else asks. Your choices:");
+        text: "in Pictures; anything else asks. Your choices:");
     add element.label(AppsNoneText, parent: app);
     settings_apps_ref = add element.column(ChoiceList, parent: app);
 

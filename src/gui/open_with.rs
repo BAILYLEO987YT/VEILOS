@@ -8,7 +8,8 @@
 //! 3. A program registered for it in the registry, as Windows installers do
 //!    (`HKCR\.ext` names a ProgID; its `shell\open\command` is run).
 //! 4. VEILOS's own: text in the Text Editor, pictures in the viewer, sound
-//!    in Music, a PDF in the PDF viewer, a batch file in cmd.exe.
+//!    in Music, a PDF in the PDF viewer, a batch file in /cmd.exe if the
+//!    user has put one there (VEILOS has none), else in the Text Editor.
 //! 5. A file with no extension whose start reads as text: the Text Editor.
 //! 6. Otherwise the user is asked, as Windows asks.
 //!
@@ -394,7 +395,10 @@ fn chosen_programs() -> Vec<Handler> {
 fn handler_for(path: &str, name: &str) -> Option<Handler> {
     let ext = ext_of(name);
     if !ext.is_empty() {
-        if let Some(h) = user_choice(&ext) {
+        // Not a program that has gone since (Notepad came with older
+        // versions): what would open it without the choice does then.
+        let gone = |h: &Handler| matches!(h, Handler::Program { exe, .. } if !is_program(exe));
+        if let Some(h) = user_choice(&ext).filter(|h| !gone(h)) {
             return Some(h);
         }
         if let Some(h) = registered(&ext).into_iter().next() {

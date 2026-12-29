@@ -54,7 +54,7 @@
 //      the last user, settings, the registry, Wi-Fi networks and keys),
 //      `/home`, `/var`, `/tmp`, `/net` and `/config.vsh` only get what is
 //      missing there. `/system` and `/tests` are replaced: files the new
-//      build doesn't have are removed. It is journaled as `/` is
+//      build doesn't have are removed, and so are RETIRED ones. It is journaled as `/` is
 //      (CRASH_SAFETY_DESIGN.md), and closed cleanly at the end.
 //
 // A disk in use is refused: VEILOS's own, one writing was turned on for
@@ -957,12 +957,95 @@ pub(crate) fn mode_for(name: &str) -> Mode {
     }
 }
 
+/// What older versions shipped at the top of the volume, where nothing else
+/// is removed (`mode_for`), and this one doesn't: Microsoft's programs, which
+/// aren't VEILOS's to give. An update removes them, but only as they were
+/// shipped: a file with other contents is one the user put there.
+pub(crate) const RETIRED: [(&str, &str); 4] = [
+    ("/cmd.exe", "badf4752413cb0cbdc03fb95820ca167f0cdc63b597ccdb5ef43111180e088b0"),
+    ("/notepad.exe", "468ffe129c395abf6b21a09efdf261910a95fb98aa982ead73caa7b2b684577e"),
+    ("/en-US/cmd.exe.mui", "7042518384366216823d23036dd8cad3e28d95f8ec52dd20affb947c986d70ee"),
+    ("/en-US/notepad.exe.mui", "8bb8f7cf5c9402be2c834d6519f4d605aa1116c588c08c44d5d5384ce657b4c4"),
+];
+
+/// Remove from `to` the RETIRED files `from` doesn't have.
+fn remove_retired(from: Side, to: Side, disk: &str, n: &mut Counts) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    for (path, hash) in RETIRED {
+        if from.fs.stat(from.dev, path).is_some() || to.fs.stat(to.dev, path).is_none() {
+            continue;
+        }
+        let data = to.fs.read_file(to.dev, path).map_err(|e| writing(disk, path, e))?;
+        if crate::sys::update::hex(&Sha256::digest(&data)) == hash {
+            to.fs.delete_file(to.dev, path).map_err(|e| writing(disk, path, e))?;
+            n.removed += 1;
+        }
+    }
+    Ok(())
+}
+
 /// The accounts and who owns what, with their copies: never taken from this
 /// disk by UPDATE, even where the target has none. It may have lost them, or
 /// have them as an older build wrote them; its own next start sees to that.
 pub(crate) fn its_own(path: &str) -> bool {
     [crate::security::users::USERS_FILE, crate::security::access::OWNERS_FILE].iter()
         .any(|k| k.path.eq_ignore_ascii_case(path) || k.copy.eq_ignore_ascii_case(path))
+}
+
+/// Files bigger than this are copied in pieces: a whole one may not fit in
+/// the kernel's memory (a browser's main DLL is some 300 MB).
+const IN_PIECES: u64 = 16 << 20;
+
+/// Copy the big file `path` in pieces of CHUNK: its bytes, or None if it has
+/// gone. One that is there already is replaced by a finished copy; only when
+/// there's no room for both is it written over.
+fn copy_big(from: Side, to: Side, disk: &str, path: &str) -> Result<Option<u64>, String> {
+    if to.fs.stat(to.dev, path).is_none() {
+        return copy_pieces(from, to, disk, path, path);
+    }
+    let part = format!("{}.part", path);
+    let replace = |e| writing(disk, path, e);
+    match copy_pieces(from, to, disk, path, &part) {
+        Ok(Some(n)) => {
+            to.fs.delete_file(to.dev, path).map_err(replace)?;
+            to.fs.rename(to.dev, &part, path).map_err(replace)?;
+            Ok(Some(n))
+        }
+        other => {
+            let _ = to.fs.delete_file(to.dev, &part);
+            match other {
+                Err(e) if e == writing(disk, &part, VfsError::NoSpace) => copy_pieces(from, to, disk, path, path),
+                other => other,
+            }
+        }
+    }
+}
+
+fn copy_pieces(from: Side, to: Side, disk: &str, path: &str, onto: &str) -> Result<Option<u64>, String> {
+    let mut src = match from.fs.open_file(from.dev, path) {
+        Ok(f) => f,
+        Err(VfsError::FileNotFound) => return Ok(None),
+        Err(e) => return Err(reading(path, e)),
+    };
+    let failed = |e| writing(disk, onto, e);
+    to.fs.write_file(to.dev, onto, &[]).map_err(failed)?;
+    let mut dst = to.fs.open_file(to.dev, onto).map_err(failed)?;
+    // As long as it is now, if it's being added to.
+    let size = from.fs.size(from.dev, &mut src);
+    let mut buf = vec![0u8; CHUNK];
+    let mut done = 0;
+    while done < size {
+        let want = (size - done).min(CHUNK as u64) as usize;
+        let n = from.fs.read_at(from.dev, &mut src, done, &mut buf[..want]).map_err(|e| reading(path, e))?;
+        if n == 0 {
+            break;
+        }
+        to.fs.write_at(to.dev, &mut dst, done, &buf[..n]).map_err(failed)?;
+        done += n as u64;
+        advance(n as u64)?;
+    }
+    to.fs.sync(to.dev, &mut dst).map_err(failed)?;
+    Ok(Some(done))
 }
 
 /// Copy directory `dir` of `from`, and everything in it, onto `to` (on the
@@ -988,20 +1071,28 @@ fn copy_tree(from: Side, to: Side, disk: &str, dir: &str, mode: Mode, updating: 
             n.kept += 1;
             continue;
         }
-        let data = match from.fs.read_file(from.dev, &child) {
-            Ok(d) => d,
-            // The system is running: a log or temporary file can go
-            // between the listing and here.
-            Err(VfsError::FileNotFound) => continue,
-            Err(e) => return Err(reading(&child, e)),
+        // The system is running: a log or temporary file can go between the
+        // listing and here.
+        let (bytes, counted) = if entry.size > IN_PIECES {
+            match copy_big(from, to, disk, &child)? {
+                Some(bytes) => (bytes, bytes),
+                None => continue,
+            }
+        } else {
+            let data = match from.fs.read_file(from.dev, &child) {
+                Ok(d) => d,
+                Err(VfsError::FileNotFound) => continue,
+                Err(e) => return Err(reading(&child, e)),
+            };
+            to.fs.write_file(to.dev, &child, &data).map_err(|e| writing(disk, &child, e))?;
+            (data.len() as u64, 0)
         };
-        to.fs.write_file(to.dev, &child, &data).map_err(|e| writing(disk, &child, e))?;
         n.written += 1;
-        n.bytes += data.len() as u64;
+        n.bytes += bytes;
         if n.written % 50 == 0 {
             status(format!("copying files: {} ({} MiB)", n.written, n.bytes >> 20));
         }
-        advance(data.len() as u64 + PER_FILE)?;
+        advance(bytes - counted + PER_FILE)?;
     }
     if mode == Mode::Replace && dir != "/" {
         // Files of the old build the new one doesn't ship.
@@ -1309,7 +1400,8 @@ impl Update {
         // 2. The system's files onto its volume, keeping its people's.
         step("Updating the system files");
         let mut n = Counts::default();
-        let copied = copy_tree(from, to, &name, "/", Mode::Overwrite, true, &mut n);
+        let copied = copy_tree(from, to, &name, "/", Mode::Overwrite, true, &mut n)
+            .and_then(|()| remove_retired(from, to, &name, &mut n));
         // Closed even if that stopped: its users' files are on it.
         let closed = close(&*fs, &volume);
         copied.and(closed)?;

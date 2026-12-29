@@ -28,6 +28,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: No other companies' binaries
+        run: python3 tools/check_binaries.py
+
       - name: Install Rust
         run: rustup toolchain install "$HOSTTESTS_TOOLCHAIN" --profile minimal --component llvm-tools-preview
 

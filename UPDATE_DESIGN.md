@@ -89,7 +89,10 @@ it back sooner except a new root key.
 
 As with `UPDATE <disk>`, `/etc`, `/home`, `/var`, `/tmp`, `/net` and `/config.vsh` only
 get files they lack. Unlike it, files the new build no longer has are removed only
-if an online update brought them and they are unchanged since. The accounts and
+if an online update brought them and they are unchanged since. Both also remove
+what older versions shipped at the top of the volume and no version does now
+(`install::RETIRED`: Microsoft's `cmd.exe` and `notepad.exe`), if it is still as it
+was shipped, and leave a copy the user put there. The accounts and
 owners files with their copies, and what is this PC's alone, are never touched,
 not even where they are missing (`install::its_own`, `stays_here`).
 
