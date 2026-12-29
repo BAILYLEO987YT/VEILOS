@@ -992,9 +992,15 @@ def use_chrome_hold(hands):
         for _ in range(4):
             hands.mouse.report(wheel=way)
             time.sleep(0.2)
-        to = int(hands.wait(r"RIG scrolled to (\d+)")[1])
-        if (to == 0) != (way > 0):
-            raise Stuck("the wheel turned four notches %s scrolled the page to %d" % ("down" if way < 0 else "up", to))
+        # The page says where it is once it has stood still for a moment, which
+        # in a slow emulator can be half way: a notch that's late is all right,
+        # one that never comes isn't.
+        want, places, end = 400 if way < 0 else 0, [], time.monotonic() + 15
+        while not places or places[-1] != want:
+            try:
+                places.append(int(hands.wait(r"RIG scrolled to (\d+)", max(1, end - time.monotonic()))[1]))
+            except Stuck:
+                raise Stuck("the wheel turned four notches %s scrolled the page to %s, not to %d" % ("down" if way < 0 else "up", places, want))
 
 
 def use_hold1(hands):
