@@ -42,7 +42,7 @@ You don't need Rust. Every push to `main` is built and boot-tested in CI, then p
 
 The first boot can take a minute or two, because VEILOS runs emulated. VirtualBox and VMware aren't supported yet. Everything you do is kept in `veilos.img`, and the boot messages go to `serial.log`.
 
-**Some things to try:** press the Windows key for the menu, or Win+S to search. Win+arrow keys tile windows. Type `HELP` in the terminal for its commands. Right-click a file for *Open with*, and double-click an `.exe` to run it.
+**Some things to try:** press the Windows key for the menu, or Win+S to search. *Get a browser* in the menu downloads Brave (about 250 MB) from its maker, checks its signature and installs it. Win+arrow keys tile windows. Type `HELP` in the terminal for its commands. Right-click a file for *Open with*, and double-click an `.exe` to run it.
 
 To run it on a real PC, see [Trying a change on a real PC](#trying-a-change-on-a-real-pc).
 
@@ -64,7 +64,7 @@ Most of this is checked in QEMU. VEILOS also runs on one real "test PC" (i7-6700
 | **Devices** | USB keyboards, mice and hubs with hot-plug, Intel HD Audio, Bluetooth headphones, PCIe hot-plug |
 | **Networking** | DHCP or static IPv4, TCP/UDP, DNS and TLS over virtio-net, Intel and Realtek (RTL8106E, RTL8168G) Ethernet, and WPA2 Wi-Fi on Intel 7265/3165 and Qualcomm QCA9377 cards. A cable and Wi-Fi work at the same time, each with its own address |
 
-**The biggest gaps:** no web browser for everyday use yet (Chromium runs in a window, but without its sandbox or sound), no crash-safe filesystem (a power cut can damage the disk), and ordinary Windows installers are untested (programs that only need copying do run).
+**The biggest gaps:** web pages are drawn by the CPU, not the GPU (Chrome, Edge and Brave run, with their sandbox and sound, and VEILOS can get Brave for you), and ordinary Windows installers are untested (programs that only need copying do run).
 
 ## Building from source
 
@@ -158,7 +158,7 @@ The build scripts run on Linux and in Git Bash on Windows (C needs LLVM; Rust li
 | [`gfx/`](src/gfx) | Framebuffers, the GPU command model, 2D and 3D rendering, fonts, image decoders |
 | [`gui/`](src/gui) | Windows and the UI runtime, the widget toolkit, the compositor, the desktop, sign-in screens, search, notifications, the clipboard |
 | [`vsh/`](src/vsh) | The VSH shell and its language |
-| [`sys/`](src/sys) | Kernel log, crash screen, power and sleep, time zones, keyboard layouts, profiler, debugger, stability tests, hypervisor, installer, compression |
+| [`sys/`](src/sys) | Kernel log, crash screen, power and sleep, time zones, keyboard layouts, profiler, debugger, stability tests, hypervisor, installer, compression, "Get a browser" |
 | [`userland/`](src/userland) | Built-in apps (File Manager, Text Editor, Task Manager, Logs), the app repository, the package manager, SDKs, the native runtime, distribution |
 | [`task/`](src/task) | The async executor, keyboard and mouse input, the terminal |
 
@@ -170,7 +170,7 @@ The build scripts run on Linux and in Git Bash on Windows (C needs LLVM; Rust li
 | [V1_CHECKLIST.md](V1_CHECKLIST.md) | What works and what's left before VEILOS could be someone's everyday system, and the idea list's progress | Kept current |
 | [WIN32_DESIGN.md](WIN32_DESIGN.md) | How Windows programs run: the loader, the NT syscall ABI, the DLLs and the graphics stack | Built |
 | [WDDM_DESIGN.md](WDDM_DESIGN.md) | Running the GPU vendors' own Windows drivers: the kernel driver host, dxgkrnl, video memory, Direct3D on the GPU | In progress |
-| [BROWSER_DESIGN.md](BROWSER_DESIGN.md) | Running Chrome, Edge and Brave: what was measured, the blockers, and the stages | Plan |
+| [BROWSER_DESIGN.md](BROWSER_DESIGN.md) | Running Chrome, Edge and Brave: "Get a browser", the sandbox, the stages, and the test rig | They run; the GPU and installers are left |
 | [ACCOUNTS_DESIGN.md](ACCOUNTS_DESIGN.md) | Accounts, sign-in and permissions: the wizard, login and lock screens, sign-in methods, saved keys, file ownership, the security log | Built |
 | [HAL_DESIGN.md](HAL_DESIGN.md) | The hardware abstraction layer: device registry, multi-CPU and multi-device rendering, hot-plug, power states | Built; several GPUs planned |
 | [NATIVE_ABI_DESIGN.md](NATIVE_ABI_DESIGN.md) | The native app ABI: named versioned system calls, crews (all-CPU work splitting), mesh offload, apps styled and laid out by VSH, a mode and grants per program, signed packages | Built; GPU placement and `perf.gpu` wait for WDDM, shadow stacks for CET |
@@ -184,7 +184,7 @@ To customise VEILOS, start from the commented scripts it ships with: [SHELL.VSH]
 
 In rough priority order (details in the [design document](VEILOS_DESIGN.md) and the [checklist](V1_CHECKLIST.md)):
 
-1. **Single-machine excellence.** A crash-safe filesystem, a web browser, running ordinary Windows installers, updates from inside VEILOS, and games on the GPU, so VEILOS can be used on a normal PC.
+1. **Single-machine excellence.** Running ordinary Windows installers, updates from inside VEILOS, browsers and games on the GPU, so VEILOS can be used on a normal PC.
 2. **Developer platform.** A native, capability-secure target for Rust and C programs: built ([`sdk/README.md`](sdk/README.md)); its GPU parts wait for the WDDM work.
 3. **Cluster Mode.** Share work between trusted VEILOS machines.
 4. **Distributed and cloud features.**

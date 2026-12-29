@@ -2993,6 +2993,8 @@ pub fn sign_out() {
     // A copy still going was asked about (session_end); stop what's left.
     crate::gui::file_ops::cancel_all();
     crate::native::package::cancel();
+    // Getting a browser goes on: it's for everybody. Its dialog closes.
+    crate::sys::browser::hide();
     // An Open with question is about this user's file.
     crate::gui::open_with::close();
     // Every window and the program behind it (pid 0: the kernel's own apps).
@@ -3422,6 +3424,10 @@ pub fn poll_input() {
             }
             // So does a package's install dialog.
             if crate::gui::install_dialog::handle_click(mx as i32, my as i32) {
+                return;
+            }
+            // So does "Get a browser".
+            if crate::gui::browser_dialog::handle_click(mx as i32, my as i32) {
                 return;
             }
             // So does the follow-or-stay popup after a mode switch.
@@ -4392,6 +4398,8 @@ pub fn paint_desktop(ms: u64) {
             crate::gui::pair_dialog::paint();
             // A package's install dialog (gui::install_dialog).
             crate::gui::install_dialog::paint();
+            // "Get a browser" (gui::browser_dialog).
+            crate::gui::browser_dialog::paint();
             // The follow-or-stay popup after a mode switch.
             crate::gui::mode_dialog::paint();
 

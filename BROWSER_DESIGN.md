@@ -1,6 +1,6 @@
 # VEILOS browsers: getting Chromium running
 
-**Status:** B0 to B4 are done (2026-12-22): Chrome runs in a window, where typing, clicking, scrolling, menus, tabs, pointer lock, and moving, sizing and closing it work. It runs with its sandbox on (2026-12-25; B6, in part: see "The sandbox" for what isn't finished). The plan is from 2026-12-21, and the measurements are from that day, with an unmodified Windows build of Chromium (snapshot r1779442) on VEILOS `eb96a08` in QEMU (TCG).
+**Status:** B0 to B4 are done (2026-12-22): Chrome runs in a window, where typing, clicking, scrolling, menus, tabs, pointer lock, and moving, sizing and closing it work. It runs with its sandbox on (2026-12-25; B6, in part: see "The sandbox" for what isn't finished). VEILOS gets Brave for whoever asks for a browser (2026-12-29: "Get a browser"). The plan is from 2026-12-21, and the measurements are from that day, with an unmodified Windows build of Chromium (snapshot r1779442) on VEILOS `eb96a08` in QEMU (TCG).
 
 ## Goal
 
@@ -131,6 +131,30 @@ The estimates are rough guesses, scaled from this repository's own history (Win3
 
 **Electron** apps can be tried from B4, and don't need B5's Edge and Brave work. They add Node's side, which B2 covers.
 
+## Get a browser
+
+Start's second entry is "Get a browser" until there is one, and then it opens it (2026-12-29, `src/sys/browser`, `src/gui/browser_dialog.rs`). A right click on it, Settings' System page and `BROWSER` in a terminal show the installed version and look for a newer one.
+
+**Why Brave:** its maker publishes a plain zip for Windows, with a checksum signed by its release key. Chrome for Testing has neither a checksum nor a signature, isn't updated, and is made for tests; Edge comes only as an installer. VEILOS doesn't come with Brave or pass it on: each user's copy is downloaded from `github.com/brave/brave-browser/releases`.
+
+What happens, in order:
+
+1. **Asking.** Only an administrator can start it (`Action::AdminTask`). Others are told so, and can open a browser that's there. Opening the dialog asks GitHub for the newest version and its size; nothing is downloaded until Download is pressed, below what it is, where it comes from, its size and the room it needs.
+2. **The signature first.** The release's `.sha256` file must be signed (OpenPGP, RSA and SHA-512, `pgp.rs`) by one of the three release keys Brave publishes at brave.com/signing-keys, built in as `brave_keys.txt` (`tools/browser_keys.py` makes it), and name this very version: a signed older one can't be passed off as the newest.
+3. **The package**, into `/var/browser` (only root can write there), over TLS. A dropped connection goes on from where it was, up to 5 times without anything new. Its SHA-256 has to be the signed one before anything in it is read.
+4. **Unpacked** beside its place, as `C:\Program Files\Brave.new`, owned by the system: programs and users can read it, and so can containers. Paths that would leave the folder are refused.
+5. **Installed** by renaming the folder, with `veilos-browser.txt` written in it last, so there's a whole old one or a whole new one after a power cut. What's left over is put right at the next start. If Brave is running, the new one waits until it's closed.
+
+If it fails or is cancelled, the download and what was unpacked are deleted and the dialog says why. VEILOS starts Brave without any option of its own: its sandbox is as its maker set it.
+
+**Updates.** Once there's a browser, VEILOS asks for the newest version once a day and says when there's one; it's downloaded only when an administrator says so. If it couldn't find out for 14 days, it says that too. The version alone comes from GitHub unsigned, so someone who controls that answer could hide an update, but not put in another program. Brave's own updater isn't in the zip.
+
+**What it needs:** about 880 MB of free disk during an install and 550 MB after, and 4 GB of memory. The release's disk image is 2 GB for that, and its scripts start QEMU with 4 GB.
+
+**What to know:** Brave's network process has no container of its own unless it's asked for (`--enable-features=NetworkServiceSandbox`), on Windows as here; VEILOS leaves that as Brave has it. Its renderers and other services are sandboxed. One browser is for all of a machine's users, each with a profile of their own.
+
+`/etc/browser.conf` (root's) can name another server, its authority and its keys, which is how the rig tests it without the internet. Tried by hand on a normal build, from GitHub: downloaded in 33 seconds, installed about a minute later, https://example.com loaded, and again after a reset.
+
 ## Edge and Brave
 
 - **`chrome_elf.dll` is in a folder named after the version.** Only the program's manifest says so (a private side-by-side assembly), and `exec/sxs.rs` finds it. Chrome as its installer leaves it is the same.
@@ -221,6 +245,10 @@ It downloads the pinned builds the first time, about 1.3 GB. On 2026-12-22:
 | `begin1` | (2026-12-26) A new thread first runs within 150 ms while threads above it keep every CPU busy, and is outranked like any other after that (`win32/tests/w79`): passes |
 | `turns1` | (2026-12-28) A lock's holder has its turns though those that wait for it are more urgent, condition variables lose no wake, and a time-critical thread goes on while a file grows (`win32/tests/w80`): passes |
 | `load1` | (2026-12-29) A time-critical thread waits less than 20 ms at a time while a DLL of 350 MB is loaded, or a program started, or one that has such a DLL and 100 MB ends; `--run /tests/load1.exe --args PATH` loads another DLL, `--args "end PATH"` only ends a program that has it (`win32/tests/w81`): passes |
+| `get-browser` | (2026-12-29) "Get a browser", with a small package signed by a key of the run's, from a server on this side: a certificate not to be trusted, no signature, someone else's, a changed checksum, another version's, a changed package, one without `brave.exe`, one that writes outside its folder, no room, dropped connections and a cancel each leave the disk as it was. Then it's installed, opened from Start, updated once it's closed, never set back to an older one, whole after a reset in the middle of unpacking, and removed: passes |
+| `get-browser-user` | (2026-12-29) An ordinary user is told to ask an administrator, and nothing is asked for or downloaded: passes |
+| `get-browser-offline` | (2026-12-29) Without a network card, it says so: passes |
+| `get-browser-brave` | (2026-12-29) Brave's own package (264 MB, downloaded once) with Brave's own signature, from the rig's server: installed, opened, its processes confined: passes |
 | `chrome-sandbox-local` | (2026-12-26) `chrome-local` with the sandbox: the network process gets the page by a socket the browser process made for it |
 | `chrome-renderer` | (2026-12-25) What a renderer's token can reach of the user's: nothing. See "The sandbox" |
 | `chrome-local` | (2026-12-23) `--headless` load of a page from 127.0.0.1 |

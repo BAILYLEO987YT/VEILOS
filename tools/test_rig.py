@@ -51,6 +51,8 @@ import urllib.request
 import zipfile
 import zlib
 
+import rig_getbrowser
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RIG = os.path.abspath(os.environ.get("VEILOS_RIG") or os.path.join(REPO, "target", "rig"))
 SOURCES = os.path.join(REPO, "tools", "rig")
@@ -76,6 +78,9 @@ DOWNLOADS = {
     # Brave 1.101.68 (stable), from its releases on GitHub, which have the hash too.
     "brave": ("https://github.com/brave/brave-browser/releases/download/v1.101.68/brave-v1.101.68-win32-x64.zip",
               "3b0d195a71f5264e5bd22195adc22cd7d97ec1189b217d6e9c1a7b1dab6db891", LOOSE, "/rig/brave"),
+    # The same, as it comes: what VEILOS gets by itself.
+    "brave-package": ("https://github.com/brave/brave-browser/releases/download/v1.101.68/brave-v1.101.68-win32-x64.zip",
+                      "3b0d195a71f5264e5bd22195adc22cd7d97ec1189b217d6e9c1a7b1dab6db891", None, None),
     # Google's own build, where its installer puts it. No URL: see --from.
     "google": (None, None, None, "/Program Files/Chrome"),
 }
@@ -113,6 +118,12 @@ class Target:
     # What a person would do meanwhile: a function given a `Hands`. It raises
     # `Stuck` when something it waits for doesn't come.
     drive: object = None
+    # Instead of a program: what's done on the desktop, as rig_getbrowser.py
+    # has it (a function of its `Person`, the server, its key and the run's
+    # folder), by an account of this role. It gets a disk of its own.
+    desktop: object = None
+    network: bool = True  # there's a network card
+    role: str = "Admin"
 
 
 # The account the programs run as: an ordinary user with no password, signed in
@@ -330,6 +341,19 @@ for _name, _t in list(TARGETS.items()):
         _args = lambda args: args.replace(" --no-first-run", RELOAD_BUTTON + " --no-first-run")
         TARGETS[_name] = dataclasses.replace(_t, args=_args(_t.args), then=tuple(map(_args, _t.then)), beside=tuple(map(_args, _t.beside)))
 
+# Getting a browser from Start (src/sys/browser), from a server on this side.
+TARGETS["get-browser"] = Target(
+    "\"Get a browser\": what isn't Brave's or doesn't fit is refused and leaves nothing; then one is got, updated while it runs, kept through a power cut and removed",
+    None, desktop=rig_getbrowser.get_and_update, timeout=1500)
+TARGETS["get-browser-user"] = Target(
+    "the same as an ordinary user, who can't", None, desktop=rig_getbrowser.may_not, role="Standard", timeout=400)
+TARGETS["get-browser-offline"] = Target(
+    "the same without a network card, which it says", None, desktop=rig_getbrowser.offline, network=False, timeout=400)
+TARGETS["get-browser-brave"] = Target(
+    "the same with Brave itself and its own signature, which then opens from Start with its sandbox",
+    None, desktop=rig_getbrowser.the_real_one, needs="brave-package", timeout=3000,
+    logged=(r"\[SANDBOX\] pid \d+: refused ",))
+
 EXIT_NAMES = {
     0x80000003: "breakpoint: a failed check in the program",
     0xC0000005: "access violation",
@@ -436,6 +460,27 @@ def make_disk(needs, adds):
         command += ["--add", spec]
     subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
     return disk
+
+
+def own_disk(home, target):
+    """For a target that uses the desktop: its disk, and what its person needs."""
+    site = rig_getbrowser.Site(home)
+    if target.needs:
+        signer, name = None, rig_getbrowser.NAME % "1.101.68"
+        site.newest = "1.101.68"
+        site.files[name] = fetch(target.needs)
+        for end in (".sha256", ".sha256.asc"):
+            with open(os.path.join(SOURCES, "brave", name + end), "rb") as f:
+                site.files[name + end] = f.read()
+    else:
+        signer = rig_getbrowser.Signer(home, "brave")
+        site.release("1.0.1", rig_getbrowser.package("1.0.1", home), signer)
+    disk = os.path.join(home, "disk.img")
+    command = [sys.executable, os.path.join(REPO, "tools", "mkdisk.py"), disk, "--size", "2G" if target.needs else "512M"]
+    for add in rig_getbrowser.disk(home, site, signer, target.role):
+        command += ["--add", add]
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+    return disk, lambda hands: target.desktop(rig_getbrowser.Person(hands, Stuck), site, signer, home)
 
 
 # -----| an HTTPS site on this side |-----
@@ -699,6 +744,11 @@ class Hands:
     def type(self, text):
         for c in text:
             self.key("shift-" + c.lower() if c.isupper() else self.KEYS.get(c, c))
+
+    def reset(self):
+        """As the PC's reset button. (The pointer starts in the middle again.)"""
+        self.at = None
+        tell_qemu(self.home, {"execute": "system_reset"})
 
     def picture(self, name):
         """The screen, kept as NAME.png: its rows of (r, g, b)."""
@@ -1116,6 +1166,10 @@ def boot(name, target, disk, options):
     shutil.rmtree(home, ignore_errors=True)
     os.makedirs(home)
     serial = os.path.join(home, "serial.log")
+    drive = target.drive
+    if target.desktop:
+        disk, drive = own_disk(home, target)
+        target = dataclasses.replace(target, run="")
     runs, port = [target.args, *target.then], None
     if "{port}" in runs[0]:
         port, key = serve_https(home)
@@ -1147,12 +1201,12 @@ def boot(name, target, disk, options):
         qmp = "tcp:127.0.0.1:%d" % number
     qemu = subprocess.Popen(
         ["qemu-system-x86_64", "-cpu", "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+rdrand", "-smp", str(options.cpus), "-m", options.memory,
-         "-accel", "tcg,thread=multi", "-vga", "std", "-display", "none", "-no-reboot",
+         "-accel", "tcg,thread=multi", "-vga", "std", "-display", "none", *([] if target.desktop else ["-no-reboot"]),
          # Snapshots: the images are shared, and every run starts from them.
          "-drive", "format=raw,snapshot=on,file=" + kernel_image(),
          "-drive", "id=disk,if=none,format=raw,snapshot=on,file=" + disk,
          "-device", "ahci,id=ahci", "-device", "ide-hd,drive=disk,bus=ahci.0",
-         "-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0",
+         *(["-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0"] if target.network else ["-nic", "none"]),
          "-fw_cfg", "name=opt/veilos/autorun,file=request",
          # A sound card; what it plays is kept.
          "-audiodev", "wav,id=sound,path=sound.wav,out.frequency=48000,out.channels=2,out.format=s16",
@@ -1164,13 +1218,13 @@ def boot(name, target, disk, options):
     end = time.monotonic() + (options.timeout or target.timeout)
     stuck = []
 
-    def drive():
+    def use():
         try:
-            target.drive(Hands(home, port))
+            drive(Hands(home, port))
         except (Stuck, OSError, ValueError) as e:
             stuck.append(str(e) or type(e).__name__)
 
-    driver = threading.Thread(target=drive, daemon=True) if target.drive else None
+    driver = threading.Thread(target=use, daemon=True) if drive else None
     if driver:
         driver.start()
     timed_out = False
@@ -1181,7 +1235,10 @@ def boot(name, target, disk, options):
             time.sleep(1)
             with open(serial, encoding="utf-8", errors="replace") as f:
                 text = f.read()
-            if re.search(r"^\[AUTORUN\] (exit|failed|nothing)|KERNEL PANIC", text, re.M):
+            if target.desktop:
+                if not driver.is_alive() or "KERNEL PANIC" in text:
+                    break
+            elif re.search(r"^\[AUTORUN\] (exit|failed|nothing)|KERNEL PANIC", text, re.M):
                 time.sleep(1)  # the rest of a panic's report
                 break
             if target.stays and all(re.search(e, text) for e in target.expect):
@@ -1286,7 +1343,9 @@ def judge(name, target, text, timed_out, stuck):
     met = [e for e in target.expect if re.search(e, said)]
     panicked = "KERNEL PANIC" in text
     ok = bool(target.expect) and len(met) == len(target.expect) and not panicked
-    if not target.expect:
+    if target.desktop:
+        ok = not panicked and not timed_out
+    elif not target.expect:
         ok = "[AUTORUN] exit 0x0" in text and not panicked
     wrong = target.check(os.path.join(RIG, "runs", name)) if target.check else []
     wrong += ["the log doesn't say " + e for e in target.logged if not re.search(e, text)]
@@ -1408,7 +1467,8 @@ def main():
             "crash Chrome's pages. That isn't VEILOS's doing. QEMU 8.2.6, 9.0.2, 9.1 and later don't.")
     if not options.no_build:
         build_kernel()
-    disk = make_disk(sorted({t.needs for t in chosen.values() if t.needs}), options.add)
+    programs = [t for t in chosen.values() if not t.desktop]
+    disk = make_disk(sorted({t.needs for t in programs if t.needs}), options.add) if programs else None
 
     def one(item):
         name, target = item

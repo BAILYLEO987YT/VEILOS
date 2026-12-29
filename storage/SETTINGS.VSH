@@ -82,6 +82,9 @@ var UPDATE_1: string       = "";
 var UPDATE_2: string       = "";
 var UPDATE_3: string       = "";
 var UPDATE_NEXT: string    = "";
+// And what there is of a browser.
+var BROWSER_1: string      = "";
+var BROWSER_2: string      = "";
 var DISPLAY_SIZES:   string = "";
 var DISPLAY_SCALE:   string = "";
 var S_POLICY = {};
@@ -227,6 +230,8 @@ var ScaleText:    element.label = { ...SettingsText, text: "Scale: {DISPLAY_SCAL
 var UpdateText1:  element.label = { ...SettingsText, text: "{UPDATE_1}" };
 var UpdateText2:  element.label = { ...SettingsText, visible: UPDATE_2 != "", text: "{UPDATE_2}" };
 var UpdateText3:  element.label = { ...SettingsText, visible: UPDATE_3 != "", text: "{UPDATE_3}" };
+var BrowserText1: element.label = { ...SettingsText, text: "{BROWSER_1}" };
+var BrowserText2: element.label = { ...SettingsText, visible: BROWSER_2 != "", text: "{BROWSER_2}" };
 var UptimeText:   element.label = { ...SettingsText, text: "Up for: {S_UPTIME}" };
 var AppsNoneText: element.label = { ...SettingsText, visible: S_APPS_NONE, text: "None yet: Open with..., then Always, makes one." };
 
@@ -340,6 +345,8 @@ var UpdateBtn:        element.button = { ...SettingsButton, visible: S_ADMIN and
     label: if(UPDATE_NEXT == "download", "Download", if(UPDATE_NEXT == "install", "Install at next start", if(UPDATE_NEXT == "restart", "Restart now...", if(UPDATE_NEXT == "stop", "Stop", "Look for updates")))),
     on_click: settings_update_step };
 var UpdateCancelBtn:  element.button = { ...SettingsButton, label: "Cancel", visible: S_ADMIN and (UPDATE_NEXT == "install" or UPDATE_NEXT == "restart"), on_click: settings_update_cancel };
+// Get one, or a newer version (sys/browser).
+var BrowserBtn:       element.button = { ...SettingsButton, label: "Browser...", on_click: { browser_dialog(); } };
 // For this one start (sys/recovery): nothing on the disk changes.
 var SafeModeBtn:      element.button = { ...SettingsButton, label: "Restart in safe mode...", on_click: { restart("safe"); } };
 var InstallBtn:       element.button = { ...SettingsButton, label: "Install VEILOS on a disk...", visible: S_ADMIN, on_click: settings_install };
@@ -859,6 +866,10 @@ function settings_build(parent) {
     add element.label(UpdateText1, parent: sys);
     add element.label(UpdateText2, parent: sys);
     add element.label(UpdateText3, parent: sys);
+    var br: element_ref = add element.row(SettingsRow, parent: sys);
+    add element.label(BrowserText1, parent: br);
+    add element.button(BrowserBtn, parent: br);
+    add element.label(BrowserText2, parent: sys);
     var st: element_ref = add element.row(SettingsRow, parent: sys);
     add element.label(SettingsText, parent: st, font_weight: 700, text: "Storage");
     add element.button(InstallBtn, parent: st);

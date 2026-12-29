@@ -39,6 +39,12 @@ static SOURCE: Mutex<String> = Mutex::new(String::new());
 /// A start requested from inside a script (`set SHELL = ...`), done by pump().
 static START_REQUEST: Mutex<Option<String>> = Mutex::new(None);
 static PENDING: Mutex<Vec<OsAction>> = Mutex::new(Vec::new());
+
+/// Open `path` as a double-click on it does, at the next pump().
+pub fn open_soon(path: &str) {
+    PENDING.lock().push(OsAction::Open(String::from(path)));
+}
+
 /// The Windows key was pressed alone (or Ctrl+Esc): pump() opens or closes
 /// the Start menu.
 static START_KEY: AtomicBool = AtomicBool::new(false);

@@ -615,6 +615,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::security::signin::load_installed();
     crate::sys::recovery::step("the desktop's parts");
     crate::security::access::init();
+    // The browser VEILOS got, and what was left half done of getting one.
+    crate::sys::browser::at_start();
     serial_println!("[BOOT] >> gui::gui_toolkit::init ...");
     crate::gui::gui_toolkit::init();
     serial_println!("[BOOT] >> gui::desktop::init ...");
@@ -1467,6 +1469,12 @@ async fn gui_refresh_task() {
         }
         // A package's install dialog (gui::install_dialog).
         if crate::gui::install_dialog::changed() {
+            ui_dirty = true;
+        }
+        // "Get a browser" (gui::browser_dialog), and its daily look for a
+        // newer version.
+        crate::sys::browser::tick(ms);
+        if crate::gui::browser_dialog::changed() {
             ui_dirty = true;
         }
         // The follow-or-stay popup after a mode switch (gui::mode_dialog).
