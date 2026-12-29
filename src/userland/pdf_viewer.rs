@@ -521,10 +521,10 @@ pub fn open(path: &str) {
 }
 
 /// From the desktop's loop: what the threads have made is taken up, and
-/// closed windows' documents let go. True if there's something to paint.
-pub fn tick(_ms: u64) -> bool {
+/// closed windows' documents let go.
+pub fn tick() {
     if WINDOWS.iter().all(|w| w.load(Ordering::Acquire) == 0) {
-        return false;
+        return;
     }
     let live: Vec<u32> = DESKTOP_WM.lock().windows.iter().map(|w| w.id).collect();
     for (w, pool) in WINDOWS.iter().zip(&PDF_POOL) {
@@ -545,13 +545,15 @@ pub fn tick(_ms: u64) -> bool {
         }
     }
     if !UPDATED.swap(false, Ordering::AcqRel) {
-        return false;
+        return;
     }
-    for pool in &PDF_POOL {
-        let mut v = pool.lock();
-        v.take_up();
+    for (w, pool) in WINDOWS.iter().zip(&PDF_POOL) {
+        pool.lock().take_up();
+        let id = w.load(Ordering::Acquire);
+        if id != 0 {
+            crate::gui::damage::window(id);
+        }
     }
-    true
 }
 
 /// The wheel with Ctrl (zoom) or Shift (across) over window `id`; true if

@@ -148,10 +148,6 @@ fn click_in<T: Scrollable>(pool: &[Mutex<T>], id: u32, rect: Rect, x: i32, y: i3
     false
 }
 
-/// A drag selection changed while the pointer may be standing still (it
-/// scrolled the text): the next frame repaints (needs_animation_refresh).
-static SELECTION_MOVED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
 /// The wheel and scroll bar thumbs, from the input poll. May run in the timer
 /// interrupt: try_lock only, and nothing is held across the two kinds.
 pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
@@ -166,7 +162,7 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
             // Logs' details pane scrolls by itself.
             let details = crate::userland::log_viewer::owns(id)
                 && crate::userland::log_viewer::LOG_VIEWER_POOL[0].try_lock().is_some_and(|mut lv| lv.wheel_details(rect, x, y, by));
-            let _ = details
+            let scrolled = details
                 || crate::userland::pdf_viewer::wheel(id, wheel)
                 || wheel_in(&FILE_MANAGER_POOL, id, rect, by)
                 || wheel_in(&TEXT_EDITOR_POOL, id, rect, by)
@@ -177,6 +173,9 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
                 || wheel_in(&crate::userland::task_manager::TASK_MANAGER_POOL, id, rect, by)
                 || wheel_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, id, rect, by)
                 || wheel_in(&crate::userland::installer::INSTALLER_POOL, id, rect, by);
+            if scrolled {
+                crate::gui::damage::window(id);
+            }
         }
     }
     drag_in(&FILE_MANAGER_POOL, y, left);
@@ -192,8 +191,9 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
         } else {
             Rect::new(0, 0, 0, 0) // Not used once the button is up.
         };
+        // (The pointer may be standing still: the drag scrolls the text.)
         if ed.drag_select(rect, x, y, left) {
-            SELECTION_MOVED.store(true, core::sync::atomic::Ordering::Release);
+            crate::gui::damage::window(id);
         }
     }
     drag_in(&TERMINAL_POOL, y, left);
@@ -210,7 +210,7 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
             None
         };
         if term.drag_select(rect, x, y) {
-            SELECTION_MOVED.store(true, core::sync::atomic::Ordering::Release);
+            crate::gui::damage::window(id);
         }
     }
     drag_in(&CLIPBOARD_VIEWER_POOL, y, left);
@@ -496,7 +496,24 @@ impl MediaViewer {
     
     /// Paint the current media content.  For animated media, also advances the
     /// frame if enough time has passed since the last advance.
-    pub fn paint(&mut self, ms: u64) {
+    /// The next frame, if this one has been shown long enough. True if it
+    /// moved on.
+    fn advance(&mut self, ms: u64) -> bool {
+        if !self.is_animated || self.frame_count == 0 || ms.wrapping_sub(self.last_tick_ms) < self.frame_delay_ms as u64 {
+            return false;
+        }
+        self.current_frame = (self.current_frame + 1) % self.frame_count;
+        self.last_tick_ms = ms;
+        // Update per-frame delay for GIF (each frame can have different timing)
+        if let Some(ref frames) = self.gif_frames {
+            if let Some(f) = frames.get(self.current_frame as usize) {
+                if f.delay_ms > 0 { self.frame_delay_ms = f.delay_ms; }
+            }
+        }
+        true
+    }
+
+    pub fn paint(&mut self) {
         let wm = crate::gui::desktop::DESKTOP_WM.lock();
         let win = match wm.windows.iter().find(|w| w.id == self.window_id) {
             Some(w) => w, None => return,
@@ -511,21 +528,6 @@ impl MediaViewer {
         let r = crate::gui::gui_toolkit::Renderer::new(0);
         r.fill_rect(Rect::new(cx, cy, cw, ch), Color { r: 10, g: 10, b: 10 });
 
-        // Advance frame for animated media
-        if self.is_animated && self.frame_count > 0 {
-            if ms.wrapping_sub(self.last_tick_ms) >= self.frame_delay_ms as u64 {
-                self.current_frame = (self.current_frame + 1) % self.frame_count;
-                self.last_tick_ms = ms;
-
-                // Update per-frame delay for GIF (each frame can have different timing)
-                if let Some(ref frames) = self.gif_frames {
-                    if let Some(f) = frames.get(self.current_frame as usize) {
-                        if f.delay_ms > 0 { self.frame_delay_ms = f.delay_ms; }
-                    }
-                }
-            }
-        }
-        
         if !self.media_data.is_empty() {
             let target_w = Some(cw.saturating_sub(8) as i32);
             let target_h = Some(ch.saturating_sub(8) as i32);
@@ -642,31 +644,51 @@ pub fn media_viewer_slot_for_window(id: u32) -> Option<usize> {
     None
 }
 
-/// Checks if the currently focused window is an animated media viewer that needs a new frame.
 /// Set when a program writes to its console window (console.rs), so the
-/// desktop repaints.
+/// desktop draws the terminals again (tick_animations).
 pub static TERMINAL_OUTPUT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-pub fn needs_animation_refresh(ms: u64) -> bool {
+/// Each pass of the desktop's loop: what terminals were sent since the last,
+/// and the next frame of animated pictures (the focused viewer's in time, the
+/// others' twice a second: `half`). A hidden one waits.
+pub fn tick_animations(ms: u64, half: bool) {
+    use crate::gui::damage;
     if TERMINAL_OUTPUT.swap(false, core::sync::atomic::Ordering::AcqRel) {
-        return true;
-    }
-    if SELECTION_MOVED.swap(false, core::sync::atomic::Ordering::AcqRel) {
-        return true;
-    }
-    let focused_id = crate::gui::desktop::DESKTOP_WM.lock().focused_id;
-    if let Some(fid) = focused_id {
-        for slot in MEDIA_VIEWER_POOL.iter() {
-            if let Some(mv) = slot.try_lock() {
-                if mv.window_id == fid && mv.is_animated && mv.frame_count > 0 {
-                    if ms.wrapping_sub(mv.last_tick_ms) >= mv.frame_delay_ms as u64 {
-                        return true;
-                    }
-                }
+        for slot in &TERMINAL_POOL {
+            match slot.try_lock() {
+                Some(t) if t.window_id != 0 => damage::window(t.window_id),
+                Some(_) => {}
+                // Being written to: whichever window it is.
+                None => damage::all(),
             }
         }
     }
-    false
+    let focused = DESKTOP_WM.lock().focused_id;
+    for slot in MEDIA_VIEWER_POOL.iter() {
+        let Some(mut mv) = slot.try_lock() else { continue };
+        if mv.window_id != 0 && mv.is_animated && (half || focused == Some(mv.window_id))
+            && damage::window_shown(mv.window_id) && mv.advance(ms)
+        {
+            damage::window(mv.window_id);
+        }
+    }
+}
+
+/// The open windows of apps that show something that changes by itself and
+/// don't say when (the mesh's PCs, the logs, the clipboard, the volume, an
+/// archive being read): drawn twice a second where they can be seen
+/// (gui::damage).
+pub fn live_windows() -> Vec<u32> {
+    fn ids<T>(pool: &[Mutex<T>], id: impl Fn(&T) -> u32, out: &mut Vec<u32>) {
+        out.extend(pool.iter().filter_map(|s| s.try_lock().map(|a| id(&a))).filter(|id| *id != 0));
+    }
+    let mut out = Vec::new();
+    ids(&APP_LAUNCHER_POOL, |a| a.window_id, &mut out);
+    ids(&CLIPBOARD_VIEWER_POOL, |a| a.window_id, &mut out);
+    ids(&MESH_MANAGER_POOL, |a| a.window_id, &mut out);
+    ids(&crate::userland::log_viewer::LOG_VIEWER_POOL, |a| a.window_id(), &mut out);
+    ids(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, |a| a.window_id(), &mut out);
+    out
 }
 
 // =====================================================================
@@ -4200,6 +4222,7 @@ impl TerminalEmulator {
         if ms.wrapping_sub(self.blink_tick) > 500 {
             self.cursor_blink = !self.cursor_blink;
             self.blink_tick   = ms;
+            self.draw_cursor_again();
         }
         // The window was resized: the console follows (and its program hears
         // of it, WINDOW_BUFFER_SIZE_EVENT).
@@ -4213,6 +4236,21 @@ impl TerminalEmulator {
             }
         } else {
             self.console_view = None;
+        }
+    }
+
+    /// The cursor blinked: the command line's strip (a console program's
+    /// cursor may be anywhere in the window).
+    fn draw_cursor_again(&self) {
+        use crate::gui::damage;
+        if self.live_console().is_some() {
+            return damage::window(self.window_id);
+        }
+        let rect = DESKTOP_WM.try_lock().and_then(|wm| wm.windows.iter().find(|w| w.id == self.window_id).map(|w| w.rect));
+        match rect {
+            Some(r) => damage::window_part(self.window_id,
+                crate::gfx::render2d::IRect::new(r.x + 1, r.y + r.h as i32 - 2 - TERM_ROW_H - 4, r.w as i32 - 2, TERM_ROW_H + 2)),
+            None => damage::window(self.window_id),
         }
     }
 

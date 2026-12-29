@@ -494,6 +494,7 @@ pub fn start(path: &str) -> Result<String, String> {
     LAST_VOLUME.store(vol, Ordering::Relaxed);
     ACTIVE.store(true, Ordering::Release);
     DIRTY.store(true, Ordering::Release);
+    crate::gui::damage::all();
     // Its THEME is the system's now (app windows follow it).
     crate::vsh::vscript::theme_changed();
     let n = SHELL.lock().len();
@@ -520,6 +521,7 @@ pub fn stop() {
     SHELL.lock().clear();
     KNOWN_WINDOWS.lock().clear();
     DIRTY.store(true, Ordering::Release);
+    crate::gui::damage::all();
     crate::vsh::vscript::theme_changed();
 }
 
@@ -974,6 +976,8 @@ fn cpu_usage(sec: u64) -> Option<f64> {
 
 /// Run once per GUI loop iteration from gui_refresh_task (task context, never
 /// the ISR). Returns true when the screen needs repainting.
+/// True if anything on the screen may have changed. What only changed the
+/// shell's own elements is told to gui::damage, element by element.
 pub fn pump(ms: u64) -> bool {
     let size_request = TEXT_SIZE_REQUEST.lock().take();
     if let Some((pct, page)) = size_request {
@@ -1210,11 +1214,17 @@ pub fn pump(ms: u64) -> bool {
     if to_window {
         keyboard_to_windows();
     }
+    let acted = !actions.is_empty();
     for a in actions {
         run_action(a);
-        changed = true;
     }
-    changed | DIRTY.swap(false, Ordering::AcqRel)
+    if changed | DIRTY.swap(false, Ordering::AcqRel) {
+        let ver = crate::gfx::render2d_kernel::FONTS_GEN.load(Ordering::Relaxed);
+        for r in SHELL.lock().take_damage(ver) {
+            crate::gui::damage::rect(r);
+        }
+    }
+    acted
 }
 
 /// Once after a start, to a user signed in on a PC on no network, with a
