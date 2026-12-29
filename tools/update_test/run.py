@@ -15,6 +15,11 @@ HTTPS server on this machine. BUILDS is what build.sh made.
   f8        F8 at the start that would install it, and at the new build's first
   disk      UPDATE <disk> onto a disk that was updated online before
   cuts      the power goes at random moments while the update is put in place
+  signed    an installed VEILOS with no key takes the first signed release and is
+            updated; from then on unsigned, altered, wrongly signed and
+            expired ones are refused, and the next signed one is installed
+  github    the real release, from GitHub, as an installed VEILOS gets it (needs
+            the internet without a proxy between: CI has it)
   full      no room to download; and the disk filled once it was ready
   settings  the update started from Settings (pictures to look at)
 
@@ -40,6 +45,7 @@ import time
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 OVMF = "/usr/share/ovmf/OVMF.fd"
 OLD, NEW = ("aaaaaaa", 1700000000, "2023-11-14"), ("bbbbbbb", 1800000000, "2027-01-15")
+SIGNED2 = ("eeeeeee", 1900000000, "2030-03-17")
 PANICS, STALLS = ("ccccccc", 1800000000, "2027-01-15"), ("ddddddd", 1800000000, "2027-01-15")
 KEYS = {" ": "spc", ".": "dot", "/": "slash", "-": "minus"}
 ACCOUNTS = ("/etc/users2.vdb", "/etc/users2.bak", "/etc/owners.vdb", "/etc/owners.bak")
@@ -369,6 +375,28 @@ class Test:
         self.server.files = {n: open(os.path.join(out, n), "rb").read() for n in os.listdir(out)}
         self.package = "VEILOS-update-%s.zip" % who[0]
 
+    # Keys: build.sh's root key, and release keys made here.
+    def key(self, name, root=None, days=365):
+        """A release key `name`, approved by `root` (else the test's)."""
+        k = lambda n: os.path.join(self.work, name + n)
+        tool = [sys.executable, REPO + "/tools/release_key.py"]
+        if root:
+            sh(*tool, "root", k(".root.pem"), "--root-key", k(".root"))
+            pem, pub = k(".root.pem"), k(".root")
+        else:
+            pem, pub = os.path.join(self.builds, "keys/root.pem"), os.path.join(self.builds, "keys/root.txt")
+        sh(*tool, "release", pem, k(".pem"), "--days=%d" % days, "--approval", k(".approval"), "--root-key", pub)
+
+    def sign(self, key, manifest):
+        """`manifest`'s signature, as CI makes it."""
+        path = os.path.join(self.work, "sign", "VEILOS-update.txt")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "wb").write(manifest)
+        k = os.path.join(self.work, key)
+        subprocess.run([sys.executable, REPO + "/tools/release_key.py", "sign", path, "--approval", k + ".approval"], check=True,
+                       stdout=subprocess.DEVNULL, env={**os.environ, "VEILOS_RELEASE_KEY": open(k + ".pem").read()})
+        return open(path[:-4] + ".sig", "rb").read()
+
     def judge(self, new, slot=NEW[0]):
         """Is the disk wholly the new system, or wholly the old one, the
         people's files as they were and nothing left over?"""
@@ -485,6 +513,86 @@ class Test:
         pc.update("check", "is up to date: bbbbbbb")
         pc.cut()
         self.judge(True)
+
+    def signed(self):
+        s, text, sig = self.server, "VEILOS-update.txt", "VEILOS-update.sig"
+        self.key("right")
+        self.key("stranger", root=True)
+        self.key("expired", days=-1)
+        # What is installed today: no key, so it can't tell, and takes it.
+        self.install()
+        self.release(NEW, "signed")
+        s.files[sig] = self.sign("right", s.files[text])
+        pc = Pc(self, "1")
+        pc.desktop()
+        pc.terminal()
+        self.ready(pc)
+        after = pc.wait("VEILOS was updated from aaaaaaa to bbbbbbb", 400, self.restart(pc))
+        time.sleep(5)
+        print("  taken by a VEILOS from before signing: the first signed release")
+        # From here on it has a key.
+        self.release(SIGNED2, "signed2")
+        right = s.files[text]
+        good = self.sign("right", right)
+        pc.terminal()
+        cases = [("not signed", right, None, "Failed: the release isn't signed, and this VEILOS only takes signed ones"),
+                 ("altered after signing", right.replace(b"date=2030", b"date=2031"), good, "Failed: .*it was changed after it was signed"),
+                 ("signed with a stranger's key", right, self.sign("stranger", right), "Failed: .*didn't approve"),
+                 ("signed with an expired key", right, self.sign("expired", right), "Failed: .*has expired"),
+                 ("an earlier release's signature", right, self.sign("right", right.replace(b"eeeeeee", b"bbbbbbb")), "Failed: .*it was changed after it was signed")]
+        for name, t, g, says in cases:
+            s.files[text] = t
+            s.files.pop(sig, None)
+            if g:
+                s.files[sig] = g
+            pc.update("check", says)
+            print("  refused:", name)
+        s.files[text], s.files[sig] = right, good
+        s.cert = "revoked"
+        pc.update("check", "Failed: no safe connection.*has been revoked")
+        print("  refused: a revoked certificate, signed or not")
+        s.cert = "no-answer"
+        pc.update("check", "eeeeeee .* is available")
+        print("  accepted: signed, though nobody says whether the certificate was revoked")
+        s.cert = "ok"
+        zip_ = s.files[self.package]
+        bad = bytearray(zip_)
+        bad[len(bad) // 2] ^= 1
+        s.files[self.package] = bytes(bad)
+        pc.update("download", "Failed: .*SHA-256 is wrong", 300)
+        print("  refused: a signed release's package, altered")
+        s.files[self.package] = zip_
+        self.ready(pc)
+        after = pc.wait("VEILOS was updated from bbbbbbb to eeeeeee", 400, self.restart(pc))
+        time.sleep(5)
+        pc.picture("updated")
+        pc.cut()
+        self.judge(True, SIGNED2[0])
+
+    def github(self):
+        """No server of ours: /etc/update.conf is left out."""
+        self.adds = [a for a in self.adds if "update.conf" not in a and "update-ca" not in a]
+        self.install("1G")
+        pc = Pc(self, "1")
+        pc.desktop()
+        pc.terminal()
+        at = pc.update("check", r"\[UPDATE\] VEILOS \w+ \(.*\) is available|\[UPDATE\] Failed: .*", 180)
+        said = pc.text()[:at].splitlines()[-1]
+        print("  GitHub's release:", said)
+        if "Failed" in said:
+            raise Bad(said)
+        commit = re.search(r"VEILOS (\w+) \(", said)[1]
+        at = pc.update("download", r"\[UPDATE\] VEILOS \w+ \(.*\) is ready|\[UPDATE\] Failed: .*", 600)
+        if "Failed" in pc.text()[:at].splitlines()[-1]:
+            raise Bad(pc.text()[:at].splitlines()[-1])
+        pc.update("apply", "is installed when VEILOS next starts", 30)
+        after = self.restart(pc)
+        pc.wait("VEILOS was updated from aaaaaaa to " + commit, 500, after)
+        time.sleep(5)
+        pc.picture("updated")
+        pc.cut()
+        if self.disk.names("/boot") != {commit}:
+            raise Bad("/boot has %s" % self.disk.names("/boot"))
 
     def fails(self, pc, after, why):
         """The new build has had its try: the old one is back, and isn't
