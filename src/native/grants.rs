@@ -119,7 +119,7 @@ fn wipe_secrets(proc: &Process) -> u64 {
     }
     let offset = crate::mm::memory::get_phys_mem_offset().as_u64();
     let mut wiped = 0u64;
-    crate::mm::address_space::with(proc.cr3, || {
+    proc.in_memory(|| {
         for &(a, b) in &ranges {
             let mut page = a & !0xFFF;
             while page < b {

@@ -202,7 +202,7 @@ pub fn bad_handle(proc: &Process, id: u32, a0: u64, a1: u64) -> bool {
     }
     let h = match id {
         sys::NT_CLOSE | sys::NT_READ_FILE | sys::NT_WRITE_FILE | sys::NT_SET_EVENT | sys::NT_RESET_EVENT | sys::NT_WAIT_FOR_SINGLE_OBJECT
-        | sys::NT_RELEASE_SEMAPHORE | sys::NT_QUERY_INFORMATION_FILE | sys::NT_SET_INFORMATION_FILE | sys::NT_MAP_VIEW_OF_SECTION
+        | sys::NT_RELEASE_SEMAPHORE | sys::NT_QUERY_INFORMATION_FILE | sys::NT_SET_INFORMATION_FILE | sys::NT_MAP_VIEW_OF_SECTION | sys::NT_MAP_VIEW_OF_SECTION_EX
         | sys::NT_QUERY_INFORMATION_PROCESS | sys::NT_TERMINATE_PROCESS | sys::NT_RESUME_THREAD | sys::NT_SUSPEND_THREAD => a0,
         sys::NT_DUPLICATE_OBJECT if a0 == nt_abi::CURRENT_PROCESS => a1,
         _ => return false,

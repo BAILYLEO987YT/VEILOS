@@ -277,6 +277,8 @@ pub unsafe extern "system" fn LoadLibraryExW(name: *const u16, _file: Handle, fl
         fail(s);
         return 0;
     }
+    // Whoever asked to hear of DLLs (LdrRegisterDllNotification).
+    unsafe { crate::LdrVeilDllsLoaded() };
     // DllMain (and TLS callbacks) of what was just loaded, dependencies first.
     for call in &inits[..count as usize] {
         let entry: DllEntry = unsafe { core::mem::transmute(call.routine as usize) };

@@ -280,8 +280,8 @@ pub extern "win64" fn MmUnlockPages(mdl: *mut u8) {
     }
 }
 
-/// Pages a driver mapped into a program: user VA -> (address space, pages).
-static USER_MAPS: Mutex<BTreeMap<u64, (u64, u64)>> = Mutex::new(BTreeMap::new());
+/// Pages a driver mapped into a program: user VA -> (the program, pages).
+static USER_MAPS: Mutex<BTreeMap<u64, (alloc::sync::Weak<crate::sched::process::Process>, u64)>> = Mutex::new(BTreeMap::new());
 
 /// UserMode: the MDL's pages in the current program's address space (the
 /// program whose request the driver is serving), writable, not executable.
@@ -308,7 +308,7 @@ pub fn map_pfns_into_program(pfns: &[u64], writable: bool, cache: u32) -> Option
     if writable {
         flags |= PageTableFlags::WRITABLE;
     }
-    let ok = crate::mm::address_space::with(proc.cr3, || {
+    let ok = proc.in_memory(|| {
         let mut mapper = unsafe { crate::mm::memory::get_mapper() };
         let mut frames = crate::mm::memory::GlobalFrameAllocator;
         pfns.iter().enumerate().all(|(i, &pfn)| {
@@ -317,26 +317,26 @@ pub fn map_pfns_into_program(pfns: &[u64], writable: bool, cache: u32) -> Option
             crate::mm::memory::map_page_checked(page, frame, flags, &mut mapper, &mut frames).is_ok()
         })
     });
-    if !ok {
+    if ok != Some(true) {
         proc.vad.lock().forget(base);
         return None;
     }
-    locked(|| USER_MAPS.lock().insert(base, (proc.cr3, n)));
+    locked(|| USER_MAPS.lock().insert(base, (alloc::sync::Arc::downgrade(&proc), n)));
     Some(base)
 }
 
 /// Undo `map_into_program`; false if `va` isn't one of its mappings.
 pub fn unmap_from_program(va: u64) -> bool {
     let base = va & !0xFFF;
-    let Some((cr3, n)) = locked(|| USER_MAPS.lock().remove(&base)) else { return false };
+    let Some((proc, n)) = locked(|| USER_MAPS.lock().remove(&base)) else { return false };
+    // (If the program has ended, they went with its page tables.)
+    let Some(proc) = proc.upgrade() else { return true };
     // The driver may give the pages to someone else as soon as this returns.
-    crate::mm::address_space::with(cr3, || {
+    proc.in_memory(|| {
         unmap(base, n);
-        let _ = crate::mm::address_space::flush_everywhere(cr3);
+        let _ = crate::mm::address_space::flush_everywhere(proc.cr3);
     });
-    if let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active().filter(|p| p.cr3 == cr3) {
-        proc.vad.lock().forget(base);
-    }
+    proc.vad.lock().forget(base);
     true
 }
 
