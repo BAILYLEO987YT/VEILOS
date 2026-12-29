@@ -1,5 +1,7 @@
 #!/bin/sh
-# Build the W82 test, inst1.exe (installs a program with its installer,
+# Build the W82 tests: wx1.exe (memory that is writable and
+# executable, and files that go at the next start), inst2.exe (does the steps it is given: run a program,
+# look for files and registry values) and inst1.exe (installs a program with its installer,
 # runs it, and uninstalls it), and copy it to
 # storage/tests. Needs clang, lld-link and llvm-dlltool only: it uses no C
 # runtime and no SDK. Run from anywhere.
@@ -18,7 +20,7 @@ dll() {
         *) echo kernel32 ;;
     esac
 }
-for t in inst1; do
+for t in inst1 inst2 wx1; do
     mkdir -p "build/$t"
     rm -f "build/$t"/*
     for f in $(sed -n 's/^ *IMP [^(]*[ *]\([A-Za-z0-9_]*\)(.*/\1/p' $t.c); do

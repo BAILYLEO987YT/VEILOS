@@ -31,3 +31,4 @@ pub mod exec;
 pub mod sys;
 pub mod userland;
 pub mod hal;
+pub mod msi;

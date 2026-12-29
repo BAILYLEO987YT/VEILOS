@@ -124,6 +124,7 @@ void start(void) {
         put(put(end, L" "), a[6]);
         r = run(command, "uninstalls");
         check("the uninstaller ends well", r == 0, r);
+        if (r) log_of();
         for (int i = 0; i < 60 && there(a[3]); i++) Sleep(500);
         check("the program is gone", !there(program), 0);
         check("and its folder", !there(a[3]), 0);

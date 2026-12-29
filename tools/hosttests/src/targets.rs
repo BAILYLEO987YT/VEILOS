@@ -30,6 +30,9 @@ pub static TARGETS: &[Target] = &[
     Target { name: "wpa", files: &["src/drivers/net/wpa.rs"], run: wpa, seeds: wpa_seeds, words: &[], max_len: 1 << 11, fixed: false },
     Target { name: "sbc", files: &["src/drivers/usb/sbc.rs"], run: sbc, seeds: || vec![[&[2, 1, 0, 53][..], &[0x55; 512]].concat(), vec![0, 0, 1, 250]], words: &[], max_len: 1 << 11, fixed: false },
     Target { name: "pci", files: &["src/hal/pci.rs"], run: pci, seeds: pci_seeds, words: &[], max_len: 1 << 13, fixed: true },
+    Target { name: "cab", files: &["win32/msi/src/cab.rs", "win32/msi/src/huffman.rs", "win32/msi/src/lzx.rs", "win32/msi/src/mszip.rs"], run: crate::msi::cabinet, seeds: || vec![crate::msi::lzx_cabinet().0], words: &["MSCF", "CK"], max_len: 1 << 13, fixed: true },
+    Target { name: "msi", files: &["win32/msi/src/cfb.rs", "win32/msi/src/table.rs"], run: crate::msi::package, seeds: || vec![crate::msi::SMALL.to_vec()], words: &[], max_len: 1 << 15, fixed: true },
+    Target { name: "condition", files: &["win32/msi/src/expr.rs"], run: crate::msi::condition, seeds: || vec![b"NOT (A>=1 OR [N]=\"b\") AND &F=3".to_vec(), b"{[[N]] [#f] [$C] [%P]}[\\[]x[~]".to_vec()], words: &["AND ", "(", "[", "{", "><", "\""], max_len: 1 << 12, fixed: false },
 ];
 
 /// Kernel files another open pull request is changing, and which: what is

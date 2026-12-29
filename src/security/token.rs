@@ -416,7 +416,7 @@ impl Token {
     }
 
     /// Does it have an administrator's groups (`raise`)?
-    fn raised(&self) -> bool {
+    pub fn raised(&self) -> bool {
         self.groups.iter().any(|(g, how)| *g == administrators() && how & GROUP_DENY_ONLY == 0)
     }
 

@@ -296,8 +296,8 @@ pub fn user_may_change(path: &str, deleting: bool) -> bool {
 // Every program made with Delphi has such memory, for its windows' procedures,
 // Inno Setup's installers among them. It gives a program nothing new: writing
 // code and then making it executable (RW, then RX) is allowed. An instruction
-// that writes to the page it's on faults, and mapping a section so answers
-// STATUS_DYNAMIC_CODE_BLOCKED, as Windows' Arbitrary Code Guard does. Programs
+// that writes to the page it's on is let do that alone. Mapping a section so
+// answers STATUS_DYNAMIC_CODE_BLOCKED, as Windows' Arbitrary Code Guard does. Programs
 // that generate code at run time (JavaScript, Java and .NET runtimes,
 // browsers) are exempt: a built-in list, and /etc/wx-exempt.txt (one program
 // name per line; /etc changes only by root's programs). So is every program
