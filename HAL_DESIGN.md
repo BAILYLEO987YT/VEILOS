@@ -119,6 +119,13 @@ Two things the hardware asks for. The Dell's firmware gives the controller's BAR
 through the chipset's GPIO pins, for which there's no driver, so a thread asks it every 10 ms while
 it's touched and every 40 ms otherwise.
 
+That thread is started with `kthread::spawn_prompt`, so a CPU with nothing to do takes it over when its
+own is busy. Before 2026-12-29 it stayed on the last CPU, where installing and `UPDATE <disk>` copy
+files: measured in QEMU with a disk that writes 10 MB/s, it waited up to 1.4 s for a turn, and the
+pointer didn't move until the copying was done. It waits 25 ms at most in the same copy now. Time spent
+waiting for the CPU no longer counts as the controller failing either, and a touchpad that was given up
+is tried again (after 2 s, then twice as long each time) unless it works as a PS/2 mouse.
+
 The host tests run all but the thread against a made-up controller and touchpad
 (`tools/hosttests/tests/touchpad.rs`), and fuzz what a touchpad may say (`touchpad`). QEMU has no such
 controller. Not yet tried on the laptop. Not done: gestures with three fingers, pinching, sideways
