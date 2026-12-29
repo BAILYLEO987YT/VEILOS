@@ -71,10 +71,18 @@ fn add(item: Item) {
     }
     items.list[n] = item;
     items.n = n + 1;
+    drop(items);
+    crate::gui::pace::wake();
 }
 
 pub fn all() {
     ALL.store(true, Ordering::Release);
+    crate::gui::pace::wake();
+}
+
+/// Something is to be drawn (true if that can't be told now).
+pub fn waiting() -> bool {
+    ALL.load(Ordering::Acquire) || ITEMS.try_lock().is_none_or(|i| i.n > 0)
 }
 
 pub fn window(id: u32) {

@@ -546,6 +546,7 @@ impl LogicalNic {
                     }
                 }
                 if f[..6] == m.mac.0 {
+                    crate::gui::pace::traffic();
                     f[..6].copy_from_slice(&self.mac.0);
                 }
                 self.rx_queue.push_back(p);
@@ -556,6 +557,10 @@ impl LogicalNic {
     fn transmit(&mut self, frame: &mut [u8]) {
         if frame.len() < 14 {
             return;
+        }
+        // To one PC, not to all: its answer is to be seen at once.
+        if frame[0] & 1 == 0 {
+            crate::gui::pace::traffic();
         }
         let arp = frame[12..14] == [8, 6] && frame.len() >= 42;
         let from = if arp {
