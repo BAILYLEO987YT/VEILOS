@@ -330,3 +330,18 @@ pub unsafe extern "system" fn SafeArrayPutElement(a: *mut SafeArray, indices: *c
         e
     }
 }
+
+/// Where an element is.
+#[no_mangle]
+pub unsafe extern "system" fn SafeArrayPtrOfIndex(a: *mut SafeArray, indices: *const i32, out: *mut *mut u8) -> i32 {
+    if a.is_null() || indices.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    match unsafe { SafeArray::at(a, indices) } {
+        Some(p) => {
+            unsafe { *out = p };
+            0
+        }
+        None => DISP_E_BADINDEX,
+    }
+}

@@ -15,6 +15,7 @@
 
 extern crate alloc;
 
+mod curves;
 mod dib;
 #[path = "../../dllrt.rs"]
 mod dllrt;

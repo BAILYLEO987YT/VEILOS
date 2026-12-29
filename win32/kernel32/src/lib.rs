@@ -62,6 +62,7 @@ mod time;
 mod umd;
 mod util;
 mod uuid;
+mod variant;
 mod wait;
 mod watch;
 
@@ -108,6 +109,7 @@ unsafe extern "system" {
                                        restart: u8) -> NtStatus;
     pub(crate) fn NtQueryAttributesFile(attrs: *const ObjectAttributes, info: *mut u8) -> NtStatus;
     pub(crate) fn NtDeleteFile(attrs: *const ObjectAttributes) -> NtStatus;
+    pub(crate) fn VeilAtRestart(from: *const ObjectAttributes, to: *const ObjectAttributes, replace: u32) -> NtStatus;
     pub(crate) fn NtLockFile(file: Handle, event: Handle, apc: usize, context: usize, iosb: *mut IoStatusBlock, from: *const i64, len: *const i64, key: u32, now: u8, exclusive: u8) -> NtStatus;
     pub(crate) fn NtUnlockFile(file: Handle, iosb: *mut IoStatusBlock, from: *const i64, len: *const i64, key: u32) -> NtStatus;
     pub(crate) fn NtFlushBuffersFile(file: Handle, iosb: *mut IoStatusBlock) -> NtStatus;

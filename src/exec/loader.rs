@@ -100,6 +100,8 @@ pub struct LaunchOptions {
     /// Its priority class (nt_abi::priority; 0: normal).
     pub priority_class: u8,
     pub parent_pid: u32,
+    /// Its token says its user is an administrator, if they are one.
+    pub as_admin: bool,
     /// The caller's handles, copied to the same values (bInheritHandles).
     pub inherited: Option<crate::nt::objects::HandleTable>,
     /// STARTUPINFO's dwFlags and lpReserved2 bytes, for GetStartupInfo.
@@ -487,6 +489,9 @@ fn load_and_spawn_pe_inner(
     {
         let parent = (options.parent_pid != 0).then(|| PROCESSOR.lock().find(options.parent_pid)).flatten();
         crate::security::token::start(&process_inner, options.token.clone(), parent.as_deref());
+        if options.as_admin || linker.wants_admin {
+            crate::security::token::raise(&process_inner);
+        }
         options.mitigations.apply(&process_inner);
     }
     if options.kernel.is_some() {
@@ -708,6 +713,8 @@ fn load_and_spawn_pe_inner(
         let vars = [
             String::from("ALLUSERSPROFILE=C:\\ProgramData"),
             alloc::format!("APPDATA={}\\AppData\\Roaming", home),
+            String::from("CommonProgramFiles=C:\\Program Files\\Common Files"),
+            String::from("CommonProgramW6432=C:\\Program Files\\Common Files"),
             String::from("COMPUTERNAME=VEILOS"),
             String::from("ComSpec=C:\\cmd.exe"),
             String::from("HOMEDRIVE=C:"),
@@ -718,7 +725,11 @@ fn load_and_spawn_pe_inner(
             String::from("Path=C:\\SYSTEM;C:\\"),
             String::from("PATHEXT=.COM;.EXE;.BAT;.CMD"),
             String::from("PROCESSOR_ARCHITECTURE=AMD64"),
+            String::from("ProgramData=C:\\ProgramData"),
+            String::from("ProgramFiles=C:\\Program Files"),
+            String::from("ProgramW6432=C:\\Program Files"),
             String::from("PROMPT=$P$G"),
+            String::from("PUBLIC=C:\\ProgramData\\Public"),
             String::from("SystemDrive=C:"),
             String::from("SystemRoot=C:\\"),
             String::from("TEMP=C:\\tmp"),

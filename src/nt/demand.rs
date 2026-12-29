@@ -52,6 +52,9 @@ const USER: PageTableFlags = PageTableFlags::PRESENT.union(PageTableFlags::USER_
 pub const OWNED: PageTableFlags = PageTableFlags::BIT_9;
 /// And: the next touch raises STATUS_GUARD_PAGE_VIOLATION and clears this.
 const GUARDED: PageTableFlags = PageTableFlags::BIT_10;
+/// And: the program was given both writing and running here, and has one of
+/// them at a time (`Space::either`). The other's fault swaps them (`swap`).
+pub const EITHER: PageTableFlags = PageTableFlags::BIT_11;
 
 /// An image at one place in memory, for every process that has it there: its
 /// pages as they are before a program changes them, relocated.
@@ -217,6 +220,9 @@ struct Space {
     up_front: AtomicBool,
     /// Bring in everything there is at the next fault.
     pending: AtomicBool,
+    /// Memory asked for as writable and executable is only ever one of them
+    /// at a time (W^X, security/mode.rs).
+    either: AtomicBool,
     /// Pages brought in by a fault (a program's touch, or the kernel's on
     /// its behalf), not by bringing everything in.
     faults: AtomicU64,
@@ -285,6 +291,12 @@ fn space(cr3: u64) -> Arc<Space> {
 
 fn current() -> Option<Arc<Space>> {
     SPACES.lock().get(&address_space::active()).cloned()
+}
+
+/// From now on, memory of the address space at `cr3` that's to be writable and
+/// executable is one of them at a time, whichever it's used for.
+pub fn set_either(cr3: u64) {
+    space(cr3).either.store(true, Ordering::Release);
 }
 
 /// Memory comes up front in the address space at `cr3`, or no longer
@@ -598,9 +610,13 @@ fn take_batch(cr3: u64, start: u64, end: u64, owned_only: bool) -> Option<u64> {
 // range is whole pages inside one private allocation.
 
 /// The entry flags for a page with `protect`. A page that can't be touched
-/// for now keeps its place in the tables, without PRESENT.
-fn entry_flags(protect: u32) -> PageTableFlags {
-    let flags = crate::nt::memory::nt_protect_to_page_flags(protect);
+/// for now keeps its place in the tables, without PRESENT. One of `s` that may
+/// be written to and run starts out writable: code is written before it's run.
+fn entry_flags(s: &Space, protect: u32) -> PageTableFlags {
+    let mut flags = crate::nt::memory::nt_protect_to_page_flags(protect);
+    if flags.contains(PageTableFlags::WRITABLE) && !flags.contains(PageTableFlags::NO_EXECUTE) && s.either.load(Ordering::Acquire) {
+        flags |= PageTableFlags::NO_EXECUTE | EITHER;
+    }
     if protect & crate::nt::memory::PAGE_GUARD != 0 {
         return (flags - PageTableFlags::PRESENT) | GUARDED;
     }
@@ -609,8 +625,8 @@ fn entry_flags(protect: u32) -> PageTableFlags {
 
 /// Give the pages already in [start, end) the protection `protect`, on every
 /// CPU. The caller holds the space's `private` lock.
-fn set_entries(cr3: u64, start: u64, end: u64, protect: u32) {
-    let flags = entry_flags(protect);
+fn set_entries(s: &Space, cr3: u64, start: u64, end: u64, protect: u32) {
+    let flags = entry_flags(s, protect);
     let mut changed = false;
     address_space::for_each_large(cr3, start, end, |_, e| {
         // Only one wholly in the range, and never without PRESENT (`split`).
@@ -662,7 +678,7 @@ pub fn commit(start: u64, end: u64, protect: u32) -> bool {
     }
     note(&s, 'C', start, end, protect);
     runs.set(start, end, protect);
-    set_entries(cr3, start, end, protect);
+    set_entries(&s, cr3, start, end, protect);
     drop(runs);
     if s.up_front.load(Ordering::Acquire) {
         bring_in_range(&s, start, end); // What doesn't fit comes in on demand.
@@ -685,7 +701,7 @@ pub fn commit_now(start: u64, end: u64, protect: u32, large: bool) -> Option<u64
             return None;
         }
         runs.set(start, end, protect);
-        let flags = entry_flags(protect) | OWNED;
+        let flags = entry_flags(&s, protect) | OWNED;
         let mut at = start.next_multiple_of(LARGE);
         while large && at + LARGE <= end {
             let Some(phys) = memory::allocate_large_frames() else { break };
@@ -725,7 +741,8 @@ pub fn commit_now(start: u64, end: u64, protect: u32, large: bool) -> Option<u64
 /// for a page table; nothing a program sees has changed then.
 #[must_use]
 pub fn split(start: u64, end: u64, protect: Option<u32>) -> bool {
-    let all = protect.is_some_and(|p| !entry_flags(p).contains(PageTableFlags::PRESENT));
+    let Some(s) = current() else { return true };
+    let all = protect.is_some_and(|p| !entry_flags(&s, p).contains(PageTableFlags::PRESENT));
     let mut which: Vec<u64> = Vec::new();
     address_space::for_each_large(address_space::active(), start, end, |at, _| {
         if all || at < start || at + memory::LARGE_PAGE > end {
@@ -735,7 +752,6 @@ pub fn split(start: u64, end: u64, protect: Option<u32>) -> bool {
     if which.is_empty() {
         return true;
     }
-    let Some(s) = current() else { return false };
     let _entries = s.private.lock();
     which.iter().all(|&at| memory::split_large(at).is_ok())
 }
@@ -755,7 +771,7 @@ pub fn revoke_writable_code() -> Vec<(u64, u64)> {
         if protect & 0xFF == crate::nt::objects::PAGE_EXECUTE_RW {
             let new = protect & !0xFF | crate::nt::memory::PAGE_EXECUTE_READ;
             runs.set(start, end, new);
-            set_entries(address_space::active(), start, end, new);
+            set_entries(&s, address_space::active(), start, end, new);
             changed.push((start, end));
         }
     }
@@ -783,7 +799,7 @@ pub fn protect(start: u64, end: u64, new: u32) -> Option<u32> {
     }
     runs.set(start, end, new);
     note(&s, 'P', start, end, new);
-    set_entries(address_space::active(), start, end, new);
+    set_entries(&s, address_space::active(), start, end, new);
     Some(old)
 }
 
@@ -883,7 +899,7 @@ pub fn protect_mapped(start: u64, end: u64, new: u32, image: bool) -> bool {
         PAGE_EXECUTE_WRITECOPY => new & !0xFF | 0x40,
         _ => new,
     };
-    set_entries(cr3, start, end, new);
+    set_entries(&s, cr3, start, end, new);
     true
 }
 
@@ -957,6 +973,118 @@ pub fn touch(addr: u64, take_guard: bool) -> Touch {
     t
 }
 
+/// A page that may be written to and run, one at a time, was used the other
+/// way (`run`: an instruction was fetched from it; else it was written to), by
+/// the instruction at `rip`: make it that way, on every CPU. True: go on.
+/// False: it's not such a page, or the instruction writes to the page it's on,
+/// which needs both at once.
+pub fn swap(addr: u64, run: bool, rip: u64) -> bool {
+    /// No instruction is longer.
+    const LONGEST: u64 = 15;
+    if addr >= memory::USER_HALF_END {
+        return false;
+    }
+    let page = addr & !(PAGE - 1);
+    if !run && rip < page + PAGE && rip.saturating_add(LONGEST) > page {
+        return false;
+    }
+    let Some(s) = current() else { return false };
+    let cr3 = address_space::active();
+    let _entries = s.private.lock();
+    let swapped = |flags: PageTableFlags| {
+        flags.contains(PageTableFlags::PRESENT | EITHER).then(|| {
+            if run { flags - PageTableFlags::WRITABLE - PageTableFlags::NO_EXECUTE } else { flags | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE }
+        })
+    };
+    let mut done = false;
+    let mut turn = |e: &mut PageTableEntry| {
+        if let Some(new) = swapped(e.flags()) {
+            e.set_flags(new);
+            done = true;
+        }
+    };
+    address_space::for_each_large(cr3, page, page + PAGE, |_, e| turn(e));
+    address_space::for_each_entry(cr3, page, page + PAGE, |_, e| {
+        turn(e);
+        true
+    });
+    if done {
+        let _ = address_space::flush_everywhere(cr3);
+    }
+    done
+}
+
+/// Instructions writing to the page they're on, which can't be run and written
+/// to at different times: the thread, the page, and whether the program was
+/// single-stepping itself. The page is both for that instruction only.
+static STEPS: Mutex<Vec<(u32, u64, bool)>> = Mutex::new(Vec::new());
+static STEPPING: AtomicU64 = AtomicU64::new(0);
+const TRAP: u64 = 0x100;
+
+/// The other case `swap` answers false for: the instruction at `rip` writes to
+/// `addr` on its own page. It's let do so, and stops after (`stepped`).
+pub fn step(addr: u64, rip: u64, rflags: &mut u64) -> bool {
+    let page = addr & !(PAGE - 1);
+    if addr >= memory::USER_HALF_END || rip >= page + PAGE || rip.saturating_add(15) <= page {
+        return false;
+    }
+    let Some(s) = current() else { return false };
+    let cr3 = address_space::active();
+    let tid = unsafe { (*crate::sched::kthread::current_user()).tid };
+    let _entries = s.private.lock();
+    let mut done = false;
+    let mut turn = |e: &mut PageTableEntry| {
+        if e.flags().contains(PageTableFlags::PRESENT | EITHER) {
+            e.set_flags((e.flags() | PageTableFlags::WRITABLE) - PageTableFlags::NO_EXECUTE);
+            done = true;
+        }
+    };
+    address_space::for_each_large(cr3, page, page + PAGE, |_, e| turn(e));
+    address_space::for_each_entry(cr3, page, page + PAGE, |_, e| {
+        turn(e);
+        true
+    });
+    if !done {
+        return false;
+    }
+    let _ = address_space::flush_everywhere(cr3);
+    let mut steps = STEPS.lock();
+    // (Its write may go over into the next page, which it's on too.)
+    if !steps.iter().any(|&(t, p, _)| (t, p) == (tid, page)) {
+        let own = steps.iter().find(|s| s.0 == tid).map_or(*rflags & TRAP != 0, |s| s.2);
+        steps.push((tid, page, own));
+        STEPPING.store(steps.len() as u64, Ordering::Release);
+    }
+    *rflags |= TRAP;
+    true
+}
+
+/// The running thread stopped after an instruction, or before it was done
+/// (another fault of its). True: only `step` had it stop.
+pub fn stepped(rflags: &mut u64) -> bool {
+    if STEPPING.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let tid = unsafe { (*crate::sched::kthread::current_user()).tid };
+    let mut own = None;
+    loop {
+        let page = {
+            let mut steps = STEPS.lock();
+            let Some(i) = steps.iter().position(|s| s.0 == tid) else { break };
+            let (_, page, was) = steps.swap_remove(i);
+            STEPPING.store(steps.len() as u64, Ordering::Release);
+            own = Some(was);
+            page
+        };
+        swap(page, true, 0);
+    }
+    let Some(own) = own else { return false };
+    if !own {
+        *rflags &= !TRAP;
+    }
+    !own
+}
+
 /// `touch` for the page at `page` of `s`, the active address space; and
 /// whether this call is what brought it in.
 fn bring_in(s: &Space, page: u64, take_guard: bool) -> (Touch, bool) {
@@ -986,7 +1114,7 @@ fn bring_in(s: &Space, page: u64, take_guard: bool) -> (Touch, bool) {
                 runs.set(page, page + PAGE, protect & !crate::nt::memory::PAGE_GUARD);
                 return (Touch::Guard, false);
             }
-            let flags = entry_flags(protect);
+            let flags = entry_flags(s, protect);
             if !flags.contains(PageTableFlags::PRESENT) {
                 return REFUSED;
             }

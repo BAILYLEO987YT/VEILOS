@@ -266,7 +266,8 @@ pub fn user_ptr_writable(ptr: u64, len: usize) -> bool {
     let mut addr = ptr & !0xFFF;
     while addr < end {
         use x86_64::structures::paging::PageTableFlags as F;
-        if !page_has(addr, offset, F::USER_ACCESSIBLE | F::WRITABLE) {
+        // (One that's being run, and may be written to instead, turns.)
+        if !page_has(addr, offset, F::USER_ACCESSIBLE | F::WRITABLE) && !crate::nt::demand::swap(addr, false, 0) {
             return false;
         }
         addr += 4096;

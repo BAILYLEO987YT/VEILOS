@@ -2048,3 +2048,27 @@ pub fn drag(hwnd: Hwnd, hit: u32) {
     }
     send(root, WM_EXITSIZEMOVE, 0, 0);
 }
+
+/// Shows (`show`) or hides the popups that belong to `owner`: only those this
+/// hid come back.
+#[no_mangle]
+pub extern "system" fn ShowOwnedPopups(owner: Hwnd, show: Bool) -> Bool {
+    static HIDDEN: crate::dllrt::Lock<Vec<Hwnd>> = crate::dllrt::Lock::new(Vec::new());
+    const SW_HIDE: i32 = 0;
+    const SW_SHOWNA: i32 = 8;
+    if IsWindow(owner) == 0 {
+        return 0;
+    }
+    let owned: Vec<Hwnd> = state().windows.iter().filter(|w| w.parent == 0 && w.owner == owner && !w.destroying).map(|w| w.hwnd).collect();
+    for h in owned {
+        let was_hidden = HIDDEN.lock().contains(&h);
+        if show == 0 && IsWindowVisible(h) != 0 {
+            HIDDEN.lock().push(h);
+            ShowWindow(h, SW_HIDE);
+        } else if show != 0 && was_hidden {
+            HIDDEN.lock().retain(|&w| w != h);
+            ShowWindow(h, SW_SHOWNA);
+        }
+    }
+    1
+}

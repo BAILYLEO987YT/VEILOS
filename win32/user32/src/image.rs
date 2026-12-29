@@ -868,3 +868,35 @@ pub extern "system" fn ShowCursor(show: Bool) -> i32 {
     count
 }
 
+
+/// CreateIcon: the AND mask's bits and the picture's, `bpp` deep, both from
+/// the top.
+#[no_mangle]
+pub unsafe extern "system" fn CreateIcon(_module: u64, w: i32, h: i32, planes: u8, bpp: u8, and: *const u8, xor: *const u8) -> u64 {
+    if w <= 0 || h <= 0 || and.is_null() || xor.is_null() {
+        return 0;
+    }
+    let mono = planes as u32 * bpp as u32 == 1;
+    let (mask, color) = unsafe {
+        if mono {
+            let row = (w as usize).div_ceil(16) * 2 * h as usize;
+            let mut both = core::slice::from_raw_parts(and, row).to_vec();
+            both.extend_from_slice(core::slice::from_raw_parts(xor, row));
+            (CreateBitmap(w, 2 * h, 1, 1, both.as_ptr()), 0)
+        } else {
+            (CreateBitmap(w, h, 1, 1, and), CreateBitmap(w, h, planes as u32, bpp as u32, xor))
+        }
+    };
+    let mut info = [0u8; 32];
+    info[0..4].copy_from_slice(&1u32.to_le_bytes());
+    info[16..24].copy_from_slice(&mask.to_le_bytes());
+    info[24..32].copy_from_slice(&color.to_le_bytes());
+    let icon = unsafe { CreateIconIndirect(info.as_ptr()) };
+    unsafe {
+        DeleteObject(mask);
+        if color != 0 {
+            DeleteObject(color);
+        }
+    }
+    icon
+}

@@ -197,6 +197,7 @@ timer!(timer, TIMER, interrupts::timer_interrupt_handler);
 timer!(ap_timer, AP_TIMER, interrupts::ap_timer_interrupt_handler);
 
 entry!(divide_error, 0, interrupts::divide_error_handler, no_error);
+entry!(debug, 1, interrupts::debug_handler, no_error);
 entry!(breakpoint, 3, interrupts::breakpoint_handler, no_error);
 entry!(overflow, 4, interrupts::overflow_handler, no_error);
 entry!(invalid_opcode, 6, interrupts::invalid_opcode_handler, no_error);
@@ -261,6 +262,7 @@ unsafe extern "C" fn common_entry() {
 
 const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
 const STATUS_BREAKPOINT: u32 = 0x8000_0003;
+const STATUS_SINGLE_STEP: u32 = 0x8000_0004;
 const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
 const STATUS_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
 const STATUS_PRIVILEGED_INSTRUCTION: u32 = 0xC000_0096;
@@ -284,6 +286,7 @@ fn describe(t: &Trap, fx: &[u8; 512]) -> (u32, u64, [u64; 2], u32) {
     let rip = t.rip;
     match t.vector {
         0 => (STATUS_INTEGER_DIVIDE_BY_ZERO, rip, [0; 2], 0),
+        1 => (STATUS_SINGLE_STEP, rip, [0; 2], 0),
         3 => (STATUS_BREAKPOINT, rip - 1, [0; 2], 1),
         4 => (STATUS_INTEGER_OVERFLOW, rip, [0; 2], 0),
         6 => (STATUS_ILLEGAL_INSTRUCTION, rip, [0; 2], 0),
@@ -346,6 +349,20 @@ extern "C" fn deliver(r: &mut Registers) {
     crate::arch::smp::user_access_begin();
     // A page that isn't in yet (nt/demand.rs): try again.
     if t.vector == 14 && t.error & 1 == 0 && crate::nt::demand::fault_in(x86_64::registers::control::Cr2::read_raw()) {
+        return;
+    }
+    // One that's written to or run, one at a time, used the other way.
+    if t.vector == 14 && t.error & 1 != 0 && t.error & 0x12 != 0
+        && crate::nt::demand::swap(x86_64::registers::control::Cr2::read_raw(), t.error & 0x10 != 0, t.rip)
+    {
+        return;
+    }
+    // By an instruction on that very page: for as long as it takes.
+    if t.vector == 14 && t.error & 0x13 == 3 && crate::nt::demand::step(x86_64::registers::control::Cr2::read_raw(), t.rip, &mut t.rflags) {
+        return;
+    }
+    // Which it now has; or it ran into something else.
+    if crate::nt::demand::stepped(&mut t.rflags) && t.vector == 1 {
         return;
     }
     let proc = crate::sched::process::PROCESSOR.lock().get_active();

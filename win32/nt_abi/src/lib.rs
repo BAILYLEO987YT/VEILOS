@@ -207,6 +207,7 @@ pub mod status {
     pub const INVALID_PARAMETER: NtStatus = 0xC000_000Du32 as i32;
     pub const END_OF_FILE: NtStatus = 0xC000_0011u32 as i32;
     pub const NO_MEMORY: NtStatus = 0xC000_0017u32 as i32;
+    pub const ELEVATION_REQUIRED: NtStatus = 0xC000_042Cu32 as i32;
     pub const ACCESS_DENIED: NtStatus = 0xC000_0022u32 as i32;
     pub const BUFFER_TOO_SMALL: NtStatus = 0xC000_0023u32 as i32;
     pub const OBJECT_TYPE_MISMATCH: NtStatus = 0xC000_0024u32 as i32;
@@ -660,7 +661,10 @@ pub mod sys {
     pub const NT_MAP_VIEW_OF_SECTION_EX: u32 = BASE + 157;
     /// NtUnmapViewOfSectionEx(process, base, flags).
     pub const NT_UNMAP_VIEW_OF_SECTION_EX: u32 = BASE + 158;
-    pub const END: u32 = BASE + 159;
+    /// VEIL_AT_RESTART(from: attributes*, to: attributes* or 0, replace): when
+    /// the PC next starts, move the file (or delete it, or an empty folder).
+    pub const VEIL_AT_RESTART: u32 = BASE + 159;
+    pub const END: u32 = BASE + 160;
 }
 
 /// VEIL_USER_SENT's ops: SendMessage to another process's window, and the
@@ -1010,6 +1014,10 @@ pub struct ThreadResult {
     pub handle: u64,
     pub tid: u64,
 }
+
+/// In ProcessParams::flags, above Windows' own: the program is to have an
+/// administrator's token (ShellExecute's "runas"), or not to start.
+pub const AS_ADMINISTRATOR: u64 = 1 << 32;
 
 /// VEIL_CREATE_PROCESS's parameters. Strings are NUL-terminated UTF-16
 /// (0: none).

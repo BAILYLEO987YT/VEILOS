@@ -493,3 +493,85 @@ pub extern "system" fn LookupAccountSidW(_system: *const u16, _sid: *const u8, _
 }
 
 
+
+// -----| old string calls |-----
+//
+// Each answers the buffer, or 0 if it can't be read or written (where Windows
+// catches the fault, only a null pointer is caught here).
+
+#[no_mangle]
+pub unsafe extern "system" fn lstrcpyW(to: *mut u16, from: *const u16) -> *mut u16 {
+    if to.is_null() || from.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe { core::ptr::copy(from, to, crate::util::wlen(from) + 1) };
+    to
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn lstrcpyA(to: *mut u8, from: *const u8) -> *mut u8 {
+    if to.is_null() || from.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe { core::ptr::copy(from, to, crate::util::alen(from) + 1) };
+    to
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn lstrcatW(to: *mut u16, from: *const u16) -> *mut u16 {
+    if to.is_null() || from.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe { core::ptr::copy(from, to.add(crate::util::wlen(to)), crate::util::wlen(from) + 1) };
+    to
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn lstrcatA(to: *mut u8, from: *const u8) -> *mut u8 {
+    if to.is_null() || from.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe { core::ptr::copy(from, to.add(crate::util::alen(to)), crate::util::alen(from) + 1) };
+    to
+}
+
+/// At most `cap` characters, the NUL among them; no more of `from` is read.
+#[no_mangle]
+pub unsafe extern "system" fn lstrcpynW(to: *mut u16, from: *const u16, cap: i32) -> *mut u16 {
+    if to.is_null() || from.is_null() {
+        return core::ptr::null_mut();
+    }
+    let mut i = 0;
+    while (i as i64) < cap as i64 - 1 && unsafe { *from.add(i) } != 0 {
+        unsafe { *to.add(i) = *from.add(i) };
+        i += 1;
+    }
+    if cap > 0 {
+        unsafe { *to.add(i) = 0 };
+    }
+    to
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn lstrcpynA(to: *mut u8, from: *const u8, cap: i32) -> *mut u8 {
+    if to.is_null() || from.is_null() {
+        return core::ptr::null_mut();
+    }
+    let mut i = 0;
+    while (i as i64) < cap as i64 - 1 && unsafe { *from.add(i) } != 0 {
+        unsafe { *to.add(i) = *from.add(i) };
+        i += 1;
+    }
+    if cap > 0 {
+        unsafe { *to.add(i) = 0 };
+    }
+    to
+}
+
+/// There are no 32-bit programs, so no folder of their system files: what
+/// Windows answers where that's so.
+#[no_mangle]
+pub extern "system" fn GetSystemWow64DirectoryW(_out: *mut u16, _cap: u32) -> u32 {
+    crate::SetLastError(120); // ERROR_CALL_NOT_IMPLEMENTED
+    0
+}

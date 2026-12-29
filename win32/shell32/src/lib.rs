@@ -1,9 +1,10 @@
 //! VEILOS `shell32.dll`: the shell basics programs reach for (WIN32_DESIGN.md,
 //! G4): the About box, files dropped on a window (WM_DROPFILES), known and
 //! special folders (all in the user's home), ShellExecute for programs,
-//! CommandLineToArgvW, icon extraction, and files and folders as shell items
-//! (item.rs), which IFileOperation moves, copies and deletes (operation.rs). ID
-//! lists aren't here.
+//! CommandLineToArgvW, icon extraction, files and folders as shell items
+//! (item.rs), which IFileOperation moves, copies and deletes (operation.rs),
+//! known folders and ID lists (places.rs), choosing a folder (browse.rs),
+//! shortcuts (shortcut.rs) and opening files (run.rs).
 
 #![no_std]
 
@@ -14,8 +15,12 @@ extern crate alloc;
 mod dllrt;
 #[path = "../../dwrite/src/com.rs"]
 mod com;
+mod browse;
 mod item;
 mod operation;
+mod places;
+mod run;
+mod shortcut;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -37,6 +42,9 @@ unsafe extern "system" {
     fn VeilHomeFolder(out: *mut u16) -> u32;
     fn CoTaskMemAlloc(size: usize) -> *mut u8;
     fn CoTaskMemFree(p: *mut u8);
+    fn CoGetMalloc(context: u32, out: *mut usize) -> HResult;
+    fn CLSIDFromString(text: *const u16, out: *mut [u8; 16]) -> HResult;
+    fn CheckTokenMembership(token: u64, sid: *const u8, member: *mut Bool) -> Bool;
     fn GetLastError() -> u32;
     fn LocalAlloc(flags: u32, size: usize) -> *mut u8;
     fn GetModuleHandleW(name: *const u16) -> u64;
@@ -244,19 +252,6 @@ fn home(within: &[&str]) -> String {
     path
 }
 
-/// Programs' own data (and what they download) has its folders in the home
-/// folder; every other user folder is the home folder itself. System folders are C:\SYSTEM.
-fn folder_for_csidl(csidl: u32) -> String {
-    match csidl & 0xFF {
-        0x1A => home(&["AppData", "Roaming"]),
-        0x1C => home(&["AppData", "Local"]),
-        0x24 | 0x25 | 0x29 | 0x2A => String::from("C:\\system"), // Windows, System, SystemX86, Program Files ...
-        0x26 | 0x2B => String::from("C:\\"),
-        0x10 | 0x19 => String::from("C:\\desktop"),             // Desktop
-        _ => home(&[]),
-    }
-}
-
 fn copy_path(path: &str, out: *mut u16) {
     let w = wide(path);
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), out, w.len()) };
@@ -267,7 +262,7 @@ pub unsafe extern "system" fn SHGetFolderPathW(_hwnd: Hwnd, csidl: i32, _token: 
     if out.is_null() {
         return E_INVALIDARG;
     }
-    let p = folder_for_csidl(csidl as u32);
+    let p = places::folder(csidl as u32);
     if csidl & 0x8000 != 0 {
         // CSIDL_FLAG_CREATE
         let w = wide(&p);
@@ -295,7 +290,7 @@ pub unsafe extern "system" fn SHGetSpecialFolderPathW(_hwnd: Hwnd, out: *mut u16
     if out.is_null() {
         return 0;
     }
-    copy_path(&folder_for_csidl(csidl as u32), out);
+    copy_path(&places::folder(csidl as u32), out);
     1
 }
 
@@ -305,17 +300,10 @@ pub unsafe extern "system" fn SHGetKnownFolderPath(id: *const [u8; 16], _flags: 
     if out.is_null() {
         return E_INVALIDARG;
     }
-    // FOLDERID_Windows, FOLDERID_System, FOLDERID_ProgramFiles start
-    // with these bytes; the rest are the user's.
-    let first = if id.is_null() { 0 } else { unsafe { u32::from_le_bytes([(*id)[0], (*id)[1], (*id)[2], (*id)[3]]) } };
-    let p = match first {
-        0xF38BF404 | 0x1AC14E77 | 0x905E63B6 | 0xD65231B0 => String::from("C:\\system"),
-        0xB4BFCC3A => String::from("C:\\desktop"),
-        0x3EB685DB => folder_for_csidl(0x1A), // FOLDERID_RoamingAppData
-        0xF1B32785 => folder_for_csidl(0x1C), // FOLDERID_LocalAppData
-        0x374DE290 => home(&["Downloads"]),   // FOLDERID_Downloads
-        _ => home(&[]),
-    };
+    if id.is_null() {
+        return E_INVALIDARG;
+    }
+    let p = places::known(unsafe { u32::from_le_bytes([(*id)[0], (*id)[1], (*id)[2], (*id)[3]]) });
     let w = wide(&p);
     let mem = unsafe { CoTaskMemAlloc(w.len() * 2) } as *mut u16;
     if mem.is_null() {
@@ -326,31 +314,6 @@ pub unsafe extern "system" fn SHGetKnownFolderPath(id: *const [u8; 16], _flags: 
         *out = mem;
     }
     S_OK
-}
-
-/// No shell namespace: item IDs and shell items aren't there yet.
-#[no_mangle]
-pub unsafe extern "system" fn SHGetSpecialFolderLocation(_hwnd: Hwnd, _csidl: i32, out: *mut usize) -> HResult {
-    if !out.is_null() {
-        unsafe { *out = 0 };
-    }
-    E_NOTIMPL
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn SHGetIDListFromObject(_object: usize, out: *mut usize) -> HResult {
-    if !out.is_null() {
-        unsafe { *out = 0 };
-    }
-    E_NOTIMPL
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn SHGetNameFromIDList(_pidl: usize, _form: u32, out: *mut *mut u16) -> HResult {
-    if !out.is_null() {
-        unsafe { *out = core::ptr::null_mut() };
-    }
-    E_NOTIMPL
 }
 
 /// Files' properties aren't there yet.
@@ -398,84 +361,12 @@ pub unsafe extern "system" fn SHCreateDirectoryExW(_hwnd: Hwnd, path: *const u16
 }
 
 #[no_mangle]
-pub extern "system" fn SHGetPathFromIDListW(_pidl: usize, _out: *mut u16) -> Bool {
-    0
-}
-
-#[no_mangle]
-pub extern "system" fn SHBrowseForFolderW(_bi: *const u8) -> usize {
-    0
-}
-
-#[no_mangle]
 pub extern "system" fn SHAddToRecentDocs(_flags: u32, _pv: usize) {}
 
 #[no_mangle]
 pub extern "system" fn SHChangeNotify(_event: i32, _flags: u32, _a: usize, _b: usize) {}
 
-#[no_mangle]
-pub extern "system" fn ILFree(_pidl: usize) {}
-
-// -----| running things |-----
-
-/// Programs (.exe) start; documents need file associations, which don't
-/// exist yet (SE_ERR_NOASSOC).
-fn execute(file: &[u16], params: &[u16], dir: &[u16]) -> u64 {
-    let lower: Vec<u16> = file.iter().map(|&c| if (0x41..=0x5A).contains(&c) { c + 32 } else { c }).collect();
-    let is_exe = lower.ends_with(&".exe".encode_utf16().collect::<Vec<u16>>()) || !lower.contains(&(b'.' as u16));
-    if !is_exe {
-        return 31;
-    }
-    let mut cmd: Vec<u16> = Vec::new();
-    cmd.push(b'"' as u16);
-    cmd.extend_from_slice(file);
-    cmd.push(b'"' as u16);
-    if !params.is_empty() {
-        cmd.push(b' ' as u16);
-        cmd.extend_from_slice(params);
-    }
-    cmd.push(0);
-    let mut dirz = dir.to_vec();
-    dirz.push(0);
-    // STARTUPINFOW: cb first.
-    let mut si = [0u8; 104];
-    si[0..4].copy_from_slice(&104u32.to_le_bytes());
-    let mut pi = [0u8; 24];
-    let ok = unsafe {
-        CreateProcessW(core::ptr::null(), cmd.as_mut_ptr(), 0, 0, 0, 0, 0, if dir.is_empty() { core::ptr::null() } else { dirz.as_ptr() }, si.as_ptr(), pi.as_mut_ptr())
-    };
-    if ok == 0 {
-        return 2; // SE_ERR_FNF
-    }
-    unsafe {
-        CloseHandle(u64::from_le_bytes(pi[0..8].try_into().unwrap()));
-        CloseHandle(u64::from_le_bytes(pi[8..16].try_into().unwrap()));
-    }
-    33
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn ShellExecuteW(_hwnd: Hwnd, _op: *const u16, file: *const u16, params: *const u16, dir: *const u16, _show: i32) -> u64 {
-    execute(&unsafe { wstr(file) }, &unsafe { wstr(params) }, &unsafe { wstr(dir) })
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn ShellExecuteA(_hwnd: Hwnd, _op: *const u8, file: *const u8, params: *const u8, dir: *const u8, _show: i32) -> u64 {
-    execute(&unsafe { ansi(file) }, &unsafe { ansi(params) }, &unsafe { ansi(dir) })
-}
-
-/// SHELLEXECUTEINFOW: cbSize, fMask, hwnd, verb, file, parameters,
-/// directory, nShow, hInstApp, ...
-#[no_mangle]
-pub unsafe extern "system" fn ShellExecuteExW(info: *mut u8) -> Bool {
-    if info.is_null() {
-        return 0;
-    }
-    let rd = |o: usize| unsafe { *(info.add(o) as *const u64) };
-    let r = execute(&unsafe { wstr(rd(24) as *const u16) }, &unsafe { wstr(rd(32) as *const u16) }, &unsafe { wstr(rd(40) as *const u16) });
-    unsafe { *(info.add(56) as *mut u64) = r };
-    (r > 32) as Bool
-}
+// -----| command lines |-----
 
 /// Split a command line as the C runtime does; one LocalAlloc'd block of
 /// pointers then strings.
@@ -631,17 +522,24 @@ pub extern "system" fn Shell_NotifyIconW(_msg: u32, _data: *const u8) -> Bool {
     0
 }
 
+/// COM's own allocator.
 #[no_mangle]
-pub extern "system" fn SHFileOperationW(_op: *mut u8) -> i32 {
-    0x78 // DE_ACCESSDENIEDSRC: not done
+pub unsafe extern "system" fn SHGetMalloc(out: *mut usize) -> HResult {
+    unsafe { CoGetMalloc(1, out) }
 }
 
+/// An image list of the shell's: there are none.
 #[no_mangle]
-pub extern "system" fn SHGetMalloc(out: *mut usize) -> HResult {
+pub unsafe extern "system" fn SHGetImageList(_which: i32, _iid: *const [u8; 16], out: *mut usize) -> HResult {
     if !out.is_null() {
         unsafe { *out = 0 };
     }
     E_NOTIMPL
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn SHCLSIDFromString(text: *const u16, out: *mut [u8; 16]) -> HResult {
+    unsafe { CLSIDFromString(text, out) }
 }
 
 // -----| what the taskbar and notifications know |-----
@@ -688,11 +586,14 @@ pub unsafe extern "system" fn SHQueryUserNotificationState(out: *mut u32) -> HRe
     S_OK
 }
 
-/// Whether the program runs with an administrator's rights: programs never
-/// have a raised token (ntdll's TokenElevation).
+/// Whether the program runs with an administrator's token
+/// (security/token.rs, `raise`): is it in S-1-5-32-544?
 #[no_mangle]
 pub extern "system" fn IsUserAnAdmin() -> Bool {
-    0
+    let mut sid = [1u8, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0, 0, 0, 0];
+    sid[12..].copy_from_slice(&544u32.to_le_bytes());
+    let mut member = 0;
+    (unsafe { CheckTokenMembership(0, sid.as_ptr(), &mut member) } != 0 && member != 0) as Bool
 }
 
 /// The taskbar: where it is, and whether it (or one of a program's own)
@@ -741,7 +642,7 @@ macro_rules! missing {
 }
 
 missing! {
-    SHChangeNotifyRegister -> 0, SHChangeNotifyDeregister -> 0, ILCreateFromPathW -> 0,
+    SHChangeNotifyRegister -> 0, SHChangeNotifyDeregister -> 0,
     SHCreateAssociationRegistration -> E_NOTIMPL, SHGetDesktopFolder -> E_NOTIMPL, SHGetPropertyStoreForWindow -> E_NOTIMPL, SHGetStockIconInfo -> E_NOTIMPL,
-    SHOpenFolderAndSelectItems -> E_NOTIMPL, SHOpenWithDialog -> E_NOTIMPL, SHParseDisplayName -> E_NOTIMPL,
+    SHOpenFolderAndSelectItems -> E_NOTIMPL, SHOpenWithDialog -> E_NOTIMPL,
 }

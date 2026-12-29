@@ -33,6 +33,7 @@ mod datetime;
 #[path = "../../dllrt.rs"]
 mod dllrt;
 mod dpa;
+mod flatsb;
 mod header;
 mod imagelist;
 mod labeledit;

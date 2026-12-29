@@ -745,3 +745,40 @@ pub unsafe extern "system" fn LCMapStringW(_lcid: u32, flags: u32, src: *const u
 pub unsafe extern "system" fn LCMapStringEx(_name: *const u16, flags: u32, src: *const u16, len: i32, dst: *mut u16, cap: i32, _v: usize, _r: usize, _p: usize) -> i32 {
     unsafe { LCMapStringW(LOCALE_EN_US, flags, src, len, dst, cap) }
 }
+
+/// EnumCalendarInfoW(proc, locale, calendar, what): `proc` once for each of a
+/// calendar's texts, with it. The one calendar is the Gregorian (1).
+#[no_mangle]
+pub unsafe extern "system" fn EnumCalendarInfoW(proc: Option<unsafe extern "system" fn(*const u16) -> Bool>, lcid: u32, calendar: u32, what: u32) -> Bool {
+    const ENUM_ALL_CALENDARS: u32 = u32::MAX;
+    let Some(proc) = proc else {
+        crate::SetLastError(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    };
+    let text = match what & 0xFFFF {
+        1 => "1",                  // CAL_ICALINTVALUE
+        2 => "Gregorian Calendar", // CAL_SCALNAME
+        3 => "0",                  // CAL_IYEAROFFSETRANGE
+        4 => "A.D.",               // CAL_SERASTRING
+        5 => "M/d/yyyy",           // CAL_SSHORTDATE
+        6 => "dddd, MMMM d, yyyy", // CAL_SLONGDATE
+        // CAL_SDAYNAME1.., CAL_SABBREVDAYNAME1.., CAL_SMONTHNAME1.. and
+        // CAL_SABBREVMONTHNAME1.. .
+        d @ 7..=13 => DAYS[d as usize - 7],
+        d @ 14..=20 => &DAYS[d as usize - 14][..3],
+        m @ 21..=32 => MONTHS[m as usize - 21],
+        m @ 34..=45 => &MONTHS[m as usize - 34][..3],
+        _ => {
+            crate::SetLastError(1004); // ERROR_INVALID_FLAGS
+            return 0;
+        }
+    };
+    if IsValidLocale(lcid, 0) == 0 || calendar != 1 && calendar != ENUM_ALL_CALENDARS {
+        crate::SetLastError(87);
+        return 0;
+    }
+    let mut w = crate::util::WBuf::new();
+    w.push_str(text);
+    unsafe { proc(w.as_ptr()) };
+    1
+}

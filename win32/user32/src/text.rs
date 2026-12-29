@@ -93,6 +93,12 @@ pub unsafe extern "system" fn OemToCharA(from: *const u8, to: *mut u8) -> i32 {
     unsafe { OemToCharBuffA(from, to, n as u32 + 1) }
 }
 
+/// The same bytes: nothing here has a code page of its own for consoles.
+#[no_mangle]
+pub unsafe extern "system" fn CharToOemBuffA(from: *const u8, to: *mut u8, n: u32) -> i32 {
+    unsafe { OemToCharBuffA(from, to, n) }
+}
+
 /// To the OEM code page, a character at a time, which is UTF-8 (GetOEMCP):
 /// what takes more than a byte there becomes "?".
 #[no_mangle]

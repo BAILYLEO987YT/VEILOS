@@ -166,6 +166,15 @@ pub fn rename_path(from: &[u16], to: &[u16], replace: bool) -> NtStatus {
     }
 }
 
+/// Move what's at `from` to `to`, or without one delete it, when the PC next
+/// starts.
+pub fn at_restart(from: &[u16], to: Option<&[u16]>, replace: bool) -> NtStatus {
+    with_name(from, |f| match to {
+        Some(to) => with_name(to, |t| unsafe { crate::VeilAtRestart(f, t, replace as u32) }),
+        None => unsafe { crate::VeilAtRestart(f, core::ptr::null(), 0) },
+    })
+}
+
 /// `name` is the ASCII string `s`, ignoring case.
 fn is_ascii_name(name: &[u16], s: &str) -> bool {
     name.len() == s.len() && name.iter().zip(s.bytes()).all(|(&u, b)| u < 0x80 && (u as u8).eq_ignore_ascii_case(&b))

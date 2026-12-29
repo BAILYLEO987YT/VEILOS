@@ -444,11 +444,11 @@ def fetch(name):
     return result
 
 
-def make_disk(needs, adds):
+def make_disk(needs, adds, admin=False):
     disk = os.path.join(RIG, "disk.img")
     accounts = os.path.join(RIG, "users2.vdb")
     with open(accounts, "w", newline="\n") as f:
-        f.write(ACCOUNTS)
+        f.write(ACCOUNTS.replace("role=Standard", "role=Admin") if admin else ACCOUNTS)
     access = os.path.join(RIG, "access.vdb")
     with open(access, "w", newline="\n") as f:
         f.write(ACCESS)
@@ -1414,6 +1414,7 @@ def main():
     ap.add_argument("--add", action="append", default=[], metavar="HOST=GUEST", help="also put this file or folder on the disk")
     ap.add_argument("--from", action="append", default=[], metavar="NAME=DIR", dest="here", help="take this download's files from a folder here (names: %s)" % ", ".join(DOWNLOADS))
     ap.add_argument("--trace", action="store_true", help="log its system calls")
+    ap.add_argument("--admin", action="store_true", help="its user is an administrator, not an ordinary one")
     ap.add_argument("--performance", action="store_true", help="hold it in Performance Mode")
     ap.add_argument("--zero", action="store_true", help="missing functions return 0 instead of ending it")
     ap.add_argument("--timeout", type=int, metavar="SECONDS", help="for each target, boot included")
@@ -1468,7 +1469,7 @@ def main():
     if not options.no_build:
         build_kernel()
     programs = [t for t in chosen.values() if not t.desktop]
-    disk = make_disk(sorted({t.needs for t in programs if t.needs}), options.add) if programs else None
+    disk = make_disk(sorted({t.needs for t in programs if t.needs}), options.add, options.admin) if programs else None
 
     def one(item):
         name, target = item

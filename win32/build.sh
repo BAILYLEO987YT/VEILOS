@@ -56,7 +56,7 @@ for dll in msvcrt vcruntime140 vcruntime140_1; do
 done
 
 # msimg32.dll: AlphaBlend and TransparentBlt live in gdi32, as on Windows.
-printf 'LIBRARY msimg32.dll\nEXPORTS\n    AlphaBlend=gdi32.GdiAlphaBlend\n    TransparentBlt=gdi32.GdiTransparentBlt\n' > target/forwarders/msimg32.def
+printf 'LIBRARY msimg32.dll\nEXPORTS\n    AlphaBlend=gdi32.GdiAlphaBlend\n    TransparentBlt=gdi32.GdiTransparentBlt\n    GradientFill=gdi32.GdiGradientFill\n' > target/forwarders/msimg32.def
 link_dll /DEF:target/forwarders/msimg32.def target/forwarders/empty.obj /OUT:target/forwarders/msimg32.dll
 cp target/forwarders/msimg32.dll "$SYSTEM/msimg32.dll"
 
@@ -83,7 +83,7 @@ unsup() {
 # advapi32.dll: the registry, tokens, ETW and the rest kernel32 implements.
 # Not kept: adding to an ACL in place, services, LSA (claude.exe's sandbox).
 EXTRA="$(unsup VeilCryptUnsupported ChangeServiceConfigW EnumServicesStatusExW QueryServiceStatusEx PerfCreateInstance AddAccessAllowedAce AddAccessAllowedAceEx AddAccessDeniedAceEx AddAce     ConvertSecurityDescriptorToStringSecurityDescriptorW CreateProcessWithLogonW        ImpersonateAnonymousToken LookupAccountNameW      SetSecurityDescriptorControl  AddConditionalAce AllocateLocallyUniqueId CreateProcessWithTokenW CryptGetProvParam CryptSetHashParam CryptSignHashW DeregisterEventSource RegisterEventSourceA ReportEventA ImpersonateNamedPipeClient LogonUserW    QueryServiceConfigW QueryServiceStatus     CloseServiceHandle SaferiIsExecutableFileType OpenSCManagerW OpenServiceW)
-$(unsup VeilErrorNotSupported NotifyServiceStatusChangeW SetEntriesInAclA EnumerateTraceGuids PerfDeleteInstance PerfSetCounterRefValue PerfSetCounterSetInfo PerfStartProviderEx PerfStopProvider)
+$(unsup VeilErrorNotSupported RegReplaceKeyW NotifyServiceStatusChangeW SetEntriesInAclA EnumerateTraceGuids PerfDeleteInstance PerfSetCounterRefValue PerfSetCounterSetInfo PerfStartProviderEx PerfStopProvider)
 $(unsup VeilCngUnsupported LsaAddAccountRights LsaRemoveAccountRights)
     LsaNtStatusToWinError=kernel32.LsaNtStatusToWinError
     LsaOpenPolicy=kernel32.LsaOpenPolicy
@@ -123,7 +123,7 @@ fwd_link bcrypt.dll
 # (sspicli keeps them); no system certificate stores yet.
 printf 'LIBRARY crypt32.dll\nEXPORTS\n' > target/forwarders/crypt32.dll.def
 for f in CertCloseStore CertEnumCertificatesInStore CertFreeCertificateContext CertDuplicateCertificateContext CertFindCertificateInStore CertGetNameStringA CertGetNameStringW CertGetIssuerCertificateFromStore CryptQueryObject CryptMsgGetParam CryptMsgClose CertAddCertificateContextToStore CertCreateCertificateChainEngine CertFreeCertificateChain CertFreeCertificateChainEngine CertGetCertificateChain CertOpenStore CertCreateCertificateContext CertVerifyCertificateChainPolicy CertAddEncodedCertificateToStore CertDuplicateCertificateChain CertVerifyRevocation; do printf '    %s=sspicli.%s\n' "$f" "$f" >> target/forwarders/crypt32.dll.def; done
-for f in CertGetEnhancedKeyUsage CertSerializeCertificateStoreElement CryptHashCertificate2 CertFindExtension CertFreeCRLContext CertFreeCTLContext CertOpenSystemStoreA CertOpenSystemStoreW CryptDecodeObjectEx CryptStringToBinaryA CryptStringToBinaryW CryptBinaryToStringA CryptBinaryToStringW PFXImportCertStore CertGetCertificateContextProperty CertAddStoreToCollection CertCompareCertificateName CertControlStore CertFindChainInStore CertGetIntendedKeyUsage CertVerifyTimeValidity CryptAcquireCertificatePrivateKey CryptProtectMemory CryptUnprotectMemory CryptVerifyCertificateSignatureEx CertSetCertificateContextProperty CryptDecodeObject CryptFindOIDInfo CertCreateSelfSignCertificate CertStrToNameW CryptEncodeObjectEx CryptExportPublicKeyInfo CryptSignAndEncodeCertificate; do printf '    %s=kernel32.VeilCryptUnsupported\n' "$f" >> target/forwarders/crypt32.dll.def; done
+for f in CertGetEnhancedKeyUsage CertSerializeCertificateStoreElement CryptHashCertificate2 CertNameToStrW CertFindExtension CertFreeCRLContext CertFreeCTLContext CertOpenSystemStoreA CertOpenSystemStoreW CryptDecodeObjectEx CryptStringToBinaryA CryptStringToBinaryW CryptBinaryToStringA CryptBinaryToStringW PFXImportCertStore CertGetCertificateContextProperty CertAddStoreToCollection CertCompareCertificateName CertControlStore CertFindChainInStore CertGetIntendedKeyUsage CertVerifyTimeValidity CryptAcquireCertificatePrivateKey CryptProtectMemory CryptUnprotectMemory CryptVerifyCertificateSignatureEx CertSetCertificateContextProperty CryptDecodeObject CryptFindOIDInfo CertCreateSelfSignCertificate CertStrToNameW CryptEncodeObjectEx CryptExportPublicKeyInfo CryptSignAndEncodeCertificate; do printf '    %s=kernel32.VeilCryptUnsupported\n' "$f" >> target/forwarders/crypt32.dll.def; done
 for f in CryptProtectData CryptUnprotectData; do printf '    %s=kernel32.%s\n' "$f" "$f" >> target/forwarders/crypt32.dll.def; done
 fwd_link crypt32.dll
 # wldap32.dll: no LDAP.
@@ -190,18 +190,20 @@ EXPORTS
     cp "target/forwarders/$out" "$SYSTEM/$out"
 }
 # oleaut32.dll: imported by number.
-thunk_dll oleaut32.dll kernel32.dll.lib SysAllocString:2 SysAllocStringLen:4 SysFreeString:6 SysStringLen:7 VariantInit:8 VariantClear:9 VariantCopy:10 SafeArrayCreate:15 SafeArrayDestroy:16 SafeArrayGetDim:17 SafeArrayGetElemsize:18 SafeArrayGetUBound:19 SafeArrayGetLBound:20 SafeArrayLock:21 SafeArrayUnlock:22 SafeArrayAccessData:23 SafeArrayUnaccessData:24 SafeArrayGetElement:25 SafeArrayPutElement:26 SafeArrayCopy:27 SafeArrayGetVartype:77 SysStringByteLen:149 SysAllocStringByteLen:150 LoadRegTypeLib:162 SafeArrayCreateVector:411 GetActiveObject=VeilHresultNotImpl:35 VariantTimeToSystemTime:185 GetErrorInfo:200 SetErrorInfo:201 VarBstrCat:313 VarBstrCmp:314
+thunk_dll oleaut32.dll kernel32.dll.lib SysAllocString:2 SysAllocStringLen:4 SysFreeString:6 SysStringLen:7 VariantInit:8 VariantClear:9 VariantCopy:10 SafeArrayCreate:15 SafeArrayDestroy:16 SafeArrayGetDim:17 SafeArrayGetElemsize:18 SafeArrayGetUBound:19 SafeArrayGetLBound:20 SafeArrayLock:21 SafeArrayUnlock:22 SafeArrayAccessData:23 SafeArrayUnaccessData:24 SafeArrayGetElement:25 SafeArrayPutElement:26 SafeArrayCopy:27 SafeArrayGetVartype:77 SysStringByteLen:149 SysAllocStringByteLen:150 LoadRegTypeLib:162 SafeArrayCreateVector:411 GetActiveObject=VeilHresultNotImpl:35 VariantTimeToSystemTime:185 GetErrorInfo:200 SetErrorInfo:201 VarBstrCat:313 VarBstrCmp:314 \
+    SysReAllocStringLen:5 VariantCopyInd:11 VariantChangeType:12 VariantChangeTypeEx:147 SafeArrayPtrOfIndex:148 LoadTypeLib=VeilHresultNotImpl:161 RegisterTypeLib=VeilHresultNotImpl:163 \
+    LoadTypeLibEx=VeilHresultNotImpl:183 UnRegisterTypeLib=VeilHresultNotImpl:186
 # ole32.dll: COM's basics from kernel32; OLE's clipboard and drag-and-drop
 # from user32 (ole.rs), where the windows and the clipboard are.
 EXTRA="$(unsup VeilHresultNotImpl CreateStreamOnHGlobal GetHGlobalFromStream CoGetInterfaceAndReleaseStream CoMarshalInterThreadInterfaceInStream \
     CoRegisterInitializeSpy CoRevokeInitializeSpy CoRegisterMessageFilter CoAllowSetForegroundWindow CoSetProxyBlanket CreateILockBytesOnHGlobal \
     GetHGlobalFromILockBytes StgCreateDocfileOnILockBytes PropVariantCopy RoGetAgileReference \
     CoGetObject CoIncrementMTAUsage CoMarshalInterface CoUnmarshalInterface CreateBindCtx StgOpenStorageOnILockBytes)
-$(unsup VeilNothingToFree CoFreeUnusedLibrariesEx)
+$(unsup VeilNothingToFree CoFreeUnusedLibrariesEx CoFreeUnusedLibraries CoDisconnectObject)
 $(unsup VeilCryptUnsupported OleDuplicateData)
 $(for f in RegisterDragDrop RevokeDragDrop DoDragDrop OleSetClipboard OleGetClipboard OleFlushClipboard OleIsCurrentClipboard ReleaseStgMedium; do printf '    %s=user32.%s\n' "$f" "$f"; done)
 " fwd ole32.dll CoCreateGuid CoCreateInstance CoInitializeEx CoUninitialize CoTaskMemFree CoCreateFreeThreadedMarshaler \
-    CoInitialize OleInitialize OleUninitialize CoGetClassObject CoGetMalloc CoTaskMemAlloc CoTaskMemRealloc PropVariantClear CoWaitForMultipleHandles StringFromGUID2 CLSIDFromString IIDFromString StringFromCLSID CoGetApartmentType
+    CoInitialize OleInitialize OleUninitialize CoGetClassObject CoGetMalloc CoTaskMemAlloc CoTaskMemRealloc PropVariantClear CoWaitForMultipleHandles StringFromGUID2 CLSIDFromString IIDFromString StringFromCLSID CoGetApartmentType CLSIDFromProgID IsEqualGUID
 fwd authz.dll AuthzInitializeResourceManager AuthzFreeResourceManager AuthzInitializeContextFromSid AuthzFreeContext AuthzAccessCheck
 fwd version.dll GetFileVersionInfoSizeW GetFileVersionInfoSizeA GetFileVersionInfoW GetFileVersionInfoA GetFileVersionInfoSizeExW GetFileVersionInfoExW VerQueryValueW VerQueryValueA
 EXTRA="$(unsup VeilHresultNotImpl InitPropVariantFromCLSID InitPropVariantFromStringVector PSCreateMemoryPropertyStore PSFormatForDisplayAlloc PSGetPropertyKeyFromName)
@@ -250,7 +252,7 @@ fwd_link usp10.dll
 printf 'LIBRARY winhttp.dll
 EXPORTS
 ' > target/forwarders/winhttp.dll.def
-for f in WinHttpOpen WinHttpConnect WinHttpOpenRequest WinHttpSendRequest WinHttpReceiveResponse WinHttpQueryDataAvailable WinHttpReadData WinHttpQueryHeaders WinHttpSetTimeouts WinHttpCrackUrl WinHttpAddRequestHeaders WinHttpSetOption WinHttpQueryOption WinHttpGetProxyForUrl WinHttpGetIEProxyConfigForCurrentUser WinHttpWriteData; do printf '    %s=kernel32.VeilCryptUnsupported
+for f in WinHttpOpen WinHttpConnect WinHttpOpenRequest WinHttpSendRequest WinHttpReceiveResponse WinHttpQueryDataAvailable WinHttpReadData WinHttpQueryHeaders WinHttpSetTimeouts WinHttpCrackUrl WinHttpAddRequestHeaders WinHttpSetOption WinHttpQueryOption WinHttpGetProxyForUrl WinHttpGetIEProxyConfigForCurrentUser WinHttpWriteData WinHttpQueryAuthSchemes WinHttpSetCredentials; do printf '    %s=kernel32.VeilCryptUnsupported
 ' "$f" >> target/forwarders/winhttp.dll.def; done
 printf '    WinHttpCloseHandle=kernel32.VeilNothingToFree
     WinHttpSetStatusCallback=kernel32.VeilNothingToFree
@@ -288,7 +290,7 @@ fwd_link wintrust.dll
 thunk_dll shlwapi.dll kernel32.dll.lib SHCreateMemStream=VeilCryptUnsupported:12 AssocCreate=VeilHresultNotImpl AssocQueryStringW=VeilHresultNotImpl PathFileExistsW PathFileExistsA PathIsFileSpecW PathFindExtensionW PathFindFileNameW PathRemoveFileSpecW PathAddBackslashW PathRemoveBackslashW StrTrimW SHCreateStreamOnFileEx=VeilHresultNotImpl \
     GetAcceptLanguagesA:14 GetAcceptLanguagesW:15 ConnectToConnectionPoint:168 IUnknown_GetWindow:172 SHLoadIndirectString:487 \
     PathAppendW PathIsRelativeW PathIsNetworkPathW PathIsUNCW PathRemoveExtensionW PathRenameExtensionW PathCombineW PathMatchSpecW \
-    StrChrW StrChrIW StrRChrW StrToIntW StrCmpIW StrStrIW SHStrDupW QISearch:219 IsOS:437
+    SHAutoComplete=VeilHresultNotImpl StrChrW StrChrIW StrRChrW StrToIntW StrCmpIW StrStrIW SHStrDupW QISearch:219 IsOS:437
 # secur32.dll: as on Windows, sspicli.dll's functions under the name programs
 # use, and the account's name. No logons through the LSA.
 { printf 'LIBRARY secur32.dll\nEXPORTS\n    GetUserNameExW=kernel32.GetUserNameExW\n    GetUserNameExA=kernel32.GetUserNameExA\n    SspiLocalFree=kernel32.LocalFree\n'
@@ -300,14 +302,15 @@ fwd_link secur32.dll
 # dwmapi.dll and uxtheme.dll: the window manager's questions, and that there
 # are no themes (user32's absent.rs).
 { printf 'LIBRARY dwmapi.dll\nEXPORTS\n'
-  for f in DwmIsCompositionEnabled DwmGetWindowAttribute DwmSetWindowAttribute DwmExtendFrameIntoClientArea DwmGetCompositionTimingInfo DwmDefWindowProc; do
+  for f in DwmIsCompositionEnabled DwmGetWindowAttribute DwmSetWindowAttribute DwmExtendFrameIntoClientArea DwmGetCompositionTimingInfo DwmDefWindowProc DwmGetColorizationColor; do
       printf '    %s=user32.%s\n' "$f" "$f"
   done
   unsup VeilHresultNotImpl DwmInvalidateIconicBitmaps DwmSetIconicThumbnail
 } > target/forwarders/dwmapi.dll.def
 fwd_link dwmapi.dll
 thunk_dll uxtheme.dll user32.dll.lib IsAppThemed IsThemeActive OpenThemeData CloseThemeData DrawThemeBackground DrawThemeBackgroundEx:47 \
-    GetThemeBackgroundContentRect GetThemePartSize SetWindowTheme
+    GetThemeBackgroundContentRect GetThemePartSize SetWindowTheme OpenThemeDataForDpi DrawThemeTextEx BeginBufferedPaint EndBufferedPaint BufferedPaintInit BufferedPaintUnInit \
+    BufferedPaintSetAlpha BeginBufferedAnimation EndBufferedAnimation BufferedPaintRenderAnimation BufferedPaintStopAllAnimations
 # Hardware and services VEILOS doesn't have (or doesn't give Windows programs
 # yet). Browsers name these DLLs and ask before they use one: each call says no
 # in its family's way.
@@ -388,3 +391,8 @@ EXTRA=
 thunk_dll d2d1.dll kernel32.dll.lib D2D1CreateFactory=VeilHresultNotImpl:1
 # Dial-up and VPN connections.
 none rasapi32.dll VeilErrorNotSupported RasConnectionNotificationW RasDeleteEntryW RasDialW RasEnumConnectionsW RasGetConnectStatusW RasGetCredentialsW RasGetErrorStringW RasHangUpW RasSetCredentialsW RasSetEntryPropertiesW RasValidateEntryNameW
+# mpr.dll (network drives, which there aren't), shcore.dll (one 96 dpi for
+# every screen) and windowscodecs.dll (WIC, not here yet).
+none mpr.dll VeilErrorNotSupported WNetOpenEnumW WNetEnumResourceW WNetCloseEnum WNetGetConnectionW WNetGetUniversalNameW
+fwd shcore.dll GetDpiForMonitor GetProcessDpiAwareness SetProcessDpiAwareness GetScaleFactorForMonitor
+none windowscodecs.dll VeilHresultNotImpl WICConvertBitmapSource

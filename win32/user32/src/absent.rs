@@ -38,9 +38,13 @@ missing! {
     SendInput -> 0, keybd_event -> 0, RegisterHotKey -> 0, UnregisterHotKey -> 0, AttachThreadInput -> 0,
     // Touch and pens.
     CloseTouchInputHandle -> 0, GetPointerDevice -> 0, GetPointerInfo -> 0, GetPointerInputTransform -> 0, GetPointerPenInfo -> 0, GetPointerType -> 0, RegisterPointerDeviceNotifications -> 0,
+    CloseGestureInfoHandle -> 0, GetGestureInfo -> 0, SetGestureConfig -> 0,
     // Windows.
     PrintWindow -> 0, SetWindowDisplayAffinity -> 0, FlashWindowEx -> 0,
     IsWindowArranged -> 0, ArrangeIconicWindows -> 0, RegisterShellHookWindow -> 0, DeregisterShellHookWindow -> 0,
+    // Restarting or signing out from a program.
+    ExitWindowsEx -> 0,
+    GetScrollBarInfo -> 0,
     // Where a popup window would go.
     CalculatePopupWindowPosition -> 0,
     // Icons in files: how many it got.
@@ -88,6 +92,35 @@ pub unsafe extern "system" fn PhysicalToLogicalPointForPerMonitorDPI(hwnd: Hwnd,
     (!point.is_null() && (hwnd == 0 || crate::window::IsWindow(hwnd) != 0)) as Bool
 }
 
+#[no_mangle]
+pub unsafe extern "system" fn PhysicalToLogicalPoint(hwnd: Hwnd, point: *mut [i32; 2]) -> Bool {
+    unsafe { PhysicalToLogicalPointForPerMonitorDPI(hwnd, point) }
+}
+
+/// Nobody waits for a program to be ready for its first message: it's taken
+/// to be.
+#[no_mangle]
+pub extern "system" fn WaitForInputIdle(_process: u64, _ms: u32) -> u32 {
+    0
+}
+
+/// There are no windows within windows of the old kind (MDI): their frames
+/// and documents are windows like the others, and no keys belong to them.
+#[no_mangle]
+pub extern "system" fn DefFrameProcW(hwnd: Hwnd, _client: Hwnd, msg: u32, wp: u64, lp: i64) -> i64 {
+    crate::message::DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+#[no_mangle]
+pub extern "system" fn DefMDIChildProcW(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) -> i64 {
+    crate::message::DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+#[no_mangle]
+pub extern "system" fn TranslateMDISysAccel(_client: Hwnd, _msg: *const u8) -> Bool {
+    0
+}
+
 // -----| dwmapi |-----
 
 const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
@@ -128,6 +161,21 @@ pub unsafe extern "system" fn DwmGetWindowAttribute(hwnd: Hwnd, what: u32, out: 
         (CAPTION_BUTTON_BOUNDS, _) => E_NOTIMPL,
         _ => E_INVALIDARG,
     }
+}
+
+/// The colour windows' frames have, 0xAARRGGBB.
+#[no_mangle]
+pub unsafe extern "system" fn DwmGetColorizationColor(color: *mut u32, opaque: *mut Bool) -> i32 {
+    if color.is_null() || opaque.is_null() {
+        return E_INVALIDARG;
+    }
+    const COLOR_ACTIVECAPTION: i32 = 2;
+    let c = crate::paint::GetSysColor(COLOR_ACTIVECAPTION);
+    unsafe {
+        *color = 0xFF00_0000 | (c & 0xFF) << 16 | c & 0xFF00 | c >> 16 & 0xFF;
+        *opaque = 1;
+    }
+    0
 }
 
 /// None of the attributes (dark frames, corners, cloaking) can be set.
@@ -191,5 +239,74 @@ no_theme! {
 pub extern "system" fn OpenThemeData(_hwnd: Hwnd, _classes: *const u16) -> u64 {
     const E_PROP_ID_UNSUPPORTED: u32 = 0x8007_0490;
     unsafe { SetLastError(E_PROP_ID_UNSUPPORTED) };
+    0
+}
+
+#[no_mangle]
+pub extern "system" fn OpenThemeDataForDpi(hwnd: Hwnd, classes: *const u16, _dpi: u32) -> u64 {
+    OpenThemeData(hwnd, classes)
+}
+
+/// Text in a theme's font: of a theme, which none can have open.
+#[no_mangle]
+pub extern "system" fn DrawThemeTextEx() -> i32 {
+    E_HANDLE
+}
+
+// Drawing into a buffer first: programs draw to the window itself when they
+// can't have one (a null buffer).
+
+#[no_mangle]
+pub extern "system" fn BufferedPaintInit() -> i32 {
+    0
+}
+
+#[no_mangle]
+pub extern "system" fn BufferedPaintUnInit() -> i32 {
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn BeginBufferedPaint(_hdc: u64, _target: *const [i32; 4], _format: u32, _params: *const u8, out: *mut u64) -> u64 {
+    if !out.is_null() {
+        unsafe { *out = 0 };
+    }
+    unsafe { SetLastError(ERROR_CALL_NOT_IMPLEMENTED) };
+    0
+}
+
+#[no_mangle]
+pub extern "system" fn EndBufferedPaint(_buffer: u64, _update: Bool) -> i32 {
+    E_INVALIDARG
+}
+
+#[no_mangle]
+pub extern "system" fn BufferedPaintSetAlpha(_buffer: u64, _rect: *const [i32; 4], _alpha: u8) -> i32 {
+    E_INVALIDARG
+}
+
+/// Nor does anything fade from one look to the next.
+#[no_mangle]
+pub unsafe extern "system" fn BeginBufferedAnimation(_hwnd: Hwnd, _hdc: u64, _target: *const [i32; 4], _format: u32, _paint: *const u8, _animation: *const u8, from: *mut u64, to: *mut u64) -> u64 {
+    for out in [from, to] {
+        if !out.is_null() {
+            unsafe { *out = 0 };
+        }
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "system" fn EndBufferedAnimation(_buffer: u64, _update: Bool) -> i32 {
+    E_INVALIDARG
+}
+
+#[no_mangle]
+pub extern "system" fn BufferedPaintRenderAnimation(_hwnd: Hwnd, _hdc: u64) -> Bool {
+    0
+}
+
+#[no_mangle]
+pub extern "system" fn BufferedPaintStopAllAnimations(_hwnd: Hwnd) -> i32 {
     0
 }

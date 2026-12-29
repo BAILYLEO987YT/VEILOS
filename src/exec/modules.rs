@@ -204,6 +204,8 @@ pub struct Linker {
     exe_dir: String,
     /// Its private assemblies' DLLs (exec/sxs.rs): (name, path).
     private: Vec<(String, String)>,
+    /// Its manifest asks for an administrator's rights, if the user has them.
+    pub wants_admin: bool,
     /// Which folders the DLL being loaded, and what it needs, may come from
     /// (nt_abi::dll_dirs; 0: the system's and the program's), and the folder
     /// of the DLL itself, if that's one of them.
@@ -363,6 +365,7 @@ impl Linker {
             modules: Vec::new(),
             exe_dir,
             private: Vec::new(),
+            wants_admin: false,
             dirs: 0,
             dll_dir: None,
             vouched: None,
@@ -445,7 +448,7 @@ impl Linker {
 
     /// What the manifest of the program mapped at `image` says of DLLs in
     /// folders of their own: the one inside it, else the one beside it.
-    fn private_dlls(&self, path: &str, image: &Mapped) -> Vec<(String, String)> {
+    fn private_dlls(&mut self, path: &str, image: &Mapped) -> Vec<(String, String)> {
         let file = |path: &str| {
             let there = VFS.stat(path).is_some_and(|s| !s.is_dir && s.size <= sxs::MAX_MANIFEST as u64);
             there.then(|| VFS.read_file(path).ok()).flatten()
@@ -453,6 +456,7 @@ impl Linker {
         let dir = image.data_dir(2).filter(|d| d.0 != 0);
         let inside = dir.and_then(|(rva, _)| sxs::embedded(rva, &|rva, len| image.bytes(rva as u64, len)));
         let Some(text) = inside.or_else(|| file(&format!("{path}.manifest"))) else { return Vec::new() };
+        self.wants_admin = sxs::wants_admin(&text);
         let dlls = sxs::private_dlls(&self.exe_dir, &sxs::parse(&text), &file);
         for (name, path) in &dlls {
             crate::serial_println!("[MODULES] {} is {} (the program's manifest)", name, path);
