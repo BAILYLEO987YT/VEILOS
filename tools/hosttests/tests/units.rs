@@ -587,14 +587,14 @@ fn vsh_limits_say_so() {
 #[test]
 fn vsh_scripts_shipped() {
     let mut n = 0;
-    for p in ["config.vsh", "SHELL.VSH", "SETTINGS.VSH", "THEMES/DARK.VSH", "THEMES/LIGHT.VSH", "THEMES/HIGH_CONTRAST.VSH", "tests/ui_demo/ui.vsh", "tests/shape_demo/ui.vsh", "tests/input_test/input.vsh"] {
+    for p in ["config.vsh", "SHELL.VSH", "SETTINGS.VSH", "THEMES/DARK.VSH", "THEMES/LIGHT.VSH", "THEMES/HIGH_CONTRAST.VSH", "tests/ui_demo/ui.vsh", "tests/shape_demo/ui.vsh", "tests/input_test/input.vsh", "system/apps/files/ui.vsh", "system/apps/files/example_override.vsh", "system/apps/terminal/ui.vsh", "system/apps/terminal/example_override.vsh"] {
         let (_, errors) = vsh(&std::fs::read_to_string(repo("storage").join(p)).unwrap());
         for e in errors {
             assert!(!e.contains("LEX") && !e.contains("PARSE") && !e.contains("nested") && !e.contains("too l") && !e.contains("memory"), "{p}: {e}");
         }
         n += 1;
     }
-    assert_eq!(n, 9);
+    assert_eq!(n, 13);
 }
 
 #[test]
@@ -679,4 +679,61 @@ fn private_assemblies() {
     r[0x70..0x75].copy_from_slice(b"<abc>");
     let read = |rva: u32, len: usize| r.get(rva as usize..rva as usize + len).map(<[u8]>::to_vec);
     assert_eq!(embedded(0, &read).unwrap(), b"<abc>");
+}
+
+/// The icons users choose for files (gui/icon_rules.rs): rules read from a
+/// script's options, which of them a file goes by, and written back.
+#[test]
+fn icon_rules_choose_and_keep() {
+    use hosttests::gui::icon_rules::*;
+    use hosttests::vsh::vsh_lang::{Interp, VValue};
+    let read = |text: &str| {
+        let mut i = Interp::new();
+        assert_eq!(i.load("t", &format!("var icons = {text};"), &mut Desk(Vec::new())), Vec::<String>::new());
+        i.get_global("icons").unwrap().clone()
+    };
+    let (rules, errors) = parse(&read(r##"[
+        { kind: "folder", color: #112233 },
+        { match: "*.LOG", icon: "script" },
+        { match: "work*/", icon: "disk" },
+        { match: "/home/me/Work", icon: "/home/me/icons/w.png" },
+        { match: "a?.log", icon: "audio", color: #FF0000 },
+    ]"##));
+    assert_eq!(errors, Vec::<String>::new());
+    let icon = |path: &str, kind| look(&rules, path, path.rsplit('/').next().unwrap(), kind).cloned().unwrap_or_default();
+    assert_eq!(icon("/x/big.log", Kind::Text).icon, Some(Icon::Builtin(Kind::Script)));
+    // The later of two name rules; a name before a kind; a path before both.
+    assert_eq!(icon("/x/AB.log", Kind::Text), Look { icon: Some(Icon::Builtin(Kind::Audio)), color: Some((255, 0, 0)) });
+    assert_eq!(icon("/x/other", Kind::Folder), Look { icon: None, color: Some((0x11, 0x22, 0x33)) });
+    assert_eq!(icon("/x/workshop", Kind::Folder).icon, Some(Icon::Builtin(Kind::Disk)));
+    assert_eq!(icon("/home/me/work", Kind::Folder).icon, Some(Icon::Picture("/home/me/icons/w.png".into())));
+    // A pattern ending in "/" isn't for files; nothing is for this one.
+    assert_eq!(icon("/x/workshop", Kind::Other), Look::default());
+
+    // Kept as VSH, they are the same.
+    assert_eq!(parse(&to_value(&rules)), (rules.clone(), vec![]));
+    // One is replaced, not added to; and taken away.
+    let mut r = rules.clone();
+    let log = || What::Name { pattern: "*.log".into(), folders: false };
+    set(&mut r, log(), Some(Look { icon: Some(Icon::Builtin(Kind::Pdf)), color: None }));
+    assert_eq!((r.len(), look(&r, "/x/big.log", "big.log", Kind::Text).unwrap().icon.clone()), (5, Some(Icon::Builtin(Kind::Pdf))));
+    set(&mut r, log(), None);
+    assert_eq!((r.len(), look(&r, "/x/big.log", "big.log", Kind::Text)), (4, None));
+    // A folder that moved takes its own rule, and those of what's in it.
+    let mut r = rules.clone();
+    set(&mut r, What::Path("/home/me/Work/in.txt".into()), Some(Look { icon: None, color: Some((1, 2, 3)) }));
+    assert!(moved(&mut r, "/home/me/work", "/mnt/w"));
+    assert!(look(&r, "/mnt/w", "w", Kind::Folder).unwrap().icon.is_some());
+    assert_eq!(look(&r, "/mnt/w/in.txt", "in.txt", Kind::Text).unwrap().color, Some((1, 2, 3)));
+    assert!(!moved(&mut r, "/mnt/wx", "/a") && !moved(&mut r, "/mn", "/a"));
+
+    // Mistakes say what they are, and the other rules are still used.
+    let (ok, errors) = parse(&read(r#"[{ match: "*.a", icon: "nope" }, { icon: "pdf" }, { match: "*.b" }, 3, { match: "*.c", icon: "pdf" }, { match: "x", colour: 1 }]"#));
+    assert_eq!((ok.len(), errors.len()), (1, 5));
+    assert!(errors[0].contains("rule 1") && errors[0].contains("nope"), "{}", errors[0]);
+    assert_eq!(parse(&VValue::Integer(1)).1.len(), 1);
+
+    for (p, n, yes) in [("*", "", true), ("*.txt", "a.TXT", true), ("*.txt", "a.txt.b", false), ("a*b*c", "aXbYbZc", true), ("?", "\u{e9}", true), ("?", "", false), ("*a", "b", false)] {
+        assert_eq!(glob(p, n), yes, "{p} {n}");
+    }
 }

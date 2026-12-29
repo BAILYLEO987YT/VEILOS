@@ -3,7 +3,11 @@
 pub mod apps;
 pub mod audio;
 pub mod distribution;
+pub mod file_picker;
+pub mod file_prefs;
+pub mod files_app;
 pub mod game_sdk;
+pub mod icon_panel;
 pub mod installer;
 pub mod pdf;
 pub mod pdf_viewer;

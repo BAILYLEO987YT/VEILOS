@@ -917,7 +917,7 @@ pub fn gate(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, _a2: u64, _a3: u64) 
         // Not: display drivers (VEIL_D3DKMT), saved passwords (VEIL_CRED),
         // what the user types elsewhere (VEIL_USER_RAW, VEIL_USER_MOUSE),
         // dragged files (VEIL_DRAG, VEIL_USER_DRAG, VEIL_USER_DROP), jobs by
-        // name.
+        // name, files chosen outside what it may see (VEIL_FILE_PICKER).
         _ => {
             refused(proc, &alloc::format!("system call {}", id - sys::BASE));
             Err(status::ACCESS_DENIED)

@@ -5,6 +5,8 @@
 pub mod registry;
 #[path = "../../../src/vsh/vsh_lang.rs"]
 pub mod vsh_lang;
+#[path = "../../../src/gui/icon_rules.rs"]
+pub mod icon_rules;
 #[path = "kernel_ntos.rs"]
 pub mod ntos;
 #[path = "kernel_net.rs"]

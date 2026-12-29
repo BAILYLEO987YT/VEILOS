@@ -96,8 +96,9 @@ pub struct UserWindow {
     /// No desktop frame (WINDOW_POPUP).
     pub popup: bool,
     /// Made on a desktop that isn't the one on the screen (nt/winsta.rs):
-    /// never shown.
-    off_screen: bool,
+    /// never shown. Or something else is shown in its place
+    /// (set_off_screen).
+    off_screen: AtomicBool,
     /// A password edit in it has user32's keyboard focus (VEIL_USER_SECURE).
     secure: AtomicBool,
     /// What user32 says of it (VEIL_USER_LOOK).
@@ -597,6 +598,7 @@ pub fn process_exited(pid: u32) {
     for w in gone {
         w.alive.store(false, Ordering::Release);
         close_desktop_window(w.vid);
+        crate::userland::file_picker::dialog_gone(w.hwnd as u64);
     }
     QUESTIONS.lock().retain(|q| q.pid != pid);
     crate::nt::sent::process_exited(pid);
@@ -1426,7 +1428,7 @@ pub fn create_window(proc: &crate::sched::process::Process, params: u64, out: u6
         reported: Mutex::new(WindowPlace { x: p.x + border as i32, y: p.y + title_h as i32, w: cw, h: ch }),
         alive: AtomicBool::new(true),
         popup,
-        off_screen,
+        off_screen: AtomicBool::new(off_screen),
         secure: AtomicBool::new(false),
         look: Mutex::new(WindowLook::default()),
         shared: Mutex::new(None),
@@ -1466,6 +1468,7 @@ pub fn destroy_window(pid: u32, hwnd: u64) -> NtStatus {
     WINDOWS.lock().retain(|w| w.hwnd != win.hwnd);
     win.alive.store(false, Ordering::Release);
     close_desktop_window(win.vid);
+    crate::userland::file_picker::dialog_gone(hwnd);
     // Its timers go too.
     let mut queues = QUEUES.lock();
     for q in queues.iter_mut() {
@@ -1476,7 +1479,7 @@ pub fn destroy_window(pid: u32, hwnd: u64) -> NtStatus {
 
 pub fn show_window(pid: u32, hwnd: u64, show: u64) -> NtStatus {
     let Some(win) = by_hwnd(hwnd) else { return status::INVALID_HANDLE };
-    if win.off_screen {
+    if win.off_screen.load(Ordering::Acquire) {
         return status::SUCCESS; // Shown, where nobody can see it.
     }
     use crate::security::secure_input;
@@ -1523,6 +1526,27 @@ pub fn show_window(pid: u32, hwnd: u64, show: u64) -> NtStatus {
     }
     crate::userland::apps::TERMINAL_OUTPUT.store(true, Ordering::Release);
     status::SUCCESS
+}
+
+/// Take a window off the screen while its program still has it as shown: the
+/// File Manager is in its place (userland::file_picker). Or put it there,
+/// in front. False if there's no such window.
+pub fn set_off_screen(hwnd: u64, off: bool) -> bool {
+    let Some(win) = by_hwnd(hwnd) else { return false };
+    win.off_screen.store(off, Ordering::Release);
+    let mut wm = crate::gui::desktop::DESKTOP_WM.lock();
+    let Some(dw) = wm.windows.iter_mut().find(|w| w.id == win.vid) else { return false };
+    if off {
+        dw.minimize();
+        dw.taskbar = false;
+    } else {
+        dw.unminimize();
+        dw.taskbar = true;
+        wm.focus(win.vid);
+    }
+    drop(wm);
+    crate::userland::apps::TERMINAL_OUTPUT.store(true, Ordering::Release);
+    true
 }
 
 /// VEIL_USER_SET_TEXT(hwnd, text*): the desktop title of the caller's own
