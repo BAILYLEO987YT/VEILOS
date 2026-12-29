@@ -105,6 +105,30 @@ pub fn notify(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) -> Result<(), u32> {
 pub fn send(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, flags: u32, ms: Option<u32>) -> Result<i64, u32> {
     let mut token = 0u64;
     ask(hwnd, msg, wp, lp, &mut token as *mut u64 as u64)?;
+    answer_to(token, hwnd, flags, ms)
+}
+
+/// SendMessage to a window of another thread of this program: its procedure
+/// runs there, the next time that thread looks for messages. None if the
+/// thread has ended.
+pub fn send_thread(tid: u32, hwnd: Hwnd, msg: u32, wp: u64, lp: i64, unicode: bool, flags: u32, ms: Option<u32>) -> Option<Result<i64, u32>> {
+    let mut token = 0u64;
+    ask_thread(tid, hwnd, msg, wp, lp, unicode, &mut token as *mut u64 as u64).then(|| answer_to(token, hwnd, flags, ms))
+}
+
+/// SendNotifyMessage to one: false if its thread has ended.
+pub fn notify_thread(tid: u32, hwnd: Hwnd, msg: u32, wp: u64, lp: i64, unicode: bool) -> bool {
+    ask_thread(tid, hwnd, msg, wp, lp, unicode, 0)
+}
+
+fn ask_thread(tid: u32, hwnd: Hwnd, msg: u32, wp: u64, lp: i64, unicode: bool, token: u64) -> bool {
+    let flags = sent::OWN | if unicode { 0 } else { sent::ANSI };
+    let m = Sent { message: msg, flags, wparam: wp, lparam: lp as u64, ..Default::default() };
+    unsafe { VeilUserSent(sent::ASK_THREAD, hwnd, &m as *const Sent as u64, token, tid as u64) == 0 }
+}
+
+/// Wait for what the window's procedure returns.
+fn answer_to(token: u64, hwnd: Hwnd, flags: u32, ms: Option<u32>) -> Result<i64, u32> {
     let start = unsafe { crate::info::GetTickCount() };
     let first = if flags & SMTO_BLOCK != 0 { VEIL_ANSWERED } else { VEIL_SENT };
     loop {
@@ -133,7 +157,7 @@ pub fn send(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, flags: u32, ms: Option<u32>)
     }
 }
 
-/// The messages from other programs being handled: (thread, token, answered).
+/// The messages from other programs and threads being handled: (thread, token, answered).
 static HANDLING: crate::dllrt::Lock<Vec<(u32, u64, bool)>> = crate::dllrt::Lock::new(Vec::new());
 
 /// Was `m`, taken (or only looked at) with every other kind of message, one of
@@ -170,9 +194,10 @@ fn received(m: &Msg) {
     let tid = unsafe { crate::GetCurrentThreadId() };
     HANDLING.lock().push((tid, token, false));
     let copy = CopyData { what: s.lparam, len: m.lparam as u32, data: if m.lparam != 0 { data.as_ptr() as u64 } else { 0 } };
-    let lp = if s.message == WM_COPYDATA { &copy as *const CopyData as i64 } else { s.lparam as i64 };
+    let own = s.flags & sent::OWN != 0;
+    let lp = if s.message == WM_COPYDATA && !own { &copy as *const CopyData as i64 } else { s.lparam as i64 };
     // (0 if the window is gone.)
-    let r = if crate::state().get(m.hwnd).is_some() { call(m.hwnd, s.message, s.wparam, lp, true) } else { 0 };
+    let r = if crate::state().get(m.hwnd).is_some() { call(m.hwnd, s.message, s.wparam, lp, s.flags & sent::ANSI == 0) } else { 0 };
     let answered = {
         let mut h = HANDLING.lock();
         let i = h.iter().rposition(|x| x.0 == tid && x.1 == token);

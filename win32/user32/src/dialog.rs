@@ -508,6 +508,10 @@ pub extern "system" fn EndDialog(dlg: Hwnd, result: i64) -> Bool {
     let found = with_dlg(dlg, |d| d.ended = Some(result)).is_some();
     if found {
         crate::window::ShowWindow(dlg, 0);
+        // The dialog's loop may be in GetMessage, and this called from a
+        // message another thread sent: only a posted one brings it back
+        // (NSIS's last page, which its installing thread's message starts).
+        crate::message::PostMessageW(dlg, 0, 0, 0);
     }
     found as Bool
 }

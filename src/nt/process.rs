@@ -223,6 +223,7 @@ fn thread_stopped(process: &Arc<Process>, thread: &Arc<ThreadObj>) {
             vad.forget(thread.teb);
         }
         thread.done.store(true, Ordering::Release);
+        crate::nt::sent::thread_exited(thread.tid);
         crate::sched::futex::wake(done_key(thread), u32::MAX);
         crate::exec::loader::invalidate_exec_context();
         crate::serial_println!("[NT] pid {}: thread {} exited with {}", process.pid, thread.tid, code as i32);

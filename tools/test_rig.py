@@ -203,6 +203,14 @@ TARGETS = {
             r"-C:\Program Files\HelloMSI", "-" + MENU + r"\Hello MSI.lnk", r"!Software\HelloMSI",
             r"=1605 msiexec /x C:\rig\installers\hello-2.msi /qn"),),
         expect=(r"(?s)inst2: all passed.*inst2: all passed",), admin=True),
+    "install-window": Target(
+        "both through their windows, with the Enter key only (tools/rig/installers)",
+        "/tests/inst2.exe", args=steps(
+            r"=0 C:\rig\installers\hello-nsis.exe",
+            r"+C:\Program Files\HelloNSIS\hello.exe",
+            r"=0 msiexec /i C:\rig\installers\hello-1.msi",
+            r"+C:\Program Files\HelloMSI\hello.exe"),
+        drive=lambda hands: press_enter(hands), expect=(r"inst2: all passed",), admin=True),
     "install-refused": Target(
         "installers for everyone, started by someone who isn't an administrator (tools/rig/installers)",
         "/tests/inst2.exe", args=steps(
@@ -984,6 +992,17 @@ def use_keys1(hands):
     """keys1.exe: keys typed while it's busy."""
     hands.wait(r"keys1: type", 120)
     hands.type("abcdefgh")
+
+
+def press_enter(hands):
+    """An installer's pages one after another, by their default buttons."""
+    hands.wait(r"hello-nsis\.exe at 0x", 120)
+    for _ in range(40):
+        time.sleep(2)
+        hands.key("ret")
+        if re.search(r"inst2: (all passed|failed)", hands.log()):
+            return
+    raise Stuck("the installers' windows didn't come to an end")
 
 
 def use_lock1(hands):

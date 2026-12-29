@@ -1441,8 +1441,14 @@ pub extern "system" fn PatBlt(hdc: Handle, x: i32, y: i32, w: i32, h: i32, rop: 
         let (x0, y0) = dev(t, hdc, x, y);
         let (x0, x1) = if w < 0 { (x0 + w, x0) } else { (x0, x0 + w) };
         let (y0, y1) = if h < 0 { (y0 + h, y0) } else { (y0, y0 + h) };
-        let pat = t.dc_brush(hdc).unwrap_or(0);
         let code = (rop >> 16) as u8;
+        let brush = t.dc_brush(hdc);
+        // With a null brush, what the brush would colour stays as it is. (P
+        // and ~P differ in the code if the operation reads the pattern.)
+        if brush.is_none() && code >> 4 != code & 0xF {
+            return;
+        }
+        let pat = brush.unwrap_or(0);
         let (x0, x1, y0, y1) = (x0.max(c.x0), x1.min(c.x1), y0.max(c.y0), y1.min(c.y1));
         for yy in y0..y1 {
             for xx in x0..x1 {

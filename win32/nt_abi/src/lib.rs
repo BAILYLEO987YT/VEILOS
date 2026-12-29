@@ -663,8 +663,8 @@ pub mod sys {
     pub const NT_UNMAP_VIEW_OF_SECTION_EX: u32 = BASE + 158;
     /// VEIL_AT_RESTART(from: attributes*, to: attributes* or 0, replace): when
     /// the PC next starts, move the file (or delete it, or an empty folder).
-    pub const VEIL_AT_RESTART: u32 = BASE + 159;
-    pub const END: u32 = BASE + 160;
+    pub const VEIL_AT_RESTART: u32 = BASE + 160;
+    pub const END: u32 = BASE + 161;
 }
 
 /// VEIL_USER_SENT's ops: SendMessage to another process's window, and the
@@ -692,6 +692,9 @@ pub mod sent {
     pub const RESULT: u64 = 8;
     /// (token): nobody waits for the answer any more.
     pub const FORGET: u64 = 9;
+    /// (hwnd, message: *const Sent, token: *mut u64 or 0, thread): ASK, for a
+    /// window of another thread of the caller's. Its `data` isn't looked at.
+    pub const ASK_THREAD: u64 = 10;
 
     /// A private message to user32: another program sends window `hwnd` a
     /// message (wParam: the token, lParam: the length of its data).
@@ -699,11 +702,18 @@ pub mod sent {
     /// ... and an answer has come, or won't (wParam: the token).
     pub const VEIL_ANSWERED: u32 = 0x7FFF_0007;
 
+    /// Sent::flags: from another thread of the program, so `lparam` is what was
+    /// sent, a pointer included...
+    pub const OWN: u32 = 1;
+    /// ...and its strings are ANSI ones.
+    pub const ANSI: u32 = 2;
+
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     pub struct Sent {
         pub message: u32,
-        pub pad: u32,
+        /// Which of these it is: `OWN`, `ANSI`.
+        pub flags: u32,
         pub wparam: u64,
         /// WM_COPYDATA: COPYDATASTRUCT's dwData.
         pub lparam: u64,
