@@ -61,7 +61,8 @@ the CI secret then costs one release key, which expires, not the root.
 **Making the keys** (once; Windows, macOS or Linux, with Python 3 and Git or
 OpenSSL 3). Private keys are refused inside the repository.
 
-1. On GitHub: Settings, Environments, New environment, `release`. Under Deployment
+1. On GitHub: Settings, Environments, `release` (the first published release makes
+   it; otherwise New environment). Under Deployment
    branches and tags choose Selected branches and tags, and add `main`.
 2. In the repository's folder, on a new branch (`E:` being a USB stick):
 
