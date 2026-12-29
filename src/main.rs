@@ -659,6 +659,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         crate::sys::acpi::start();
     }
 
+    // The Wi-Fi networks kept: on one, if it's around.
+    crate::drivers::net::wifi::start();
+
     let mut executor = task::executor::Executor::new();
     
     // Spawn core kernel tasks

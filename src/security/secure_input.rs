@@ -8,6 +8,8 @@
 //! - a Windows program's password edit (user32's ES_PASSWORD edit control
 //!   reports its focus with VEIL_USER_SECURE: nt/user.rs `secure_focus`).
 //!   Every Windows program has this: it needs no grant.
+//! - the desktop's own box for a Wi-Fi password (gui/wifi_panel.rs): the
+//!   owner is then DESKTOP, no process.
 //!
 //! The process whose field it is is the *owner*. While it's on:
 //!
@@ -33,6 +35,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use spin::Mutex;
+
+/// The owner while the desktop itself takes a password: no process's pid.
+const DESKTOP: u32 = u32::MAX;
 
 /// The owner's pid (0: secure input is off).
 static OWNER: AtomicU32 = AtomicU32::new(0);
@@ -103,6 +108,7 @@ pub fn refresh() {
         // A window's lock before DESKTOP_WM (native/ui.rs): it's let go.
         crate::native::ui::secure_focus(id).or_else(|| crate::nt::user::secure_focus(id)).map(|pid| (pid, id))
     });
+    let now = if crate::gui::wifi_panel::taking_password() { Some((DESKTOP, 0)) } else { now };
     let (pid, window) = now.unwrap_or((0, 0));
     let was = OWNER.swap(pid, Ordering::AcqRel);
     let was_window = WINDOW.swap(window, Ordering::AcqRel);

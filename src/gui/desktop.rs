@@ -3846,7 +3846,7 @@ pub fn menu_open() -> bool {
 /// go to it, not to the focused window (a Windows program's included).
 pub fn dialog_has_keys() -> bool {
     menu_open() || crate::gui::desktop_files::panel_open() || crate::gui::open_with::is_open()
-        || crate::userland::task_manager::asking()
+        || crate::userland::task_manager::asking() || crate::gui::wifi_panel::has_keys()
 }
 
 /// An open context menu has the keyboard, as on Windows: Up/Down pick an
@@ -3893,7 +3893,7 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
                 crate::gui::search::on_raw(key);
                 return;
             }
-            if menu_key(None, Some(key)) { return; }
+            if menu_key(None, Some(key)) || crate::gui::wifi_panel::has_keys() { return; }
             // "How do you want to open this file?" (open_with).
             if crate::gui::open_with::on_raw(key) { return; }
             // The desktop's panel, rename box or icons (desktop_files).
@@ -4064,6 +4064,8 @@ pub fn dispatch_key(ch: char) {
             // "... isn't responding": Enter ends it, Esc waits.
             if crate::userland::task_manager::question_key(ch) { return; }
             if menu_key(Some(ch), None) { return; }
+            // A Wi-Fi network's password (the network flyout).
+            if crate::gui::wifi_panel::on_key(ch) { return; }
             // "How do you want to open this file?" (open_with).
             if crate::gui::open_with::on_key(ch) { return; }
             // The desktop's panel, rename box or icons (desktop_files).

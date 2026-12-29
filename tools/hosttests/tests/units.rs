@@ -98,6 +98,32 @@ fn wpa_published_vectors() {
 }
 
 #[test]
+fn wifi_networks_kept() {
+    use hosttests::drivers::net::wifi_saved::*;
+    let all = vec![
+        Saved { ssid: b"Home network".to_vec(), key: Some([0xA5; 32]) },
+        Saved { ssid: vec![0, b'\n', b' ', 0xFF], key: None },
+    ];
+    let file = text(&all);
+    assert_eq!(parse(file.as_bytes()), all);
+    // Cut short anywhere: never a network with less security than it had.
+    for n in 0..file.len() {
+        for s in parse(&file.as_bytes()[..n]) {
+            assert!(all.contains(&s), "{n}: {s:?}");
+        }
+    }
+    // Damaged lines are left out, and names of no or too many bytes.
+    for bad in ["net=41 ope", "net=4 open", "net= open", "net=41 a5", "net=zz open", "41 open"] {
+        assert_eq!(parse(format!("VWIFI1\n{bad}\nnet=42 open\n").as_bytes()), [Saved { ssid: b"B".to_vec(), key: None }], "{bad}");
+    }
+    assert!(parse(format!("VWIFI1\nnet={} open\n", "41".repeat(33)).as_bytes()).is_empty());
+    assert!(parse(b"net=41 open\n").is_empty() && parse(&[0xFF; 40]).is_empty());
+    // The key is the one the password makes.
+    let k = hosttests::drivers::net::wpa::pmk(b"password", b"IEEE");
+    assert_eq!(unhex_key(hex(&k).as_bytes()), Some(k));
+}
+
+#[test]
 fn wpa_group_key() {
     use hosttests::drivers::net::wpa::find_gtk;
     let kde = [&[0x30, 1, 9, 0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, 2, 0][..], &[7; 16], &[0xDD, 0, 0]].concat();
