@@ -128,14 +128,13 @@ pub fn open() {
     app.refresh();
 }
 
-/// From the desktop loop: does what was asked for, and follows a job. True
-/// if there is something to draw.
-pub fn tick(ms: u64) -> bool {
+/// From the desktop loop: does what was asked for, and follows a job.
+pub fn tick(ms: u64) {
     let id = WINDOW.load(Ordering::Acquire);
     let busy = install::busy();
     let ended = WAS_BUSY.swap(busy, Ordering::AcqRel) && !busy;
     if id == 0 && !ended {
-        return false;
+        return;
     }
     let open = id != 0 && DESKTOP_WM.lock().windows.iter().any(|w| w.id == id);
     if !open {
@@ -152,9 +151,8 @@ pub fn tick(ms: u64) -> bool {
                 };
                 crate::gui::desktop::notify(kind, title, &capital(&body));
             }
-            return true;
         }
-        return false;
+        return;
     }
     let mut app = INSTALLER_POOL[0].lock();
     let mut changed = ended;
@@ -182,9 +180,8 @@ pub fn tick(ms: u64) -> bool {
         if let Some(w) = DESKTOP_WM.lock().windows.iter_mut().find(|w| w.id == id) {
             w.dirty = true;
         }
-        return true;
+        crate::gui::damage::window(id);
     }
-    false
 }
 
 fn capital(s: &str) -> String {

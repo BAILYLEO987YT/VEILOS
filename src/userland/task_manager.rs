@@ -129,8 +129,8 @@ pub fn open() {
 }
 
 /// From the GUI loop: once a second, which windows aren't responding, and
-/// the Task Manager's figures if it's open. True if something to draw
-/// changed.
+/// the Task Manager's figures if it's open. True if something other
+/// than its window has to be drawn.
 pub fn tick(ms: u64) -> bool {
     if ms.saturating_sub(LAST_TICK.load(Ordering::Relaxed)) < SAMPLE_MS {
         return false;
@@ -152,7 +152,7 @@ pub fn tick(ms: u64) -> bool {
         if open {
             if let Some(mut tm) = TASK_MANAGER_POOL[0].try_lock() {
                 tm.sample();
-                changed = true;
+                crate::gui::damage::window(id);
             }
             if let Some(mut wm) = DESKTOP_WM.try_lock() {
                 if let Some(w) = wm.windows.iter_mut().find(|w| w.id == id) {

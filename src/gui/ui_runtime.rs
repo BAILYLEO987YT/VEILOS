@@ -1145,6 +1145,9 @@ pub struct Shell {
     n_pointer_events: usize,
     /// Where the pointer was at the last `pointer` call.
     last_xy: (i32, i32),
+    /// The elements as `take_damage` last saw them, back to front: (element,
+    /// everywhere it draws, how it looks).
+    drawn: Vec<(u32, IRect, u64)>,
 }
 
 /// A keyboard action on the shell's elements.
@@ -1192,6 +1195,7 @@ impl Shell {
             pointer_events: [(0, PointerAction::Press, 0, 0); MAX_POINTER_EVENTS],
             n_pointer_events: 0,
             last_xy: (i32::MIN, i32::MIN),
+            drawn: Vec::new(),
         }
     }
 
@@ -2832,6 +2836,11 @@ impl Shell {
         if r.is_empty() {
             return;
         }
+        // Outside the part of the screen being drawn (a field works out its
+        // caret and scroll as it's drawn).
+        if e.field.is_none() && Self::draw_bounds(e).intersect(&c.clip()).is_empty() {
+            return;
+        }
         let l = e.current().clone();
         let opacity = l.opacity;
         if opacity == 0 {
@@ -2965,16 +2974,68 @@ impl Shell {
         self.paint_focus_ring(c, cache);
     }
 
-    /// Union of all overlay element boxes (for dirty-rect commits).
-    pub fn overlay_bounds(&self) -> IRect {
-        let mut u = IRect::EMPTY;
-        for id in &self.overlay_order {
-            if let Some(e) = self.elems.get(id) {
-                let m = Self::shadow_margin(e);
-                u = u.union(&IRect::new(e.rect.x - m, e.rect.y - m, e.rect.w + 2 * m, e.rect.h + 2 * m));
+    /// Everywhere an element draws: its box, its shadow, and turned, the
+    /// square that holds it at any angle.
+    fn draw_bounds(e: &Elem) -> IRect {
+        let m = Self::shadow_margin(e);
+        let r = IRect::new(e.rect.x - m, e.rect.y - m, e.rect.w + 2 * m, e.rect.h + 2 * m);
+        if e.snap.rotation == 0 {
+            return r;
+        }
+        let side = r.w + r.h;
+        IRect::new(r.x + (r.w - side) / 2, r.y + (r.h - side) / 2, side, side)
+    }
+
+    /// Where the elements look different from the last
+    /// call: what has to be drawn again.
+    pub fn take_damage(&mut self, fonts_ver: u64) -> Vec<IRect> {
+        let mut now: Vec<(u32, IRect, u64)> = Vec::with_capacity(self.overlay_order.len() + 1);
+        let mut out = Vec::new();
+        // (Root bodies too: they show where the wallpaper doesn't cover them.)
+        for id in self.desktop_order.iter().chain(&self.overlay_order) {
+            let Some(e) = self.elems.get(id) else { continue };
+            let l = e.current();
+            if e.rect.is_empty() || l.opacity == 0 {
+                continue;
+            }
+            let mut h = Fnv(Self::look_key(e, l, e.rect.w, e.rect.h, fonts_ver));
+            h.u32(l.opacity as u32);
+            h.u32(e.snap.rotation as u32);
+            h.u32(e.rect.x as u32);
+            h.u32(e.rect.y as u32);
+            let r = Self::draw_bounds(e);
+            // A field's text and a canvas's picture aren't compared: drawn
+            // again each time.
+            if e.field.is_some() || e.canvas.is_some() {
+                out.push(r);
+            }
+            now.push((*id, r, h.0));
+        }
+        // The focus ring, as an element of its own (no id is 0).
+        if let Some(e) = self.focus.filter(|_| self.kb_engaged && self.focus_visible).and_then(|f| self.elems.get(&f)) {
+            let r = e.rect;
+            now.push((0, IRect::new(r.x - 3, r.y - 3, r.w + 6, r.h + 6), e.snap.radius as u64));
+        }
+        let was: BTreeMap<u32, (IRect, u64)> = self.drawn.iter().map(|d| (d.0, (d.1, d.2))).collect();
+        let is: BTreeSet<u32> = now.iter().map(|d| d.0).collect();
+        for (id, r, look) in &now {
+            match was.get(id) {
+                Some((wr, wl)) if wr == r && wl == look => {}
+                Some((wr, _)) => out.extend([*wr, *r]),
+                None => out.push(*r),
             }
         }
-        u
+        out.extend(self.drawn.iter().filter(|d| !is.contains(&d.0)).map(|d| d.1));
+        // Another order among those that stayed: what is in front changed.
+        let kept = self.drawn.iter().filter(|d| is.contains(&d.0)).map(|d| (d.0, d.1));
+        let stayed = now.iter().filter(|d| was.contains_key(&d.0)).map(|d| (d.0, d.1));
+        for (a, b) in kept.zip(stayed) {
+            if a.0 != b.0 {
+                out.extend([a.1, b.1]);
+            }
+        }
+        self.drawn = now;
+        out
     }
 }
 

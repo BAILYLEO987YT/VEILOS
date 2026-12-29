@@ -47,6 +47,10 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   screenshot: `python3 tools/test_rig.py --run /tests/w1test.exe` (a path on the
   VEILOS disk). With no arguments it runs the browser targets
   (`BROWSER_DESIGN.md`), which downloads about 1.3 GB the first time.
+- The desktop draws only what changed (`src/gui/damage.rs`): whatever changes
+  something shown must say so there. After changing that, build with
+  `sh tools/build.sh --features damage-check`, use what you changed in QEMU, and
+  look in the serial log for `[DAMAGE] STALE` (a part that wasn't redrawn).
 - Building boot images (`sh tools/build.sh`) also needs `nightly-2026-11-01`
   for `tools/mkimage`. See README.md.
 - `sh win32/build.sh` builds the DLLs into `storage/system/`, where the

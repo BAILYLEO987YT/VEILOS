@@ -2,6 +2,7 @@
 
 pub mod clipboard;
 pub mod compositor;
+pub mod damage;
 pub mod desktop;
 pub mod desktop_files;
 pub mod file_icons;
