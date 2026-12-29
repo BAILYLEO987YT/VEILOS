@@ -745,6 +745,10 @@ class Test:
                 done = "went back from" in pc.text()
                 pc.cut()
                 cut["after" if done else "before"] += 1
+                if done:
+                    # Any more would be starts of the old build that failed,
+                    # and the recovery screen's business.
+                    break
             pc = Pc(self, "end%d" % i)
             pc.desktop()
             if "bbbbbbb: the last start" not in pc.text():
