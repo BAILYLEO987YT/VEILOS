@@ -446,6 +446,11 @@ impl ProcessManager {
         }
     }
 
+    /// Any program runs (process 0 is the kernel).
+    pub fn programs_run(&self) -> bool {
+        self.processes.iter().any(|p| p.pid != 0 && p.is_alive())
+    }
+
     pub fn live_count(&self) -> usize {
         self.processes.iter().filter(|p| p.is_alive()).count()
     }

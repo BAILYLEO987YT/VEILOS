@@ -4544,7 +4544,7 @@ impl TerminalEmulator {
             TERMINAL_OUTPUT.store(true, core::sync::atomic::Ordering::Release);
         }
         self.trim_history();
-        if ms.wrapping_sub(self.blink_tick) > 500 {
+        if ms.wrapping_sub(self.blink_tick) >= 500 {
             self.cursor_blink = !self.cursor_blink;
             self.blink_tick   = ms;
             self.draw_cursor_again();

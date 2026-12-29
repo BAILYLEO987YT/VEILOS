@@ -141,6 +141,9 @@ static RIGHT_PRESSES: AtomicU32 = AtomicU32::new(0);
 pub fn note_buttons(left: bool, right: bool) {
     let now = left as u8 | (right as u8) << 1;
     let was = BUTTONS.swap(now, Ordering::AcqRel);
+    if now != was {
+        crate::gui::pace::stir();
+    }
     if now & 1 != 0 && was & 1 == 0 {
         LEFT_PRESSES.fetch_add(1, Ordering::AcqRel);
     }
@@ -314,6 +317,7 @@ pub fn add_motion(dx: i32, dy: i32, left: bool, right: bool, wheel: i32) {
 /// notch, towards the user positive.
 pub fn add_scroll(scroll: i32) {
     PENDING_SCROLL.fetch_add(scroll, Ordering::Relaxed);
+    crate::gui::pace::stir();
 }
 
 /// Set the PS/2 mouse up again: the touchpad behind it was used otherwise.
@@ -329,6 +333,10 @@ fn report(dx: i32, dy: i32, left: bool, right: bool, wheel: i32) {
     PENDING_DX.fetch_add(dx, Ordering::Relaxed);
     PENDING_DY.fetch_add(dy, Ordering::Relaxed);
     PENDING_WHEEL.fetch_add(wheel, Ordering::Relaxed);
+    // (Some mice repeat a report that says nothing new.)
+    if (dx, dy, wheel) != (0, 0, 0) {
+        crate::gui::pace::stir();
+    }
     if let Some(mut state) = MOUSE_STATE.try_lock() {
         state.catch_up();
         state.left_button = left;
