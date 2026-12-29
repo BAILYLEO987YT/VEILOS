@@ -1134,7 +1134,14 @@ async fn process_execution_task(process: Arc<Process>, teb_base: u64) {
 /// `process_execution_task`, so on an SMP boot none of it ran: windows were
 /// never destroyed, the process was never marked dead, USER_PROCESS_ACTIVE
 /// stayed true and no memory was ever reclaimed.
+///
+/// It takes a while for a large program: others have their turns meanwhile.
+/// The caller holds no spinlock.
 pub fn on_process_exit(process: &Arc<Process>) {
+    crate::sched::kthread::taking_turns(|| tear_down(process))
+}
+
+fn tear_down(process: &Arc<Process>) {
     // 0. Release any spinlock the long-jump skipped over.  See
     //    lock_guard::release_all_for_cpu() for why this exists.
     crate::exec::loader::release_leaked_locks();
@@ -1179,7 +1186,9 @@ pub fn on_process_exit(process: &Arc<Process>) {
     // 4. Tell its console window (if it owns it: a child shares its
     //    parent's), then close its NT handles and VADs.
     if let Some(console) = process.console.as_ref().filter(|c| c.pid() == process.pid) {
-        console.finish(*process.exit_code.lock());
+        // (Not locked meanwhile: `finish` gives others their turns.)
+        let code = *process.exit_code.lock();
+        console.finish(code);
     }
     // A native app's files (native/file.rs) are closed and written back.
     process.subsystem.on_exit(process);
@@ -1189,9 +1198,14 @@ pub fn on_process_exit(process: &Arc<Process>) {
     if handles.is_none() {
         crate::trace_println!("[EXIT] pid {}: handle table busy, handles left open", process.pid);
     }
-    drop(handles);
+    // One at a time: what a handle was the last to hold goes with it.
+    for h in handles.into_iter().flatten() {
+        drop(h);
+        crate::sched::kthread::turn();
+    }
     if let Some(mut vad) = process.vad.try_lock() { vad.release_all(); }
     process.linker.lock().take();
+    crate::sched::kthread::turn();
 
     // The keyboard stays where it is. If a window of this program had it, it
     // went to the topmost one left when that window was closed (above); if
@@ -1202,6 +1216,7 @@ pub fn on_process_exit(process: &Arc<Process>) {
     //    relaunching the same EXE no longer has to wait up to a second for
     //    the reaper, and no longer collides with its own stale mapping.
     release_process_memory(process);
+    crate::sched::kthread::turn();
 
     // 6. Drop the page tables. release_process_memory needed them active; now
     //    move this CPU (and this thread's record) back to the kernel's tables.
@@ -1234,7 +1249,10 @@ pub fn release_process_memory(process: &Arc<Process>) {
 
     let mut mapper = unsafe { memory::get_mapper() };
     let mut freed = 0usize;
-    for addr in pages {
+    for (i, addr) in pages.into_iter().enumerate() {
+        if i % 256 == 0 {
+            crate::sched::kthread::turn();
+        }
         let page = Page::containing_address(VirtAddr::new(addr));
         if memory::unmap_and_free_page(page, &mut mapper).is_ok() { freed += 1; }
     }

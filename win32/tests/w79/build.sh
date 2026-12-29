@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the W79 test, load1.exe (whose turn it is while a program loads
-# a large DLL or starts a program), and copy it to
+# a large DLL, starts or ends), and copy it to
 # storage/tests. Needs clang, lld-link and llvm-dlltool only: it uses no C
 # runtime and no SDK. Run from anywhere.
 set -e

@@ -1,9 +1,10 @@
-// Whose turn it is while a program loads a large DLL, or starts a program.
-// Both are one system call, and a thread in one keeps its CPU: VEILOS used to
-// do all of it in one go, and a time-critical thread (one that plays sound)
-// had no turn meanwhile. The DLL is made here, as large in memory as
-// Chromium's chrome.dll, with as many relocations; a path as argument loads
-// that one instead.
+// Whose turn it is while a program loads a large DLL, starts a program, or
+// ends. The first two are one system call each, and a thread in one keeps its
+// CPU, as does the last thread of a program that ends: VEILOS used to do all
+// of it in one go, and a time-critical thread (one that plays sound) had no
+// turn meanwhile. The DLL is made here, as large in memory as Chromium's
+// chrome.dll, with as many relocations; a path as argument loads that one
+// instead, and "end PATH" only does so in the program that ends.
 // (How long things take is no promise of Windows', so it's a test of VEILOS.)
 // No C runtime of its own and no SDK, so it builds anywhere with clang (build.sh).
 typedef unsigned long long U64;
@@ -37,6 +38,8 @@ IMP U32 GetModuleFileNameW(H, W *, U32);
 IMP int CreateProcessW(const W *, W *, void *, void *, int, U32, void *, const W *, void *, void *);
 IMP int GetExitCodeProcess(H, U32 *);
 IMP U32 ResumeThread(H);
+IMP H CreateEventW(void *, int, int, const W *);
+IMP int SetEvent(H);
 
 static int failed;
 static U64 per_ms;
@@ -167,16 +170,18 @@ static int make(const W *path) {
     return ok;
 }
 
+// Makes the DLL under this name; its path.
+static void make_as(const W *name, W *path) {
+    U32 n = GetTempPathW(260, path);
+    for (; (path[n] = *name); name++) n++;
+    U64 t = now();
+    int made = make(path);
+    check("a large DLL is made", made, now() - t, " ms");
+}
+
 static void load(const W *given) {
-    W path[300];
-    if (!given) {
-        U32 n = GetTempPathW(260, path);
-        for (const W *s = L"load1.dll"; (path[n] = *s); s++) n++;
-        U64 t = now();
-        int made = make(path);
-        check("a large DLL is made", made, now() - t, " ms");
-        given = path;
-    }
+    static W path[300];
+    if (!given) make_as(L"load1.dll", path), given = path;
     waited();
     U64 t = now();
     H m = LoadLibraryExW(given, 0, 8);
@@ -227,6 +232,59 @@ static void start_one(void) {
     check("a time-critical thread goes on meanwhile", most < 20, most, " ms at the longest without a turn");
 }
 
+// -----| a program that ends |-----
+
+#define USED_PAGES 25600                    // 100 MB of its own
+#define LINES 900                           // in a console of its own
+
+static H event(const W *name) {
+    return CreateEventW(0, 0, 0, name);
+}
+
+// The program: it has a large DLL and memory of its own, and ends when told.
+static void end_when_told(const W *path) {
+    if (!LoadLibraryExW(path, 0, 8)) ExitProcess(1);
+    U8 *m = VirtualAlloc(0, USED_PAGES * (U64)PAGE, 0x3000, 4);
+    if (!m) ExitProcess(2);
+    for (U64 i = 0; i < USED_PAGES; i++) m[i * PAGE] = 1;
+    static char lines[LINES * 2 + 1];
+    for (int i = 0; i < LINES; i++) lines[i * 2] = '.', lines[i * 2 + 1] = '\n';
+    out(lines);
+    SetEvent(event(L"load1-ready"));
+    WaitForSingleObject(event(L"load1-end"), 20000);
+    ExitProcess(7);
+}
+
+static void end_one(const W *given) {
+    static W self[300], line[340] = L"x ends ", path[300];
+    static U32 info[26] = {104};
+    static struct { H process, thread; U32 pid, tid; } p;
+    // One of its own, so that what's kept of the DLL goes with the program.
+    if (!given) make_as(L"load2.dll", path);
+    const W *from = given ? given : path;
+    for (int i = 0; (line[7 + i] = from[i]); i++) {}
+    H ready = event(L"load1-ready"), end = event(L"load1-end");
+    GetModuleFileNameW(0, self, 300);
+    int ok = CreateProcessW(self, line, 0, 0, 0, 0x10, 0, 0, info, &p);
+    ok = ok && !WaitForSingleObject(ready, 20000);
+    waited();
+    U64 t = now();
+    U32 code = 0;
+    SetEvent(end);
+    ok = ok && !WaitForSingleObject(p.process, 10000) && GetExitCodeProcess(p.process, &code) && code == 7;
+    t = now() - t;
+    U64 l = waited();
+    check("a program with a large DLL and 100 MB ends", ok, t, " ms");
+    check("a time-critical thread goes on meanwhile", l < 20, l, " ms at the longest without a turn");
+    if (!given) DeleteFileW(path);
+}
+
+// The rest of `a` if it begins with `word`.
+static W *after(W *a, const W *word) {
+    while (*word) if (*a++ != *word++) return 0;
+    return a;
+}
+
 void start(void) {
     U64 f;
     QueryPerformanceFrequency(&f);
@@ -235,12 +293,19 @@ void start(void) {
     int quoted = 0;
     for (; *a && (*a != ' ' || quoted); a++) quoted ^= *a == '"';
     while (*a == ' ') a++;
-    if (a[0] == 'c' && a[1] == 'h' && a[2] == 'i' && a[3] == 'l' && a[4] == 'd' && !a[5]) ExitProcess(7);
+    W *rest;
+    if ((rest = after(a, L"child")) && !*rest) ExitProcess(7);
+    if ((rest = after(a, L"ends "))) end_when_told(rest);
     H t = CreateThread(0, 0, ticks, 0, 0, 0);
     SetThreadPriority(t, 15);
     Sleep(100);
-    load(*a ? a : 0);
-    start_one();
+    if ((rest = after(a, L"end "))) {
+        end_one(rest);
+    } else {
+        load(*a ? a : 0);
+        start_one();
+        if (!*a) end_one(0);
+    }
     stop = 1;
     WaitForSingleObject(t, 5000);
     out(failed ? "load1: FAILED\n" : "load1: all passed\n");
