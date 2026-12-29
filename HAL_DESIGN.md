@@ -206,7 +206,7 @@ Qualcomm Wi-Fi (`ath10k.rs`) leaves its network before sleeping and resets the c
 background thread loads its firmware and joins the network again (up to five tries), with the key
 kept in memory, never the password; one that had a password isn't joined by itself if it is open now.
 
-Not done: `_DSW`/`_PSW` and power resources, and Intel Wi-Fi, which is off after sleep until `WIFI UP`.
+Not done: `_DSW`/`_PSW` and power resources, and Intel Wi-Fi, which is off after sleep until `WIFI UP` or the network flyout is opened.
 When a PC sleeps by itself, and what wakes it, is the mesh's: NATIVE_ABI_DESIGN.md, *Sleep*.
 
 ## Decisions (agreed 2026-10-28)

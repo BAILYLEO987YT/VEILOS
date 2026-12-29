@@ -296,6 +296,7 @@ fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
         wlog!("not up: {}", e);
     }
     *WIFI.lock() = Some(ath);
+    super::wifi::found();
     Ok(())
 }
 
@@ -2095,14 +2096,32 @@ impl Ath {
     }
 }
 
-/// For the network flyout: as `iwlwifi::summary`.
-pub fn summary() -> Option<Option<(bool, String)>> {
-    let guard = WIFI.try_lock()?;
-    Some(guard.as_ref().map(|a| match &a.link {
-        Some(l) if l.authorized => (true, format!("Connected to {}", l.bss.ssid_text())),
-        Some(l) => (false, format!("Joining {}", l.bss.ssid_text())),
-        None => (false, format!("Qualcomm QCA9377: {}", if a.running { "not connected" } else { "not started" })),
-    }))
+impl super::wifi::Card for Ath {
+    fn running(&self) -> bool {
+        self.running
+    }
+    fn up(&mut self) -> Result<(), String> {
+        Ath::up(self)
+    }
+    fn scan(&mut self) -> Result<usize, String> {
+        Ath::scan(self)
+    }
+    fn heard(&self) -> &[Bss] {
+        &self.scan_results
+    }
+    fn on(&self) -> Option<Vec<u8>> {
+        self.link.as_ref().filter(|_| self.link_up()).map(|l| l.bss.ssid.clone())
+    }
+    fn connect(&mut self, ssid: &[u8], pass: Option<&[u8]>) -> Result<(), String> {
+        Ath::connect(self, ssid, pass)
+    }
+    fn leave(&mut self) {
+        self.disconnect("by request");
+        (self.joined, self.rejoin) = (None, None);
+    }
+    fn identity(&self) -> ([u8; 6], u64) {
+        (self.mac, self.base)
+    }
 }
 
 /// The terminal's WIFI command on a PC with this card; None without one.
@@ -2163,7 +2182,7 @@ static ATTACHED: AtomicBool = AtomicBool::new(false);
 static LINK_UP: AtomicBool = AtomicBool::new(false);
 
 /// The first time a network is joined, the card joins the network stack.
-fn attach_to_network(mac: [u8; 6], base: u64) {
+pub(super) fn attach_to_network(mac: [u8; 6], base: u64) {
     LINK_UP.store(true, Ordering::Release);
     if !ATTACHED.swap(true, Ordering::AcqRel) {
         crate::net::network::attach_nic(alloc::boxed::Box::new(AthNic { mac, base, rx: 0, tx: 0 }));

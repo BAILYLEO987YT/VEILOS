@@ -1000,6 +1000,7 @@ pub fn pump(ms: u64) -> bool {
     if !is_active() {
         return DIRTY.swap(false, Ordering::AcqRel);
     }
+    wifi_hint();
 
     // Clock: the RTC is read at most 4 times a second; time() is stable within a frame.
     if LAST_RTC_MS.load(Ordering::Relaxed) == u64::MAX || ms.wrapping_sub(LAST_RTC_MS.load(Ordering::Relaxed)) >= 250 {
@@ -1214,6 +1215,30 @@ pub fn pump(ms: u64) -> bool {
         changed = true;
     }
     changed | DIRTY.swap(false, Ordering::AcqRel)
+}
+
+/// Once after a start, to a user signed in on a PC on no network, with a
+/// Wi-Fi card and no network kept for it: where to join one.
+fn wifi_hint() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    /// After the sign-in's own notifications, and time for a cable's DHCP.
+    const AFTER_MS: u64 = 8000;
+    if DONE.load(Ordering::Relaxed) || !crate::drivers::net::wifi::present() {
+        return;
+    }
+    let since = {
+        let s = crate::security::users::SESSION.lock();
+        if !s.logged_in || s.locked { return; }
+        s.login_tick
+    };
+    if crate::arch::interrupts::TICKS.load(Ordering::Relaxed).saturating_sub(since) < AFTER_MS {
+        return;
+    }
+    DONE.store(true, Ordering::Relaxed);
+    if crate::net::network::local_nets().is_empty() && !crate::drivers::net::wifi::any_kept() {
+        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Not connected",
+            "To join a Wi-Fi network, click \"No net\" at the right of the taskbar.");
+    }
 }
 
 /// "Saturday 5 December 2026".
