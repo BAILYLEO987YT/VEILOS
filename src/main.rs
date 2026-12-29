@@ -668,7 +668,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     executor.spawn(task::Task::new(crate::sys::autorun::task()));
     executor.spawn(task::Task::new(crate::sched::scheduler::reaper_task()));
     executor.spawn(task::Task::new(crate::drivers::usb::hotplug_task()));
-    executor.spawn(task::Task::new(crate::arch::cpupower::watch_task()));
+    executor.spawn(task::Task::new(crate::sys::cooling::watch_task()));
     executor.spawn(task::Task::new(crate::hal::vtd::watch_task()));
     
     // (All non-blocking system apps are initialized in userland::apps::init())

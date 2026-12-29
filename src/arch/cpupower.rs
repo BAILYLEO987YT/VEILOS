@@ -21,11 +21,14 @@
 // Temperature. IA32_THERM_STATUS (per core) and IA32_PACKAGE_THERM_STATUS
 // read degrees below TjMax (MSR_TEMPERATURE_TARGET); each CPU records its
 // core's reading, and its APERF/MPERF speed, from its idle path at most
-// twice a second. `watch_task` warns once when the package comes within 10
-// degrees of TjMax (the CPU throttles there) and again after it cooled off.
+// twice a second. sys/cooling.rs warns when it is near TjMax (the CPU
+// throttles there), and turns the PC off when the CPU says it can't go on.
+// AMD's processors: amdtemp.rs.
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use x86_64::registers::model_specific::Msr;
+
+use crate::sys::heat::{Limits, Reading};
 
 const IA32_MPERF: u32 = 0xE7;
 const IA32_APERF: u32 = 0xE8;
@@ -36,6 +39,9 @@ const IA32_PACKAGE_THERM_STATUS: u32 = 0x1B1;
 const IA32_PM_ENABLE: u32 = 0x770;
 const IA32_HWP_CAPABILITIES: u32 = 0x771;
 const IA32_HWP_REQUEST: u32 = 0x774;
+
+/// In both status registers: too hot to go on.
+const CRITICAL: u64 = 1 << 4;
 
 const MAX_CPUS: usize = 64;
 
@@ -54,6 +60,8 @@ static APERF_MPERF: AtomicBool = AtomicBool::new(false);
 /// Per CPU: core temperature (degrees C, i32::MIN unknown), its average
 /// speed while running over the last sample (MHz), and the sample state.
 static CORE_TEMP: [AtomicI32; MAX_CPUS] = [const { AtomicI32::new(i32::MIN) }; MAX_CPUS];
+/// The CPUs that say they are too hot to go on (a bit each).
+static CORE_CRITICAL: AtomicU64 = AtomicU64::new(0);
 static CORE_MHZ: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 static LAST_SAMPLE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static LAST_APERF: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
@@ -184,6 +192,11 @@ pub fn sample() {
     }
     LAST_SAMPLE[cpu].store(now, Ordering::Relaxed);
     let s = rdmsr(IA32_THERM_STATUS);
+    if s & CRITICAL != 0 {
+        CORE_CRITICAL.fetch_or(1 << cpu, Ordering::Relaxed);
+    } else {
+        CORE_CRITICAL.fetch_and(!(1 << cpu), Ordering::Relaxed);
+    }
     if s & (1 << 31) != 0 {
         CORE_TEMP[cpu].store(TJMAX.load(Ordering::Relaxed) - ((s >> 16) & 0x7F) as i32, Ordering::Relaxed);
     }
@@ -203,13 +216,13 @@ pub fn sample() {
 }
 
 /// The package's temperature now (degrees C), if the CPU reports one;
-/// else the hottest core's last reading.
+/// else the hottest core's last reading, or an AMD processor's.
 pub fn package_temp() -> Option<i32> {
     if PACKAGE_THERMAL.load(Ordering::Relaxed) {
         let s = rdmsr(IA32_PACKAGE_THERM_STATUS);
         return Some(TJMAX.load(Ordering::Relaxed) - ((s >> 16) & 0x7F) as i32);
     }
-    CORE_TEMP.iter().map(|t| t.load(Ordering::Relaxed)).filter(|&t| t != i32::MIN).max()
+    CORE_TEMP.iter().map(|t| t.load(Ordering::Relaxed)).filter(|&t| t != i32::MIN).max().or_else(super::amdtemp::last)
 }
 
 /// Per CPU: (index, temperature, MHz while running, percent busy) for
@@ -237,36 +250,31 @@ fn throttled() -> bool {
     s & 3 != 0
 }
 
-/// Watches the package temperature every 2 s: a notification when it
-/// comes within 10 degrees of TjMax, or the CPU throttles, and again when
-/// it has cooled 15 degrees below.
-pub async fn watch_task() {
-    // (init_cpu runs before the heap exists: its findings are logged here.)
+/// Before the first `reading`: what `init_cpu` found, to the log (it runs
+/// before the heap exists), and the CPU's own heat logs from before VEILOS
+/// (the firmware, a previous boot) cleared.
+pub fn start_watch() {
     crate::serial_println!("[CPUPOWER] {}", summary());
-    if !THERMAL.load(Ordering::Relaxed) {
-        return;
-    }
     if PACKAGE_THERMAL.load(Ordering::Relaxed) {
-        // Logs from before VEILOS (the firmware, a previous boot) cleared.
         wrmsr(IA32_PACKAGE_THERM_STATUS, 0);
     }
-    let mut warned = false;
-    loop {
-        crate::arch::interrupts::SleepFuture::new(2000).await;
-        let Some(t) = package_temp() else { continue };
-        let tj = TJMAX.load(Ordering::Relaxed);
-        let hot = t >= tj - 10 || throttled();
-        if hot && !warned {
-            warned = true;
-            crate::serial_println!("[CPUPOWER] CPU at {} C (TjMax {} C): hot", t, tj);
-            crate::gui::desktop::notify(
-                crate::gui::desktop::NotifCategory::Warning,
-                "CPU overheating",
-                &alloc::format!("The CPU is at {} C, near its {} C limit, and slows itself down. Check its fan and cooler.", t, tj),
-            );
-        } else if warned && t < tj - 15 {
-            warned = false;
-            crate::serial_println!("[CPUPOWER] CPU cooled to {} C", t);
-        }
+}
+
+/// An Intel CPU's temperature for the heat watch (sys/cooling.rs), and its
+/// limits: a warning from 10 degrees under TjMax, where it slows itself
+/// down. It can stay at TjMax safely, and can't measure past it, so there is
+/// no temperature to turn off at: it says itself when it is too hot to go on
+/// (the critical temperature status, bit 4).
+pub fn reading() -> Option<(Reading, Limits)> {
+    if !THERMAL.load(Ordering::Relaxed) {
+        return None;
     }
+    let temp = package_temp()?;
+    let critical = if PACKAGE_THERMAL.load(Ordering::Relaxed) {
+        rdmsr(IA32_PACKAGE_THERM_STATUS) & CRITICAL != 0
+    } else {
+        CORE_CRITICAL.load(Ordering::Relaxed) != 0
+    };
+    let limits = Limits { warn: Some(TJMAX.load(Ordering::Relaxed) - 10), off: None };
+    Some((Reading { temp, slowed: throttled(), critical }, limits))
 }

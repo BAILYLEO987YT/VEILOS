@@ -7,3 +7,9 @@ pub mod compression;
 pub mod kept;
 #[path = "../../../src/sys/timezone.rs"]
 pub mod timezone;
+#[path = "../../../src/sys/aml.rs"]
+pub mod aml;
+#[path = "../../../src/sys/heat.rs"]
+pub mod heat;
+#[path = "../../../src/sys/zones.rs"]
+pub mod zones;
