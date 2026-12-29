@@ -648,7 +648,7 @@ function page_system() {
         add element.label(Help, parent: u, help: "An administrator can look for updates.");
     }
     if (now[admin]) {
-        var t = setting(c, "Test builds", "Newer and less tested than releases. The VEILOS from before one is kept, to go back to.");
+        var t = setting(c, "Test builds", "Newer and less tested. The VEILOS from before one is kept, to go back to.");
         switch(t, "update_test", "update_test", "");
         if (now[update_back] != "") {
             var b = setting(c, "The VEILOS from before this test build", "Your files, programs and settings stay.");
