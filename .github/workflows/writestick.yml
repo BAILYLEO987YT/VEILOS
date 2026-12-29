@@ -1,0 +1,22 @@
+# tools/writestick.ps1 on Windows, against a virtual disk. Only when it changes.
+name: Stick writer
+
+on:
+  push:
+    paths:
+      - tools/writestick*.ps1
+      - .github/workflows/writestick.yml
+
+permissions:
+  contents: read
+
+jobs:
+  writestick:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Write and check a virtual stick
+        shell: powershell # Windows PowerShell 5.1, as the README's command
+        run: .\tools\writestick_test.ps1
