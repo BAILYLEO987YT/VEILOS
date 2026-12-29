@@ -314,7 +314,7 @@ impl ZipViewer {
             notify(NotifCategory::Info, "Zip", "Pick the files and folders to extract first");
             return;
         }
-        let typed = self.dest.as_ref().map(|d| d.text()).unwrap_or_default();
+        let typed = self.dest.as_ref().map(|d| crate::userland::file_prefs::typed_path(&d.text())).unwrap_or_default();
         let typed = typed.trim().trim_end_matches('/');
         if !typed.starts_with('/') {
             notify(NotifCategory::Warning, "Zip", "Type the whole path of a folder to extract to, from /");

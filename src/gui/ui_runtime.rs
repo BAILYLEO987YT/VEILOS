@@ -1145,6 +1145,9 @@ pub struct Shell {
     n_pointer_events: usize,
     /// Where the pointer was at the last `pointer` call.
     last_xy: (i32, i32),
+    /// The elements as `take_damage` last saw them, back to front: (element,
+    /// everywhere it draws, how it looks).
+    drawn: Vec<(u32, IRect, u64)>,
 }
 
 /// A keyboard action on the shell's elements.
@@ -1192,6 +1195,7 @@ impl Shell {
             pointer_events: [(0, PointerAction::Press, 0, 0); MAX_POINTER_EVENTS],
             n_pointer_events: 0,
             last_xy: (i32::MIN, i32::MIN),
+            drawn: Vec::new(),
         }
     }
 
@@ -1720,7 +1724,8 @@ impl Shell {
     }
 
     /// The smallest size along one axis that `id` can be shrunk to in a
-    /// full flow row: a fixed size, a text element's `min_width`/`min_height`
+    /// full flow row: a fixed size, the minimum of one that's a percentage (if
+    /// it has one), a text element's `min_width`/`min_height`
     /// (its whole text if it has none), or a container's children's minimums.
     fn min_main(&self, id: u32, horizontal: bool, avail: (i32, i32), fonts: Option<&FontLibrary>, depth: u32) -> i32 {
         let e = match self.elems.get(&id) {
@@ -1734,8 +1739,10 @@ impl Shell {
         let full = if horizontal { measured.0 } else { measured.1 };
         let dim = if horizontal { e.snap.size.0 } else { e.snap.size.1 };
         let floor = if horizontal { e.snap.min.0 } else { e.snap.min.1 };
-        if !dim.is_auto() {
-            return full;
+        if let Dim::Rel { pct_bp, .. } = dim {
+            // A share of the row, with a minimum of its own: down to that, so
+            // "100%" beside others is what they leave.
+            return if pct_bp > 0 && floor > 0 { floor.min(full) } else { full };
         }
         let kids: Vec<u32> = e
             .children
@@ -2194,6 +2201,39 @@ impl Shell {
             .map(|e| e.id)
     }
 
+    /// The canvas at (x, y), topmost: its `id`, and the point in it.
+    pub fn canvas_at(&self, x: i32, y: i32) -> Option<(String, i32, i32)> {
+        let e = self.elems.get(&self.hit(x, y)?).filter(|e| e.kind == Kind::Canvas)?;
+        match e.scope.get("id") {
+            Some(VValue::String(s)) => Some((s.clone(), x - e.rect.x, y - e.rect.y)),
+            _ => None,
+        }
+    }
+
+    /// Where the canvas whose `id` is `name` is on the screen (None if
+    /// there's none, or it isn't shown).
+    pub fn canvas_rect(&self, name: &str) -> Option<IRect> {
+        self.elems.get(&self.canvas_named(name)?).map(|e| e.rect).filter(|r| !r.is_empty())
+    }
+
+    /// Give the keyboard to the field whose `id` is `name`, its caret at the
+    /// end. False if there's no such field on show (it is laid out first).
+    pub fn focus_field(&mut self, name: &str) -> bool {
+        let id = self.elems.values()
+            .find(|e| e.kind == Kind::Field && matches!(e.scope.get("id"), Some(VValue::String(s)) if s == name))
+            .map(|e| e.id);
+        let Some(id) = id.filter(|id| self.focusable(*id)) else { return false };
+        self.kb_engaged = true;
+        self.focus_visible = false;
+        self.focus_picked = false;
+        self.want_pick = false;
+        self.set_focus(id);
+        if let Some(f) = self.elems.get_mut(&id).and_then(|e| e.field.as_mut()) {
+            f.caret = f.chars();
+        }
+        true
+    }
+
     /// The size of the canvas whose `id` is `name` (0 x 0 while it isn't
     /// shown), or None if there's no such canvas.
     pub fn canvas_size(&self, name: &str) -> Option<(i32, i32)> {
@@ -2627,6 +2667,14 @@ impl Shell {
         self.focus_picked = false;
     }
 
+    /// The keyboard goes back to the window if a click brought it to an
+    /// element, not if keys did (its ring shows: they go on from there).
+    pub fn disengage_click(&mut self) {
+        if self.kb_engaged && !self.focus_visible {
+            self.disengage();
+        }
+    }
+
     /// Tab (or Shift+Tab, `forward` false) in an app window: the keyboard
     /// comes to its elements, on the first (last) one that takes a click,
     /// or moves on. False if none takes the keyboard.
@@ -2832,6 +2880,11 @@ impl Shell {
         if r.is_empty() {
             return;
         }
+        // Outside the part of the screen being drawn (a field works out its
+        // caret and scroll as it's drawn).
+        if e.field.is_none() && Self::draw_bounds(e).intersect(&c.clip()).is_empty() {
+            return;
+        }
         let l = e.current().clone();
         let opacity = l.opacity;
         if opacity == 0 {
@@ -2936,16 +2989,27 @@ impl Shell {
 
     /// An app window's whole tree (`for_window`), back to front, with the
     /// focus ring: the caller has clipped the canvas to the window.
-    pub fn paint_window(&mut self, c: &mut Canvas, cache: &mut Cache, fonts: Option<&FontLibrary>, glyphs: &mut GlyphCache, fonts_ver: u64) {
-        let order = self.desktop_order.clone();
-        for id in order {
+    ///
+    /// From the `from`th element on (0: all). With `views` (a built-in app's
+    /// window), it stops after each canvas shown, whose content somebody
+    /// else paints: the element to go on from, the canvas's `id` and its
+    /// place. None once everything is painted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_window(&mut self, from: usize, views: bool, c: &mut Canvas, cache: &mut Cache, fonts: Option<&FontLibrary>, glyphs: &mut GlyphCache, fonts_ver: u64) -> Option<(usize, String, IRect)> {
+        let order: Vec<u32> = self.desktop_order.iter().chain(self.overlay_order.iter()).copied().collect();
+        for (i, id) in order.into_iter().enumerate().skip(from) {
             self.paint_one(id, c, cache, fonts, glyphs, fonts_ver);
-        }
-        let order = self.overlay_order.clone();
-        for id in order {
-            self.paint_one(id, c, cache, fonts, glyphs, fonts_ver);
+            if !views {
+                continue;
+            }
+            if let Some(e) = self.elems.get(&id).filter(|e| e.kind == Kind::Canvas && !e.rect.is_empty() && e.live.opacity > 0) {
+                if let Some(VValue::String(name)) = e.scope.get("id") {
+                    return Some((i + 1, name.clone(), e.rect));
+                }
+            }
         }
         self.paint_focus_ring(c, cache);
+        None
     }
 
     /// Root bodies: call before the wallpaper is drawn.
@@ -2965,16 +3029,68 @@ impl Shell {
         self.paint_focus_ring(c, cache);
     }
 
-    /// Union of all overlay element boxes (for dirty-rect commits).
-    pub fn overlay_bounds(&self) -> IRect {
-        let mut u = IRect::EMPTY;
-        for id in &self.overlay_order {
-            if let Some(e) = self.elems.get(id) {
-                let m = Self::shadow_margin(e);
-                u = u.union(&IRect::new(e.rect.x - m, e.rect.y - m, e.rect.w + 2 * m, e.rect.h + 2 * m));
+    /// Everywhere an element draws: its box, its shadow, and turned, the
+    /// square that holds it at any angle.
+    fn draw_bounds(e: &Elem) -> IRect {
+        let m = Self::shadow_margin(e);
+        let r = IRect::new(e.rect.x - m, e.rect.y - m, e.rect.w + 2 * m, e.rect.h + 2 * m);
+        if e.snap.rotation == 0 {
+            return r;
+        }
+        let side = r.w + r.h;
+        IRect::new(r.x + (r.w - side) / 2, r.y + (r.h - side) / 2, side, side)
+    }
+
+    /// Where the elements look different from the last
+    /// call: what has to be drawn again.
+    pub fn take_damage(&mut self, fonts_ver: u64) -> Vec<IRect> {
+        let mut now: Vec<(u32, IRect, u64)> = Vec::with_capacity(self.overlay_order.len() + 1);
+        let mut out = Vec::new();
+        // (Root bodies too: they show where the wallpaper doesn't cover them.)
+        for id in self.desktop_order.iter().chain(&self.overlay_order) {
+            let Some(e) = self.elems.get(id) else { continue };
+            let l = e.current();
+            if e.rect.is_empty() || l.opacity == 0 {
+                continue;
+            }
+            let mut h = Fnv(Self::look_key(e, l, e.rect.w, e.rect.h, fonts_ver));
+            h.u32(l.opacity as u32);
+            h.u32(e.snap.rotation as u32);
+            h.u32(e.rect.x as u32);
+            h.u32(e.rect.y as u32);
+            let r = Self::draw_bounds(e);
+            // A field's text and a canvas's picture aren't compared: drawn
+            // again each time.
+            if e.field.is_some() || e.canvas.is_some() {
+                out.push(r);
+            }
+            now.push((*id, r, h.0));
+        }
+        // The focus ring, as an element of its own (no id is 0).
+        if let Some(e) = self.focus.filter(|_| self.kb_engaged && self.focus_visible).and_then(|f| self.elems.get(&f)) {
+            let r = e.rect;
+            now.push((0, IRect::new(r.x - 3, r.y - 3, r.w + 6, r.h + 6), e.snap.radius as u64));
+        }
+        let was: BTreeMap<u32, (IRect, u64)> = self.drawn.iter().map(|d| (d.0, (d.1, d.2))).collect();
+        let is: BTreeSet<u32> = now.iter().map(|d| d.0).collect();
+        for (id, r, look) in &now {
+            match was.get(id) {
+                Some((wr, wl)) if wr == r && wl == look => {}
+                Some((wr, _)) => out.extend([*wr, *r]),
+                None => out.push(*r),
             }
         }
-        u
+        out.extend(self.drawn.iter().filter(|d| !is.contains(&d.0)).map(|d| d.1));
+        // Another order among those that stayed: what is in front changed.
+        let kept = self.drawn.iter().filter(|d| is.contains(&d.0)).map(|d| (d.0, d.1));
+        let stayed = now.iter().filter(|d| was.contains_key(&d.0)).map(|d| (d.0, d.1));
+        for (a, b) in kept.zip(stayed) {
+            if a.0 != b.0 {
+                out.extend([a.1, b.1]);
+            }
+        }
+        self.drawn = now;
+        out
     }
 }
 

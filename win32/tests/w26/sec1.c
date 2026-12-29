@@ -137,7 +137,7 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && !strcmp(argv[1], "wx")) {
         /* W^X: in VEILOS's Security Mode memory that's writable and
-         * executable is one or the other at a time (../w82/wx1.c; until
+         * executable is one or the other at a time (../w83/wx1.c; until
          * 2026-12-29 it was refused, ERROR_DYNAMIC_CODE_BLOCKED, 1655);
          * write, then make executable, is as on Windows. */
         static const unsigned char ret42[] = { 0xB8, 42, 0, 0, 0, 0xC3 }; /* mov eax, 42; ret */

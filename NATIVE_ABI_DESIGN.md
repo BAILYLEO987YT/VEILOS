@@ -877,6 +877,45 @@ stay out of reach.
     font (Cascadia Mono to Poppins 16), keeping the count;
   - the close button ends the app with code 0.
 
+**Built-in apps in such windows** (2026-12-29, `src/native/builtin.rs`):
+
+- A built-in app's window can be made the same way: `ui.vsh` in
+  `/system/apps/<app>`, `APP_THEME`, the user's override
+  `/home/<user>/apps/<app id>.vsh`, `APPUI RELOAD`. Its program is a Rust
+  object in the kernel (`Program`) rather than a process: the ABI has no
+  calls for what these apps do (terminal commands, folders, the mesh).
+- The program writes the scripts' variables, runs their `on_event` blocks
+  and hears what they `emit`. It paints the `element.canvas`es it names as
+  its views itself.
+- `set APP_OPTIONS = {...}` sets how the app behaves (each lists its own);
+  scripts read them as `OPTIONS`. What is changed in the window is kept in
+  `/home/<user>/apps/<app id>.options.vsh`, loaded before the override.
+- *Fallback*: a mistake in the user's files is said in a notification, and
+  the window opens without them. If the shipped scripts can't make the
+  window, the app opens the plain one it always had.
+- *The Terminal* (`src/userland/terminal_app.rs`,
+  `storage/system/apps/terminal/`) is the first: tabs, terminals side by
+  side, zoom, wrapping. `example_override.vsh` next to its `ui.vsh` is one
+  to start from.
+- *The File Manager* (`src/userland/files_app.rs`,
+  `storage/system/apps/files/`): the bars, buttons and switches are the
+  script's; the list, the places, the address and the file name are views
+  painted by the same code as the plain window (`apps.rs`, `Part`), so
+  drag and drop, Undo and protected files work alike in both. Its options
+  are in `ui.vsh`'s header: `style` ("unix" or "windows"), `hidden`,
+  `sidebar`, `icons`. The first rule in `icons` that fits a file names its
+  icon or picture and colour (`src/gui/icon_rules.rs`); "Change icon..."
+  writes them. The desktop goes by the same rules.
+- *Open and save windows*: the ones Windows programs ask `comdlg32` for are
+  the File Manager's window too (WIN32_DESIGN.md, A8), so an override
+  restyles both.
+- *Keys held*: a program hears of a key or a press in the next frame, when
+  Ctrl, Shift or Alt may be up again. `builtin::held()` says what was held
+  with it.
+- *Sizes*: an element sized in percent, with a `min_width` (`min_height`),
+  gives way down to that minimum when its row (column) is full, in shells
+  and apps too: a "100%" address box takes what the buttons leave.
+
 **As built in N4** (2026-12-16):
 
 - *Shapes* (`src/gui/shape.rs`): `DesktopWindow::shape` is a rectangle,

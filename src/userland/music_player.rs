@@ -654,12 +654,12 @@ fn playlist(dir: &str) -> Vec<Track> {
     list
 }
 
-/// From the GUI loop: true if the window needs drawing again, for a new
-/// second, or anything else that changed.
-pub fn tick() -> bool {
+/// From the GUI loop: has the window drawn again for a new second, or
+/// anything else that changed.
+pub fn tick() {
     let id = WINDOW.load(Ordering::Acquire);
     if id == 0 {
-        return false;
+        return;
     }
     let mut draw = CHANGED.swap(false, Ordering::AcqRel);
     let second = SHARED.lock().position_ms / 1000;
@@ -667,16 +667,16 @@ pub fn tick() -> bool {
         draw = true;
     }
     if !draw {
-        return false;
+        return;
     }
     let mut wm = DESKTOP_WM.lock();
     match wm.windows.iter_mut().find(|w| w.id == id) {
         Some(w) => {
             w.dirty = true;
-            w.state != crate::gui::desktop::WindowState::Minimized
+            crate::gui::damage::window(id);
         }
         None => {
-            WINDOW.compare_exchange(id, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+            WINDOW.compare_exchange(id, 0, Ordering::AcqRel, Ordering::Relaxed).ok();
         }
     }
 }

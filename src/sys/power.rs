@@ -25,7 +25,7 @@
 // reset without saving (`wait_key_then_reset`): what's in memory can't be
 // trusted there.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 use x86_64::instructions::port::Port;
 
@@ -58,7 +58,7 @@ struct Pm {
 
 static PM: Mutex<Option<Pm>> = Mutex::new(None);
 static BUTTON_PRESSED: AtomicBool = AtomicBool::new(false);
-static BUTTON_POLL: AtomicU32 = AtomicU32::new(0);
+static BUTTON_POLL: AtomicU64 = AtomicU64::new(0);
 
 const PWRBTN: u16 = 1 << 8;
 const SCI_EN: u16 = 1 << 0;
@@ -206,9 +206,11 @@ pub fn acpi_power_off() {
 
 /// From the BSP's timer tick, every 50 ms: the power button.
 pub fn poll_button() {
-    if BUTTON_POLL.fetch_add(1, Ordering::Relaxed) % 50 != 0 {
+    let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+    if now.wrapping_sub(BUTTON_POLL.load(Ordering::Relaxed)) < 50 {
         return;
     }
+    BUTTON_POLL.store(now, Ordering::Relaxed);
     let Some(pm) = PM.try_lock().and_then(|p| *p) else { return };
     for evt in [pm.pm1a_evt, pm.pm1b_evt] {
         if evt == 0 || pm.evt_len < 4 {

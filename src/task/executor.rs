@@ -85,6 +85,14 @@ impl Executor {
         }
     }
 
+    /// When there is something for the executor to do (TICKS), if it's known.
+    fn next_due(&self) -> Option<u64> {
+        if crate::task::PENDING_SPAWNS.try_lock().is_none_or(|p| !p.is_empty()) {
+            return Some(0);
+        }
+        crate::arch::interrupts::next_sleeper()
+    }
+
     /// Uses the CPU's `hlt` (Halt) instruction to put exactly this thread/vCPU to
     /// sleep until the next hardware interrupt fires, reducing CPU usage to 0%.
     fn sleep_if_idle(&self) {
@@ -100,7 +108,7 @@ impl Executor {
             interrupts::enable();
         } else if self.task_queue.is_empty() {
             let t0 = unsafe { core::arch::x86_64::_rdtsc() };
-            crate::arch::cpupower::idle();
+            crate::arch::cpupower::idle(self.next_due());
             crate::vsh::shell::note_idle(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
         } else {
             interrupts::enable();
@@ -127,6 +135,10 @@ impl TaskWaker {
 
     fn wake_task(&self) {
         self.task_queue.push(self.task_id).expect("Task queue is full");
+        // The executor may be asleep, with no tick to look at its queue.
+        if crate::arch::smp::cpu_index() != 0 {
+            crate::arch::smp::wake_cpu(0);
+        }
     }
 }
 

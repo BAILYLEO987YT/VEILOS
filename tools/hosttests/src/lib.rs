@@ -32,3 +32,5 @@ pub mod sys;
 pub mod userland;
 pub mod hal;
 pub mod msi;
+#[path = "../../../src/net/mesh_map.rs"]
+pub mod mesh_map;

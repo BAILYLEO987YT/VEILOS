@@ -1,12 +1,18 @@
 // =============================================================================
-// VEILOS: USB keyboards and mice (HID boot protocol)
+// VEILOS: USB keyboards and mice
 // =============================================================================
 //
-// A boot keyboard reports [modifiers, reserved, up to six key usages]; a boot
-// mouse [buttons, dx, dy] and, on most mice, a wheel byte. Keyboard reports
-// become the PS/2 set-1 scancodes the rest of VEILOS already decodes
-// (task::keyboard), make codes for keys newly down and break codes for keys
-// released; mouse reports go into the same state the PS/2 mouse fills.
+// A boot keyboard reports [modifiers, reserved, up to six key usages]; a
+// mouse what its report descriptor says (hid_report.rs) or, if that can't be
+// read, the boot protocol's [buttons, dx, dy]. Keyboard reports become the
+// PS/2 set-1 scancodes the rest of VEILOS already decodes (task::keyboard),
+// make codes for keys newly down and break codes for keys released; mouse
+// reports go into the same state the PS/2 mouse fills.
+//
+// A PS/2 keyboard repeats a key held down by itself. A USB one says only that
+// it went down, and the system repeats it: `repeat`.
+
+use super::hid_report::{Mouse, Moved};
 
 /// HID usage (0x04..=0x65) to set-1 make code; 0xE0xx marks an extended key,
 /// 0 a key with no set-1 code here.
@@ -44,10 +50,63 @@ pub fn toggle_lock(light: u8) {
 /// Modifier bits 0..7 (left ctrl, shift, alt, GUI; right ctrl, shift, alt, GUI).
 const MODIFIER_SET1: [u16; 8] = [0x1D, 0x2A, 0x38, 0xE05B, 0xE01D, 0x36, 0xE038, 0xE05C];
 
-fn send(code: u16, release: bool) {
+/// How long a key is held before it repeats, and between repeats (ms):
+/// Windows' defaults.
+const REPEAT_DELAY_MS: u64 = 500;
+const REPEAT_EVERY_MS: u64 = 33;
+
+/// The key to repeat, and when.
+struct Repeat {
+    code: u16,
+    due: u64,
+}
+
+/// The last key pressed on a USB keyboard, while it's held. Taken with
+/// interrupts off, also around the scancodes: a repeat never comes after the
+/// key's release, nor between the two bytes of another key.
+static REPEAT: spin::Mutex<Option<Repeat>> = spin::Mutex::new(None);
+
+/// Lock keys don't repeat: each press flips the lock.
+fn repeats(code: u16) -> bool {
+    !matches!(code, 0x3A | 0x45 | 0x46)
+}
+
+fn key(code: u16, release: bool) {
     if code == 0 {
         return;
     }
+    let now = crate::arch::time::now_ms();
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut held = REPEAT.lock();
+        send(code, release);
+        if !release {
+            *held = repeats(code).then_some(Repeat { code, due: now + REPEAT_DELAY_MS });
+        } else if held.as_ref().is_some_and(|r| r.code == code) {
+            *held = None;
+        }
+    });
+}
+
+/// Press the held key again if it's time, once however late this is: a busy
+/// desktop repeats more slowly and doesn't go on after the key is let go.
+/// Called by the desktop just before it reads the keys.
+pub fn repeat() {
+    let now = crate::arch::time::now_ms();
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        if let Some(r) = REPEAT.lock().as_mut().filter(|r| now >= r.due) {
+            send(r.code, false);
+            r.due = (r.due + REPEAT_EVERY_MS).max(now);
+        }
+    });
+}
+
+/// A keyboard was unplugged or stopped answering: its keys aren't held any
+/// more, as nothing would ever say that they were let go.
+pub fn keyboard_gone(last: &mut [u8; 8]) {
+    keyboard_report(&[0; 8], last);
+}
+
+fn send(code: u16, release: bool) {
     if code & 0xFF00 == 0xE000 {
         crate::task::keyboard::add_scancode(0xE0);
     }
@@ -80,27 +139,31 @@ pub fn keyboard_report(report: &[u8], last: &mut [u8; 8]) {
     }
     for &k in &last[2..] {
         if k > 3 && !now[2..].contains(&k) {
-            send(usage_code(k), true);
+            key(usage_code(k), true);
         }
     }
     for &k in &now[2..] {
         if k > 3 && !last[2..].contains(&k) {
-            send(usage_code(k), false);
+            key(usage_code(k), false);
         }
     }
     *last = now;
 }
 
-/// A boot mouse report: buttons, dx, dy (down is positive), wheel if sent
-/// (up is positive).
-pub fn mouse_report(report: &[u8]) {
-    if report.len() < 3 {
-        return;
-    }
-    let mut buttons = report[0] & 0x1F;
-    let mut dx = report[1] as i8 as i32;
-    let mut dy = report[2] as i8 as i32;
-    let mut wheel = report.get(3).map_or(0, |&w| w as i8 as i32);
+/// A mouse's report, in the format `layout` says; None: the boot protocol's
+/// buttons, dx, dy, and a wheel from a mouse that adds it.
+pub fn mouse_report(report: &[u8], layout: Option<&Mouse>) {
+    let moved = match layout {
+        Some(l) => l.read(report),
+        None if report.len() < 3 => None,
+        None => Some(Moved {
+            buttons: report[0] & 0x1F,
+            dx: report[1] as i8 as i32,
+            dy: report[2] as i8 as i32,
+            wheel: report.get(3).map_or(0, |&w| w as i8 as i32),
+        }),
+    };
+    let Some(Moved { mut buttons, mut dx, mut dy, mut wheel }) = moved else { return };
     // As for the PS/2 mouse (task::mouse::add_byte_and_process).
     if crate::nt::raw_input::mouse(dx, dy, buttons, wheel) {
         (dx, dy, wheel, buttons) = (0, 0, 0, 0);

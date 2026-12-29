@@ -169,7 +169,7 @@ pub fn call_allowed(proc: &Process, id: u32) -> Result<(), NtStatus> {
         sys::VEIL_USER_CREATE_WINDOW..=sys::VEIL_USER_QUERY | sys::VEIL_USER_REPLY | sys::VEIL_USER_DROP | sys::VEIL_USER_SECURE
         | sys::VEIL_USER_LOOK | sys::VEIL_USER_INFO | sys::VEIL_USER_SURFACE..=sys::VEIL_USER_WAIT | sys::VEIL_USER_SENT
         | sys::VEIL_CLIP_SET | sys::VEIL_CLIP_GET | sys::VEIL_CLIP_PUBLISH | sys::VEIL_CLIP_FORMATS | sys::VEIL_CLIP_READ
-        | sys::VEIL_DRAG | sys::VEIL_WINSTA | sys::VEIL_GPU3D | sys::VEIL_D3DKMT => on(proc, abi::SYSTEM_CALLS),
+        | sys::VEIL_DRAG | sys::VEIL_FILE_PICKER | sys::VEIL_WINSTA | sys::VEIL_GPU3D | sys::VEIL_D3DKMT => on(proc, abi::SYSTEM_CALLS),
         _ => false,
     };
     if refused { Err(status::ACCESS_DENIED) } else { Ok(()) }

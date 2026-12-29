@@ -157,7 +157,7 @@ pub fn places(desktop: &str) -> Vec<Place> {
     let mut mounts = VFS.mount_points();
     mounts.sort_by_key(|m| m != "/");
     for m in mounts {
-        let label = if m == "/" { String::from("System disk") } else { alloc::format!("Disk {}", name_of(&m)) };
+        let label = if m == "/" { String::from(if crate::userland::file_prefs::get().windows { "Local Disk (C:)" } else { "System disk" }) } else { alloc::format!("Disk {}", name_of(&m)) };
         out.push(place(label, m, Kind::Disk));
     }
     out

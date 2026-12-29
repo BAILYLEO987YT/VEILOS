@@ -946,7 +946,8 @@ fn x86_64_hlt() {
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// Kernel time in milliseconds, updated by the BSP's timer interrupt.
+/// Kernel time in milliseconds, updated by the BSP's timer interrupt, and
+/// while the BSP rests (arch/rest.rs) by any CPU that is awake.
 ///
 /// Read from the TSC (`time::now_ms`) rather than counted one per interrupt:
 /// PIT interrupts that arrive while the previous one is still pending are
@@ -985,6 +986,15 @@ pub static LAST_USER_MODE_TICK: AtomicU64 = AtomicU64::new(0);
 /// any slot-numbering or generation-counter bookkeeping.
 static SLEEP_REGISTRY: spin::Mutex<Vec<(u64, Waker)>> =
     spin::Mutex::new(Vec::new());
+
+/// When the next task waiting for a time is due (TICKS); for the BSP about to
+/// rest, interrupts off. Tasks run on the BSP only, so nobody has the list.
+pub fn next_sleeper() -> Option<u64> {
+    match SLEEP_REGISTRY.try_lock() {
+        Some(reg) => reg.iter().map(|(t, _)| *t).min(),
+        None => Some(0),
+    }
+}
 
 /// Tasks waiting for a time (sys/counters.rs).
 pub fn sleeper_count() -> usize {
@@ -1076,7 +1086,7 @@ impl core::future::Future for SleepFuture {
     }
 }
 
-/// Per-AP LAPIC timer tick (1 ms), also used as the wake IPI (`smp::wake_aps`).
+/// Per-AP LAPIC timer tick (1 ms, but for a resting CPU: arch/rest.rs), also used as the wake IPI (`smp::wake_aps`).
 /// No TICKS, no scheduler tick, no PIC. Returning from it wakes an idle AP out of
 /// `hlt` so its worker loop runs again; if it interrupted a user process whose
 /// slice is used up, it switches back to that loop (same rule as the BSP timer:
@@ -1087,13 +1097,49 @@ pub extern "x86-interrupt" fn ap_timer_interrupt_handler(_stack_frame: Interrupt
 
 pub fn ap_timer_tick(from_program: bool) {
     crate::arch::smp::lapic_eoi();
+    crate::arch::rest::keep_clocks();
     crate::sys::watchdog::ap_tick();
     crate::arch::cpupower::sample();
+    crate::sched::kthread::ask_for_lookout();
     if from_program {
         crate::exec::loader::kill_if_requested();
         crate::sched::kthread::preempt_from_timer();
     }
 }
+
+/// The time as it is now into TICKS and the clocks programs read, on a CPU
+/// that comes back from a rest or is awake while the BSP rests (arch/rest.rs).
+pub fn catch_up() {
+    let now = crate::arch::time::now_ms();
+    if TICKS.fetch_max(now, Ordering::Relaxed) < now {
+        crate::nt::kusd::tick(now);
+    }
+}
+
+/// Tick the BSP from its LAPIC timer rather than the PIT, so that it can be
+/// set to go off when something is due (arch/rest.rs). False, and the PIT
+/// goes on, if that timer's interrupt doesn't come.
+pub fn tick_from_lapic() -> bool {
+    if LAPIC_TICKS.load(Ordering::Relaxed) {
+        return true;
+    }
+    if !crate::arch::ioapic::is_active() || !crate::arch::smp::start_bsp_tick() {
+        return false;
+    }
+    mask_irq(0);
+    let before = TIMER_IRQS.load(Ordering::Relaxed);
+    let came = crate::arch::time::spin_until(50_000, || TIMER_IRQS.load(Ordering::Relaxed) >= before + 5);
+    if !came {
+        crate::arch::smp::stop_bsp_tick();
+        unmask_irq(0);
+        return false;
+    }
+    LAPIC_TICKS.store(true, Ordering::Relaxed);
+    true
+}
+
+/// The BSP's tick comes from its LAPIC timer.
+static LAPIC_TICKS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// A Windows driver's DPC was queued at DISPATCH_LEVEL or above and IRQL
 /// has since dropped: run the queue (nt/ntos/dpc.rs).
@@ -1116,6 +1162,7 @@ extern "x86-interrupt" fn spurious_interrupt_handler(_stack_frame: InterruptStac
 /// raised while the events are read is taken again afterwards.
 extern "x86-interrupt" fn usb_interrupt_handler(_stack_frame: InterruptStackFrame) {
     crate::arch::smp::lapic_eoi();
+    crate::arch::rest::keep_clocks();
     crate::drivers::usb::xhci::interrupt();
 }
 
@@ -1152,6 +1199,7 @@ pub fn check_tick_source() {
         return;
     }
     mask_irq(0);
+    LAPIC_TICKS.store(true, Ordering::Relaxed);
     crate::serial_println!("[TIME] no PIT interrupt in 50 ms: the BSP ticks from its LAPIC timer");
 }
 
@@ -1179,6 +1227,7 @@ pub fn timer_tick(rip: u64, from_program: bool) {
     crate::sys::debugger::profiler_tick(tick);
     crate::drivers::audio::tick(tick);
     crate::drivers::usb::tick(tick);
+    crate::sched::kthread::ask_for_lookout();
     crate::nt::ntos::tick(crate::arch::time::now_ms());
     crate::sys::power::poll_button();
     crate::security::entropy::stir(rip);
@@ -1229,6 +1278,7 @@ pub fn timer_tick(rip: u64, from_program: bool) {
 extern "x86-interrupt" fn keyboard_interrupt_handler(
     _stack_frame: InterruptStackFrame) 
 {
+    crate::arch::rest::keep_clocks(); // the BSP may have been resting
     use x86_64::instructions::port::Port;
 
     let mut port = Port::new(0x60); // 0x60 is the PS/2 data port
@@ -1243,6 +1293,7 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(
 }
 
 extern "x86-interrupt" fn mouse_interrupt_handler(_stack_frame: InterruptStackFrame) {
+    crate::arch::rest::keep_clocks(); // the BSP may have been resting
     use x86_64::instructions::port::Port;
     let mut port = Port::new(0x60);
     let packet: u8 = unsafe { port.read() };

@@ -365,7 +365,8 @@ const LARGE_FRAMES: usize = (LARGE_PAGE / 4096) as usize;
 /// (`DMA_LIMIT`); below it where not.
 pub fn allocate_large_frames() -> Option<u64> {
     let high = (DMA_LIMIT / 4096) as usize;
-    or_from_files(usize::MAX, || with_frames(|b| b.alloc_large_run(high, usize::MAX).or_else(|| b.alloc_large_run(0, high))).flatten())
+    let need = LARGE_FRAMES + left_for_heap();
+    or_from_files(usize::MAX, || with_frames(|b| if b.free >= need { b.alloc_large_run(high, usize::MAX).or_else(|| b.alloc_large_run(0, high)) } else { None }).flatten())
         .map(|f| f as u64 * 4096)
 }
 
@@ -656,9 +657,22 @@ pub fn init_frame_allocator(memory_map: &'static [bootloader_api::info::MemoryRe
         let start = (r.start + 4095) & !4095;
         let end = r.end & !4095;
         if end <= start { continue; }
+        // One after another is one range. UEFI firmware describes memory in
+        // many small pieces: an 8 GB PC's filled the table before the 6 GB
+        // above 4 GiB came up, and they were never used.
+        if let Some(last) = usable[..usable_count].last_mut().filter(|l| l.1 == start) {
+            last.1 = end;
+            continue;
+        }
         if usable_count == MAX_USABLE_RANGES {
+            // Go without the smallest.
+            let least = (0..MAX_USABLE_RANGES).min_by_key(|&i| usable[i].1 - usable[i].0).unwrap_or(0);
+            let mut out = (start, end);
+            if usable[least].1 - usable[least].0 < end - start {
+                core::mem::swap(&mut usable[least], &mut out);
+            }
             crate::serial_println!("[MEM] WARN: more than {} usable regions; ignoring {:#X}..{:#X}",
-                MAX_USABLE_RANGES, start, end);
+                MAX_USABLE_RANGES, out.0, out.1);
             continue;
         }
         usable[usable_count] = (start, end);
@@ -781,6 +795,25 @@ pub fn free_frame_count() -> usize {
     with_frames(|b| b.free).unwrap_or(0)
 }
 
+/// Frames left for the kernel's heap (allocator.rs) when everyone else is told
+/// there are none: a thirty-second of memory, 64 to 128 MiB, or what the heap
+/// may still grow by if that's less (so with 512 MB, all it may ever have). A
+/// program that runs out of memory gets an error; the kernel can't go on
+/// without. Opening two windows takes 20 MiB.
+pub fn left_for_heap() -> usize {
+    (total_frame_count() / 32).clamp(16_384, 32_768).min(crate::mm::allocator::may_grow_by())
+}
+
+/// A frame for the kernel's heap, also of those left for it. Asked with the
+/// heap's lock held, so files' pages aren't given back for it: that frees
+/// heap blocks.
+pub fn frame_for_heap() -> Option<PhysFrame> {
+    let f = with_frames(|b| b.alloc_one()).flatten()?;
+    #[cfg(feature = "autorun")]
+    freed::check(f as u64);
+    Some(PhysFrame::containing_address(x86_64::PhysAddr::new(f as u64 * 4096)))
+}
+
 /// Frames a program can have: those free, and those fs/file_cache.rs has
 /// until someone needs them.
 pub fn available_frame_count() -> usize {
@@ -797,8 +830,10 @@ fn or_from_files<T>(most: usize, take: impl Fn() -> Option<T>) -> Option<T> {
 pub struct SpareFrame(PhysFrame);
 
 impl SpareFrame {
-    /// None if fewer than `leave` would be free after.
+    /// None if fewer than `leave` would be free after, or fewer than are
+    /// left for the kernel's heap.
     pub fn new(leave: usize) -> Option<Self> {
+        let leave = leave.max(left_for_heap());
         let f = with_frames(|b| if b.free > leave { b.alloc_one() } else { None }).flatten()?;
         #[cfg(feature = "autorun")]
         freed::check(f as u64);
@@ -820,7 +855,9 @@ impl Drop for SpareFrame {
 /// Allocate one 4 KiB frame. Frames freed through `deallocate_frame` come
 /// back zeroed; never-used frames hold whatever was there at boot.
 pub fn allocate_frame() -> Option<PhysFrame> {
-    let f = or_from_files(256, || with_frames(|b| b.alloc_one()).flatten())?;
+    let leave = left_for_heap();
+    let take = || with_frames(|b| if b.free > leave { b.alloc_one() } else { None }).flatten();
+    let f = take().or_else(|| or_from_files(256 + leave.saturating_sub(free_frame_count()), take))?;
     #[cfg(feature = "autorun")]
     freed::check(f as u64);
     Some(PhysFrame::containing_address(x86_64::PhysAddr::new(f as u64 * 4096)))
@@ -890,7 +927,8 @@ pub fn deallocate_frame(frame: PhysFrame<Size4KiB>) {
 /// `align_frames` frames, all below `limit`. For device DMA; prefer `DmaRegion`.
 pub fn allocate_contiguous(count: usize, align_frames: usize, limit: u64) -> Option<PhysFrame> {
     if count == 0 { return None; }
-    or_from_files(usize::MAX, || with_frames(|b| b.alloc_run(count, align_frames.max(1), limit)).flatten())
+    let need = count.saturating_add(left_for_heap());
+    or_from_files(usize::MAX, || with_frames(|b| if b.free >= need { b.alloc_run(count, align_frames.max(1), limit) } else { None }).flatten())
         .map(|f| PhysFrame::containing_address(x86_64::PhysAddr::new(f as u64 * 4096)))
 }
 

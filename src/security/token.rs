@@ -735,7 +735,14 @@ pub fn open_process(proc: &Process, target: &Process, rights: Rights, wanted: u3
     r
 }
 
-/// The user's session: its console, sound, screen and clipboard.
+/// Sound, for programs of low integrity too, as on Windows: a browser plays
+/// from a process of its own that is one. Refused, it finds no device, and
+/// plays everything in silence. Pages' own processes (untrusted) go without.
+fn may_play(proc: &Process) -> Result<(), NtStatus> {
+    may_open(proc, &Descriptor::for_user().for_low(), Rights::STATION, GENERIC_ALL, "sound")
+}
+
+/// The user's session: its console.
 fn may_session(proc: &Process, what: &str) -> Result<(), NtStatus> {
     may_open(proc, &Descriptor::for_user(), Rights::STATION, GENERIC_ALL, what)
 }
@@ -906,7 +913,7 @@ pub fn gate(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, _a2: u64, _a3: u64) 
             _ => may_session(proc, "the console"),
         },
         sys::VEIL_CONSOLE => may_session(proc, "the console"),
-        sys::VEIL_SOUND => may_session(proc, "sound"),
+        sys::VEIL_SOUND => may_play(proc),
         sys::VEIL_WINSTA => match a0 {
             // Which it's on, and what it has a handle to.
             winsta::PROCESS_STATION | winsta::THREAD_DESKTOP | winsta::INFO | winsta::GET_SECURITY | winsta::SET_PROCESS_STATION
@@ -946,7 +953,7 @@ pub fn gate(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, _a2: u64, _a3: u64) 
         // Not: display drivers (VEIL_D3DKMT), saved passwords (VEIL_CRED),
         // what the user types elsewhere (VEIL_USER_RAW, VEIL_USER_MOUSE),
         // dragged files (VEIL_DRAG, VEIL_USER_DRAG, VEIL_USER_DROP), jobs by
-        // name.
+        // name, files chosen outside what it may see (VEIL_FILE_PICKER).
         _ => {
             refused(proc, &alloc::format!("system call {}", id - sys::BASE));
             Err(status::ACCESS_DENIED)
