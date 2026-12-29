@@ -39,6 +39,31 @@ pub mod mm {
             pub fn as_u64(self) -> u64 { unreachable!() }
         }
         pub fn get_phys_mem_offset() -> Virt { Virt }
+        /// A 1 GB PC's, for file_cache.rs.
+        pub fn total_frame_count() -> usize {
+            1 << 18
+        }
+        /// Frames nobody has: a test takes some away.
+        pub static FREE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1 << 18);
+        pub fn free_frame_count() -> usize {
+            FREE.load(core::sync::atomic::Ordering::Relaxed)
+        }
+        pub struct SpareFrame(Box<[u8; 4096]>);
+        impl SpareFrame {
+            pub fn new(leave: usize) -> Option<Self> {
+                use core::sync::atomic::Ordering::Relaxed;
+                FREE.fetch_update(Relaxed, Relaxed, |n| (n > leave).then(|| n - 1)).ok()?;
+                Some(Self(Box::new([0; 4096])))
+            }
+            pub fn bytes(&mut self) -> &mut [u8] {
+                &mut self.0[..]
+            }
+        }
+        impl Drop for SpareFrame {
+            fn drop(&mut self) {
+                FREE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
         pub struct DmaRegion;
         impl DmaRegion {
             pub fn new(_: usize) -> Option<Self> { None }

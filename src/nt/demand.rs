@@ -337,7 +337,7 @@ fn bring_in_range(s: &Space, start: u64, end: u64) -> (u64, bool) {
     let mut pages = 0;
     let mut p = start;
     while p < end {
-        if memory::free_frame_count() < reserve_frames() {
+        if memory::available_frame_count() < reserve_frames() {
             return (pages, false);
         }
         pages += (bring_in(s, p, false).1) as u64;

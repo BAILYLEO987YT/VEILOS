@@ -375,6 +375,16 @@ both have to allow a change, and neither stands in for the other
 may do, no more. Watching a folder with all in it tells nothing of folders
 its user can't list. `win32/tests/path1` checks these.
 
+**What VEILOS needs stays where it is** (2026-12-29). Some things are found by
+their path: the fonts, the themes, the shell's scripts, Wi-Fi firmware, the
+standard folders, every account's home (`access.rs`, `NEEDED`). Nobody but
+root deletes, moves or renames one, or a folder it is in, whichever way they
+try: the desktop, the terminal or a Windows program. An admin used to be able
+to drag `/FONTS` to the desktop, and the taskbar was blank after a restart.
+What is in them can still be changed, and a file replaced by another of its
+name. A program that saves by moving the old file aside first is refused for
+these files.
+
 **Lists follow the same rule.** For a non-admin, `users()` in VSH and the
 `USERS` command show only their own account; other users' settings and
 login looks are not readable.
