@@ -134,14 +134,13 @@ Reads, writes, connects and accepts that can't finish at once are *requests* (`n
 
 ## Installers
 
-What the usual kinds of installers need (2026-12-29). `tools/rig/installers` has one of each and what makes them; `python3 tools/test_rig.py install-nsis install-msi install-refused install-window` installs, runs and removes them, the last through their windows.
+What the usual kinds of installers need (2026-12-29). `tools/rig/installers` has one of each and what makes them; `python3 tools/test_rig.py install-nsis install-nsis32 install-msi install-refused install-window` installs, runs and removes them, the last through their windows.
 
 | Kind | State |
 |---|---|
-| NSIS, 64-bit | Installs, the program runs, its uninstaller removes everything |
+| NSIS, 64-bit and 32-bit | Installs, the program runs, its uninstaller removes everything |
 | MSI | The same, and a newer version replaces an older one, and a package that fails is undone. Node.js 24's own package installs, runs and uninstalls |
-| Inno Setup | Its installers, the 64-bit ones too, start only where 32-bit programs run |
-| 32-bit installers | Refused: VEILOS runs only 64-bit programs so far |
+| Inno Setup, 64-bit and 32-bit | The same (6.x; both start with a 32-bit program). Checked by hand: its test installers aren't in the repository. The check marks in its lists aren't drawn yet |
 
 - **Administrators.** An installer's manifest (`requireAdministrator`), or "runas", gives a program an administrator's token if its user is one (`token.rs`, `raise`). Nobody is asked for a password: anyone else gets `ERROR_ELEVATION_REQUIRED`, and is told to sign in as an administrator.
 - **At the next start.** `MoveFileEx` with `MOVEFILE_DELAY_UNTIL_REBOOT` notes the file in `/etc/restart.lst`, sealed, with who asked (`nt/restart.rs`). It's deleted or moved at the next start if that user still may. The registry's `PendingFileRenameOperations` only shows the list: any program can write there, so it isn't acted on.
@@ -156,6 +155,19 @@ What the usual kinds of installers need (2026-12-29). `tools/rig/installers` has
 - A package's own actions run as in Windows if they're programs, properties or 64-bit DLLs, before, in or after the installation, or when it's undone. Those in 32-bit DLLs can't, and one of those makes the installation fail unless the package says it doesn't matter, or everything is already done by then. Scripts (VBScript, JScript) are refused too.
 - **Its windows aren't shown.** A package's own dialogs are replaced by a question before, how far it is, and a word at the end; what can be chosen in them has to be given on the command line (`INSTALLDIR=...`, `ADDLOCAL=...`).
 - Not there: patches (`.msp`), transforms (`.mst`), advertising, services, ODBC, assemblies in .NET's cache, packages on several disks, and changing a database through `MsiDatabaseOpenView` (it answers SELECT only).
+
+## 32-bit programs
+
+A 32-bit EXE runs through `wow64.exe` (`win32/wow64`), a 64-bit host the kernel starts in its place, under its name (`exec/image.rs`, `nt/process.rs`). There are no 32-bit system DLLs: the host answers a program's imports itself and passes each call to the 64-bit DLL.
+
+- **Everything is below 2 GiB** in such a process, the 64-bit DLLs too, so a pointer is the same number on both sides. Only structures with pointers or handles in them differ, and are converted (`layout.rs`).
+- **Each function is a row** in `table.rs`, which says what its arguments are (`api.rs` explains the letters); those that need more are in `special.rs`. A program that imports one that isn't there is ended with a message naming it; `GetProcAddress` answers that there is none.
+- **Going across** is a far jump between two code segments (`gate.rs`, `gdt.rs`). The entry points are laid out in the file, not written at run time, so no memory is both writable and executable.
+- **Calls back** (window procedures, threads, hooks, enumerations) go the other way (`callback.rs`, `message.rs`), and an exception goes to the program's own handlers, the chain at `fs:[0]` (`seh.rs`).
+- Its own DLLs, such as an NSIS plug-in, are loaded by `module.rs`; COM objects are wrapped by `com.rs`, for the few interfaces installers use.
+- Not there: most of COM, Direct3D and OpenGL, .NET, and 32-bit DLLs in an MSI package's actions. Games and larger 32-bit programs haven't been tried.
+
+`win32/tests/w84` (`x86a.exe`) checks this.
 
 ## Open questions (decided as each step starts)
 

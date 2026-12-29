@@ -190,6 +190,22 @@ TARGETS = {
             "-" + MENU + r"\Hello NSIS.lnk",
             "!" + NSIS_KEY),
         expect=(r"inst2: all passed",), admin=True),
+    "install-nsis32": Target(
+        "a 32-bit NSIS installer, the program it installs, and its uninstaller (tools/rig/installers)",
+        "/tests/inst2.exe", args=steps(
+            r"=0 C:\rig\installers\hello-nsis-32.exe /S",
+            r"+C:\Program Files\HelloNSIS\hello.exe",
+            "+" + MENU + r"\Hello NSIS.lnk",
+            "?" + NSIS_KEY + "|DisplayName|Hello NSIS",
+            r"=7 C:\Program Files\HelloNSIS\hello.exe",
+            r'=0 "C:\Program Files\HelloNSIS\uninstall.exe" /S',
+            r"~C:\Program Files\HelloNSIS",
+            "-" + MENU + r"\Hello NSIS.lnk",
+            "!" + NSIS_KEY),
+        expect=(r"inst2: all passed",), admin=True),
+    "x86a": Target(
+        "a 32-bit program: calls, threads, files, exceptions, windows (win32/tests/w84)",
+        "/tests/x86a.exe", expect=(r"x86a: all passed",)),
     "install-msi": Target(
         "an MSI package, the next version over it, one that fails and is undone, and removing it (tools/rig/installers)",
         "/tests/inst2.exe", args=steps(
