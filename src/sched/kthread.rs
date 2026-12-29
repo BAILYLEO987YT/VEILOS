@@ -474,6 +474,159 @@ impl CpuThreads {
     }
 }
 
+// -----| resting CPUs (arch/rest.rs) |-----
+
+/// What `rest::how_long` asks.
+pub enum Next {
+    /// A thread can run now.
+    Now,
+    /// Something is only found by looking every millisecond.
+    Look,
+    /// Nothing before this (TICKS).
+    At(u64),
+}
+
+/// When this CPU, `cpu`, in its idle loop with interrupts off, next has a
+/// thread of its own to run: `until` at the latest.
+pub fn next_on(cpu: usize, until: u64) -> Next {
+    let now = now_ms();
+    let ct = CPUS[cpu].lock();
+    let mut at = until;
+    let mut look = false;
+    for (i, t) in ct.threads.iter().enumerate() {
+        match t.state {
+            _ if i == ct.current => {}
+            State::Ready if t.polling && t.seen == ct.wakes => look = true,
+            State::Ready => return Next::Now,
+            State::Blocked if t.wake_at <= now => return Next::Now,
+            State::Blocked => at = at.min(t.wake_at),
+            State::Running | State::Dead => {}
+        }
+    }
+    if look { Next::Look } else { Next::At(at) }
+}
+
+// The lookout. A program's thread that waits behind another on a busy CPU is
+// taken over by a CPU with nothing to do (`take_waiting`), and the busy one
+// can't always say so: a system call runs with interrupts off, and the
+// waiting thread's time may come in the middle of it. Every idle AP used to
+// look each millisecond. Now one does, from when the first such thread is
+// due, and the others rest. It is found out who that is and when it looks
+// next with interrupts off, just before the CPU sleeps, so a wake sent after
+// the look ends the sleep:
+//
+//   * an idle AP looks at the busy CPUs each time it is about to sleep, and
+//     becomes the lookout if a thread is due there before it wakes anyway;
+//   * a CPU that switches to a program's thread, readies one behind it, or
+//     finds one waiting in its tick, wakes an idle AP unless the lookout
+//     looks soon enough (`lookout_by`);
+//   * a lookout that gets work hands over (`leave_lookout`).
+
+struct Lookout {
+    cpu: usize,
+    /// When it looks next (TICKS).
+    at: u64,
+}
+
+const NO_LOOKOUT: Lookout = Lookout { cpu: usize::MAX, at: u64::MAX };
+static LOOKOUT: Mutex<Lookout> = Mutex::new(NO_LOOKOUT);
+
+/// When the first of `ct`'s threads that another CPU may take over is ready
+/// to run, other than the one at `running`. (Now: at 0.)
+fn first_to_take(ct: &CpuThreads, running: usize) -> u64 {
+    let first = ct.threads.iter().enumerate().filter(|&(i, t)| i != running && t.movable && t.at_rest).map(|(_, t)| match t.state {
+        State::Ready => 0,
+        State::Blocked => t.wake_at,
+        State::Running | State::Dead => u64::MAX,
+    });
+    first.min().unwrap_or(u64::MAX)
+}
+
+/// For idle AP `cpu`, about to sleep until `until`, interrupts off: when it is
+/// to look for threads waiting on other CPUs.
+pub fn keep_lookout(cpu: usize, until: u64) -> Next {
+    use crate::arch::smp;
+    if smp::reserved_by(cpu) != 0 {
+        return Next::At(until);
+    }
+    // First, so that whoever readies a thread after the look below finds no
+    // lookout and wakes this CPU.
+    {
+        let mut l = LOOKOUT.lock();
+        if l.cpu == cpu {
+            *l = NO_LOOKOUT;
+        }
+    }
+    let now = now_ms();
+    let online = smp::CPU_ONLINE.load(AtomicOrdering::Acquire) & !(1u64 << cpu);
+    let mut at = u64::MAX;
+    for c in (0..MAX_CPUS).filter(|&c| online & (1u64 << c) != 0) {
+        at = at.min(match CPUS[c].try_lock() {
+            Some(ct) => match first_to_take(&ct, ct.current) {
+                // With nothing else to do it wakes by itself for these.
+                t if t > now && ct.threads.get(ct.current).is_none_or(|t| t.id == 0) => u64::MAX,
+                t => t,
+            },
+            None => 0,
+        });
+    }
+    if at >= until {
+        return Next::At(until);
+    }
+    let mut l = LOOKOUT.lock();
+    if l.cpu != usize::MAX && l.at <= at.max(now) {
+        return Next::At(until);
+    }
+    *l = Lookout { cpu, at: at.max(now) };
+    if at <= now { Next::Look } else { Next::At(at) }
+}
+
+/// CPU `cpu`, this one, has work: if it was the lookout, another idle AP is to
+/// look now.
+pub fn leave_lookout(cpu: usize) {
+    without_interrupts(|| {
+        {
+            let mut l = LOOKOUT.lock();
+            if l.cpu != cpu {
+                return;
+            }
+            *l = NO_LOOKOUT;
+        }
+        crate::arch::smp::wake_idle_ap();
+    });
+}
+
+/// A thread another CPU may take over is ready to run at `at` (TICKS): an idle
+/// AP is to look by then. One that rests looks again within `AP_MAX_MS`
+/// without being told.
+fn lookout_by(at: u64) {
+    use crate::arch::rest;
+    if !rest::allowed() || !crate::arch::smp::any_idle_ap() {
+        return;
+    }
+    without_interrupts(|| {
+        let now = now_ms();
+        let at = at.max(now);
+        if at < now + rest::AP_MAX_MS && LOOKOUT.lock().at > at {
+            crate::arch::smp::wake_idle_ap();
+        }
+    });
+}
+
+/// From every CPU's timer interrupt: is a thread waiting here that an idle AP
+/// could take over?
+pub fn ask_for_lookout() {
+    if !crate::arch::rest::allowed() || !crate::arch::smp::any_idle_ap() {
+        return;
+    }
+    let Some(ct) = CPUS[crate::arch::smp::cpu_index()].try_lock() else { return };
+    let at = first_to_take(&ct, ct.current);
+    drop(ct);
+    if at <= now_ms() {
+        lookout_by(at);
+    }
+}
+
 static CPUS: [Mutex<CpuThreads>; MAX_CPUS] = [const { Mutex::new(CpuThreads::new()) }; MAX_CPUS];
 
 // -----| CPU time (Task Manager) |-----
@@ -691,7 +844,7 @@ unsafe fn reschedule(cpu: usize, becomes: State, idle: bool) -> bool {
 /// at the latest. A thread with a wake already pending doesn't go to
 /// sleep (returns false, the pending wake used up).
 unsafe fn reschedule_until(cpu: usize, becomes: State, idle: bool, wake_at: u64) -> bool {
-    let (old, new) = {
+    let (old, new, program, to_take) = {
         let mut ct = CPUS[cpu].lock();
         ct.ensure_boot_thread();
         let cur = ct.current;
@@ -748,11 +901,21 @@ unsafe fn reschedule_until(cpu: usize, becomes: State, idle: bool, wake_at: u64)
             crate::arch::gdt::set_rsp0(cpu, krsp);
             crate::arch::smp::set_syscall_stack(cpu, krsp);
         }
+        let program = ct.threads[next].id != 0;
+        let to_take = if program { first_to_take(&ct, next) } else { u64::MAX };
         (
             &mut ct.threads[cur].saved as *mut SavedState,
             &ct.threads[next].saved as *const SavedState,
+            program,
+            to_take,
         )
     };
+    if program {
+        leave_lookout(cpu);
+        if to_take != u64::MAX {
+            lookout_by(to_take);
+        }
+    }
     unsafe { switch_context(old, new) };
     true
 }
@@ -1051,7 +1214,7 @@ pub fn unblock(cpu: usize, id: u64) {
                 URGENT_AT.store(t.ready_at, AtomicOrdering::Relaxed);
             }
         }
-        Some((slept, busy && t.movable && t.level >= URGENT_LEVEL))
+        Some((slept, busy && t.movable, t.level >= URGENT_LEVEL))
     };
     let mut on = cpu;
     let mut found = without_interrupts(|| wake(&mut CPUS[cpu].lock()));
@@ -1062,13 +1225,15 @@ pub fn unblock(cpu: usize, id: u64) {
             wake(ct)
         });
     }
-    let Some((true, may_go)) = found else { return };
+    let Some((true, may_go, urgent)) = found else { return };
     if on != crate::arch::smp::cpu_index() {
         // It may be halted with nothing else to do.
         crate::arch::smp::wake_cpu(on);
     }
-    if may_go {
+    if may_go && urgent {
         crate::arch::smp::wake_idle_ap();
+    } else if may_go {
+        lookout_by(0);
     }
 }
 
@@ -1489,6 +1654,7 @@ pub fn kill_pid(pid: u32) {
 /// in `block` so they see it.
 fn kill_where(which: impl Fn(&Thread) -> bool) {
     let me = crate::arch::smp::cpu_index();
+    let mut any = false;
     on_every_cpu(|c, ct| {
         let mut readied = false;
         for t in ct.threads.iter_mut().filter(|t| which(t)) {
@@ -1500,11 +1666,15 @@ fn kill_where(which: impl Fn(&Thread) -> bool) {
                 readied = true;
             }
         }
+        any |= readied;
         if readied && c != me {
             crate::arch::smp::wake_cpu(c);
         }
         None::<()>
     });
+    if any {
+        lookout_by(0);
+    }
 }
 
 /// Give thread `id` (any CPU) the priority `level`, from now on.

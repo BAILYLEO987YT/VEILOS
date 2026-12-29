@@ -106,6 +106,19 @@ const NO_ANSWER_MS: u64 = 2_000;
 /// When the banner was last drawn.
 static BANNER_AT: AtomicU64 = AtomicU64::new(0);
 
+/// CPU 1, about to rest (arch/rest.rs): is it to keep looking every
+/// millisecond, because the BSP seems stuck? A BSP that has nothing to do
+/// still ticks every 20 ms.
+pub fn suspicious() -> bool {
+    const LATE_MS: u64 = 100;
+    let now = crate::arch::time::now_ms();
+    let late = |same: bool, since: &AtomicU64| same && now.saturating_sub(since.load(Ordering::Relaxed)) >= LATE_MS;
+    HUNG.load(Ordering::Relaxed)
+        || SAMPLE_ASKED.load(Ordering::Relaxed)
+        || late(crate::arch::interrupts::bsp_timer_irqs() == SEEN.load(Ordering::Relaxed), &CHANGED)
+        || late(BEATS.load(Ordering::Relaxed) == BEAT_SEEN.load(Ordering::Relaxed), &BEAT_CHANGED)
+}
+
 /// From every AP's timer interrupt; only CPU 1 watches.
 pub fn ap_tick() {
     if crate::arch::smp::cpu_index() != 1 || crate::sys::crash::stopping() {

@@ -40,7 +40,7 @@ echo "Starting VEILOS. The first boot can take a minute or two."
 echo 'It asks you to create your account the first time.'
 # 4 GB of memory and these CPU features are what a browser needs.
 # shellcheck disable=SC2086
-exec "$QEMU" -cpu qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+rdrand -smp 4 -m 4G $ACCEL \
+exec "$QEMU" -cpu qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+rdrand,+arat -smp 4 -m 4G $ACCEL \
     -vga std \
     -device usb-ehci,id=usb -device usb-tablet,bus=usb.0 \
     -drive id=disk,file=veilos.img,if=none,format=raw \

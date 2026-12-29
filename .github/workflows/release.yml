@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write # to create the release
+  contents: read
 
 concurrency:
   group: release
@@ -28,7 +28,7 @@ env:
   MKIMAGE_TOOLCHAIN: nightly-2026-11-01
 
 jobs:
-  release:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -80,12 +80,42 @@ jobs:
           path: ${{ runner.temp }}/boot-test/serial.log
           if-no-files-found: ignore
 
+      - name: Keep it for the release
+        uses: actions/upload-artifact@v5
+        with:
+          name: release
+          path: |
+            dist/VEILOS.zip
+            dist/update/
+          retention-days: 1
+          compression-level: 0
+
+  # Apart from the build, so that nothing built or downloaded there runs
+  # where the release key is. The secret is the environment "release"'s, which
+  # gives it to main only: a workflow on another branch can't read it.
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # to create the release
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v5
+        with:
+          name: release
+          path: dist
+
       # Off until the owner makes the keys (tools/release_key.py): then
       # src/sys/update/root_key.txt has the root key, tools/release/release-key.txt
       # its approval of the release key, and the secret the release key itself.
       # A VEILOS with a root key takes no unsigned update, so an update that
       # should be signed and can't be isn't published; VEILOS.zip always is.
       - name: Sign the update
+        id: sign
         env:
           VEILOS_RELEASE_KEY: ${{ secrets.VEILOS_RELEASE_KEY }}
         run: |
@@ -94,8 +124,9 @@ jobs:
           elif python3 tools/release_key.py sign dist/update/VEILOS-update.txt && python3 tools/release_key.py verify dist/update/VEILOS-update.txt; then
             echo "Signed."
           else
-            echo "::warning::The update couldn't be signed, so this release has none; VEILOS.zip is published as usual."
+            echo "::error::The update couldn't be signed, so this release has none; VEILOS.zip is published as usual. UPDATE_DESIGN.md, Signing."
             rm -rf dist/update
+            echo "unsigned=1" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Publish the release
@@ -117,3 +148,9 @@ jobs:
             --notes-file "$RUNNER_TEMP/notes.md" \
             --target "$GITHUB_SHA" \
             --latest
+
+      # Published all the same, but a run that fails is noticed: installed
+      # systems get no update until this is put right.
+      - name: The update was signed
+        if: steps.sign.outputs.unsigned
+        run: exit 1

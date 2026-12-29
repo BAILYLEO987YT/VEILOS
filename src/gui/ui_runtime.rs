@@ -1836,7 +1836,8 @@ impl Shell {
     }
 
     /// The smallest size along one axis that `id` can be shrunk to in a
-    /// full flow row: a fixed size, a text element's `min_width`/`min_height`
+    /// full flow row: a fixed size, the minimum of one that's a percentage (if
+    /// it has one), a text element's `min_width`/`min_height`
     /// (its whole text if it has none), or a container's children's minimums.
     fn min_main(&self, id: u32, horizontal: bool, avail: (i32, i32), fonts: Option<&FontLibrary>, depth: u32) -> i32 {
         let e = match self.elems.get(&id) {
@@ -1850,8 +1851,10 @@ impl Shell {
         let full = if horizontal { measured.0 } else { measured.1 };
         let dim = if horizontal { e.snap.size.0 } else { e.snap.size.1 };
         let floor = if horizontal { e.snap.min.0 } else { e.snap.min.1 };
-        if !dim.is_auto() {
-            return full;
+        if let Dim::Rel { pct_bp, .. } = dim {
+            // A share of the row, with a minimum of its own: down to that, so
+            // "100%" beside others is what they leave.
+            return if pct_bp > 0 && floor > 0 { floor.min(full) } else { full };
         }
         let kids: Vec<u32> = e
             .children
@@ -2915,6 +2918,14 @@ impl Shell {
         self.focus = None;
         self.want_pick = false;
         self.focus_picked = false;
+    }
+
+    /// The keyboard goes back to the window if a click brought it to an
+    /// element, not if keys did (its ring shows: they go on from there).
+    pub fn disengage_click(&mut self) {
+        if self.kb_engaged && !self.focus_visible {
+            self.disengage();
+        }
     }
 
     /// Tab (or Shift+Tab, `forward` false) in an app window: the keyboard

@@ -299,7 +299,16 @@ fn service_name(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).trim_end_matches(".sys").trim_end_matches(".SYS").to_ascii_lowercase()
 }
 
+/// A driver has been started since the PC was: its timers, DPCs and threads
+/// may need the 1 ms tick from then on, unloaded or not (arch/rest.rs).
+static ANY_STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn any_started() -> bool {
+    ANY_STARTED.load(core::sync::atomic::Ordering::Acquire)
+}
+
 fn load_driver(path: &str) -> Result<(String, NtStatus), String> {
+    ANY_STARTED.store(true, core::sync::atomic::Ordering::Release);
     let name = service_name(path);
     if DRIVERS.lock().iter().any(|d| d.name == name) {
         return Err(format!("{} is already loaded", name));

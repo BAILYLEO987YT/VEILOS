@@ -94,7 +94,7 @@ pub mod drivers {
             }
         }
     }
-    pub use crate::kernel::{net, usb};
+    pub use crate::kernel::{net, touchpad, usb};
 }
 
 pub mod net {
@@ -109,6 +109,7 @@ pub mod net {
 }
 
 pub mod gui {
+    pub use crate::kernel::icon_rules;
     pub mod desktop {
         pub enum NotifCategory {
             Warning,

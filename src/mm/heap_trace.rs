@@ -46,9 +46,10 @@ pub fn allocated(addr: *mut u8, size: usize) {
     unsafe { core::arch::asm!("mov {}, rbp", out(reg) rbp, options(nomem, nostack)) };
     for slot in stack.iter_mut() {
         // A kernel stack is in the upper half, or the heap (the other CPUs'
-        // first ones); a frame below the last ends it.
+        // first ones), not all of which has memory behind it; a frame below
+        // the last ends it.
         let heap = crate::mm::allocator::HEAP_START as u64;
-        let mapped = rbp >= 0xFFFF_8000_0000_0000 || (heap..heap + crate::mm::allocator::heap_size() as u64 - 16).contains(&rbp);
+        let mapped = rbp >= 0xFFFF_8000_0000_0000 || ((heap..heap + (1 << 30) - 16).contains(&rbp) && crate::mm::memory::is_mapped(rbp) && crate::mm::memory::is_mapped(rbp + 8));
         if !mapped || rbp & 7 != 0 {
             break;
         }

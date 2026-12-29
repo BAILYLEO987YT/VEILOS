@@ -656,6 +656,7 @@ pub fn suspend() -> Result<String, String> {
         }
         crate::serial_println!("[SLEEP] CPUs back: {:#x} of {:#x}", WOKEN.load(Ordering::Acquire) | 1, online);
         crate::task::mouse::after_wake();
+        crate::drivers::touchpad::after_wake();
         crate::serial_flush();
         mark(STAGE_LOG);
     } else {

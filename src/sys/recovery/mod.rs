@@ -126,6 +126,18 @@ pub fn refuse_driver(driver: &str, class: DeviceClass) -> Option<String> {
     None
 }
 
+/// As refuse_driver, for the touchpad's own driver: without it, it's a PS/2
+/// mouse.
+pub fn refuse_touchpad() -> Option<String> {
+    if safe_mode() {
+        return Some(String::from("not used in safe mode"));
+    }
+    if repair::is_off(repair::Kind::Veilos, "touchpad") {
+        return Some(String::from("turned off in recovery"));
+    }
+    None
+}
+
 /// As refuse_driver, for the Windows kernel driver at `path` (ntos::image).
 pub fn refuse_windows_driver(path: &str) -> Option<String> {
     let name = repair::windows_name(path);

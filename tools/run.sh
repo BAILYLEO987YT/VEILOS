@@ -31,7 +31,7 @@ if [ -n "$uefi" ]; then
 fi
 
 # shellcheck disable=SC2086
-exec qemu-system-x86_64 -machine q35 -cpu qemu64 -smp 4 -m 1G -accel tcg,thread=multi $fw \
+exec qemu-system-x86_64 -machine q35 -cpu qemu64,+arat -smp 4 -m 1G -accel tcg,thread=multi $fw \
     -drive format=raw,file="$image" \
     $display \
     -device usb-ehci,id=usb -device usb-tablet,bus=usb.0 \
