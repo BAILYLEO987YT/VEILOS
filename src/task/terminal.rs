@@ -2843,14 +2843,14 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         }
         "COUNTERS" => history.extend(crate::sys::counters::command(&parts[1..])),
         "FREE" => {
-            // Report heap usage via the allocator stats if available.
-            // Fallback: report compile-time heap size constant.
-            history.push(String::from("  Memory use (approximate):"));
-            let heap_start = crate::mm::allocator::HEAP_START;
-            let heap_size  = crate::mm::allocator::heap_usage().1;
-            history.push(alloc::format!("  Heap base: {:#x}  size: {} KiB",
-                heap_start, heap_size / 1024));
-            history.push(String::from("  (per-allocation tracking not yet implemented)"));
+            let mib = |frames: usize| frames / 256;
+            let total = crate::mm::memory::total_frame_count();
+            let available = crate::mm::memory::available_frame_count();
+            let heap = crate::mm::allocator::heap_blocks();
+            history.push(alloc::format!("  Memory: {} MiB, {} in use, {} available ({} of it files kept until it's needed)",
+                mib(total), mib(total.saturating_sub(available)), mib(available), mib(crate::fs::file_cache::kept())));
+            history.push(alloc::format!("  The kernel's own: {} MiB in use, {} held, {} at most",
+                heap.pages_used >> 20, heap.memory >> 20, crate::mm::allocator::heap_size() >> 20));
         }
         "NET" => {
             // NET [STATUS]; NET SET DHCP; NET SET STATIC <ip/prefix>

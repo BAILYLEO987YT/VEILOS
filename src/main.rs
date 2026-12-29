@@ -466,7 +466,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     
     // Set up Global Allocator for Heap memory (Vec, Box, String)
     boot_assert!(
-        mm::allocator::init_heap(&mut mapper, &mut frame_allocator),
+        mm::allocator::init_heap(),
         "Heap initialization failed — cannot continue"
     );
 
@@ -1274,6 +1274,8 @@ async fn gui_refresh_task() {
         crate::net::network::poll();
         // Performance Mode's lazy writer (block.rs).
         crate::fs::block::tick(crate::arch::time::now_ms());
+        // Memory the heap has and nobody wants, given back.
+        crate::mm::allocator::tick(crate::arch::time::now_ms());
         crate::sched::scheduler::flush_if_due(crate::arch::time::now_ms());
         crate::security::mode::flush_audit(crate::arch::time::now_ms());
         crate::native::log::flush(crate::arch::time::now_ms());

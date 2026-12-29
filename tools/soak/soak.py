@@ -690,7 +690,7 @@ def tidy(row):
     row["b64"] = row.get("b64", 0) - ended
     row["half_k"] = half_k - row["cached"] - row["cached"] // 6
     # What the heap's blocks take with the gaps between them.
-    row["held"] = row.pop("list") - 512 * (row["cached"] + row["cached"] // 6)
+    row["held"] = row.pop("heappages") - 512 * (row["cached"] + row["cached"] // 6)
 
 
 def queue_room(n):

@@ -1427,6 +1427,16 @@ static FLUSH_DONE: [core::sync::atomic::AtomicU64; MAX_CPUS] = [const { core::sy
 /// them, before this returns. False if one never answered.
 #[must_use]
 pub fn flush_others(cr3: u64) -> bool {
+    flush_those(|cpu| crate::mm::address_space::loaded_on(cpu, cr3))
+}
+
+/// Every other CPU, whatever page tables it's on: for the kernel's pages.
+#[must_use]
+pub fn flush_all_others() -> bool {
+    flush_those(|_| true)
+}
+
+fn flush_those(on: impl Fn(usize) -> bool) -> bool {
     core::sync::atomic::fence(Ordering::SeqCst);
     let online = CPU_ONLINE.load(Ordering::Acquire);
     if online.count_ones() <= 1 {
@@ -1436,7 +1446,7 @@ pub fn flush_others(cr3: u64) -> bool {
     let mut waiting = 0u64;
     let mut ticket = [0u64; MAX_CPUS];
     for cpu in (0..MAX_CPUS).filter(|&c| c != me && online & (1 << c) != 0) {
-        if crate::mm::address_space::loaded_on(cpu, cr3) {
+        if on(cpu) {
             ticket[cpu] = FLUSH_ASKED[cpu].fetch_add(1, Ordering::SeqCst) + 1;
             waiting |= 1 << cpu;
             let id = unsafe { (*percpu_ptr(cpu)).apic_id } as u32;

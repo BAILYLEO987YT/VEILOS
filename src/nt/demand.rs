@@ -311,7 +311,7 @@ pub fn faults(cr3: u64) -> u64 {
 /// Frames to leave free when bringing a program's memory in up front: below
 /// this the rest stays on demand, so one program can't take the last of it.
 fn reserve_frames() -> usize {
-    (memory::total_frame_count() / 32).max(4096)
+    (memory::total_frame_count() / 32).max(4096) + memory::left_for_heap()
 }
 
 /// Bring in every page of `s`, the active address space, that isn't in yet
