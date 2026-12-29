@@ -21,6 +21,9 @@ const AFTER_MS: u64 = 1000;
 /// without a report since, and it's given up.
 const ERRORS: u32 = 10;
 const TRIES: u32 = 3;
+/// Never heard over I2C, but so many reports from the PS/2 mouse: it is
+/// still that, and is told again.
+const STILL_PS2: u32 = 20;
 
 static PRESENT: AtomicBool = AtomicBool::new(false);
 static WOKEN: AtomicBool = AtomicBool::new(false);
@@ -58,6 +61,7 @@ pub fn start(found: Vec<Found>) {
             return;
         }
         for f in &found {
+            wait_for_ps2();
             crate::serial_println!("[TOUCHPAD] {:?}", f);
             match open(f) {
                 Ok(d) => {
@@ -81,6 +85,19 @@ fn sleep(ms: u64) {
     while ticks() < until {
         kthread::prepare_block();
         kthread::block(Some(until));
+    }
+}
+
+/// Until the PS/2 mouse is set up, which resets it: that's the same
+/// touchpad, and would undo what this does.
+fn wait_for_ps2() {
+    let end = ticks() + 15_000;
+    while !crate::task::mouse::is_set_up() {
+        if ticks() > end {
+            crate::serial_println!("[TOUCHPAD] the PS/2 mouse is still being set up: not waiting longer");
+            return;
+        }
+        sleep(20);
     }
 }
 
@@ -178,16 +195,19 @@ fn run(mut d: Device<Master<Registers>>) -> String {
     let mut g = Gestures::new(d.size());
     let mut to = Pointer::default();
     let (mut errors, mut tries, mut last_touch) = (0, 0, 0);
-    let mut heard = false;
+    let (mut heard, mut again) = (false, false);
+    let (mut ps2, mut told) = (crate::task::mouse::packets(), 0);
     loop {
         let now = ticks();
-        let mut failed = None;
+        let mut failed = core::mem::take(&mut again).then_some("once more");
         if WOKEN.swap(false, Ordering::AcqRel) {
             // What was held is let go: nobody knows any more.
             g = Gestures::new(d.size());
             to.say(gestures::Said::default());
             failed = Some("woken from sleep");
-        } else {
+            wait_for_ps2();
+            (heard, tries) = (false, 0);
+        } else if failed.is_none() {
             match d.poll(now) {
                 Ok(Some(Said::Fingers(f))) => {
                     if !heard {
@@ -206,6 +226,12 @@ fn run(mut d: Device<Master<Registers>>) -> String {
                     if g.busy() {
                         to.say(g.quiet(now));
                     }
+                    // (Not for ever: it may be another mouse, a pointing
+                    // stick, that somebody uses.)
+                    if !heard && told < TRIES && crate::task::mouse::packets().wrapping_sub(ps2) >= STILL_PS2 {
+                        told += 1;
+                        failed = Some("it reports as a PS/2 mouse");
+                    }
                 }
                 Err(why) => {
                     errors += 1;
@@ -221,9 +247,12 @@ fn run(mut d: Device<Master<Registers>>) -> String {
         if let Some(why) = failed {
             errors = 0;
             tries += 1;
+            ps2 = crate::task::mouse::packets();
             crate::serial_println!("[TOUCHPAD] {}: setting it up again ({})", why, tries);
             let r = d.bus().set_up().map_err(String::from).and_then(|()| d.wake());
             match r {
+                // It says so each time, and then fails all the same.
+                Ok(()) if tries > TRIES => return String::from(why),
                 Ok(()) => crate::serial_println!("[TOUCHPAD] ready again"),
                 Err(e) if tries >= TRIES => {
                     to.say(gestures::Said::default());
@@ -231,9 +260,8 @@ fn run(mut d: Device<Master<Registers>>) -> String {
                 }
                 Err(e) => {
                     crate::serial_println!("[TOUCHPAD] {}", e);
-                    // The next look tries once more.
                     sleep(500);
-                    errors = ERRORS;
+                    again = true;
                 }
             }
         }

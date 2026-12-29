@@ -168,6 +168,21 @@ static PENDING_SCROLL: AtomicI32 = AtomicI32::new(0);
 /// Set after S3: the 8042 and the mouse lost their setup (sys/sleep.rs).
 static REINIT: AtomicBool = AtomicBool::new(false);
 
+/// The PS/2 mouse has been set up, or there is none.
+static SET_UP: AtomicBool = AtomicBool::new(false);
+/// Reports from it so far.
+static PACKETS: AtomicU32 = AtomicU32::new(0);
+
+/// Is setting the PS/2 mouse up over? That resets it, and a laptop's
+/// touchpad is both (drivers::touchpad).
+pub fn is_set_up() -> bool {
+    !REINIT.load(Ordering::Acquire) && SET_UP.load(Ordering::Acquire)
+}
+
+pub fn packets() -> u32 {
+    PACKETS.load(Ordering::Relaxed)
+}
+
 /// After waking from sleep: the mouse task sets the PS/2 mouse up again.
 pub fn after_wake() {
     REINIT.store(true, Ordering::Release);
@@ -253,6 +268,7 @@ pub fn add_byte_and_process(byte: u8) {
         ISR_IDX += 1;
         if ISR_IDX < PACKET_SIZE.load(Ordering::Relaxed) { return; } // Packet not yet complete.
         ISR_IDX = 0;               // Reset for next packet.
+        PACKETS.fetch_add(1, Ordering::Relaxed);
         // A whole packet is movement, a button or the wheel: activity for
         // the idle lock (an atomic store, safe here in the interrupt).
         crate::security::users::note_input();
@@ -712,6 +728,7 @@ pub async fn mouse_tick() {
     // Run the full hardware init here, inside the executor, so kernel_main
     // is never blocked waiting for PS/2 responses.
     hw_init().await;
+    SET_UP.store(true, Ordering::Release);
 
     crate::serial_println!("[MOUSE] Entering packet loop.");
 
@@ -719,10 +736,13 @@ pub async fn mouse_tick() {
     let mut i = 0;
 
     loop {
-        if REINIT.swap(false, Ordering::AcqRel) {
+        if REINIT.load(Ordering::Acquire) {
+            SET_UP.store(false, Ordering::Release);
+            REINIT.store(false, Ordering::Release);
             while MOUSE_BYTE_QUEUE.pop().is_some() {}
             i = 0;
             hw_init().await;
+            SET_UP.store(true, Ordering::Release);
             if PS2_KEYBOARD.load(Ordering::Relaxed) {
                 wake_keyboard();
             }
