@@ -792,3 +792,36 @@ fn icon_rules_choose_and_keep() {
         assert_eq!(glob(p, n), yes, "{p} {n}");
     }
 }
+
+// -----| the Terminal's command line |-----
+
+#[test]
+fn a_program_by_its_path() {
+    use hosttests::userland::command_line::*;
+    assert_eq!(split_first("  /a/b.exe  -v  X "), ("/a/b.exe", "-v  X"));
+    assert_eq!(split_first("\"/a/My App.exe\" \"one two\""), ("/a/My App.exe", "\"one two\""));
+    assert_eq!(split_first("\"/a/My App.exe"), ("/a/My App.exe", ""));
+    assert_eq!(split_first(""), ("", ""));
+    assert!(is_path("/a.exe") && is_path("C:\\a.exe") && !is_path("HELP") && !is_path("a.exe"));
+    assert_eq!(without_drive("c:\\a\\b.exe"), Some("\\a\\b.exe"));
+    assert_eq!(without_drive("/a/b.exe"), Some("/a/b.exe"));
+    assert_eq!(without_drive("D:\\a"), None);
+}
+
+#[test]
+fn help_fits_its_window() {
+    use hosttests::userland::command_line::*;
+    let words = |s: &str| s.split(|c: char| c == ' ' || c == '|').filter(|w| !w.is_empty()).map(String::from).collect::<Vec<_>>();
+    let all: Vec<String> = HELP.iter().flat_map(|(g, c)| {
+        let mut w = vec![format!("{}:", g)];
+        w.extend(c.iter().flat_map(|c| words(c)));
+        w
+    }).collect();
+    for cols in [0, 31, 40, 56, 57, 80, 100, 200] {
+        let lines = help(cols);
+        assert!(lines.iter().all(|l| l.len() <= cols.max(31)), "{} columns", cols);
+        // Nothing lost, whatever the width.
+        let shown = words(&lines.join(" "));
+        assert!(shown.ends_with(&all), "{} columns", cols);
+    }
+}

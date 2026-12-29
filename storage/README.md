@@ -6,7 +6,7 @@ This is the VEILOS system disk.
   /desktop    what a new user's desktop starts with
   /home       each user's own files
   /system     VEILOS's own Windows DLLs
-  /tests      test programs and drivers
+  /tests      test programs and drivers (only in images made for testing)
   /FONTS      the fonts, with their licences
   /THEMES     colour themes
   /pictures   wallpapers and pictures

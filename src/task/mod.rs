@@ -3,6 +3,7 @@ pub mod executor;
 pub mod keyboard;
 pub mod mouse;
 pub mod terminal;
+pub mod command_line;
 
 use core::{future::Future, pin::Pin};
 use alloc::boxed::Box;

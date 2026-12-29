@@ -98,7 +98,7 @@ fn is_file(path: &str) -> bool {
     VFS.stat(path).is_some_and(|s| !s.is_dir)
 }
 
-fn is_program(path: &str) -> bool {
+pub fn is_program(path: &str) -> bool {
     matches!(ext_of(path).as_str(), "EXE" | "COM") && is_file(path)
 }
 

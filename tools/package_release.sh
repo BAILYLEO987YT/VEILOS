@@ -18,6 +18,15 @@ out=dist/VEILOS
 rm -rf dist
 mkdir -p "$out"
 
+# What VEILOS's developers test with stays out of the download: the programs
+# and drivers in tests/ (8 MB), and two files of filler. Images for testing
+# (tools/build.sh --disk) have them.
+stage="$(mktemp -d)"
+trap 'rm -rf "$stage"' EXIT
+cp -a "$storage/." "$stage/"
+rm -rf "$stage/tests" "$stage/LARGE.TXT" "$stage/DATA.BIN"
+storage="$stage"
+
 sh tools/build.sh
 # Room for a browser (sys/browser: 0.6 GB, and 0.9 GB more while a newer one is
 # got) and what it keeps, and still small once zipped: 1.5 GB of empty space

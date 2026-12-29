@@ -516,6 +516,7 @@ pub fn check(ms: u64) {
     let mut queued = false;
     if count > 0 {
         let wrong = IRect::new(x0, y0, x1 - x0, y1 - y0);
+        crate::userland::apps::tick_animations(ms, false);
         watch(ms, false);
         match take() {
             Frame::Nothing => {}
