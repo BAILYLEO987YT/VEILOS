@@ -18,7 +18,8 @@
 //! What is replaced is what UPDATE <disk> replaces (install::mode_for):
 //! /etc, /home, /var, /tmp, /net and /config.vsh only get files they lack.
 //! Files the new build no longer has are removed only if the last online
-//! update put them there and nobody changed them since.
+//! update put them there and nobody changed them since; those in
+//! install::RETIRED, if they are as an older version shipped them.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -33,7 +34,7 @@ use crate::fs::vfs::{FileType, VfsError, VfsFile, VFS};
 use crate::sched::kthread::yield_if_slice_used;
 use crate::serial_println;
 use crate::sys::archive::read::{Archive, Failed, Source};
-use crate::sys::install::{mode_for, Mode};
+use crate::sys::install::{mode_for, Mode, RETIRED};
 
 pub type Hash = [u8; 32];
 
@@ -306,6 +307,16 @@ pub fn prepare(package: &str, slot: &str, stop: &dyn Fn() -> bool, progress: &dy
         }
         back_up(&path, &hash, plan.len())?;
         plan.push(Step { what: Do::Remove, old: hash, new: [0; 32], path });
+    }
+    // And what no version ships any more, wherever this disk got it.
+    for (path, hash) in RETIRED {
+        let Some(hash) = unhex(hash) else { continue };
+        let in_update = files.iter().any(|f| target(&f.2).is_some_and(|p| p.eq_ignore_ascii_case(path)));
+        if in_update || hash_of(path).ok().flatten() != Some(hash) {
+            continue;
+        }
+        back_up(path, &hash, plan.len())?;
+        plan.push(Step { what: Do::Remove, old: hash, new: [0; 32], path: path.into() });
     }
     let text = plan_text(&plan);
     VFS.write_file(&format!("{}/shipped", NEW), list_text.as_bytes()).map_err(|e| why("writing", NEW, e))?;

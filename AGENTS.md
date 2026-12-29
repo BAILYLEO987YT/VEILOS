@@ -99,3 +99,5 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   `main` publish the public `latest` release, so work on a branch.
 - Source-available licence (OCVSAL 1.0, see `LICENSE`). Don't add code
   copied from incompatible sources.
+- No Microsoft, NVIDIA or Google binaries in the repository, tests included:
+  `python3 tools/check_binaries.py` (CI runs it) fails on a tracked one.
