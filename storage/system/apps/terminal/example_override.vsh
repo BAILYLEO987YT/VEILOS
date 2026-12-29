@@ -1,4 +1,6 @@
-// An example of restyling the Terminal. Copy it to your own folder:
+// An example of restyling the Terminal. Copy it to your own folder
+// (MKDIR only if you have no apps folder yet):
+//     MKDIR /home/<you>/apps
 //     CP /system/apps/terminal/example_override.vsh /home/<you>/apps/org.veilos.terminal.vsh
 // change what you like, then APPUI RELOAD terminal.
 //
