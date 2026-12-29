@@ -6,8 +6,8 @@
 //!     [COUNT] ms=81234 heap=20214016 ... frames=171003 threads=31 ...
 //!
 //! `COUNTERS HEAP` prints how many heap blocks of each size are in use, and
-//! `COUNTERS EVERY ms` prints both lines on the serial port that often, until
-//! `COUNTERS OFF`. Repeat some work, and a number that grows with each
+//! `COUNTERS IDLE` how often each CPU has woken from idle. `COUNTERS EVERY ms`
+//! prints all three lines on the serial port that often, until `COUNTERS OFF`. Repeat some work, and a number that grows with each
 //! repetition is something never given back.
 //!
 //! Nothing here costs anything until asked, but for the heap's block counts
@@ -64,8 +64,10 @@ pub fn read() -> Vec<(&'static str, u64)> {
         // Bytes in use, slabs counted by block rather than by chunk.
         ("heap", heap.live_bytes() as u64),
         ("blocks", heap.live_blocks() as u64),
-        // What the list allocator gave out (slab chunks whole).
-        ("list", heap.list_used as u64),
+        // The pages that are in (slab chunks whole), and the memory the heap
+        // has: those, and what it keeps for the next few seconds.
+        ("heappages", heap.pages_used as u64),
+        ("heapmem", heap.memory as u64),
         // Those free, or kept only until someone needs them, and how many
         // of the latter there are.
         ("frames", crate::mm::memory::available_frame_count() as u64),
@@ -101,6 +103,15 @@ pub fn line() -> String {
     let mut s = String::from("[COUNT]");
     for (name, v) in read() {
         let _ = write!(s, " {}={}", name, v);
+    }
+    s
+}
+
+/// How often each CPU has woken from idle: over a while, wakes a second.
+pub fn idle_line() -> String {
+    let mut s = alloc::format!("[IDLE] ms={}", crate::arch::time::now_ms());
+    for (cpu, n) in crate::arch::cpupower::wakes() {
+        let _ = write!(s, " cpu{}={}", cpu, n);
     }
     s
 }
@@ -145,6 +156,11 @@ pub fn command(args: &[&str]) -> Vec<String> {
             crate::mm::heap_trace::print(n.parse().unwrap_or(1), age.parse().unwrap_or(0));
             alloc::vec![String::from("  on the serial port")]
         }
+        ["IDLE"] => {
+            let l = idle_line();
+            crate::serial_println!("{}", l);
+            l.split(' ').skip(1).collect::<Vec<_>>().chunks(5).map(|c| alloc::format!("  {}", c.join("  "))).collect()
+        }
         ["OFF"] => {
             EVERY.store(0, Ordering::Relaxed);
             TURN.fetch_add(1, Ordering::Relaxed);
@@ -157,13 +173,13 @@ pub fn command(args: &[&str]) -> Vec<String> {
             // work, and silent if it hangs.
             crate::task::PENDING_SPAWNS.lock().push(crate::task::Task::new(async move {
                 while TURN.load(Ordering::Relaxed) == turn {
-                    let (a, b) = (line(), heap_line());
-                    crate::serial_println!("{}\n{}", a, b);
+                    let (a, b, c) = (line(), heap_line(), idle_line());
+                    crate::serial_println!("{}\n{}\n{}", a, b, c);
                     crate::arch::interrupts::SleepFuture::new(EVERY.load(Ordering::Relaxed)).await;
                 }
             }));
             alloc::vec![alloc::format!("  COUNTERS: on the serial port every {} ms", ms)]
         }
-        _ => alloc::vec![String::from("Usage: COUNTERS [HEAP | EVERY ms | OFF]")],
+        _ => alloc::vec![String::from("Usage: COUNTERS [HEAP | IDLE | EVERY ms | OFF]")],
     }
 }

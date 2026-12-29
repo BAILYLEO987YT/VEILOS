@@ -209,7 +209,7 @@ pub fn pointer_press(x: i32, y: i32) -> bool {
 /// The wheel over the panel scrolls its list (a notification a notch).
 /// True if it was over the panel.
 pub fn wheel(x: i32, y: i32, delta: i32) -> bool {
-    if !is_open() || delta == 0 {
+    if !is_open() {
         return false;
     }
     let l = layout();

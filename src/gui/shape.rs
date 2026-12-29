@@ -12,10 +12,10 @@
 // - hit-testing: a point the shape doesn't cover is not the window's, and
 //   the click falls through to what is under it (DesktopWindow::hit_test).
 //
-// Damage: every frame the desktop redraws from the wallpaper up (main.rs
-// gui_refresh_task, paint_desktop), so what `save` keeps is always the
-// current frame's pixels below the window. A window moved or resized leaves
-// nothing behind, shaped or not.
+// Damage: every frame draws from the wallpaper up, all of the screen or only
+// the parts that changed (gui::damage, ui::limit). Inside those parts, what
+// `save` keeps is always the current frame's pixels below the window; outside
+// them nothing is saved or blended (it would be blended twice).
 //
 // Only the parts the shape partly covers are saved and blended: for a rounded
 // window, its four corner squares; for a mask, the whole window. The rest of
@@ -26,6 +26,7 @@ use alloc::vec::Vec;
 use spin::Mutex;
 
 use crate::gfx::graphics::Color;
+use crate::gfx::render2d::IRect;
 use crate::gui::gui_toolkit::Rect;
 
 /// How far the shadow is offset right and down (as DesktopWindow::paint's).
@@ -174,29 +175,28 @@ fn lerp(a: u32, b: u32, t: u32) -> u32 {
 static SAVED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// The back buffer, with every drawing queued so far done.
-fn back_buffer() -> Option<(*mut u32, i32, i32)> {
+fn back_buffer() -> Option<(*mut u32, i32)> {
     let ptr = crate::gui::ui::painter_ptr_flushed();
     if ptr.is_null() {
         return None;
     }
-    Some((ptr, crate::gui::ui::screen_w() as i32, crate::gui::ui::screen_h() as i32))
+    Some((ptr, crate::gui::ui::screen_w() as i32))
 }
 
-/// Every on-screen pixel of `rect`'s partial parts, in order.
-fn for_partial(rect: Rect, shape: &WindowShape, sw: i32, sh: i32, mut f: impl FnMut(i32, i32, usize)) {
+/// Every pixel being drawn of `rect`'s partial parts, in order.
+fn for_partial(rect: Rect, shape: &WindowShape, sw: i32, mut f: impl FnMut(i32, i32, usize)) {
     for (px, py, pw, ph) in shape.partial_rects(rect.w, rect.h) {
-        for ly in py..py + ph as i32 {
-            let y = rect.y + ly;
-            if y < 0 || y >= sh {
-                continue;
-            }
-            for lx in px..px + pw as i32 {
-                let x = rect.x + lx;
-                if x < 0 || x >= sw {
-                    continue;
-                }
-                f(lx, ly, (y * sw + x) as usize);
-            }
+        for_limited(rect, (px, py, pw as i32, ph as i32), sw, &mut f);
+    }
+}
+
+/// The pixels of a window's `part` (x, y, w, h, in window coordinates) that
+/// the frame is drawing (ui::limit): `f(lx, ly, index in the back buffer)`.
+fn for_limited(rect: Rect, part: (i32, i32, i32, i32), sw: i32, f: &mut impl FnMut(i32, i32, usize)) {
+    let on = IRect::new(rect.x + part.0, rect.y + part.1, part.2, part.3).intersect(&crate::gui::ui::limit());
+    for y in on.y..on.bottom() {
+        for x in on.x..on.right() {
+            f(x - rect.x, y - rect.y, (y * sw + x) as usize);
         }
     }
 }
@@ -204,12 +204,12 @@ fn for_partial(rect: Rect, shape: &WindowShape, sw: i32, sh: i32, mut f: impl Fn
 /// Keep what is under the parts of a window at `rect` that its shape only
 /// partly covers: call before the window is drawn.
 pub fn save(rect: Rect, shape: &WindowShape) {
-    let Some((ptr, sw, sh)) = back_buffer() else { return };
+    let Some((ptr, sw)) = back_buffer() else { return };
     let mut saved = SAVED.lock();
     saved.clear();
-    for_partial(rect, shape, sw, sh, |_, _, i| {
+    for_partial(rect, shape, sw, |_, _, i| {
         // SAFETY: i is inside the screen-sized back buffer (for_partial
-        // skips pixels off the screen), which the frame's BackBufferGuard
+        // stays inside ui::limit, which is on the screen), which the frame's BackBufferGuard
         // holds for the GUI task.
         saved.push(unsafe { *ptr.add(i) });
     });
@@ -219,13 +219,13 @@ pub fn save(rect: Rect, shape: &WindowShape) {
 /// pixels with what was under them, draw `border` along a rounded edge (a
 /// system frame), and draw its shadow in the shape.
 pub fn composite(rect: Rect, shape: &WindowShape, border: Option<Color>) {
-    let Some((ptr, sw, sh)) = back_buffer() else { return };
+    let Some((ptr, sw)) = back_buffer() else { return };
     let saved = SAVED.lock();
     let (w, h) = (rect.w, rect.h);
     let border = border.map(|c| (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32);
     let shadow = |lx: i32, ly: i32| shape.coverage(lx - SHADOW, ly - SHADOW, w, h) as u32;
     let mut k = 0;
-    for_partial(rect, shape, sw, sh, |lx, ly, i| {
+    for_partial(rect, shape, sw, |lx, ly, i| {
         let under = saved.get(k).copied().unwrap_or(0);
         k += 1;
         // SAFETY: as in save.
@@ -248,27 +248,17 @@ pub fn composite(rect: Rect, shape: &WindowShape, border: Option<Color>) {
     // The shadow beyond the window's right and bottom edges, where nothing
     // of the window was drawn.
     let strips = [
-        (w as i32, SHADOW, SHADOW as u32, h),
-        (SHADOW, h as i32, w.saturating_sub(SHADOW as u32), SHADOW as u32),
+        (w as i32, SHADOW, SHADOW, h as i32),
+        (SHADOW, h as i32, w as i32 - SHADOW, SHADOW),
     ];
-    for (px, py, pw, ph) in strips {
-        for ly in py..py + ph as i32 {
-            let y = rect.y + ly;
-            if y < 0 || y >= sh {
-                continue;
+    for strip in strips {
+        for_limited(rect, strip, sw, &mut |lx, ly, i| {
+            let s = shadow(lx, ly);
+            if s != 0 {
+                // SAFETY: as in save.
+                let p = unsafe { &mut *ptr.add(i) };
+                *p = lerp(*p, 0, s);
             }
-            for lx in px..px + pw as i32 {
-                let x = rect.x + lx;
-                if x < 0 || x >= sw {
-                    continue;
-                }
-                let s = shadow(lx, ly);
-                if s != 0 {
-                    // SAFETY: (x, y) is on the screen.
-                    let p = unsafe { &mut *ptr.add((y * sw + x) as usize) };
-                    *p = lerp(*p, 0, s);
-                }
-            }
-        }
+        });
     }
 }

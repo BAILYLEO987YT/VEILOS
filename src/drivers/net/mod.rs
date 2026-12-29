@@ -5,4 +5,8 @@ pub mod e1000;
 pub mod iwlwifi;
 pub mod r8169;
 pub mod virtio_net;
+pub mod wifi;
+pub mod wifi_saved;
+#[cfg(feature = "wifi-test")]
+mod wifi_test;
 pub mod wpa;

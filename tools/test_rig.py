@@ -53,6 +53,9 @@ import zlib
 
 import rig_getbrowser
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "rig"))
+import usb_mouse
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RIG = os.path.abspath(os.environ.get("VEILOS_RIG") or os.path.join(REPO, "target", "rig"))
 SOURCES = os.path.join(REPO, "tools", "rig")
@@ -118,6 +121,9 @@ class Target:
     # What a person would do meanwhile: a function given a `Hands`. It raises
     # `Stuck` when something it waits for doesn't come.
     drive: object = None
+    # With a USB keyboard and a USB mouse (tools/rig/usb_mouse.py: its wheel
+    # isn't in the boot protocol, as many real ones' isn't).
+    usb: bool = False
     # Instead of a program: what's done on the desktop, as rig_getbrowser.py
     # has it (a function of its `Person`, the server, its key and the run's
     # folder), by an account of this role. It gets a disk of its own.
@@ -208,6 +214,9 @@ TARGETS = {
     "keys1": Target(
         "each key's character comes with it, however late a program looks",
         "/tests/keys1.exe", drive=lambda hands: use_keys1(hands), expect=(r"keys1: ok",)),
+    "hold1": Target(
+        "a key held down on a USB keyboard, and a USB mouse's wheel (win32/tests/w82)",
+        "/tests/hold1.exe", usb=True, drive=lambda hands: use_hold1(hands), expect=(r"hold1: ended",)),
     "content_shell": Target(
         "Chromium's engine in one process, showing a page",
         "/rig/content_shell/content_shell.exe", "--single-process " + BROWSER_FLAGS + " file:///C:/rig/page.html",
@@ -261,12 +270,23 @@ TARGETS = {
         needs="chrome", stdout=True, expect=(r"RIG went to #there", r"RIG hidden"), timeout=400, drive=lambda hands: use_chrome(hands),
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"RIG ready"), ("typing", r"RIG entered"),
                ("clicking", r"RIG went to"), ("scrolling", r"RIG scrolled to 0"), ("minimizing", r"RIG hidden"))),
+    "chrome-hold": Target(
+        "Chromium with a USB keyboard and mouse: Backspace held in a text box, and the wheel",
+        "/rig/chrome/chrome.exe", CHROME_FLAGS + " file:///C:/rig/hold.html", needs="chrome", stdout=True, usb=True,
+        expect=(r"RIG scrolled to 0",), stays=True, timeout=400, drive=lambda hands: use_chrome_hold(hands),
+        steps=(("the page loaded", r"RIG ready"), ("Backspace held", r"RIG text"), ("scrolling", r"RIG scrolled"))),
     "chrome-sandbox-window": Target(
         "the same with its sandbox (stage B6)",
         "/rig/chrome/chrome.exe", SANDBOX_FLAGS + " file:///C:/rig/window.html",
         **CONTAINED, needs="chrome", stdout=True, expect=(r"RIG went to #there", r"RIG hidden"), timeout=400, drive=lambda hands: use_chrome(hands),
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"RIG ready"), ("typing", r"RIG entered"),
                ("clicking", r"RIG went to"), ("scrolling", r"RIG scrolled to 0"), ("minimizing", r"RIG hidden"))),
+    "chrome-sandbox-sound": Target(
+        "Chromium in a window, with its sandbox: a tone, and a stream as video sites play, are heard",
+        "/rig/chrome/chrome.exe", "--autoplay-policy=no-user-gesture-required " + SANDBOX_FLAGS + " file:///C:/rig/sound.html",
+        logged=CONTAINED["logged"], unwanted=(*CONTAINED["unwanted"], r"refused sound", r"RIG no sound"),
+        needs="chrome", stdout=True, expect=(r"RIG played a stream",), stays=True, timeout=400, check=lambda home: heard(home),
+        steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("a tone", r"RIG played a tone"), ("a stream", r"RIG played a stream"))),
     "chrome-daily": Target(
         "Chromium as people use it: sound, opening, saving and downloading files, tabs, and what's kept for the next time",
         "/rig/chrome/chrome.exe", CHROME_FLAGS + SITE + "/daily.html", then=(CHROME_FLAGS + SITE + "/daily.html",),
@@ -635,11 +655,16 @@ def kept(home, saved=b"saved by the page\n"):
         with open(path, "rb") as f:
             if f.read() != want:
                 wrong.append(name + " isn't what it should be")
-    # A second of each; the quarters at its ends aren't whole.
-    heard = tones(os.path.join(home, "sound.wav"), 440, 1000)
-    if min(heard) < 3:
-        wrong.append("sound.wav: quarter seconds of 440 and 1000 Hz: %s, not 3 or 4 of each" % heard)
-    return wrong
+    return wrong + heard(home)
+
+
+def heard(home):
+    """What's wrong with what the sound card played: a second or more of 440
+    Hz, then of 1000 Hz. The quarters at a tone's ends aren't whole."""
+    counts = tones(os.path.join(home, "sound.wav"), 440, 1000)
+    if min(counts) >= 3:
+        return []
+    return ["sound.wav: quarter seconds of 440 and 1000 Hz: %s, not 3 or more of each" % counts]
 
 
 class Stuck(Exception):
@@ -669,8 +694,9 @@ def tell_qemu(home, *commands, seconds=10):
 class Hands:
     KEYS = {"\\": "backslash", "\n": "ret", " ": "spc", ".": "dot", "/": "slash", ",": "comma", "-": "minus", "=": "equal", ";": "semicolon", ":": "shift-semicolon", "!": "shift-1", "#": "shift-3"}
 
-    def __init__(self, home, port=None):
+    def __init__(self, home, port=None, mouse=None):
         self.home = home
+        self.mouse = mouse  # the USB one
         self.port = port  # the rig's own site's
         self.at = None  # where the pointer is
         self.seen = 0  # how much of the log has been waited through
@@ -740,6 +766,13 @@ class Hands:
         """QEMU's names of the keys, as "ctrl-a"."""
         tell_qemu(self.home, {"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": k} for k in keys.split("-")], "hold-time": 60}})
         time.sleep(0.15)
+
+    def hold(self, key, seconds):
+        """A key down for so long; what the log says from then on is new."""
+        self.seen = len(self.log())
+        self.input({"type": "key", "data": {"down": True, "key": {"type": "qcode", "data": key}}})
+        time.sleep(seconds)
+        self.input({"type": "key", "data": {"down": False, "key": {"type": "qcode", "data": key}}})
 
     def type(self, text):
         for c in text:
@@ -930,6 +963,79 @@ def use_keys1(hands):
     """keys1.exe: keys typed while it's busy."""
     hands.wait(r"keys1: type", 120)
     hands.type("abcdefgh")
+
+
+def usb_pointer(hands):
+    """The USB mouse's pointer to (300, 300), from wherever."""
+    if not hands.mouse.on.wait(10):
+        raise Stuck("nobody reads the USB mouse")
+    for d, times in ((-120, 20), (100, 3)):
+        for _ in range(times):
+            hands.mouse.report(d, d)
+            time.sleep(0.02)
+    time.sleep(0.5)
+
+
+def use_chrome_hold(hands):
+    """hold.html, with the USB keyboard and mouse."""
+    hands.wait(r"RIG ready", 300)
+    time.sleep(3)
+    hands.hold("backspace", 3)
+    m = hands.wait(r"RIG text (\d+) repeats (\d+)")
+    left, repeats = int(m[1]), int(m[2])
+    hands.picture("held")
+    # About 75 on a PC; the emulator may be a lot slower.
+    if repeats < 15 or left != 199 - repeats:
+        raise Stuck("Backspace held 3 s: %d of 200 characters are left, after %d repeats" % (left, repeats))
+    usb_pointer(hands)
+    for way in (-1, 1):
+        for _ in range(4):
+            hands.mouse.report(wheel=way)
+            time.sleep(0.2)
+        to = int(hands.wait(r"RIG scrolled to (\d+)")[1])
+        if (to == 0) != (way > 0):
+            raise Stuck("the wheel turned four notches %s scrolled the page to %d" % ("down" if way < 0 else "up", to))
+
+
+def use_hold1(hands):
+    """hold1.exe: keys held on the USB keyboard, then the USB mouse's wheel."""
+    wrong = []
+    hands.wait(r"hold1: ready", 120)
+    time.sleep(1)
+
+    def held(key, vk, char, seconds):
+        """How often it was typed, and it isn't any more once let go."""
+        start = len(hands.log())
+        hands.hold(key, seconds)
+        hands.wait(r"hold1: up %d\b" % vk)
+        time.sleep(1)
+        said = hands.log()[start:]
+        downs, agains, chars = (len(re.findall(r"hold1: %s\b" % w, said)) for w in ("down %d" % vk, "again %d" % vk, "char %d" % char))
+        if downs != 1 or chars != 1 + agains:
+            wrong.append("%s held: pressed %d times, repeated %d, typed %d" % (key, downs, agains, chars))
+        if re.search(r"hold1: (again|char)", said[said.index("hold1: up %d" % vk):]):
+            wrong.append("%s was typed after it was let go" % key)
+        return agains
+
+    # After half a second, 30 times a second; fewer on a slow machine.
+    n = held("backspace", 8, 8, 2.5)
+    if not 20 <= n <= 66:
+        wrong.append("Backspace held 2.5 s repeated %d times, not about 60" % n)
+    if n := held("a", 65, 97, 0.2):
+        wrong.append("a key held 0.2 s repeated %d times" % n)
+
+    usb_pointer(hands)  # into its window (100, 100, 800 by 500)
+    hands.seen = len(hands.log())
+    for way in (-1, -1, -1, 1, 1):
+        hands.mouse.report(wheel=way)
+        time.sleep(0.3)
+    time.sleep(1)
+    turns = [int(w) for w in re.findall(r"hold1: wheel (-?\d+)", hands.log()[hands.seen:])]
+    if sum(t for t in turns if t < 0) != -360 or sum(t for t in turns if t > 0) != 240:
+        wrong.append("the wheel was turned three notches down and two up, and the window heard %s" % turns)
+    hands.key("esc")
+    if wrong:
+        raise Stuck("; ".join(wrong))
 
 
 def use_lock1(hands):
@@ -1199,8 +1305,9 @@ def boot(name, target, disk, options):
         with open(os.path.join(home, "qmp.port"), "w") as f:
             f.write(str(number))
         qmp = "tcp:127.0.0.1:%d" % number
+    mouse = usb_mouse.Mouse(os.path.relpath(os.path.join(home, "mouse"))) if target.usb else None
     qemu = subprocess.Popen(
-        ["qemu-system-x86_64", "-cpu", "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+rdrand", "-smp", str(options.cpus), "-m", options.memory,
+        ["qemu-system-x86_64", "-cpu", "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+rdrand,+arat", "-smp", str(options.cpus), "-m", options.memory,
          "-accel", "tcg,thread=multi", "-vga", "std", "-display", "none", *([] if target.desktop else ["-no-reboot"]),
          # Snapshots: the images are shared, and every run starts from them.
          "-drive", "format=raw,snapshot=on,file=" + kernel_image(),
@@ -1208,6 +1315,8 @@ def boot(name, target, disk, options):
          "-device", "ahci,id=ahci", "-device", "ide-hd,drive=disk,bus=ahci.0",
          *(["-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0"] if target.network else ["-nic", "none"]),
          "-fw_cfg", "name=opt/veilos/autorun,file=request",
+         *(["-device", "qemu-xhci,id=usb", "-device", "usb-kbd,bus=usb.0", "-chardev", "socket,id=mouse,path=mouse",
+            "-device", "usb-redir,chardev=mouse,bus=usb.0"] if target.usb else []),
          # A sound card; what it plays is kept.
          "-audiodev", "wav,id=sound,path=sound.wav,out.frequency=48000,out.channels=2,out.format=s16",
          "-device", "intel-hda", "-device", "hda-output,audiodev=sound",
@@ -1220,7 +1329,7 @@ def boot(name, target, disk, options):
 
     def use():
         try:
-            drive(Hands(home, port))
+            drive(Hands(home, port, mouse))
         except (Stuck, OSError, ValueError) as e:
             stuck.append(str(e) or type(e).__name__)
 
@@ -1267,6 +1376,8 @@ def boot(name, target, disk, options):
         qemu.wait()
         if os.path.exists(os.path.join(home, "qmp")):
             os.remove(os.path.join(home, "qmp"))
+        if mouse:
+            os.remove(os.path.join(home, "mouse"))
     with open(serial, encoding="utf-8", errors="replace") as f:
         text = f.read()
     for path in target.files:

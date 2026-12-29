@@ -773,7 +773,7 @@ pub static SEQUENCE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU
 /// A question above the windows has the keyboard: its own Ctrl+C, X, V or
 /// A (open_with), or none (desktop_files' panel), not the focused window's.
 fn dialog_takes(key: char) -> bool {
-    crate::gui::open_with::clipboard_key(key) || crate::gui::desktop_files::panel_open()
+    crate::gui::open_with::clipboard_key(key) || crate::gui::desktop_files::panel_open() || crate::gui::wifi_panel::has_keys()
 }
 
 pub fn clipboard_copy() {
@@ -865,7 +865,8 @@ pub fn clipboard_paste_at(idx: usize) {
 }
 
 fn clipboard_paste_idx(opt_idx: Option<usize>) {
-    if dialog_takes('v') { return; }
+    // A Wi-Fi network's password.
+    if crate::gui::wifi_panel::paste() || dialog_takes('v') { return; }
     // Search has the keys: into its box.
     if crate::gui::search::is_open() {
         if let Some(text) = CLIPBOARD.lock().paste_text(0) {
@@ -921,10 +922,11 @@ fn clipboard_paste_idx(opt_idx: Option<usize>) {
         } else {
             CLIPBOARD.lock().paste_text(0)
         };
-        if let Some(text) = text {
-            crate::native::ui::paste(id, &text);
+        let took = text.is_some_and(|text| crate::native::ui::paste(id, &text));
+        // A built-in app's window with no field in use: files, below.
+        if took || !crate::native::ui::builtin::owns(id) {
+            return;
         }
-        return;
     }
     if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
         // Into the rename box or the address bar: its text, on one line.

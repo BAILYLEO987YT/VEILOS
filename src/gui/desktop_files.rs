@@ -34,6 +34,8 @@ pub enum DeskPanel {
     Replace(Transfer),
     /// Properties: a title and (label, value) rows.
     Properties(String, Vec<(String, String)>),
+    /// Change icon.
+    Icon(crate::userland::icon_panel::IconPanel),
 }
 
 fn desktop_dir() -> String {
@@ -117,6 +119,7 @@ pub fn open_menu(icon: Option<String>, x: i32, y: i32) {
             items.extend(crate::userland::start_pins::menu_item(path));
             items.push(item("Rename", A::Rename, may_delete));
             items.push(item("Delete", A::Delete, may_delete));
+            items.push(item("Change icon...", A::Files(crate::userland::file_prefs::Menu::Icon), true));
             items.push(item("Properties", A::Properties, true));
         }
         None => {
@@ -150,6 +153,13 @@ pub fn run(action: A) {
         A::Rename => begin_rename(),
         A::Delete => ask_delete(false),
         A::Properties => show_properties(),
+        A::Files(crate::userland::file_prefs::Menu::Icon) => {
+            if busy() { return; }
+            let Some((path, name)) = selected() else { return };
+            let is_dir = VFS.stat(&path).is_some_and(|s| s.is_dir);
+            let panel = crate::userland::icon_panel::IconPanel::new(path, name, is_dir);
+            DESKTOP_BG.lock().panel = Some(DeskPanel::Icon(panel));
+        }
         A::NewFolder => new_item(true),
         A::NewFile => new_item(false),
         A::Refresh => DESKTOP_BG.lock().reload(),
@@ -320,6 +330,7 @@ pub fn paint_panel() {
             apps::paint_replace_panel(&r, rect, &b, t, p);
         }
         DeskPanel::Properties(title, rows) => apps::paint_properties_panel(&r, properties_rect(rows.len()), title, rows, p),
+        DeskPanel::Icon(panel) => panel.paint(&r, panel_rect(panel.height(panel_rect(i32::MAX as u32).h)), p),
     }
 }
 
@@ -357,6 +368,10 @@ pub fn pointer_press(x: i32, y: i32, right: bool) -> bool {
                 if rect.contains(x, y) && (right || !apps::panel_button(rect, 0).contains(x, y)) {
                     keep(DeskPanel::Properties(title, rows));
                 }
+            }
+            DeskPanel::Icon(mut panel) => {
+                let rect = panel_rect(panel.height(panel_rect(i32::MAX as u32).h));
+                if rect.contains(x, y) && (right || !panel.click(rect, x, y)) { keep(DeskPanel::Icon(panel)); }
             }
         }
         return true;
@@ -408,6 +423,7 @@ pub fn on_key(ch: char) -> bool {
             DeskPanel::Properties(title, rows) => {
                 if !matches!(ch, '\n' | '\r' | '\x1b' | ' ') { keep(DeskPanel::Properties(title, rows)); }
             }
+            DeskPanel::Icon(mut panel) => if !panel.key(ch) { keep(DeskPanel::Icon(panel)); }
         }
         return true;
     }

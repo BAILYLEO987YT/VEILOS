@@ -494,6 +494,7 @@ pub fn start(path: &str) -> Result<String, String> {
     LAST_VOLUME.store(vol, Ordering::Relaxed);
     ACTIVE.store(true, Ordering::Release);
     DIRTY.store(true, Ordering::Release);
+    crate::gui::damage::all();
     // Its THEME is the system's now (app windows follow it).
     crate::vsh::vscript::theme_changed();
     let n = SHELL.lock().len();
@@ -520,6 +521,7 @@ pub fn stop() {
     SHELL.lock().clear();
     KNOWN_WINDOWS.lock().clear();
     DIRTY.store(true, Ordering::Release);
+    crate::gui::damage::all();
     crate::vsh::vscript::theme_changed();
 }
 
@@ -974,6 +976,8 @@ fn cpu_usage(sec: u64) -> Option<f64> {
 
 /// Run once per GUI loop iteration from gui_refresh_task (task context, never
 /// the ISR). Returns true when the screen needs repainting.
+/// True if anything on the screen may have changed. What only changed the
+/// shell's own elements is told to gui::damage, element by element.
 pub fn pump(ms: u64) -> bool {
     let size_request = TEXT_SIZE_REQUEST.lock().take();
     if let Some((pct, page)) = size_request {
@@ -1000,6 +1004,7 @@ pub fn pump(ms: u64) -> bool {
     if !is_active() {
         return DIRTY.swap(false, Ordering::AcqRel);
     }
+    wifi_hint();
 
     // Clock: the RTC is read at most 4 times a second; time() is stable within a frame.
     if LAST_RTC_MS.load(Ordering::Relaxed) == u64::MAX || ms.wrapping_sub(LAST_RTC_MS.load(Ordering::Relaxed)) >= 250 {
@@ -1121,10 +1126,10 @@ pub fn pump(ms: u64) -> bool {
             let temp = crate::arch::cpupower::package_temp().map(|t| alloc::format!(" {}C", t)).unwrap_or_default();
             eng.set_global("CPU_TEMP", VValue::String(temp));
         }
-        // heap_usage() locks the allocator: interrupts are off inside it so an ISR
-        // that allocates cannot spin on a lock this task holds.
-        let (used, size) = crate::mm::allocator::heap_usage();
+        // Of the PC's memory, as the Task Manager has it.
+        let size = crate::mm::memory::total_frame_count();
         if size > 0 {
+            let used = size.saturating_sub(crate::mm::memory::available_frame_count());
             let pct = (used as u64 * 1000 / size as u64) as f64 / 10.0;
             eng.set_global("MEM_USAGE", VValue::Float(pct));
         }
@@ -1209,11 +1214,41 @@ pub fn pump(ms: u64) -> bool {
     if to_window {
         keyboard_to_windows();
     }
+    let acted = !actions.is_empty();
     for a in actions {
         run_action(a);
-        changed = true;
     }
-    changed | DIRTY.swap(false, Ordering::AcqRel)
+    if changed | DIRTY.swap(false, Ordering::AcqRel) {
+        let ver = crate::gfx::render2d_kernel::FONTS_GEN.load(Ordering::Relaxed);
+        for r in SHELL.lock().take_damage(ver) {
+            crate::gui::damage::rect(r);
+        }
+    }
+    acted
+}
+
+/// Once after a start, to a user signed in on a PC on no network, with a
+/// Wi-Fi card and no network kept for it: where to join one.
+fn wifi_hint() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    /// After the sign-in's own notifications, and time for a cable's DHCP.
+    const AFTER_MS: u64 = 8000;
+    if DONE.load(Ordering::Relaxed) || !crate::drivers::net::wifi::present() {
+        return;
+    }
+    let since = {
+        let s = crate::security::users::SESSION.lock();
+        if !s.logged_in || s.locked { return; }
+        s.login_tick
+    };
+    if crate::arch::interrupts::TICKS.load(Ordering::Relaxed).saturating_sub(since) < AFTER_MS {
+        return;
+    }
+    DONE.store(true, Ordering::Relaxed);
+    if crate::net::network::local_nets().is_empty() && !crate::drivers::net::wifi::any_kept() {
+        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Not connected",
+            "To join a Wi-Fi network, click \"No net\" at the right of the taskbar.");
+    }
 }
 
 /// "Saturday 5 December 2026".

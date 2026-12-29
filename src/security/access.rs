@@ -764,6 +764,7 @@ pub fn set_default_owner(uid: u32) {
 
 /// A file or folder was renamed: its entries (and those under it) follow.
 pub fn note_renamed(from: &str, to: &str) {
+    crate::userland::file_prefs::note_renamed(from, to);
     crate::security::file_acl::renamed(from, to);
     let (at, t) = (Place::of(from), norm(to));
     let depth = at.path.matches('/').count();

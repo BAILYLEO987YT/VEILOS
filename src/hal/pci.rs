@@ -19,6 +19,8 @@
 // MCFG table) is not wired up yet, so extended capabilities (AER, SR-IOV,
 // resizable BAR, ...) are not visible.
 
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use spin::Mutex;
 use x86_64::instructions::port::Port;
@@ -621,6 +623,57 @@ fn scan_function(addr: PciAddress, out: &mut Vec<PciDevice>, visited: &mut [bool
     if let Some(bus) = secondary_bus {
         if bus != 0 { scan_bus(bus, out, visited); }
     }
+}
+
+/// Give memory BAR `index` of a device on bus 0 an address, if the firmware
+/// left it without one (some laptops do, for the system to do it). Its
+/// address then.
+///
+/// It's put in a megabyte where another device of bus 0 has its registers:
+/// what's behind a bridge has whole megabytes, so this one isn't a bridge's,
+/// and the chipset passes it on to bus 0. The page must be nobody's there,
+/// `nobody` say that nothing answers when it's read.
+pub fn give_address(dev: &PciDevice, index: usize, nobody: impl Fn(u64) -> bool) -> Result<u64, String> {
+    let bar = dev.bar(index);
+    if dev.bus != 0 || !bar.is_mem() || bar.size > 0x1000 {
+        return Err(format!("BAR{} isn't one that can be given an address: {:?}", index, bar));
+    }
+    if bar.base != 0 {
+        return Ok(bar.base);
+    }
+    let taken: Vec<(u64, u64)> = devices().iter().filter(|d| d.bus == 0)
+        .flat_map(|d| d.bars.iter().filter_map(|b| b.mem_base().map(|m| (m, m + b.size))).collect::<Vec<_>>())
+        .filter(|b| b.0 != 0).collect();
+    let at = free_page(&taken).ok_or("no free page beside the other devices' registers")?;
+    if !nobody(at) {
+        return Err(format!("something answers at {:#x}", at));
+    }
+    let a = dev.address();
+    let reg = REG_BAR0 + 4 * index as u8;
+    dev.clear_command_bits(CMD_MEMORY_SPACE);
+    a.write_u32(reg, at as u32);
+    if bar.kind == BarKind::Mem64 {
+        a.write_u32(reg + 4, 0);
+    }
+    if a.read_u32(reg) & !0xF != at as u32 {
+        return Err(format!("BAR{} doesn't keep its address", index));
+    }
+    if let Some(d) = DEVICES.lock().iter_mut().find(|d| (d.bus, d.device, d.function) == (dev.bus, dev.device, dev.function)) {
+        d.bars[index].base = at;
+    }
+    println!("[PCI] {:02x}:{:02x}.{} BAR{}: given {:#x}", dev.bus, dev.device, dev.function, index, at);
+    Ok(at)
+}
+
+/// The first page nobody has after the registers of a device in the same
+/// megabyte. Not above 0xE0000000, where the chipset has things of its own.
+pub fn free_page(taken: &[(u64, u64)]) -> Option<u64> {
+    let mut ends: Vec<u64> = taken.iter().filter(|t| t.1 > t.0 && t.0 >= 0x1000_0000 && t.1 <= 0xE000_0000).map(|t| (t.1 + 0xFFF) & !0xFFF).collect();
+    ends.sort_unstable();
+    ends.into_iter().find(|&at| {
+        // (Its last byte before is in this megabyte.)
+        at & 0xF_FFFF != 0 && taken.iter().all(|t| t.1 <= at || t.0 >= at + 0x1000)
+    })
 }
 
 /// Decode one function: IDs, class, BARs (sized), capabilities. Only for a

@@ -83,6 +83,8 @@ pub const ANNOUNCE_PORT:  u16  = 7706;
 pub const WIRE_MAGIC:     u32  = 0x564C_4453; // "VLDS"
 pub const ANNOUNCE_INTERVAL: u64 = 5_000;     // ms between LAN announcements
 pub const NODE_TIMEOUT:   u64  = 30_000;      // ms before a node is considered gone
+/// A node says whom it reaches this long after anything else it says.
+const LINKS_AFTER_MS:     u64  = 500;
 /// How long a mesh goes without a Controller before a Tenant takes over.
 const NO_CONTROLLER_MS:   u64  = 15_000;
 /// How long the PC taking over as Controller has to say so.
@@ -179,6 +181,9 @@ pub enum MessageType {
     MeshOpened        = 0x08,
     // This node is going to sleep (net/mesh_sleep.rs)
     NodeSleep         = 0x09,
+    // Whom this node reaches, and its Hub (net/mesh_links.rs)
+    NodeLinks         = 0x0A,
+    NodeLinksCarried  = 0x0B,
 
     // Distributed filesystem
     DfsReadRequest    = 0x10,
@@ -229,6 +234,7 @@ pub enum MessageType {
     ClusterTypeUpdate    = 0x67,
     ClusterRoleRequest   = 0x68,
     ClusterRoleResponse  = 0x69,
+    ClusterUnder         = 0x6A,
 
     // Mesh kernels (net/mesh_kernel.rs, port 7708)
     KernelSubmit      = 0x70,
@@ -253,6 +259,8 @@ impl MessageType {
             0x07 => Self::MeshOpen,
             0x08 => Self::MeshOpened,
             0x09 => Self::NodeSleep,
+            0x0A => Self::NodeLinks,
+            0x0B => Self::NodeLinksCarried,
             0x10 => Self::DfsReadRequest,
             0x11 => Self::DfsReadResponse,
             0x12 => Self::DfsWriteRequest,
@@ -290,6 +298,7 @@ impl MessageType {
             0x67 => Self::ClusterTypeUpdate,
             0x68 => Self::ClusterRoleRequest,
             0x69 => Self::ClusterRoleResponse,
+            0x6A => Self::ClusterUnder,
             0x70 => Self::KernelSubmit,
             0x71 => Self::KernelNeedModule,
             0x72 => Self::KernelModule,
@@ -526,6 +535,9 @@ pub struct NodeMesh {
     pub peers:         BTreeMap<NodeId, RemoteNode>,
     pub relay_config:  Option<RelayConfig>,
     last_announce:     u64,
+    /// When something was last told to everyone, and when that was its links.
+    told_at:           u64,
+    links_at:          u64,
     relay_connected:   bool,
     udp_listen_handle: Option<smoltcp::iface::SocketHandle>,
     /// Persistent UDP socket used for sending announcements, hellos, and
@@ -587,6 +599,8 @@ impl NodeMesh {
             peers:           BTreeMap::new(),
             relay_config:    None,
             last_announce:   0,
+            told_at:         0,
+            links_at:        0,
             relay_connected: false,
             udp_listen_handle: None,
             announce_handle:   None,
@@ -650,6 +664,9 @@ impl NodeMesh {
         if t == MessageType::NodeSleep {
             payload.extend_from_slice(&crate::net::mesh_sleep::encode());
         }
+        if t == MessageType::NodeLinks {
+            payload.extend_from_slice(&crate::net::mesh_links::encode(&self.peers));
+        }
         crate::net::mesh_trust::sign_announcement(t as u32, &mut payload);
         encode_message(t, &payload)
     }
@@ -662,6 +679,9 @@ impl NodeMesh {
         let (mut node, mut body) = decode_announcement(payload, src)?;
         if t == MessageType::NodeSleep {
             body += crate::net::mesh_sleep::decode(payload.get(body..)?)?.2;
+        }
+        if t == MessageType::NodeLinks {
+            body += crate::net::mesh_map::decode(payload.get(body..)?)?.2;
         }
         let gain = node.capabilities >> CAP_GAIN_SHIFT;
         node.capabilities &= (1 << CAP_GAIN_SHIFT) - 1;
@@ -1071,6 +1091,15 @@ impl NodeMesh {
             self.send_lan_announcement();
             self.last_announce = current_tick;
         }
+        // Its links, between two announcements: tell_everyone drops what the
+        // one before it couldn't send yet.
+        if current_tick.saturating_sub(self.told_at) >= LINKS_AFTER_MS
+            && self.peers.values().any(|p| p.paired)
+            && (current_tick.saturating_sub(self.links_at) >= ANNOUNCE_INTERVAL || crate::net::mesh_links::take_changed())
+        {
+            self.links_at = current_tick;
+            self.tell_everyone(MessageType::NodeLinks);
+        }
 
         // Maintain WAN relay connection.
         if let Some(ref cfg) = self.relay_config {
@@ -1167,6 +1196,7 @@ impl NodeMesh {
 
     fn tell_everyone(&mut self, t: MessageType) {
         if !is_ready() { return; }
+        self.told_at = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
         let nets = local_nets();
         let msgs: Vec<Vec<u8>> = nets.iter().map(|_| self.signed_announcement(t)).collect();
 
@@ -1245,11 +1275,26 @@ impl NodeMesh {
                     let (id, paired) = (node.id, node.paired);
                     self.record_peer(node);
                     if paired {
-                        self.carry(&id, payload);
+                        self.carry(&id, payload, MessageType::NodeCarried);
                     }
                 }
             }
             MessageType::NodeCarried => self.accept_carried(payload, src),
+            MessageType::NodeLinks => {
+                if self.accept_links(payload, src) {
+                    if let Some((node, _)) = decode_announcement(payload, src) {
+                        self.carry(&node.id, payload, MessageType::NodeLinksCarried);
+                    }
+                }
+            }
+            MessageType::NodeLinksCarried => {
+                // From the node it's reached through, and nobody else.
+                let Some((node, _)) = decode_announcement(payload, src) else { return };
+                let via = self.peers.get(&node.id).and_then(|p| p.via).and_then(|v| self.peers.get(&v));
+                if via.is_some_and(|v| v.paths.iter().any(|x| x.0 == src)) {
+                    self.accept_links(payload, src);
+                }
+            }
             MessageType::NodeSleep => {
                 // Only a paired node's word: it leaves the mesh at once.
                 let Some(node) = self.accept_announcement(msg_type, payload, src).filter(|n| n.paired) else { return };
@@ -1304,7 +1349,7 @@ impl NodeMesh {
                 println!("[DIST] Peer {} surrendered resources to the cluster", src);
             }
             MessageType::ClusterDisconnect | MessageType::ClusterCapUpdate | MessageType::ClusterTypeUpdate
-            | MessageType::ClusterRoleRequest | MessageType::ClusterRoleResponse => {
+            | MessageType::ClusterRoleRequest | MessageType::ClusterRoleResponse | MessageType::ClusterUnder => {
                 // These change this node's role or capabilities, so they're
                 // only taken from a paired node over an authenticated link
                 // (handle_control). Older nodes sent them as plain UDP.
@@ -1354,6 +1399,15 @@ impl NodeMesh {
                     self.take_role(new_type, true);
                     let msg = alloc::format!("{} made this PC {}{:?}.", from.name, if new_type == NodeType::Controller { "the " } else { "" }, new_type);
                     crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Mesh", &msg);
+                }
+            }
+            MessageType::ClusterUnder => {
+                if sender_type != NodeType::Controller {
+                    crate::serial_println!("[DIST] Ignoring {:?} from {} (not the Controller)", msg_type, from.name);
+                    return encode_message(MessageType::ExecError, b"not the controller");
+                }
+                if !crate::net::mesh_links::told(payload, &from.name, &self.peers) {
+                    return encode_message(MessageType::ExecError, b"bad link change");
                 }
             }
             MessageType::ClusterRoleRequest => {
@@ -1413,7 +1467,7 @@ impl NodeMesh {
 
     /// Queue a control message for a paired node (mesh_link's outbox; safe
     /// under this lock). False, with a notice, when it can't be sent.
-    fn post_control(&self, target: &NodeId, t: MessageType, payload: &[u8], what: &'static str) -> bool {
+    pub(crate) fn post_control(&self, target: &NodeId, t: MessageType, payload: &[u8], what: &'static str) -> bool {
         let Some(node) = self.peers.get(target) else { return false };
         let (true, Some(id)) = (node.paired, node.identity) else {
             crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Mesh",
@@ -1427,15 +1481,23 @@ impl NodeMesh {
         true
     }
 
-    /// A paired node's announcement, just heard: repeat it on the networks
-    /// it isn't on itself, if there are paired nodes there.
-    fn carry(&mut self, id: &NodeId, payload: &[u8]) {
+    /// A paired node's NodeLinks message. False if it isn't one, or isn't new.
+    fn accept_links(&mut self, payload: &[u8], src: Ipv4Address) -> bool {
+        let Some(node) = self.accept_announcement(MessageType::NodeLinks, payload, src).filter(|n| n.paired) else { return false };
+        let Some((_, body)) = decode_announcement(payload, src) else { return false };
+        crate::net::mesh_links::heard(&node, &payload[body..]);
+        true
+    }
+
+    /// A paired node's message, just heard: repeat it, as `t`, on the
+    /// networks it isn't on itself, if there are paired nodes there.
+    fn carry(&mut self, id: &NodeId, payload: &[u8], t: MessageType) {
         let nets = local_nets();
         if nets.len() < 2 {
             return;
         }
         let Some(from) = self.peers.get(id).map(|p| p.paths.clone()) else { return };
-        let msg = encode_message(MessageType::NodeCarried, payload);
+        let msg = encode_message(t, payload);
         for net in nets.iter().filter(|n| !from.iter().any(|p| n.ip.contains_addr(&p.0))) {
             let there: Vec<Ipv4Address> = self.peers.iter()
                 .filter(|(i, p)| *i != id && p.paired && p.via.is_none())
@@ -2019,7 +2081,7 @@ pub fn handle_exec_request(data: &[u8], from: &crate::net::mesh_trust::Paired, s
         }
 
         MessageType::ClusterDisconnect | MessageType::ClusterCapUpdate | MessageType::ClusterTypeUpdate
-        | MessageType::ClusterRoleRequest | MessageType::ClusterRoleResponse => {
+        | MessageType::ClusterRoleRequest | MessageType::ClusterRoleResponse | MessageType::ClusterUnder => {
             NODE_MESH.lock().handle_control(msg_type, payload, from, src)
         }
 
