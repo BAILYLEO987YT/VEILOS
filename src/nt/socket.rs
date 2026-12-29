@@ -308,6 +308,14 @@ fn net<T>(f: impl FnOnce(&mut NetworkStack) -> T) -> Res<T> {
     Ok(f(stack))
 }
 
+/// `net` for what only looks at a socket.
+fn look<T>(f: impl FnOnce(&mut NetworkStack) -> T) -> Res<T> {
+    let mut guard = NETWORK.lock();
+    let stack = guard.as_mut().ok_or(WSAENETDOWN)?;
+    crate::net::network::poll_to_look(stack);
+    Ok(f(stack))
+}
+
 fn net_quiet(f: impl FnOnce(&mut NetworkStack)) {
     if let Some(stack) = NETWORK.lock().as_mut() {
         f(stack);
@@ -660,7 +668,7 @@ pub(super) fn connect_done(s: &SocketObj) -> Option<Res<()>> {
     if !st.connecting {
         return Some(Ok(()));
     }
-    let state = match net(|n| n.sockets.get::<tcp::Socket>(h).state()) {
+    let state = match look(|n| n.sockets.get::<tcp::Socket>(h).state()) {
         Ok(state) => state,
         Err(e) => return Some(Err(e)),
     };
@@ -941,7 +949,7 @@ pub(super) fn recv_quietly(s: &SocketObj, len: usize, flags: u32, nonblocking: b
             }
             Conn::Tcp(h) => {
                 let h = *h;
-                let r = net(|n| {
+                let r = look(|n| {
                     let sock = n.sockets.get_mut::<tcp::Socket>(h);
                     if sock.can_recv() {
                         let r = if flags & MSG_PEEK != 0 { sock.peek_slice(&mut got) } else { sock.recv_slice(&mut got) };
@@ -962,7 +970,7 @@ pub(super) fn recv_quietly(s: &SocketObj, len: usize, flags: u32, nonblocking: b
             }
             Conn::Udp(h) => {
                 let h = *h;
-                let r = net(|n| {
+                let r = look(|n| {
                     let sock = n.sockets.get_mut::<udp::Socket>(h);
                     if !sock.can_recv() {
                         return None;
@@ -1003,7 +1011,7 @@ pub(super) fn empty_recv(s: &SocketObj, nonblocking: bool) -> Res<usize> {
         Conn::Loop { .. } => true,
         Conn::Tcp(h) => {
             let h = *h;
-            match net(|n| n.sockets.get::<tcp::Socket>(h).state())? {
+            match look(|n| n.sockets.get::<tcp::Socket>(h).state())? {
                 tcp::State::Closed => return Err(WSAECONNRESET),
                 tcp::State::SynSent | tcp::State::SynReceived | tcp::State::Listen => false,
                 _ => true,
@@ -1062,7 +1070,7 @@ pub(crate) fn readiness(s: &SocketObj) -> u32 {
                 return POLL_READ;
             }
             let waiting = waiting.clone();
-            let ready = net(|n| waiting.iter().any(|&h| {
+            let ready = look(|n| waiting.iter().any(|&h| {
                 !matches!(n.sockets.get::<tcp::Socket>(h).state(), tcp::State::Listen | tcp::State::SynReceived | tcp::State::Closed)
             }));
             if ready == Ok(true) { POLL_READ } else { 0 }
@@ -1089,7 +1097,7 @@ pub(crate) fn readiness(s: &SocketObj) -> u32 {
             let h = *h;
             let connecting = st.connecting;
             let failed = st.error != 0;
-            let r = net(|n| {
+            let r = look(|n| {
                 let sock = n.sockets.get::<tcp::Socket>(h);
                 let state = sock.state();
                 let mut bits = 0;
@@ -1127,7 +1135,7 @@ pub(crate) fn readiness(s: &SocketObj) -> u32 {
         }
         Conn::Udp(h) => {
             let h = *h;
-            let readable = net(|n| n.sockets.get::<udp::Socket>(h).can_recv()).unwrap_or(false);
+            let readable = look(|n| n.sockets.get::<udp::Socket>(h).can_recv()).unwrap_or(false);
             POLL_WRITE | if readable { POLL_READ } else { 0 }
         }
     }
@@ -1169,7 +1177,7 @@ pub(crate) fn name(s: &SocketObj, peer: bool) -> Res<([u8; 4], u16)> {
     let st = s.state.lock();
     if let Conn::Tcp(h) = st.conn {
         let h = h;
-        let e = net(|n| {
+        let e = look(|n| {
             let sock = n.sockets.get::<tcp::Socket>(h);
             if peer { sock.remote_endpoint() } else { sock.local_endpoint() }
         })?;
@@ -1241,11 +1249,11 @@ fn get_option(s: &SocketObj, opt: u32) -> Res<u64> {
                 Conn::Loop { pair, server } => pair.incoming(*server).lock().data.len() as u64,
                 Conn::Tcp(h) => {
                     let h = *h;
-                    net(|n| n.sockets.get::<tcp::Socket>(h).recv_queue() as u64)?
+                    look(|n| n.sockets.get::<tcp::Socket>(h).recv_queue() as u64)?
                 }
                 Conn::Udp(h) => {
                     let h = *h;
-                    net(|n| n.sockets.get_mut::<udp::Socket>(h).peek().map(|(d, _)| d.len()).unwrap_or(0) as u64)?
+                    look(|n| n.sockets.get_mut::<udp::Socket>(h).peek().map(|(d, _)| d.len()).unwrap_or(0) as u64)?
                 }
                 _ => 0,
             }

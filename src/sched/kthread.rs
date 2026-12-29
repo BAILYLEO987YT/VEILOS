@@ -148,22 +148,30 @@ pub const TOP_LEVEL: u8 = 15;
 /// has kept a CPU for its whole slice, above it too.
 const STARVED_LEVEL: u8 = TOP_LEVEL - 1;
 const STARVED_MS: u64 = 300;
+/// A program's thread that yields (`give_way`) comes after every other for
+/// this long. It mostly waits for a lock whose holder may be less urgent than
+/// it is: two such threads used to hand the CPU to each other thousands of
+/// times a second, with the holder waiting behind both (Chrome's new processes
+/// started slowly for it).
+const GIVE_WAY_MS: u64 = 1;
 /// One that has waited this long is as urgent as any: two time-critical
 /// threads that spin, waiting for something it holds, would otherwise take
 /// turns above it for ever.
 const FORGOTTEN_MS: u64 = 1000;
-/// ... or this long, for a kernel thread: a CPU's own loop starts threads and
-/// helps draw the desktop.
+/// ... or this long, for a kernel thread: a CPU's own loop helps draw
+/// the desktop.
 const KERNEL_STARVED_MS: u64 = 30;
-/// A program's new thread is this urgent, once it has waited a slice, until it
-/// has run for `STARTING_MS`: above ordinary threads, below those that play
-/// sound. Programs count on a thread they start being under way soon, as it is
+/// A program's new thread is this urgent, once it has waited
+/// `STARTING_WAIT_MS`, until it has run for `STARTING_MS`: above
+/// ordinary threads, below those that play sound. Programs count on a thread they start being under way soon, as it is
 /// where a CPU is free. Kept waiting like any other that's outranked, it often
 /// had its first turn 300 ms later, after its creator's next: Chromium's main
 /// thread had by then half replaced a function the new thread calls, which
 /// went to address 0.
 const STARTING_LEVEL: u8 = URGENT_LEVEL - 1;
 const STARTING_MS: u64 = 30;
+/// (A whole slice was too long: that main thread can get there in 9 ms.)
+const STARTING_WAIT_MS: u64 = 1;
 /// From this level on a thread that wakes on a busy CPU goes to another at
 /// once (Windows' time-critical ones, and those that play sound)...
 const URGENT_LEVEL: u8 = 13;
@@ -272,6 +280,8 @@ struct Thread {
     at_rest: bool,
     /// (`block` it was.)
     slept: bool,
+    /// Until these TICKS it comes after every other (`give_way`).
+    behind_until: u64,
 }
 
 impl Thread {
@@ -298,11 +308,14 @@ impl Thread {
 
     /// The level it's chosen by at `now`, if it's runnable.
     fn urgency(&self, now: u64) -> u8 {
+        if now < self.behind_until {
+            return 0;
+        }
         let limit = if self.user.pid == 0 { KERNEL_STARVED_MS } else { STARVED_MS };
         match now.saturating_sub(self.since()) {
             waited if waited >= FORGOTTEN_MS => TOP_LEVEL,
             waited if waited >= limit => self.level.max(STARVED_LEVEL),
-            waited if waited >= USER_SLICE_MS && self.starting() => self.level.max(STARTING_LEVEL),
+            waited if waited >= STARTING_WAIT_MS && self.starting() => self.level.max(STARTING_LEVEL),
             _ => self.level,
         }
     }
@@ -409,6 +422,7 @@ impl CpuThreads {
                 movable: false,
                 at_rest: false,
                 slept: false,
+                behind_until: 0,
             }));
             self.current = 0;
         }
@@ -674,6 +688,7 @@ unsafe fn reschedule_until(cpu: usize, becomes: State, idle: bool, wake_at: u64)
                 return false;
             }
             ct.threads[cur].wake_at = wake_at;
+            ct.threads[cur].behind_until = 0;
         }
         let next = if idle { ct.next_worth_running() } else { ct.next_ready() };
         let wakes = ct.wakes;
@@ -890,6 +905,7 @@ fn spawn_for(cpu: usize, name: &'static str, cr3: u64, pid: u32, stack_size: usi
         movable: false,
         at_rest: false,
         slept: false,
+        behind_until: 0,
     });
     // Start from this CPU's current FPU/SSE control state (MXCSR, x87 CW).
     unsafe { save_fpu(thread.saved.fx.as_mut_ptr()) };
@@ -938,6 +954,24 @@ pub fn yield_now() {
         reschedule(cpu, State::Ready, false);
     });
     reap(cpu);
+}
+
+/// A program's thread yields (NtYieldExecution, Sleep(0)): the others that can
+/// run go first for a moment, the less urgent ones too.
+pub fn give_way() {
+    let cpu = crate::arch::smp::cpu_index();
+    let others = without_interrupts(|| {
+        let mut ct = CPUS[cpu].lock();
+        let others = ct.next_ready().is_some();
+        let cur = ct.current;
+        if others && let Some(t) = ct.threads.get_mut(cur) {
+            t.behind_until = now_ms() + GIVE_WAY_MS;
+        }
+        others
+    });
+    if others {
+        yield_now();
+    }
 }
 
 /// For a thread with nothing to do but look again at what it waits for

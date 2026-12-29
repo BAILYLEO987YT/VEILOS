@@ -1388,7 +1388,8 @@ impl Vol<'_> {
 
     /// Zeros from `from` to `to`, in clusters the file already has.
     fn zero_inside(&mut self, f: &FileState, mut from: u64, to: u64) -> Result<(), VfsError> {
-        let zeros = vec![0u8; self.fs.cluster_bytes()];
+        // Neighbouring clusters with one request each 64 KiB.
+        let zeros = vec![0u8; self.fs.cluster_bytes().max((to - from).min(64 << 10) as usize)];
         while from < to {
             let n = (zeros.len() as u64).min(to - from) as usize;
             self.write_inside(f, from, &zeros[..n], true)?;
@@ -1781,6 +1782,10 @@ impl FileSystem for FatFileSystem {
             }
             Ok(())
         })
+    }
+
+    fn growing_writes(&self) -> bool {
+        true
     }
 
     fn sync(&self, dev: &dyn BlockDevice, f: &mut FileState) -> Result<(), VfsError> {

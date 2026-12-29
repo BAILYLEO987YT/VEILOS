@@ -197,6 +197,11 @@ pub trait FileSystem: Send + Sync {
         f.dirty = true;
         Ok(())
     }
+    /// Does making a file longer write zeros over all of the new part? That
+    /// takes a while, so it's then done in steps (nt/file.rs).
+    fn growing_writes(&self) -> bool {
+        false
+    }
     /// Everything written so far on the disk.
     fn sync(&self, device: &dyn BlockDevice, f: &mut FileState) -> Result<(), VfsError> {
         if !f.dirty {
@@ -414,6 +419,10 @@ impl VfsFile {
         self.sealed()?;
         self.written.store(true, core::sync::atomic::Ordering::Relaxed);
         self.mount.fs.write_at(&*self.mount.device, &mut self.state.lock(), off, data)
+    }
+    /// See `FileSystem::growing_writes`.
+    pub fn growing_writes(&self) -> bool {
+        self.mount.fs.growing_writes()
     }
     pub fn set_len(&self, len: u64) -> Result<(), VfsError> {
         self.mount.writable()?;
