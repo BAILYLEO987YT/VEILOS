@@ -1856,13 +1856,8 @@ impl DesktopBackground {
             }
             // The icon, or a picture's thumbnail once it's made.
             let ix = x + (spacing_x - icon_size) / 2;
-            let thumb = (!entry.is_dir && crate::gui::thumbs::is_picture(&entry.name))
-                .then(|| crate::gui::thumbs::get(&crate::userland::apps::join_in(&self.listed_dir, &entry.name), entry.size, entry.mtime))
-                .flatten();
-            match thumb {
-                Some(t) => crate::gui::thumbs::draw(&t, ix, y, icon_size),
-                None => crate::gui::file_icons::draw(&r, crate::gui::file_icons::kind_of(&entry.name, entry.is_dir), ix, y, icon_size, p),
-            }
+            crate::gui::file_icons::draw_entry(&r, || crate::userland::apps::join_in(&self.listed_dir, &entry.name), &entry.name, entry.is_dir,
+                entry.size, entry.mtime, true, ix, y, icon_size, p);
             // The name being typed, in place of the label.
             if self.rename.as_ref().is_some_and(|e| e.original == entry.name) { continue; }
 
@@ -2361,6 +2356,8 @@ pub enum ContextAction {
     /// sorted by already: the other way); the icon view (true) or details.
     FmSort(crate::userland::apps::SortBy),
     FmView(bool),
+    /// How files look: the style, and icons (userland::file_prefs).
+    Files(crate::userland::file_prefs::Menu),
     /// The Recycle Bin: put what's selected back; delete everything in it
     /// (asked first); show it (in a File Manager).
     Restore,
@@ -3260,7 +3257,7 @@ fn run_context_action(action: ContextAction, source: Option<u32>) {
         ContextAction::Open | ContextAction::OpenWith | ContextAction::Rename | ContextAction::Delete
         | ContextAction::NewFolder | ContextAction::NewFile | ContextAction::Properties
         | ContextAction::SelectAll | ContextAction::PasteInto(_)
-        | ContextAction::FmSort(_) | ContextAction::FmView(_)
+        | ContextAction::FmSort(_) | ContextAction::FmView(_) | ContextAction::Files(_)
         | ContextAction::Restore | ContextAction::EmptyBin | ContextAction::OpenBin
         | ContextAction::GoTo(_) | ContextAction::OpenNewWindow(_)
         | ContextAction::Pin(_) | ContextAction::Unpin(_) => {
@@ -3971,7 +3968,7 @@ pub fn editor_ctrl(c: char) {
             Some(id) => if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
                 let waiting = {
                     let fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
-                    fm.modal() || fm.path_edit.is_some()
+                    fm.modal() || fm.edit_box_ref().is_some()
                 };
                 if !waiting { crate::gui::file_ops::undo(); }
                 return;
@@ -4137,7 +4134,10 @@ pub fn dispatch_key(ch: char) {
                 }
                 if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
                     // Typing a new name, answering the delete question, Delete.
-                    crate::userland::apps::FILE_MANAGER_POOL[idx].lock().on_key(ch);
+                    // (In a window VSH lays out, files_app has the key.)
+                    if !crate::native::ui::key(id, ch) {
+                        crate::userland::apps::FILE_MANAGER_POOL[idx].lock().on_key(ch);
+                    }
                     return;
                 }
                 // A native app's window: a KEY event (native/ui.rs).

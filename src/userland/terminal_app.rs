@@ -596,7 +596,7 @@ impl TerminalApp {
                 return;
             }
         }
-        let keep = crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed);
+        let keep = crate::native::builtin::held().1;
         let at = self.point(view, i, x, y);
         let Some(pane) = self.tabs.get(self.active).and_then(|t| t.panes.get(i)) else { return };
         let mut term = TERMINAL_POOL[pane.slot].lock();
@@ -1017,7 +1017,7 @@ impl Program for TerminalApp {
                 let rows = win.option_int("scroll_rows", 3).clamp(1, 50);
                 if ctrl {
                     self.set_cell(win, self.cell - by.signum());
-                } else if crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed) {
+                } else if crate::native::builtin::held().1 {
                     self.scroll_across(view, i, |left| left as i64 + by as i64 * rows * 2);
                 } else {
                     self.scroll(view, i, |top, _| (top as i64 + by as i64 * rows).max(0) as usize);

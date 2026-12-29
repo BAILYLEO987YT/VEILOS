@@ -1446,6 +1446,10 @@ async fn gui_refresh_task() {
         if crate::vsh::shell::pump(ms) {
             ui_dirty = true;
         }
+        // The windows Windows programs open and save files with.
+        if crate::userland::file_picker::tick() {
+            ui_dirty = true;
+        }
         // Native apps' windows: their handlers, live values and layout.
         crate::native::ui::pump(ms);
         // Who has secure input (sec.input), as the frame leaves things: a

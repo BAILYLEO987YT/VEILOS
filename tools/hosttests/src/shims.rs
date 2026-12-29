@@ -109,6 +109,7 @@ pub mod net {
 }
 
 pub mod gui {
+    pub use crate::kernel::icon_rules;
     pub mod desktop {
         pub enum NotifCategory {
             Warning,

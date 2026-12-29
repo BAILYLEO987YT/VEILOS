@@ -4,7 +4,9 @@
 //! (modeless, reporting through the registered "commdlg_FindReplace"
 //! message), and a font chooser, all built as in-memory dialog templates
 //! for user32. There are no printers: the print dialogs report
-//! PDERR_NODEFAULTPRN. Hooks and custom templates are ignored.
+//! PDERR_NODEFAULTPRN. Hooks and custom templates are ignored. Open and Save
+//! As are seen as the File Manager (face.rs), and as the dialog itself where
+//! that can't be.
 
 #![no_std]
 
@@ -15,6 +17,7 @@ mod dllrt;
 #[path = "../../dwrite/src/com.rs"]
 mod com;
 mod dialog;
+mod face;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -341,6 +344,10 @@ struct FileDialog {
     results: Vec<Vec<u16>>,
     /// The COM object it's for, which hears what happens (null: none).
     com: *mut dialog::Dialog,
+    /// The File Manager is what's seen of it, and the last thing the user
+    /// did there that it has been told of.
+    face: bool,
+    face_seq: u32,
 }
 
 /// Reads a double-NUL-terminated filter list of (description, pattern).
@@ -399,6 +406,8 @@ impl FileDialog {
             initial_name: file[start..].to_vec(),
             results: Vec::new(),
             com: core::ptr::null_mut(),
+            face: false,
+            face_seq: 0,
         }
     }
 
@@ -617,7 +626,14 @@ impl FileDialog {
     fn message(&self, hwnd: Hwnd, path: &[u16], text: &str, kind: u32) -> i32 {
         let mut msg = path.to_vec();
         msg.extend(text.encode_utf16());
-        unsafe { MessageBoxW(hwnd, z(&msg).as_ptr(), z(&self.caption()).as_ptr(), kind) }
+        if self.face {
+            face::busy(hwnd, true);
+        }
+        let answer = unsafe { MessageBoxW(hwnd, z(&msg).as_ptr(), z(&self.caption()).as_ptr(), kind) };
+        if self.face {
+            face::busy(hwnd, false);
+        }
+        answer
     }
     fn complain(&self, hwnd: Hwnd, path: &[u16], text: &str) {
         self.message(hwnd, path, text, 0x30);
@@ -660,6 +676,7 @@ fn go_to(hwnd: Hwnd, folder: Vec<u16>) {
     if let Some(fd) = state(hwnd) {
         fd.folder = folder;
         fd.fill(hwnd);
+        face::changed(hwnd);
     }
 }
 fn set_extension(hwnd: Hwnd, ext: Vec<u16>) {
@@ -694,8 +711,14 @@ unsafe extern "system" fn file_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) 
             fd.fill(hwnd);
             set_text(hwnd, ID_NAME, &fd.initial_name);
             focus_text(hwnd, ID_NAME);
+            // Before it is shown, so that it isn't seen.
+            fd.face = face::push(fd, hwnd);
             fd.tell(hwnd, dialog::Event::Changed);
             0
+        }
+        nt_abi::picker::MESSAGE => {
+            face::act(hwnd);
+            1
         }
         WM_COMMAND => {
             let Some(fd) = state(hwnd) else { return 0 };
