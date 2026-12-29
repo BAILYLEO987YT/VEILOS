@@ -64,8 +64,10 @@ pub fn read() -> Vec<(&'static str, u64)> {
         // Bytes in use, slabs counted by block rather than by chunk.
         ("heap", heap.live_bytes() as u64),
         ("blocks", heap.live_blocks() as u64),
-        // What the list allocator gave out (slab chunks whole).
-        ("list", heap.list_used as u64),
+        // The pages that are in (slab chunks whole), and the memory the heap
+        // has: those, and what it keeps for the next few seconds.
+        ("heappages", heap.pages_used as u64),
+        ("heapmem", heap.memory as u64),
         // Those free, or kept only until someone needs them, and how many
         // of the latter there are.
         ("frames", crate::mm::memory::available_frame_count() as u64),
