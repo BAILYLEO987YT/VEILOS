@@ -503,20 +503,6 @@ var MenuClipboard: element.button = {
     on_click: { handle_launch("clipboard"); },
 };
 
-// Windows programs on the System disk: open() runs a program as
-// a double-click on it does.
-var MenuNotepad: element.button = {
-    ...MenuItem,
-    label:    "Notepad",
-    on_click: { handle_open("/notepad.exe"); },
-};
-
-var MenuCmd: element.button = {
-    ...MenuItem,
-    label:    "Command Prompt",
-    on_click: { handle_open("/cmd.exe"); },
-};
-
 // Logs: the security and audit logs, crash reports and hardware
 // errors.
 var MenuLogs: element.button = {
@@ -905,8 +891,6 @@ on_event start {
     add element.button(MenuTerminal,   parent: menu_ref);
     add element.button(MenuEditor,     parent: menu_ref);
     add element.button(MenuClipboard,  parent: menu_ref);
-    add element.button(MenuNotepad,    parent: menu_ref);
-    add element.button(MenuCmd,        parent: menu_ref);
     add element.button(MenuLogs,       parent: menu_ref);
     add element.button(MenuMusic,      parent: menu_ref);
     add element.button(MenuTaskManager, parent: menu_ref);

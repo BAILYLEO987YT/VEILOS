@@ -196,6 +196,13 @@ fn comspec(out: &mut [u16; 260]) -> usize {
     fallback.len()
 }
 
+/// system(NULL): is there a command processor? (VEILOS ships none.)
+fn has_comspec() -> i32 {
+    let mut shell = [0u16; 260];
+    comspec(&mut shell);
+    (unsafe { crate::GetFileAttributesW(shell.as_ptr()) } != u32::MAX) as i32
+}
+
 /// Start `comspec /c command` with the given standard handles (0: ours).
 /// Returns the process handle.
 fn run_command(command: &[u16], std: [u64; 3]) -> Option<u64> {
@@ -239,9 +246,7 @@ fn wait_for(process: u64) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn _wsystem(command: *const u16) -> i32 {
     if command.is_null() {
-        let mut shell = [0u16; 260];
-        comspec(&mut shell);
-        return 1;
+        return has_comspec();
     }
     stdio::flush_all();
     match run_command(unsafe { crate::string::slice(command) }, [0; 3]) {

@@ -54,7 +54,7 @@
 //      the last user, settings, the registry, Wi-Fi networks and keys),
 //      `/home`, `/var`, `/tmp`, `/net` and `/config.vsh` only get what is
 //      missing there. `/system` and `/tests` are replaced: files the new
-//      build doesn't have are removed. It is journaled as `/` is
+//      build doesn't have are removed, and so are RETIRED ones. It is journaled as `/` is
 //      (CRASH_SAFETY_DESIGN.md), and closed cleanly at the end.
 //
 // A disk in use is refused: VEILOS's own, one writing was turned on for
@@ -957,6 +957,33 @@ pub(crate) fn mode_for(name: &str) -> Mode {
     }
 }
 
+/// What older versions shipped at the top of the volume, where nothing else
+/// is removed (`mode_for`), and this one doesn't: Microsoft's programs, which
+/// aren't VEILOS's to give. An update removes them, but only as they were
+/// shipped: a file with other contents is one the user put there.
+pub(crate) const RETIRED: [(&str, &str); 4] = [
+    ("/cmd.exe", "badf4752413cb0cbdc03fb95820ca167f0cdc63b597ccdb5ef43111180e088b0"),
+    ("/notepad.exe", "468ffe129c395abf6b21a09efdf261910a95fb98aa982ead73caa7b2b684577e"),
+    ("/en-US/cmd.exe.mui", "7042518384366216823d23036dd8cad3e28d95f8ec52dd20affb947c986d70ee"),
+    ("/en-US/notepad.exe.mui", "8bb8f7cf5c9402be2c834d6519f4d605aa1116c588c08c44d5d5384ce657b4c4"),
+];
+
+/// Remove from `to` the RETIRED files `from` doesn't have.
+fn remove_retired(from: Side, to: Side, disk: &str, n: &mut Counts) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    for (path, hash) in RETIRED {
+        if from.fs.stat(from.dev, path).is_some() || to.fs.stat(to.dev, path).is_none() {
+            continue;
+        }
+        let data = to.fs.read_file(to.dev, path).map_err(|e| writing(disk, path, e))?;
+        if crate::sys::update::hex(&Sha256::digest(&data)) == hash {
+            to.fs.delete_file(to.dev, path).map_err(|e| writing(disk, path, e))?;
+            n.removed += 1;
+        }
+    }
+    Ok(())
+}
+
 /// The accounts and who owns what, with their copies: never taken from this
 /// disk by UPDATE, even where the target has none. It may have lost them, or
 /// have them as an older build wrote them; its own next start sees to that.
@@ -1373,7 +1400,8 @@ impl Update {
         // 2. The system's files onto its volume, keeping its people's.
         step("Updating the system files");
         let mut n = Counts::default();
-        let copied = copy_tree(from, to, &name, "/", Mode::Overwrite, true, &mut n);
+        let copied = copy_tree(from, to, &name, "/", Mode::Overwrite, true, &mut n)
+            .and_then(|()| remove_retired(from, to, &name, &mut n));
         // Closed even if that stopped: its users' files are on it.
         let closed = close(&*fs, &volume);
         copied.and(closed)?;

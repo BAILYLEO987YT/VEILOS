@@ -309,9 +309,9 @@ def threads(vm, i, base):
 
 
 @workload(300)
-def notepad(vm, i, base):
-    """Windows' Notepad, opened and closed"""
-    window(vm, "run /notepad.exe")
+def program_window(vm, i, base):
+    """a Windows program with a window (w8win), opened and closed"""
+    window(vm, "run /tests/w8win.exe wait")
 
 
 @workload(300)
@@ -375,17 +375,17 @@ def interrupted(vm, i, base):
 
 @workload(200)
 def ended(vm, i, base):
-    """Notepad ended from the terminal (KILL) while it waits for input"""
+    """a program with a window (w8win) ended from the terminal (KILL) while it waits for input"""
     s = vm.next_sample()
-    vm.line("run /notepad.exe")
+    vm.line("run /tests/w8win.exe wait")
     if not vm.until(lambda t: t["uwin"] > s["uwin"], 30):
-        missing("no Notepad")
+        missing("w8win.exe opened no window")
     time.sleep(0.5)
     vm.key("alt-tab")  # back to the terminal
     time.sleep(0.4)
     vm.line("kill %d" % (s["pids"] + 1))
     if not vm.until(lambda t: t["procs"] <= s["procs"], 20):
-        missing("Notepad wasn't ended")
+        missing("w8win.exe wasn't ended")
 
 
 @workload(200)

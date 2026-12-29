@@ -10,8 +10,7 @@ as icons.
 - Delete moves files to the Recycle Bin, where you
   can restore them. Shift+Delete deletes them for
   good.
-- Windows programs (.exe) run with a double-click,
-  like notepad.exe on the System disk.
+- Windows programs (.exe) run with a double-click.
 - Alt+Tab switches windows and Alt+F4 closes one.
   Win+D shows the desktop, Win+E opens the File
   Manager and Win+L locks the screen. Win+Arrow

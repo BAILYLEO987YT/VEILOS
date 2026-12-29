@@ -36,6 +36,7 @@ use crate::net::https;
 use crate::{println, serial_println};
 use journal::{Phase, State};
 pub use journal::DIR;
+pub use manifest::hex;
 use manifest::Manifest;
 use record::Name;
 
