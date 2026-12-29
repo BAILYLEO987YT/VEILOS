@@ -930,7 +930,7 @@ pub const COMMANDS: &[&str] = &[
     "USERMOD", "ELEVATE", "CP", "OWNER", "CHOWN", "GRANT", "SIGNIN", "GUEST", "USERS", "ECHO", "DATE",
     "UPTIME", "TZ", "KEYBOARD", "WORKERS", "KEYS", "VAULT", "SOUND", "RUN", "SLOTS", "IOMMU", "DISPLAYS", "GPUTEST",
     "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "COUNTERS", "NET", "PEERS", "DIAG", "PING", "EXEC",
-    "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "BATTERY", "BRIGHTNESS", "CRASH", "SYSPROF",
+    "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "BATTERY", "TEMPS", "BRIGHTNESS", "CRASH", "SYSPROF",
     "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
     "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG", "APPUI", "MESH", "FIREWALL", "ZIP", "UNZIP", "VOLUME", "RECOVERY",
 ];
@@ -1503,7 +1503,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Util:    ECHO  DATE [SET]  TZ [LIST|SET|RTC]  KEYBOARD [LIST|SET|NEXT|SIGNIN]  UPTIME  CPU  FREE  COUNTERS  NET [STATUS|SET|DNS]  PEERS  DMESG [text]"));
             history.push(String::from(" Wi-Fi:   WIFI [STATUS|UP|SCAN]"));
             history.push(String::from(" Power:   REBOOT  REBOOT [ACPI|CF9|KBD|TRIPLE]  (one reset method, to check a machine)"));
-            history.push(String::from("          SLEEP  SLEEP STATUS  SLEEP INPUT [ON|KEYBOARD|OFF]  SLEEP TEST  BATTERY  BRIGHTNESS [5-100]"));
+            history.push(String::from("          SLEEP  SLEEP STATUS  SLEEP INPUT [ON|KEYBOARD|OFF]  SLEEP TEST  BATTERY  TEMPS [SAVE]  BRIGHTNESS [5-100]"));
             history.push(String::from("          RECOVERY  RECOVERY SAFE  (restart in safe mode)  RECOVERY DRIVERS  RECOVERY DRIVER <name> ON|OFF"));
             history.push(String::from(" Mesh:    PING [ip]  EXEC [id/alias] [cmd] [args]  DFSGET [id/alias] [path] [local]  DFSPUT [local] [id/alias] [path]  (see PEERS for aliases like peer1)"));
             history.push(String::from("          MESH [STATUS]  MESH PAIR [peerN|ip]  MESH PAIR CONFIRM|CANCEL  MESH PAIRED  MESH UNPAIR [fingerprint]  MESH RESET  MESH SYNC [ON|OFF]"));
@@ -3177,6 +3177,12 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         }
         // A laptop's battery, charger, lid and embedded controller (acpi.rs).
         "BATTERY" => history.extend(crate::sys::acpi::report()),
+        // Every temperature VEILOS can read; SAVE: with the firmware's
+        // tables, to look at elsewhere (cooling.rs).
+        "TEMPS" => {
+            let lines = if parts.get(1).copied() == Some("SAVE") { crate::sys::cooling::save() } else { crate::sys::cooling::report() };
+            history.extend(lines.iter().map(|l| alloc::format!("  {}", l.chars().take(110).collect::<String>())));
+        }
         "BRIGHTNESS" => {
             if let Some(v) = parts.get(1) {
                 match v.trim_end_matches('%').parse::<i32>() {

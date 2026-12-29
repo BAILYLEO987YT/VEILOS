@@ -24,8 +24,9 @@
 // devices' configuration and drivers (`hal::resume_devices`), and finally
 // starts each other CPU the same way, which returns into its worker loop.
 //
-// Not done: the firmware's \_PTS and \_WAK methods. On Intel chipsets the
-// part of \_PTS the firmware's resume depends on, SLP_SMI_EN, is set here
+// The firmware's own steps are run too (acpi.rs): \_PTS once the devices
+// have stopped, \_WAK before they start again. On Intel chipsets the part of
+// \_PTS the firmware's resume depends on, SLP_SMI_EN, is also set here
 // (power::arm_sleep_smi): without it the test PC's firmware never came back
 // to the wake address. Devices whose driver has no `resume` stay dead until a
 // restart; Wi-Fi is off until WIFI UP. A display the firmware set up (GOP/VBE) comes back
@@ -475,6 +476,7 @@ pub fn suspend() -> Result<String, String> {
     if crate::arch::smp::cpu_index() != 0 {
         return Err(String::from("sleep is started from CPU 0 only"));
     }
+    let mut firmware = crate::sys::acpi::hold_for_sleep()?;
     crate::serial_println!("[SLEEP] going to sleep (S3)");
     crate::serial_println!("[SLEEP] {}", crate::sys::power::facs_report());
     crate::sys::power::dump_tables();
@@ -500,6 +502,7 @@ pub fn suspend() -> Result<String, String> {
         crate::net::mesh_sleep::going_to_sleep();
     }
     let saved = crate::hal::suspend_devices();
+    firmware.going();
 
     let online = crate::arch::smp::CPU_ONLINE.load(Ordering::Acquire);
     let others = online & !1;
@@ -521,6 +524,7 @@ pub fn suspend() -> Result<String, String> {
     if !crate::arch::time::spin_until(3_000_000, || FROZEN.load(Ordering::Acquire) & others == others) {
         let missing = others & !FROZEN.load(Ordering::Acquire);
         thaw();
+        firmware.awake();
         let _ = crate::hal::resume_devices(&saved);
         crate::net::mesh_sleep::awake();
         crate::drivers::net::ath10k::after_sleep();
@@ -603,7 +607,12 @@ pub fn suspend() -> Result<String, String> {
         crate::serial_flush();
         mark(STAGE_TICK);
     }
+    if slept {
+        mark(STAGE_FIRMWARE);
+    }
+    firmware.awake();
     let lines = crate::hal::resume_devices(&saved);
+    drop(firmware);
     if slept {
         if repost && crate::sys::wakevga::reposted(crate::arch::smp::TRAMPOLINE_PAGE) {
             crate::serial_println!("[SLEEP] screen: {}", crate::sys::wakevga::adopt_mode(crate::arch::smp::TRAMPOLINE_PAGE));
@@ -771,6 +780,7 @@ const STAGE_INTERRUPTS: u8 = 6;
 const STAGE_ACPI: u8 = 7;
 const STAGE_VTD: u8 = 8;
 const STAGE_TICK: u8 = 9;
+const STAGE_FIRMWARE: u8 = 0x0A;
 /// 0x40 | bus: waking a device (hal::resume_devices); its device and
 /// function in the hours alarm.
 const STAGE_DEVICE: u8 = 0x40;
@@ -882,6 +892,7 @@ fn stage_name(stage: u8) -> String {
         STAGE_ACPI => String::from("ACPI done; VT-d"),
         STAGE_VTD => String::from("VT-d done; interrupts on, checking the timer tick"),
         STAGE_TICK => String::from("timer tick checked; the devices"),
+        STAGE_FIRMWARE => String::from("the firmware's own wake steps (_WAK)"),
         STAGE_CPUS => String::from("devices done; starting the other CPUs"),
         STAGE_LOG => String::from("CPUs back; saving the log"),
         STAGE_SCREEN => String::from("devices done; the laptop's own screen"),

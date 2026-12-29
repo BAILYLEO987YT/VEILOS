@@ -83,7 +83,9 @@ uses nothing of the kernel's, so the same file builds into a test program on ano
 be tried there against a PC's saved tables. `sys/acpi.rs` is the kernel's side, one thread:
 
 - It loads the tables, and if they describe a battery, lid or embedded controller (EC) runs the
-  start-up methods (`_INI`, the EC's `_REG`). On other PCs none of the firmware's code runs.
+  start-up methods (`_INI`, the EC's `_REG`). Since 2026-12-29 so on any PC with a thermal zone,
+  `_PTS` or `_WAK` too, which is most: those count on `_INI` having run. Only laptops are polled
+  every 100 ms; elsewhere the thread wakes for the zones alone, or ends. In safe mode none runs.
 - The EC (two ports, from its `_CRS`): reads and writes for AML, and its events (`_Qxx`).
 - General-purpose events with a method are polled, except those that only wake the PC. The ACPI
   interrupt isn't routed, so everything is looked at every 100 ms.
@@ -99,11 +101,43 @@ work in the terminal, 10% left gives a warning, and `GetSystemPowerStatus` tells
 Closing the lid locks the desktop and turns the light off; it doesn't sleep.
 
 Not done: `Load`/`LoadTable`, the I2C touchpad (HID over I2C, for gestures; it works as a PS/2
-mouse meanwhile), `_PTS`/`_WAK` around sleep, and the ACPI interrupt.
+mouse meanwhile), and the ACPI interrupt.
+
+### Heat, and fans the firmware leaves to the OS
+
+Since 2026-12-29. `sys/cooling.rs` looks every 2 s, from CPU 0's executor; `sys/heat.rs` judges.
+
+| What | Read from | Warning | PC turned off |
+|---|---|---|---|
+| Intel processor (`cpupower.rs`) | digital sensor | 10 C under TjMax, or it slows down | when it says it can't go on (critical temperature status) |
+| AMD, Zen on (`amdtemp.rs`) | Tctl, less the offset some models add | 100 C | 110 C |
+| AMD before Zen, families 10h to 16h | Tctl | where it slows itself down, else 90 C | never: that scale isn't real degrees |
+| NVIDIA graphics, GeForce 8 to Turing | the card's own sensor, by one register read | 95 C | 105 C |
+| Firmware's thermal zones (`zones.rs`) | `_TMP`, every 5 s with fans, else 10 s | `_HOT`, else 5 C under `_CRT` | `_CRT` |
+
+- Off only after three readings in a row over the limit, and only by a sensor that has moved or been
+  under it: some firmware has a zone stuck over its own limit. The user is told, 10 s later programs
+  are asked to finish as in any shutdown, and 15 s after that the PC goes off whatever they say,
+  unless it has cooled by then. The next start says why.
+- The 100, 110, 95 and 105 are VEILOS's choice, not a maker's: AMD desktop processors run at 95 by
+  design, and nothing in a register says where a card's limit is.
+- Fans: a zone's `_ACx` says from which temperature the fans in `_ALx` must run, and firmware that
+  has them leaves it to the OS. Those are turned on (`_PR0`'s power, `_PS0`) and let go 3 C lower,
+  but only if they were off before: a fan the firmware runs itself is never stopped. No speed is
+  set. Boards that run their fans themselves (the Inspiron 3583 among them) list none.
+- `TEMPS` shows all of it; `TEMPS SAVE` also writes it and the firmware's tables to `/var/log`,
+  without sleeping.
+
+Not done: `_PSV` (slowing the processor before a fan is needed), fans with speeds (`_FSL`), AMD and
+later NVIDIA cards' temperatures, and fan speeds. `tools/hosttests` tests the rules, and
+`tools/thermal_test/run.py` all of it in QEMU, on made-up firmware. No AMD processor or NVIDIA card
+has been read on real hardware yet.
 
 ### Sleep, network cards and Wake-on-LAN
 
-`sys/sleep.rs` puts the PC in S3. Each driver's `suspend` stops its device first and `resume` sets
+`sys/sleep.rs` puts the PC in S3. The firmware's `_PTS(3)` runs once the devices have stopped and
+`_WAK(3)` before they start again (also if the PC didn't sleep after all); none of its other code runs
+from before the first to after the second. Each driver's `suspend` stops its device first and `resume` sets
 it up again after; the cable drivers (`r8169.rs`, `e1000.rs`, virtio-net) have both. A card doesn't
 wait for its link on waking, and asks for its address again (one it made up itself is used at once).
 

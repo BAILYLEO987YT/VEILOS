@@ -629,9 +629,10 @@ pub fn facs_report() -> alloc::string::String {
 //
 // Intel's reference ACPI code has \_PTS turn on SLP_SMI_EN, so that the
 // write of SLP_EN traps into the firmware's SMM handler, which saves what
-// the firmware's S3 resume needs and then enters S3 itself. VEILOS runs no
-// AML, so without this the chipset sleeps straight away and the firmware's
-// resume, finding nothing saved, may never reach the wake address.
+// the firmware's S3 resume needs and then enters S3 itself. Without it the
+// chipset sleeps straight away and the firmware's resume, finding nothing
+// saved, may never reach the wake address. acpi.rs runs \_PTS now; this
+// stays for when it can't (safe mode, or a method that fails half way).
 
 /// SMI_EN and SMI_STS in the PM I/O block (ICH and PCH alike), and their
 /// SLP_SMI bit.
@@ -686,8 +687,9 @@ pub fn disarm_sleep_smi() {
 }
 
 /// Every ACPI table (and the DSDT) to /var/log/acpi-SIG[n].aml, to read
-/// this PC's \_PTS and \_WAK.
-pub fn dump_tables() {
+/// this PC's \_PTS and \_WAK, and its thermal zones. The files' names, those saved.
+pub fn dump_tables() -> alloc::vec::Vec<alloc::string::String> {
+    let mut saved = alloc::vec::Vec::new();
     let mut tables = crate::arch::smp::acpi_tables();
     if let Some(fadt) = crate::arch::smp::acpi_table(b"FACP") {
         let off = crate::mm::memory::get_phys_mem_offset().as_u64();
@@ -725,6 +727,9 @@ pub fn dump_tables() {
         let bytes = unsafe { core::slice::from_raw_parts((off + t) as *const u8, len as usize) };
         if let Err(e) = crate::fs::vfs::VFS.write_file(&name, bytes) {
             crate::serial_println!("[POWER] {} not saved: {:?}", name, e);
+        } else {
+            saved.push(name);
         }
     }
+    saved
 }
