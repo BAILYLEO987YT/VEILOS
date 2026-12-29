@@ -17,6 +17,7 @@ use crate::fs::vfs::VFS;
 use crate::gfx::graphics::Color;
 use crate::gui::desktop::{DESKTOP_WM, notify, NotifCategory};
 use crate::gui::gui_toolkit::{Renderer, Rect, ACTIVE_THEME};
+use crate::task::command_line;
 
 // =====================================================================
 // -----| Text Editor |-----
@@ -281,13 +282,10 @@ fn pool_full(id: u32, what: &str) -> Option<(u32, usize)> {
     None
 }
 
-pub const MAX_TEXT_EDITORS: usize = 4;
-pub static TEXT_EDITOR_POOL: [Mutex<TextEditorState>; MAX_TEXT_EDITORS] = [
-    Mutex::new(TextEditorState::new_const()),
-    Mutex::new(TextEditorState::new_const()),
-    Mutex::new(TextEditorState::new_const()),
-    Mutex::new(TextEditorState::new_const()),
-];
+/// The most Text Editors open at once.
+pub const MAX_TEXT_EDITORS: usize = 16;
+pub static TEXT_EDITOR_POOL: [Mutex<TextEditorState>; MAX_TEXT_EDITORS] =
+    [const { Mutex::new(TextEditorState::new_const()) }; MAX_TEXT_EDITORS];
 
 pub fn open_text_editor(x: i32, y: i32, w: u32, h: u32, z: u32, path: &str) -> Option<(u32, usize)> {
     let id = crate::gui::desktop::DESKTOP_WM.lock().open_cascaded("editor", &TextEditorState::title_of(path, false), x, y, w, h, z);
@@ -3881,7 +3879,7 @@ pub fn run_program_in(exe: &str, args: &str, label: &str, mode: Option<crate::se
     let mut frame_allocator = crate::mm::memory::GlobalFrameAllocator;
     match crate::exec::loader::load_and_spawn_pe_in(exe, args, mode, &mut frame_allocator) {
         Ok(process) => {
-            notify(NotifCategory::Success, "Started", label);
+            crate::gui::desktop::notify_passing(NotifCategory::Success, "Started", label);
             // A console program's window: its output appears here. The
             // program hasn't run yet (it's queued on the executor this
             // code runs on), so nothing it writes is missed.
@@ -3916,16 +3914,12 @@ pub static FILE_MANAGER: Mutex<FileManagerState> = Mutex::new(FileManagerState::
 // -----| File Manager Pool |-----
 // =====================================================================
 
-pub const MAX_FILE_MANAGERS: usize = 6;
+/// The most File Managers open at once, programs' Open and Save windows
+/// among them.
+pub const MAX_FILE_MANAGERS: usize = 16;
 
-pub static FILE_MANAGER_POOL: [Mutex<FileManagerState>; MAX_FILE_MANAGERS] = [
-    Mutex::new(FileManagerState::new_const()),
-    Mutex::new(FileManagerState::new_const()),
-    Mutex::new(FileManagerState::new_const()),
-    Mutex::new(FileManagerState::new_const()),
-    Mutex::new(FileManagerState::new_const()),
-    Mutex::new(FileManagerState::new_const()),
-];
+pub static FILE_MANAGER_POOL: [Mutex<FileManagerState>; MAX_FILE_MANAGERS] =
+    [const { Mutex::new(FileManagerState::new_const()) }; MAX_FILE_MANAGERS];
 
 /// A pool slot no window has.
 pub fn free_file_manager() -> Option<usize> {
@@ -4185,6 +4179,38 @@ impl TerminalEmulator {
                 None => self.history.push(alloc::format!("  started {}", name)),
             },
             Err(e) => self.history.push(alloc::format!("  RUN {}: {}", path, e)),
+        }
+    }
+
+    /// A path typed where a command goes: a program runs here, as RUN runs
+    /// it, and any other file opens as a double-click opens it.
+    fn open_typed(&mut self, typed: &str, args: &str) {
+        let Some(rest) = command_line::without_drive(typed) else {
+            self.history.push(alloc::format!("  {}: there is no such drive", typed));
+            return;
+        };
+        let mut path = crate::fs::vfs::clean_path(rest);
+        // First, so that it doesn't say what another user has.
+        if !crate::security::access::user_may_quiet(&path, crate::security::access::Op::Read) {
+            self.history.push(alloc::format!("ERROR: '{}': permission denied", path));
+            return;
+        }
+        // Without its .exe, as Windows' command line takes it.
+        if VFS.stat(&path).is_none() {
+            let exe = alloc::format!("{}.exe", path);
+            if VFS.stat(&exe).is_some_and(|s| !s.is_dir) {
+                path = exe;
+            }
+        }
+        match VFS.stat(&path) {
+            None => self.history.push(alloc::format!("  {}: no such file", path)),
+            Some(s) if s.is_dir => self.history.push(alloc::format!("  {} is a folder (LS {} lists it)", path, path)),
+            Some(_) if crate::gui::open_with::is_program(&path) => self.run_program(&path, args, None),
+            Some(_) => {
+                let name = String::from(path.rsplit('/').next().unwrap_or(&path));
+                self.history.push(alloc::format!("  opening {}", path));
+                open_file_absolute(&path, &name);
+            }
         }
     }
 
@@ -4731,8 +4757,13 @@ impl TerminalEmulator {
                             rest = String::from(rest[word.len()..].trim());
                         }
                     }
-                    let (path, args) = rest.split_once(' ').unwrap_or((rest.as_str(), ""));
-                    self.run_program(&path.to_ascii_lowercase(), args.trim(), mode);
+                    let (path, args) = command_line::split_first(&rest);
+                    self.run_program(&path.to_ascii_lowercase(), args, mode);
+                } else if command_line::is_path(command_line::split_first(&cmd).0) {
+                    let (path, args) = command_line::split_first(&cmd);
+                    self.open_typed(path, args);
+                } else if first == "HELP" {
+                    self.history.extend(command_line::help(self.grid_size().0));
                 } else {
                     crate::task::terminal::execute_command_pub(&cmd, &mut self.history);
                 }
@@ -4880,7 +4911,7 @@ impl TerminalEmulator {
     }
 
     /// Tab: complete the word before the cursor. The first word is a
-    /// command; any other a path (from `/` if it has none, as the commands
+    /// command, unless it has a slash; any other a path (from `/` if it has none, as the commands
     /// read it). One match is filled in; several fill in what they share,
     /// and if that adds nothing they are listed.
     fn complete(&mut self) {
@@ -4893,7 +4924,7 @@ impl TerminalEmulator {
 
         // (completion, is a folder)
         let mut found: Vec<(String, bool)> = Vec::new();
-        if first_word {
+        if first_word && !command_line::is_path(&word) {
             if word.is_empty() { return; }
             // In the case typed: "ls" completes to lower case.
             let lower = word.chars().all(|c| !c.is_ascii_uppercase());

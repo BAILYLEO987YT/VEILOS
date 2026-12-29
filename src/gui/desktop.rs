@@ -2315,6 +2315,13 @@ pub fn notify(cat: NotifCategory, title: &str, body: &str) -> u64 {
     NOTIF_SYS.lock().push(cat, title, body, now)
 }
 
+/// Show a notification without keeping it: for what the user just did and
+/// can see happen, which is no news in the notification centre.
+pub fn notify_passing(cat: NotifCategory, title: &str, body: &str) -> u64 {
+    let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+    NOTIF_SYS.lock().push_with(cat, title, body, now, false)
+}
+
 // =====================================================================
 // -----| Context Menu |-----
 // =====================================================================
