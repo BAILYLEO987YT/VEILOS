@@ -12,6 +12,7 @@
 //! size=25000000            bytes to download
 //! unpacked=46000000        and unpacked
 //! sha256=<hex>             of the file
+//! channel=test             only in a test build's, which nobody gets unasked
 //! ```
 //!
 //! VEILOS-update.sig, once the owner has made a release key (off until then:
@@ -42,6 +43,8 @@ pub struct Manifest {
     pub size: u64,
     pub unpacked: u64,
     pub sha256: [u8; 32],
+    /// A test build, not a release.
+    pub test: bool,
 }
 
 pub fn hex(b: &[u8]) -> String {
@@ -84,6 +87,11 @@ impl Manifest {
             size: num("size")?,
             unpacked: num("unpacked")?,
             sha256: unhex(get("sha256")?).ok_or("the release's sha256 isn't one")?,
+            test: match field(text, "channel") {
+                None => false,
+                Some("test") => true,
+                Some(c) => return Err(format!("the release is of a kind this VEILOS doesn't know ({})", c)),
+            },
         };
         let plain = |s: &str, extra: &str| !s.is_empty() && s.len() <= 80 && s.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c));
         if !plain(&m.commit, "") || m.commit.len() > 20 || !plain(&m.date, "-") || !plain(&m.file, "-._") {

@@ -82,6 +82,23 @@ pub fn change(f: impl FnOnce(&mut Record)) -> Result<Record, String> {
     }
 }
 
+/// `dst` has a copy of this disk's boot partition, but not of what takes a
+/// test build back (install.rs leaves DIR out): there the test build is simply
+/// the one that works.
+pub fn settle_copy(dst: &Disk) -> Result<(), String> {
+    // A BIOS disk has no record.
+    let Ok((_, at)) = place() else { return Ok(()) };
+    let (mut r, which) = read_at(dst, &at)?;
+    if r.trial.is_none() {
+        return Ok(());
+    }
+    r = Record { seq: r.seq.wrapping_add(1), good: r.trial, trial: super::Name::NONE, tries: 0, result: super::record::RESULT_NONE };
+    if !dst.write_through(at[1 - which], &r.sector()) || read_at(dst, &at)?.0 != r {
+        return Err("the copy's boot record can't be written".into());
+    }
+    Ok(())
+}
+
 pub fn dir(slot: &str) -> String {
     format!("{}/{}", SLOTS, slot)
 }

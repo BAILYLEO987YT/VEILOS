@@ -15,6 +15,9 @@
 //! /boot/<commit>/        the new kernel and its loader
 //! ```
 //!
+//! While the build before a test build is kept, its plan and old/ stay, and
+//! the next update uses /var/update/2/ in the same way (`Area`).
+//!
 //! What is replaced is what UPDATE <disk> replaces (install::mode_for):
 //! /etc, /home, /var, /tmp, /net and /config.vsh only get files they lack.
 //! Files the new build no longer has are removed only if the last online
@@ -38,9 +41,29 @@ use crate::sys::install::{mode_for, Mode, RETIRED};
 
 pub type Hash = [u8; 32];
 
-const PLAN: &str = "/var/update/plan";
-const NEW: &str = "/var/update/new";
-const OLD: &str = "/var/update/old";
+/// Where an update's files are: /var/update, or (1) /var/update/2.
+#[derive(Clone, Copy)]
+pub struct Area(pub u8);
+
+impl Area {
+    fn at(self, name: &str) -> String {
+        format!("{}/{}{}", DIR, if self.0 == 0 { "" } else { "2/" }, name)
+    }
+    fn plan(self) -> String {
+        self.at("plan")
+    }
+    fn new(self) -> String {
+        self.at("new")
+    }
+    fn old(self) -> String {
+        self.at("old")
+    }
+    /// SHIPPED as it was before a test build that can be taken back.
+    fn shipped_before(self) -> String {
+        self.at("old/shipped")
+    }
+}
+
 /// The list of the files the last online update brought.
 const SHIPPED: &str = "/var/update/shipped";
 const LIST: &str = "files.txt";
@@ -147,8 +170,8 @@ fn plan_text(plan: &[Step]) -> String {
     t
 }
 
-fn load_plan(hash: &Hash) -> Result<Vec<Step>, String> {
-    let bytes = read_checked(PLAN, hash)?;
+fn load_plan(area: Area, hash: &Hash) -> Result<Vec<Step>, String> {
+    let bytes = read_checked(&area.plan(), hash)?;
     let text = core::str::from_utf8(&bytes).map_err(|_| "the update's plan is damaged")?;
     text.lines().map(|l| {
         let mut f = l.splitn(4, ' ');
@@ -195,7 +218,7 @@ impl Source for Package {
 
 /// Unpack the package (its own hash checked already) and make backups.
 /// Changes nothing installed. The plan's hash.
-pub fn prepare(package: &str, slot: &str, stop: &dyn Fn() -> bool, progress: &dyn Fn(u64, u64)) -> Result<Hash, String> {
+pub fn prepare(area: Area, package: &str, slot: &str, stop: &dyn Fn() -> bool, progress: &dyn Fn(u64, u64)) -> Result<Hash, String> {
     let src = Package(VFS.open(package).map_err(|e| why("opening", package, e))?);
     let bad = |e: crate::sys::archive::Error| format!("the update's package can't be read ({:?})", e);
     let zip = Archive::open(&src).map_err(bad)?;
@@ -225,7 +248,8 @@ pub fn prepare(package: &str, slot: &str, stop: &dyn Fn() -> bool, progress: &dy
     let files = parse_list(&list_text).ok_or("the update's list of files can't be read")?;
     let total: u64 = files.iter().map(|f| f.1).sum();
 
-    for d in [NEW, OLD, &bootslot::dir(slot)] {
+    let (new, old) = (area.new(), area.old());
+    for d in [&new, &old, &bootslot::dir(slot)] {
         remove_tree(d);
         make_dirs(&format!("{}/x", d))?;
     }
@@ -289,9 +313,9 @@ pub fn prepare(package: &str, slot: &str, stop: &dyn Fn() -> bool, progress: &dy
             None => Do::Add,
         };
         let n = plan.len();
-        to_file(name, hash, *size, &format!("{}/{}", NEW, n))?;
+        to_file(name, hash, *size, &format!("{}/{}", new, n))?;
         if let Some(h) = now {
-            back_up(&path, &h, n)?;
+            back_up(&old, &path, &h, n)?;
         }
         plan.push(Step { what, old: now.unwrap_or_default(), new: *hash, path });
     }
@@ -305,7 +329,7 @@ pub fn prepare(package: &str, slot: &str, stop: &dyn Fn() -> bool, progress: &dy
         if mode(&path) != Mode::Replace || files.iter().any(|f| f.2.eq_ignore_ascii_case(&name)) || hash_of(&path)? != Some(hash) {
             continue;
         }
-        back_up(&path, &hash, plan.len())?;
+        back_up(&old, &path, &hash, plan.len())?;
         plan.push(Step { what: Do::Remove, old: hash, new: [0; 32], path });
     }
     // And what no version ships any more, wherever this disk got it.
@@ -315,12 +339,12 @@ pub fn prepare(package: &str, slot: &str, stop: &dyn Fn() -> bool, progress: &dy
         if in_update || hash_of(path).ok().flatten() != Some(hash) {
             continue;
         }
-        back_up(path, &hash, plan.len())?;
+        back_up(&old, path, &hash, plan.len())?;
         plan.push(Step { what: Do::Remove, old: hash, new: [0; 32], path: path.into() });
     }
     let text = plan_text(&plan);
-    VFS.write_file(&format!("{}/shipped", NEW), list_text.as_bytes()).map_err(|e| why("writing", NEW, e))?;
-    VFS.write_file(PLAN, text.as_bytes()).map_err(|e| why("writing", PLAN, e))?;
+    VFS.write_file(&format!("{}/shipped", new), list_text.as_bytes()).map_err(|e| why("writing", &new, e))?;
+    VFS.write_file(&area.plan(), text.as_bytes()).map_err(|e| why("writing", &area.plan(), e))?;
     if !crate::fs::block::flush_all() {
         return Err("the disk didn't confirm a write".into());
     }
@@ -328,8 +352,8 @@ pub fn prepare(package: &str, slot: &str, stop: &dyn Fn() -> bool, progress: &dy
     Ok(Sha256::digest(text.as_bytes()).into())
 }
 
-fn back_up(path: &str, hash: &Hash, n: usize) -> Result<(), String> {
-    let copy = format!("{}/{}", OLD, n);
+fn back_up(old: &str, path: &str, hash: &Hash, n: usize) -> Result<(), String> {
+    let copy = format!("{}/{}", old, n);
     let data = read_checked(path, hash)?;
     VFS.write_file(&copy, &data).map_err(|e| why("writing", &copy, e))?;
     if hash_of(&copy)? != Some(*hash) {
@@ -341,22 +365,23 @@ fn back_up(path: &str, hash: &Hash, n: usize) -> Result<(), String> {
 // -----| apply and roll back |-----
 
 /// Put the new files in place. Can be run again after being stopped.
-pub fn apply(plan: &Hash) -> Result<usize, String> {
-    let plan = load_plan(plan)?;
+pub fn apply(area: Area, plan: &Hash) -> Result<usize, String> {
+    let plan = load_plan(area, plan)?;
+    let (new_dir, old_dir) = (area.new(), area.old());
     // Look at everything before touching anything: a file changed since
     // `prepare` has no backup.
     let mut largest = 0;
     for (n, s) in plan.iter().enumerate() {
         let now = hash_of(&s.path)?;
         let known = match s.what {
-            Do::Replace => now.is_none() || now == Some(s.old) || now == Some(s.new) || hash_of(&format!("{}/{}", OLD, n))? == Some(s.old),
+            Do::Replace => now.is_none() || now == Some(s.old) || now == Some(s.new) || hash_of(&format!("{}/{}", old_dir, n))? == Some(s.old),
             Do::Add | Do::Remove => true,
         };
         if !known {
             return Err(format!("the backup of {} is damaged", s.path));
         }
         if s.what != Do::Remove {
-            let new = format!("{}/{}", NEW, n);
+            let new = format!("{}/{}", new_dir, n);
             if hash_of(&new)? != Some(s.new) {
                 return Err(format!("the new {} is damaged on the disk", s.path));
             }
@@ -380,7 +405,7 @@ pub fn apply(plan: &Hash) -> Result<usize, String> {
                 if now == Some(s.new) || (now.is_some() && mode(&s.path) == Mode::MissingOnly) {
                     continue;
                 }
-                let data = read_checked(&format!("{}/{}", NEW, n), &s.new)?;
+                let data = read_checked(&format!("{}/{}", new_dir, n), &s.new)?;
                 make_dirs(&s.path)?;
                 VFS.write_file(&s.path, &data).map_err(|e| why("writing", &s.path, e))?;
             }
@@ -399,10 +424,11 @@ pub fn apply(plan: &Hash) -> Result<usize, String> {
 
 /// Put the old files back. Goes on past a file it can't, and says which.
 /// Can be run again.
-pub fn roll_back(plan: &Hash) -> Result<usize, String> {
-    let plan = load_plan(plan)?;
+pub fn roll_back(area: Area, plan: &Hash) -> Result<usize, String> {
+    let plan = load_plan(area, plan)?;
+    let old_dir = area.old();
     // The new files aren't needed any more, and their room may be.
-    remove_tree(NEW);
+    remove_tree(&area.new());
     let mut wrong = Vec::new();
     let mut count = 0;
     for (n, s) in plan.iter().enumerate() {
@@ -420,7 +446,7 @@ pub fn roll_back(plan: &Hash) -> Result<usize, String> {
                     if now == Some(s.old) {
                         return Ok(false);
                     }
-                    let data = read_checked(&format!("{}/{}", OLD, n), &s.old)?;
+                    let data = read_checked(&format!("{}/{}", old_dir, n), &s.old)?;
                     if VFS.write_file(&s.path, &data).is_err() {
                         // No room for both: what's there is wrong anyway,
                         // and the backup stays until all is done.
@@ -452,19 +478,59 @@ pub fn roll_back(plan: &Hash) -> Result<usize, String> {
 }
 
 /// The new build works: keep its list for the next update.
-pub fn keep_list() {
-    if let Ok(b) = VFS.read_file(&format!("{}/shipped", NEW)) {
+pub fn keep_list(area: Area) {
+    if let Ok(b) = VFS.read_file(&format!("{}/shipped", area.new())) {
         let _ = VFS.write_file(SHIPPED, &b);
     }
 }
 
-/// Everything an update left but its state and the list of its files.
-pub fn clear() {
-    remove_tree(NEW);
-    remove_tree(OLD);
-    for f in [PLAN, super::PACKAGE] {
-        if VFS.stat(f).is_some() {
-            let _ = VFS.delete_file(f);
+/// Before `keep_list`, for a build that can be taken back: the list as it is
+/// (empty: there is none).
+pub fn save_list(area: Area) -> Result<(), String> {
+    let (list, to) = (VFS.read_file(SHIPPED).unwrap_or_default(), area.shipped_before());
+    VFS.write_file(&to, &list).map_err(|e| why("writing", &to, e))
+}
+
+/// A build was taken back: the list from before it.
+pub fn restore_list(area: Area) {
+    match VFS.read_file(&area.shipped_before()) {
+        Ok(b) if !b.is_empty() => {
+            let _ = VFS.write_file(SHIPPED, &b);
         }
+        Ok(_) if VFS.stat(SHIPPED).is_some() => {
+            let _ = VFS.delete_file(SHIPPED);
+        }
+        _ => {}
+    }
+}
+
+/// What isn't needed once the new build is in place: all but what takes it
+/// back.
+pub fn clear_new(area: Area) {
+    remove_tree(&area.new());
+    remove_package();
+}
+
+/// Everything an update left but its state and the list of its files.
+pub fn clear(area: Area) {
+    remove_area(area);
+    remove_package();
+}
+
+/// The same, but for the package: that may be another update's.
+pub fn remove_area(area: Area) {
+    remove_tree(&area.new());
+    remove_tree(&area.old());
+    if VFS.stat(&area.plan()).is_some() {
+        let _ = VFS.delete_file(&area.plan());
+    }
+    if area.0 != 0 {
+        remove_tree(area.at("").trim_end_matches('/'));
+    }
+}
+
+fn remove_package() {
+    if VFS.stat(super::PACKAGE).is_some() {
+        let _ = VFS.delete_file(super::PACKAGE);
     }
 }

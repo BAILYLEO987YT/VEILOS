@@ -12,6 +12,7 @@ on:
       - tools/update_test/**
       - tools/release_key.py
       - tools/mkupdate.py
+      - src/sys/recovery/**
       - .github/workflows/update-test.yml
   workflow_dispatch:
 
@@ -62,6 +63,10 @@ jobs:
             builds: old
           - scenario: signed
             builds: old signed signed2
+          - scenario: tests
+            builds: signed test test2
+          - scenario: back
+            builds: signed test
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

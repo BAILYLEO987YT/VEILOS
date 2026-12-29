@@ -82,6 +82,8 @@ var UPDATE_1: string       = "";
 var UPDATE_2: string       = "";
 var UPDATE_3: string       = "";
 var UPDATE_NEXT: string    = "";
+var UPDATE_TEST: bool      = false;
+var UPDATE_BACK: string    = "";
 // And what there is of a browser.
 var BROWSER_1: string      = "";
 var BROWSER_2: string      = "";
@@ -345,6 +347,10 @@ var UpdateBtn:        element.button = { ...SettingsButton, visible: S_ADMIN and
     label: if(UPDATE_NEXT == "download", "Download", if(UPDATE_NEXT == "install", "Install at next start", if(UPDATE_NEXT == "restart", "Restart now...", if(UPDATE_NEXT == "stop", "Stop", "Look for updates")))),
     on_click: settings_update_step };
 var UpdateCancelBtn:  element.button = { ...SettingsButton, label: "Cancel", visible: S_ADMIN and (UPDATE_NEXT == "install" or UPDATE_NEXT == "restart"), on_click: settings_update_cancel };
+// Test builds, and the way back from one.
+var UpdateTestText:   element.label  = { ...SettingsText, text: if(UPDATE_TEST, "Test builds: on (newer, less tested)", "Test builds: off") };
+var UpdateTestBtn:    element.button = { ...SettingsButton, visible: S_ADMIN, label: if(UPDATE_TEST, "Turn off", "Turn on"), on_click: settings_update_test };
+var UpdateBackBtn:    element.button = { ...SettingsButton, visible: S_ADMIN and UPDATE_BACK != "", label: "Go back to {UPDATE_BACK}", on_click: settings_update_back };
 // Get one, or a newer version (sys/browser).
 var BrowserBtn:       element.button = { ...SettingsButton, label: "Browser...", on_click: { browser_dialog(); } };
 // For this one start (sys/recovery): nothing on the disk changes.
@@ -436,6 +442,12 @@ function settings_update_step(btn) {
 }
 function settings_update_cancel(btn) {
     update_step("cancel");
+}
+function settings_update_test(btn) {
+    update_step(if(UPDATE_TEST, "test-off", "test-on"));
+}
+function settings_update_back(btn) {
+    update_step("back");
 }
 
 // Default apps: the user's choices (Open with..., Always), each with
@@ -866,6 +878,10 @@ function settings_build(parent) {
     add element.label(UpdateText1, parent: sys);
     add element.label(UpdateText2, parent: sys);
     add element.label(UpdateText3, parent: sys);
+    var tb: element_ref = add element.row(SettingsRow, parent: sys);
+    add element.label(UpdateTestText, parent: tb);
+    add element.button(UpdateTestBtn, parent: tb);
+    add element.button(UpdateBackBtn, parent: tb);
     var br: element_ref = add element.row(SettingsRow, parent: sys);
     add element.label(BrowserText1, parent: br);
     add element.button(BrowserBtn, parent: br);
