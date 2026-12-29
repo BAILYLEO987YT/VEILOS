@@ -248,6 +248,28 @@ impl Win {
         own.unwrap_or_else(|| crate::gui::gui_toolkit::ACTIVE_THEME.lock().palette)
     }
 
+    /// A key of THEME, as the window's scripts see it.
+    fn theme(&self, key: &str) -> Option<VValue> {
+        match self.win.ui.lock().interp.get_global("THEME") {
+            Some(VValue::Object(o)) => o.get(key).cloned(),
+            _ => None,
+        }
+    }
+
+    pub fn theme_text(&self, key: &str) -> Option<String> {
+        match self.theme(key) {
+            Some(VValue::String(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn theme_int(&self, key: &str) -> Option<i64> {
+        match self.theme(key) {
+            Some(VValue::Integer(n)) => Some(n),
+            _ => None,
+        }
+    }
+
     pub fn redraw(&self) {
         DIRTY.store(true, Ordering::Release);
     }

@@ -5787,7 +5787,7 @@ pub fn clipboard_viewer_slot_for_window(id: u32) -> Option<usize> {
 // =====================================================================
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum MeshButton {
+pub enum MeshButton {
     Scan,
     Pair,
     Disconnect,
@@ -5865,7 +5865,7 @@ impl MeshManagerState {
         })
     }
 
-    fn press(&mut self, b: MeshButton) {
+    pub fn press(&mut self, b: MeshButton) {
         use crate::net::distributed::NODE_MESH;
         use crate::sched::scheduler::OffloadPolicy;
         if matches!(b, MeshButton::Role(_) | MeshButton::Share | MeshButton::Gain | MeshButton::Sleep) {
@@ -6087,6 +6087,10 @@ pub static MESH_MANAGER_POOL: [Mutex<MeshManagerState>; MAX_MESH_MANAGERS] = [
 ];
 
 pub fn open_mesh_manager(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
+    // The map (mesh_manager.rs); this plain window when it can't be made.
+    if let Some(id) = crate::userland::mesh_manager::open() {
+        return Some((id, usize::MAX));
+    }
     let id = DESKTOP_WM.lock().open_cascaded("mesh", "Mesh Manager", x, y, w, h, z);
     let live_ids: alloc::vec::Vec<u32> = {
         let wm = DESKTOP_WM.lock();

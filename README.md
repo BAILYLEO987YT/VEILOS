@@ -97,6 +97,8 @@ The kernel targets `x86_64-unknown-none` with `build-std`, linked in the top 2 G
 
 To test the mesh/cluster networking, [`run_dual.ps1`](run_dual.ps1) starts two VEILOS VMs connected by a socket network (Windows PowerShell). Mesh nodes only work with nodes they're paired with: `MESH PAIR peerN` in the terminal (or Pair in the mesh manager) shows the same code on both machines, and once both people confirm, DFS and remote exec between them are authenticated and encrypted (Noise); `PEERS` shows which nodes are paired. A paired node's DFS only reaches the other's `/mesh` folder (`DFSGET peer1 /notes.txt` reads its `/mesh/notes.txt`), and paired nodes keep that folder the same: a file saved in `/mesh` on one appears on the others (`MESH SYNC` shows how it stands). A native app with the `mesh` ability can send work to paired nodes that accept it (a Compute or Delegate node, not a Tenant) when `MESH_OFFLOAD_POLICY` is `always`, or under `ask` once someone at the machine runs `MESH ALLOW <app id>` (for that boot); `MESH JOBS` shows the jobs going out and the kernels running here.
 
+The Mesh Manager draws the mesh as a map: the Controller, the Hubs under it (a Hub is the controller of a smaller group), and the other PCs under a Hub or the Controller. Drag a PC onto a Hub to put it under it (or `MESH LINK <hub> <node>`). This arranges the mesh; it doesn't change which PC work is sent to. Its look is `/system/apps/mesh/ui.vsh`, which says how to restyle it. `python3 tools/mesh_test/run.py target/x86_64-unknown-none/debug/veilos-bios.img OUTDIR` (Linux) starts six PCs, five of them paired, and moves one under a Hub from the map.
+
 ### Trying a change on a real PC
 
 > [!WARNING]
