@@ -2,7 +2,8 @@
 releases on GitHub, small made-up packages signed with a key of this run's,
 and a person who uses "Get a browser".
 
-The packages hold VEILOS's own notepad under Brave's name. `get-browser-brave`
+The packages hold one of VEILOS's test programs, a window (hang1.exe,
+win32/tests/w39), under Brave's name. `get-browser-brave`
 serves the real one, with Brave's own signature (tools/rig/brave), and VEILOS
 checks it with the keys it's built with. Nothing here needs the internet.
 """
@@ -174,11 +175,8 @@ class Site:
 def package(version, home, large=12 << 20):
     path = os.path.join(home, "package")
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-        with open(os.path.join(REPO, "storage", "notepad.exe"), "rb") as f:
+        with open(os.path.join(REPO, "storage", "tests", "hang1.exe"), "rb") as f:
             z.writestr("brave.exe", f.read())
-        # (It ends at once without its texts.)
-        with open(os.path.join(REPO, "storage", "en-US", "notepad.exe.mui"), "rb") as f:
-            z.writestr("en-US/brave.exe.mui", f.read())
         z.writestr("%s/version.txt" % version, version)
         # Half of it can't be packed, so that it takes a while.
         z.writestr("%s/large.bin" % version, random.Random(version).randbytes(large) + bytes(large))
@@ -213,16 +211,22 @@ class Person:
         time.sleep(10)
         rows = self.hands.picture("desktop")
         self.width, self.height = len(rows[0]), len(rows)
+        # Start's entry for it: the menu ends above the taskbar, and each
+        # entry is 32 high.
+        with open(os.path.join(REPO, "storage", "SHELL.VSH"), encoding="utf-8") as f:
+            entries = re.findall(r"^ *add element\.button\((Menu\w+), +parent: menu_ref\)", f.read(), re.M)
+        below = len(entries) - 1 - entries.index("MenuBrowser")
+        self.entry = (100, self.height - 64 - 32 * below)
 
     def start_entry(self):
         """The Start menu's second entry (storage/SHELL.VSH), the menu open."""
-        self.hands.click(100, self.height - 480)
+        self.hands.click(*self.entry)
 
     def dialog(self):
         """The browser's dialog, once there is a browser: a right click."""
         self.hands.key("meta_l")
         time.sleep(2)
-        self.hands.click(100, self.height - 480, "right")
+        self.hands.click(*self.entry, "right")
         time.sleep(2)
 
     def reset(self):
