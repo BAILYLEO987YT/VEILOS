@@ -3283,10 +3283,10 @@ pub fn poll_input() {
         }
     }
 
-    let (mx, my, wheel) = {
+    let (mx, my, wheel, scroll) = {
         let mut state = crate::task::mouse::MOUSE_STATE.lock();
         state.catch_up();
-        (state.x as usize, state.y as usize, core::mem::replace(&mut state.wheel, 0))
+        (state.x as usize, state.y as usize, core::mem::take(&mut state.wheel), core::mem::take(&mut state.scroll))
     };
     // A press since the last poll is a press now, even if the button is up
     // again already (a click shorter than one turn of the loop) or the
@@ -3297,9 +3297,9 @@ pub fn poll_input() {
     // Windows programs' windows follow the pointer themselves.
     // The notification centre's list, or the volume flyout, if the pointer
     // is over it.
-    let wheel = if crate::gui::notif_center::wheel(mx as i32, my as i32, wheel)
-        || crate::gui::flyout::wheel(mx as i32, my as i32, wheel) { 0 } else { wheel };
-    crate::nt::user::mouse_tick(mx as i32, my as i32, mb, rmb, wheel);
+    let (wheel, scroll) = if crate::gui::notif_center::wheel(mx as i32, my as i32, wheel)
+        || crate::gui::flyout::wheel(mx as i32, my as i32, wheel) { (0, 0) } else { (wheel, scroll) };
+    crate::nt::user::mouse_tick(mx as i32, my as i32, mb, rmb, wheel, scroll);
     // Native apps' windows (native/ui.rs): hover, and a held press's moves
     // and release, before anything below can return.
     crate::native::ui::pointer_tick(mx as i32, my as i32, held_l);

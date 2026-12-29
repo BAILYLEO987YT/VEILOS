@@ -16,6 +16,10 @@ pub struct MouseState {
     pub dy: i32,
     /// Wheel notches not yet delivered (positive: towards the user).
     pub wheel: i32,
+    /// The same, in 120ths of a notch: a touchpad scrolls by less than one.
+    /// What of it doesn't make a notch in `wheel` yet is in `part`.
+    pub scroll: i32,
+    part: i32,
     /// Who was last told where the pointer is (`tell`), and when.
     told: (u32, u64),
     /// The movement since (logical pixels), wherever the pointer could go.
@@ -49,7 +53,12 @@ impl MouseState {
     /// Do what the reports so far say.
     pub fn catch_up(&mut self) {
         let (dx, dy) = (PENDING_DX.swap(0, Ordering::Relaxed), PENDING_DY.swap(0, Ordering::Relaxed));
-        self.wheel += PENDING_WHEEL.swap(0, Ordering::Relaxed);
+        let notches = PENDING_WHEEL.swap(0, Ordering::Relaxed);
+        let fine = PENDING_SCROLL.swap(0, Ordering::Relaxed);
+        self.scroll += notches * 120 + fine;
+        self.part += fine;
+        self.wheel += notches + self.part / 120;
+        self.part %= 120;
         if (dx, dy) != (0, 0) {
             let (dx, dy) = to_logical(dx, dy);
             self.moved(dx, dy);
@@ -110,6 +119,8 @@ pub static MOUSE_STATE: Mutex<MouseState> = Mutex::new(MouseState {
     dx: 0,
     dy: 0,
     wheel: 0,
+    scroll: 0,
+    part: 0,
     told: (0, 0),
     since: (0, 0),
     at_move: (0, 0, (0, 0)),
@@ -152,6 +163,8 @@ pub fn presses() -> (u32, u32) {
 /// Bytes in a packet: 3, or 4 once the mouse says it has a wheel.
 static PACKET_SIZE: AtomicUsize = AtomicUsize::new(3);
 static PENDING_WHEEL: AtomicI32 = AtomicI32::new(0);
+/// A touchpad's scrolling, in 120ths of a notch.
+static PENDING_SCROLL: AtomicI32 = AtomicI32::new(0);
 /// Set after S3: the 8042 and the mouse lost their setup (sys/sleep.rs).
 static REINIT: AtomicBool = AtomicBool::new(false);
 
@@ -279,6 +292,17 @@ pub fn add_motion(dx: i32, dy: i32, left: bool, right: bool, wheel: i32) {
     }
     note_buttons(left, right);
     report(dx, dy, left, right, wheel);
+}
+
+/// Two fingers scroll on a touchpad (drivers::touchpad): 120ths of a wheel's
+/// notch, towards the user positive.
+pub fn add_scroll(scroll: i32) {
+    PENDING_SCROLL.fetch_add(scroll, Ordering::Relaxed);
+}
+
+/// Set the PS/2 mouse up again: the touchpad behind it was used otherwise.
+pub fn start_again() {
+    REINIT.store(true, Ordering::Release);
 }
 
 /// A mouse's report (mouse counts, screen directions), from an interrupt:

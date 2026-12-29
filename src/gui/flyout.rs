@@ -198,8 +198,11 @@ pub fn pointer_drag(x: i32, held: bool) -> bool {
 /// down, as apps::scroll_pointer takes it). True if it was over a flyout.
 pub fn wheel(x: i32, y: i32, delta: i32) -> bool {
     let Some(f) = open_now() else { return false };
-    if delta == 0 || !rect(f).contains(x, y) {
+    if !rect(f).contains(x, y) {
         return false;
+    }
+    if delta == 0 {
+        return true;
     }
     if f == Flyout::Volume {
         set_volume(crate::drivers::audio::get_volume() as i32 - delta * STEP);

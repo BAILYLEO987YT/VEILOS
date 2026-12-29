@@ -100,8 +100,29 @@ The tray shows the charge (a click: time left, charger, brightness), `BATTERY` a
 work in the terminal, 10% left gives a warning, and `GetSystemPowerStatus` tells Windows programs.
 Closing the lid locks the desktop and turns the light off; it doesn't sleep.
 
-Not done: `Load`/`LoadTable`, the I2C touchpad (HID over I2C, for gestures; it works as a PS/2
-mouse meanwhile), and the ACPI interrupt.
+Not done: `Load`/`LoadTable`, and the ACPI interrupt.
+
+### The laptop's touchpad
+
+Since 2026-12-29. Firmware makes a touchpad look like a PS/2 mouse, which has no scrolling, until
+somebody talks to it over I2C (`src/drivers/touchpad/`). `firmware.rs` finds it in the ACPI tables
+(`PNP0C50`: its address from `_CRS`, its HID descriptor's register from `_DSM`, the controller above
+it), `i2c.rs` drives Intel's I2C controller (Synopsys DesignWare; the chipsets whose clock is known:
+100 and 200 series mobile, Cannon Point, Comet Lake), `device.rs` speaks HID over I2C and switches the
+touchpad to Windows' Precision Touchpad reports, and `gestures.rs` makes them a pointer, taps (two
+fingers: the right button), dragging after a tap, and two-finger scrolling, in which the page goes
+with the fingers. If any of it fails, the reason is in the log (`[TOUCHPAD]`) and the touchpad is the
+PS/2 mouse it was; recovery can turn the driver off for good.
+
+Two things the hardware asks for. The Dell's firmware gives the controller's BAR0 no address, so
+`pci::give_address` finds it a page beside bus 0's other registers. And the touchpad's interrupt goes
+through the chipset's GPIO pins, for which there's no driver, so a thread asks it every 10 ms while
+it's touched and every 40 ms otherwise.
+
+The host tests run all but the thread against a made-up controller and touchpad
+(`tools/hosttests/tests/touchpad.rs`), and fuzz what a touchpad may say (`touchpad`). QEMU has no such
+controller. Not yet tried on the laptop. Not done: gestures with three fingers, pinching, sideways
+scrolling, and controllers that firmware hides from PCI.
 
 ### Heat, and fans the firmware leaves to the OS
 

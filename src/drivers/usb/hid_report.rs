@@ -3,8 +3,8 @@
 // =============================================================================
 //
 // A HID device describes its own reports: which bits are a button, a movement
-// or the wheel (HID 1.11, 6.2.2). `parse` lists those fields and `Mouse` picks
-// a mouse's out of them.
+// or the wheel (HID 1.11, 6.2.2). `Descriptor` lists those fields and `Mouse` picks
+// a mouse's out of them (drivers::touchpad a touchpad's).
 //
 // A mouse has to be read this way for its wheel: the boot protocol's mouse
 // report is three bytes, buttons and movement (HID 1.11, appendix B.2), and
@@ -43,6 +43,10 @@ pub struct Field {
     pub usage: u16,
     pub min: i32,
     pub max: i32,
+    /// The same range in the world, and its unit: 0 to 0 if it isn't said.
+    phys: (i32, i32),
+    unit: u32,
+    exponent: i32,
     /// A change, not a position.
     pub relative: bool,
     /// The outermost collection it's in, counted from 0, and that one's usage
@@ -51,6 +55,19 @@ pub struct Field {
 }
 
 impl Field {
+    /// How long the whole range is, in micrometres; None if it isn't a length.
+    pub fn size_um(&self) -> Option<i64> {
+        // Centimetres, or inches; the exponent of ten is a signed half byte.
+        let one = match self.unit {
+            0x11 => 10_000,
+            0x13 => 25_400,
+            _ => return None,
+        };
+        let v = (self.phys.1 as i64 - self.phys.0 as i64).checked_mul(one)?;
+        let ten = 10i64.checked_pow(self.exponent.unsigned_abs())?;
+        if self.exponent < 0 { Some(v / ten) } else { v.checked_mul(ten) }
+    }
+
     /// The value in `data`, a report without its number; None if it's cut short.
     pub fn get(&self, data: &[u8]) -> Option<i32> {
         if self.bits == 0 || self.bits > 32 || (self.at + self.bits) as usize > data.len() * 8 {
@@ -75,19 +92,40 @@ struct Global {
     page: u16,
     min: i32,
     max: i32,
+    phys: (i32, i32),
+    unit: u32,
+    exponent: i32,
     size: u32,
     count: u32,
     report: u8,
 }
 
-/// Every variable input and feature field of a report descriptor. Arrays
-/// (a keyboard's list of keys) and padding take up room, but aren't listed.
-pub fn parse(desc: &[u8]) -> Vec<Field> {
+/// A report descriptor, read. Arrays (a keyboard's list of keys) and padding
+/// take up room, but aren't among the fields.
+#[derive(Clone, Debug, Default)]
+pub struct Descriptor {
+    pub fields: Vec<Field>,
+    /// Each report's length in bits.
+    lengths: Vec<(Kind, u8, u32)>,
+}
+
+impl Descriptor {
+    pub fn parse(desc: &[u8]) -> Self {
+        let mut lengths = Vec::new();
+        Descriptor { fields: fields(desc, &mut lengths), lengths }
+    }
+
+    /// How long a report is, in bits, without its number.
+    pub fn bits(&self, kind: Kind, report: u8) -> u32 {
+        self.lengths.iter().find(|l| (l.0, l.1) == (kind, report)).map_or(0, |l| l.2)
+    }
+}
+
+/// `used`: the bits so far in each report.
+fn fields(desc: &[u8], used: &mut Vec<(Kind, u8, u32)>) -> Vec<Field> {
     let mut out: Vec<Field> = Vec::new();
     let mut g = Global::default();
     let mut stack: Vec<Global> = Vec::new();
-    // Bits so far in each (kind, report).
-    let mut used: Vec<(Kind, u8, u32)> = Vec::new();
     let mut usages: Vec<u32> = Vec::new();
     let mut usage_min = 0u32;
     let mut depth = 0u32;
@@ -121,6 +159,10 @@ pub fn parse(desc: &[u8]) -> Vec<Field> {
             0x14 => g.min = s,
             // Not negative above a minimum that isn't: 25 FF is then 255.
             0x24 => g.max = if g.min >= 0 { u.min(i32::MAX as u32) as i32 } else { s },
+            0x34 => g.phys.0 = s,
+            0x44 => g.phys.1 = if g.phys.0 >= 0 { u.min(i32::MAX as u32) as i32 } else { s },
+            0x54 => g.exponent = (u as i32 & 0xF ^ 8) - 8,
+            0x64 => g.unit = u,
             0x74 => g.size = u,
             0x84 => g.report = u as u8,
             0x94 => g.count = u,
@@ -171,7 +213,7 @@ pub fn parse(desc: &[u8]) -> Vec<Field> {
                         out.push(Field {
                             kind, report: g.report, at: start + c * g.size, bits: g.size,
                             page: (usage >> 16) as u16, usage: usage as u16,
-                            min: g.min, max: g.max, relative: u & 4 != 0, application,
+                            min: g.min, max: g.max, phys: g.phys, unit: g.unit, exponent: g.exponent, relative: u & 4 != 0, application,
                         });
                     }
                 }
@@ -206,7 +248,7 @@ pub struct Moved {
 impl Mouse {
     /// None if the descriptor has no movement in the way a mouse has it.
     pub fn from_descriptor(desc: &[u8]) -> Option<Self> {
-        let fields = parse(desc);
+        let fields = Descriptor::parse(desc).fields;
         let input = |f: &&Field| f.kind == Kind::Input;
         let axis = |usage: u16| move |f: &&Field| f.page == PAGE_DESKTOP && f.usage == usage && f.relative && f.bits <= 32;
         let x = *fields.iter().filter(input).find(axis(0x30))?;

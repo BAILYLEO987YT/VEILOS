@@ -919,8 +919,10 @@ fn raw_mouse(before: (bool, bool), left: bool, right: bool, wheel: i32) {
     }
 }
 
-/// Every desktop poll: movement, button releases and the wheel.
-pub fn mouse_tick(x: i32, y: i32, left: bool, right: bool, wheel: i32) {
+/// Every desktop poll: movement, button releases and the wheel, in
+/// notches and in 120ths of one (a touchpad's are less), towards the user
+/// positive.
+pub fn mouse_tick(x: i32, y: i32, left: bool, right: bool, wheel: i32, scroll: i32) {
     // Another program came to the front: the pointer isn't kept in.
     let clipper = CLIPPER.load(Ordering::Acquire);
     if clipper != 0 && in_front().is_some_and(|p| p != clipper) {
@@ -965,11 +967,11 @@ pub fn mouse_tick(x: i32, y: i32, left: bool, right: bool, wheel: i32) {
     if moved && t.capture.is_none() {
         post_move(&win, buttons, x, y);
     }
-    if wheel != 0 {
+    if scroll != 0 {
         // One notch is WHEEL_DELTA (120); forward, away from the user, is
         // positive. lParam carries the window's pixels here; user32 puts the
         // screen position there, having found the child.
-        let delta = (-wheel * 120).clamp(-32768, 32767);
+        let delta = (-scroll).clamp(-32768, 32767);
         post_to(win.tid, win.hwnd as u64, WM_MOUSEWHEEL, ((delta as i16 as u16 as u64) << 16) | buttons, client_lparam(&win, x, y));
     }
 }

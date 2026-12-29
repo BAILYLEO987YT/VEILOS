@@ -94,7 +94,7 @@ pub mod drivers {
             }
         }
     }
-    pub use crate::kernel::{net, usb};
+    pub use crate::kernel::{net, touchpad, usb};
 }
 
 pub mod net {
