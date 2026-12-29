@@ -60,7 +60,8 @@ class Trouble(Exception):
 # -----| the machine |-----
 
 class Vm:
-    def __init__(self, args, name, extra_files):
+    def __init__(self, args, name, extra_files, more=()):
+        """`more`: further arguments for QEMU (tools/thermal_test)."""
         self.name, self.dir = name, os.path.join(args.out, name)
         shutil.rmtree(self.dir, ignore_errors=True)
         os.makedirs(self.dir)
@@ -81,6 +82,11 @@ class Vm:
             adds.append(host + "=" + guest)
         subprocess.run([sys.executable, REPO + "/tools/mkdisk.py", disk, "--size", "1G"] + [a for s in adds for a in ("--add", s)],
                        check=True, stdout=subprocess.DEVNULL)
+        self.more = more
+        self.boot(args)
+
+    def boot(self, args):
+        """Start the machine (again, once it has ended)."""
         self.serial, self.at, self.rest = self.path("serial.log"), 0, ""
         # AF_UNIX paths are short; a relative one always fits.
         self.qemu = subprocess.Popen(
@@ -90,7 +96,7 @@ class Vm:
              "-drive", "id=disk,if=none,format=raw,file=disk.img", "-device", "ahci,id=ahci", "-device", "ide-hd,drive=disk,bus=ahci.0",
              "-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0",
              "-audiodev", "none,id=snd0", "-device", "intel-hda", "-device", "hda-output,audiodev=snd0",
-             "-qmp", "unix:qmp,server=on,wait=off", "-serial", "file:serial.log"],
+             "-qmp", "unix:qmp,server=on,wait=off", "-serial", "file:serial.log", *self.more],
             cwd=self.dir, stdin=subprocess.DEVNULL, stdout=open(self.path("qemu.out"), "w"), stderr=subprocess.STDOUT)
         self.samples, self.heap, self.sock = [], {}, None
         self.said = []  # what programs printed, since run_program

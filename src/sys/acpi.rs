@@ -13,21 +13,28 @@
 //   - reads the lid every second, the charger every 5 s and the battery every
 //     15 s, and at once when a Notify says one changed.
 //
-// All polled, every 100 ms: the ACPI interrupt (SCI) isn't routed. On a PC
-// with none of those devices the thread ends before running any of the
-// firmware's methods.
+// All polled, every 100 ms: the ACPI interrupt (SCI) isn't routed.
+//
+// Any PC, laptop or not, may also have thermal zones (zones.rs), read every
+// 5 or 10 s and at once when a Notify says one changed, and methods to run before
+// and after sleep (`_PTS`, `_WAK`). With only those the thread wakes for the
+// zones alone, or ends: the interpreter stays (FIRMWARE) for sleep. sleep.rs
+// holds it from before `_PTS` to after `_WAK`, so nothing else of the
+// firmware's runs, or is cut short, while the PC goes to sleep. With none of
+// all this, none of the firmware's methods run.
 //
 // The screen's backlight is gfx/backlight.rs's; Fn brightness keys arrive here.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
-use spin::Mutex;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
+use spin::{Mutex, MutexGuard};
 use x86_64::instructions::interrupts::without_interrupts;
 use x86_64::instructions::port::Port;
 
 use super::aml::{self, Error, Host, Interp, NodeId, Object, R};
+use super::zones::{self, Zones};
 
 #[derive(Clone, Debug, Default)]
 pub struct Battery {
@@ -145,8 +152,16 @@ fn fail<T>(s: impl Into<String>) -> R<T> {
     Err(Error(s.into()))
 }
 
+/// The CPU going to sleep, or waking, for which firmware code runs: it must
+/// not be given to other threads, whose devices are stopped. usize::MAX: none.
+static ALONE: AtomicUsize = AtomicUsize::new(usize::MAX);
+
 /// Give the CPU up for about `ms`.
 fn sleep_ms(ms: u64) {
+    if ALONE.load(Ordering::Acquire) == crate::arch::smp::cpu_index() {
+        crate::arch::time::delay_ms(ms);
+        return;
+    }
     let end = crate::arch::time::now_ms() + ms;
     while crate::arch::time::now_ms() < end {
         if !crate::sched::kthread::idle_yield() {
@@ -594,7 +609,9 @@ fn run() -> String {
         a => a,
     };
     let ecam = crate::arch::smp::acpi_table(b"MCFG").map(table).filter(|t| t.len() >= 60).map(|t| (u64_at(t, 44), t[54], t[55]));
-    let stack = crate::sched::kthread::current_stack().map_or(0, |s| s.0);
+    // Held until everything is set up: a sleep asked for meanwhile waits.
+    let mut held = FIRMWARE.lock();
+    let stack = this_stack();
     let machine = Machine { ec: None, ecam, facs: if facs % 64 == 0 { facs } else { 0 }, stack, lines: 0 };
     let mut i = Interp::new(machine);
     let mut tables = alloc::vec![dsdt];
@@ -609,21 +626,119 @@ fn run() -> String {
 
     find_wakers(&mut i);
 
-    // Only a laptop has any of these. Elsewhere, leave the firmware alone.
+    // Only a laptop has any of these.
     let has = |i: &mut Interp<Machine>, id: &str| (0..i.node_count()).any(|n| i.is_device(n) && i.has_id(n, id));
     let laptop = ["PNP0C0A", "PNP0C0D", "PNP0C09"].iter().any(|id| has(&mut i, id));
-    if !laptop && !crate::gfx::backlight::present() {
-        return String::from("no battery, lid or embedded controller");
+    let light = crate::gfx::backlight::present();
+    let zoned = zones::present(&i);
+    let sleeps = i.find(PTS).is_some() || i.find(WAK).is_some();
+    if !laptop && !light && !zoned && !sleeps {
+        return String::from("no battery, lid, embedded controller or thermal zone");
     }
     update(|s| s.state = String::from("starting"));
     let mut p = Pc::new(i, fadt);
-    if laptop {
-        p.start();
+    if laptop || zoned || sleeps {
+        p.start(laptop);
+    }
+    let zoned = !p.zones.is_empty();
+    let every = p.zones.every_ms();
+    *held = Some(Held(p));
+    drop(held);
+    if !laptop && !light && !zoned {
+        return String::from("no battery, lid, embedded controller or thermal zone; its sleep methods are run");
     }
     update(|s| s.state = String::from("running"));
     loop {
-        p.tick();
-        sleep_ms(100);
+        // Busy: the PC is going to sleep.
+        if let Some(mut held) = FIRMWARE.try_lock() {
+            if let Some(Held(p)) = held.as_mut() {
+                p.i.host.stack = this_stack();
+                p.tick();
+            }
+        }
+        if laptop || light {
+            sleep_ms(100);
+        } else {
+            let until = crate::arch::interrupts::TICKS.load(Ordering::Relaxed) + every;
+            crate::sched::kthread::block(Some(until));
+        }
+    }
+}
+
+// -----| The interpreter, for the thread and for sleep |-----
+
+/// The interpreter shares parts of itself with itself by `Rc`, never with
+/// anything outside: whoever holds FIRMWARE has all of it.
+struct Held(Pc);
+unsafe impl Send for Held {}
+
+static FIRMWARE: Mutex<Option<Held>> = Mutex::new(None);
+
+const PTS: &str = "\\_PTS";
+const WAK: &str = "\\_WAK";
+
+/// The running thread's stack: its lowest address (0: a CPU's first one).
+fn this_stack() -> u64 {
+    crate::sched::kthread::current_stack().map_or(0, |s| s.0)
+}
+
+/// Do `f` while no firmware code runs, and none starts. None if some does.
+pub fn while_idle<T>(f: impl FnOnce() -> T) -> Option<T> {
+    let _held = FIRMWARE.try_lock()?;
+    Some(f())
+}
+
+/// The firmware's code, held for a sleep.
+pub struct ForSleep(MutexGuard<'static, Option<Held>>);
+
+/// Before a sleep: once nothing of the firmware's runs, keep it so.
+pub fn hold_for_sleep() -> Result<ForSleep, String> {
+    let end = crate::arch::time::now_ms() + 12_000;
+    loop {
+        if let Some(held) = FIRMWARE.try_lock() {
+            return Ok(ForSleep(held));
+        }
+        if crate::arch::time::now_ms() > end {
+            return Err(String::from("the firmware's own code is still running"));
+        }
+        sleep_ms(1);
+    }
+}
+
+impl ForSleep {
+    /// Tell the firmware the PC goes to sleep: `_PTS(3)`, once the devices
+    /// have stopped.
+    pub fn going(&mut self) {
+        self.run(PTS);
+    }
+
+    /// Tell it the PC is awake, or stayed awake after `going`: `_WAK(3)`,
+    /// before the devices start.
+    pub fn awake(&mut self) {
+        self.run(WAK);
+        if let Some(Held(p)) = self.0.as_mut() {
+            p.zones.slept();
+            p.next_zones = 0;
+        }
+    }
+
+    fn run(&mut self, name: &str) {
+        let Some(Held(p)) = self.0.as_mut() else { return };
+        let Some(id) = p.i.find(name) else { return };
+        p.i.host.stack = this_stack();
+        ALONE.store(crate::arch::smp::cpu_index(), Ordering::Release);
+        let t = crate::arch::time::now_ms();
+        let r = p.i.run(id, &[Object::Int(3)]);
+        ALONE.store(usize::MAX, Ordering::Release);
+        let took = crate::arch::time::now_ms().saturating_sub(t);
+        match r {
+            // _WAK's answer: why it didn't sleep, if it didn't.
+            Ok(Object::Pkg(v)) if v.borrow().first().and_then(|o| o.as_int()).is_some_and(|v| v != 0) => {
+                crate::serial_println!("[ACPI] {}(3): {} ms; it says {:#x}", name, took, v.borrow()[0].as_int().unwrap_or(0));
+            }
+            Ok(_) => crate::serial_println!("[ACPI] {}(3): {} ms", name, took),
+            Err(e) => crate::serial_println!("[ACPI] {}(3): {} ms: {}", name, took, e.0),
+        }
     }
 }
 
@@ -644,6 +759,8 @@ struct Pc {
     /// Errors in a row reading the battery: said once.
     failing: bool,
     ec_errors: u32,
+    zones: Zones,
+    next_zones: u64,
 }
 
 impl Pc {
@@ -662,12 +779,21 @@ impl Pc {
             warned: false,
             failing: false,
             ec_errors: 0,
+            zones: Zones::default(),
+            next_zones: 0,
         }
     }
 
-    fn start(&mut self) {
+    fn start(&mut self, laptop: bool) {
         self.i.start();
         self.start_ec();
+        self.zones = Zones::find(&mut self.i);
+        for z in self.zones.info(&self.i) {
+            crate::serial_println!("[ACPI] thermal zone {}", super::cooling::describe(&z).join(";"));
+        }
+        if !laptop {
+            return;
+        }
         self.battery = self.i.devices("PNP0C0A");
         self.charger = self.i.devices("ACPI0003");
         self.lid = self.i.devices("PNP0C0D").first().copied();
@@ -773,6 +899,11 @@ impl Pc {
             self.next_battery = now + 15_000;
             self.read_battery();
         }
+        if now >= self.next_zones && !self.zones.is_empty() {
+            self.next_zones = now + self.zones.every_ms();
+            self.zones.tick(&mut self.i);
+            super::cooling::zones_read(self.zones.info(&self.i));
+        }
         let steps = BRIGHTNESS_KEYS.swap(0, Ordering::AcqRel);
         crate::gfx::backlight::tick(steps);
     }
@@ -840,6 +971,8 @@ impl Pc {
             self.next_lid = 0;
         } else if code == 0x80 && self.i.has_id(node, "PNP0C0C") {
             super::power::press_button();
+        } else if self.zones.notified(&mut self.i, node, code) {
+            self.next_zones = 0;
         } else if code == 0x86 || code == 0x87 {
             // A display output: brighter, dimmer.
             BRIGHTNESS_KEYS.fetch_add(if code == 0x86 { 1 } else { -1 }, Ordering::AcqRel);

@@ -1,5 +1,6 @@
 //! CPU and platform: descriptor tables, interrupts, APICs, SMP, the timebase.
 
+pub mod amdtemp;
 pub mod cpuinfo;
 pub mod cpupower;
 pub mod gdt;
