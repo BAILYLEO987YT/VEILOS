@@ -55,6 +55,7 @@ pub fn type_label(name: &str, is_dir: bool) -> String {
         "JPG" | "JPEG" => "JPEG image",
         "VMV" => "VMV video",
         "PDF" => "PDF document",
+        "LNK" => "Shortcut",
         "" => return String::from("File"),
         _ => "",
     };
@@ -85,9 +86,17 @@ fn mix(a: Color, b: Color, t: u32) -> Color {
 /// The icon of the file or folder `name` as the user has it: the icon rule
 /// for it, if there is one (userland::file_prefs), else with `thumbs` a
 /// picture's thumbnail once it's made, else its kind's. `path` is asked for
-/// only when it's needed; `bytes` and `mtime` are the file's.
+/// only when it's needed; `bytes` and `mtime` are the file's. A program has
+/// its own icon, and a shortcut (gui::shortcuts) that of what it's to, with
+/// an arrow.
 pub fn draw_entry(r: &Renderer, path: impl Fn() -> String, name: &str, is_dir: bool, bytes: u64, mtime: i64, thumbs: bool,
                   x: i32, y: i32, size: i32, p: ColorPalette) {
+    draw_file(r, path, name, is_dir, bytes, mtime, thumbs, x, y, size, p);
+    if !is_dir && crate::gui::shortcuts::is_shortcut(name) { crate::gui::shortcuts::draw_arrow(r, x, y, size); }
+}
+
+fn draw_file(r: &Renderer, path: impl Fn() -> String, name: &str, is_dir: bool, bytes: u64, mtime: i64, thumbs: bool,
+             x: i32, y: i32, size: i32, p: ColorPalette) {
     use crate::gui::icon_rules::Icon;
     let mut kind = kind_of(name, is_dir);
     let mut tint = None;
@@ -109,6 +118,14 @@ pub fn draw_entry(r: &Renderer, path: impl Fn() -> String, name: &str, is_dir: b
             None => {}
         }
         tint = look.color.map(|(r, g, b)| Color { r, g, b });
+    } else if !is_dir && crate::gui::shortcuts::is_shortcut(name) {
+        crate::gui::shortcuts::draw(r, &path(), bytes, mtime, x, y, size, p);
+        return;
+    } else if kind == Kind::Program {
+        if let Some(t) = crate::gui::thumbs::icon(&path(), 0, bytes, mtime, size) {
+            crate::gui::thumbs::draw(&t, x, y, size);
+            return;
+        }
     } else if thumbs && !is_dir && crate::gui::thumbs::is_picture(name) {
         if let Some(t) = crate::gui::thumbs::get(&path(), bytes, mtime) {
             crate::gui::thumbs::draw(&t, x, y, size);

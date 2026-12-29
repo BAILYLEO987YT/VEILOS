@@ -1934,7 +1934,7 @@ impl DesktopBackground {
             // The name in up to two lines (measured, the second ending
             // with an ellipsis if it's still too long), centred under the
             // icon.
-            let (one, two) = crate::userland::apps::label_lines(&r, &entry.name, spacing_x - 4);
+            let (one, two) = crate::userland::apps::label_lines(&r, crate::gui::shortcuts::shown_name(&entry.name, entry.is_dir), spacing_x - 4);
             let ly = y + icon_size as i32 + 4;
             r.draw_text(&one, x + (spacing_x - r.text_width(&one)) / 2, ly, p.text_primary);
             if let Some(two) = two {
@@ -2462,6 +2462,15 @@ pub enum ContextAction {
     /// Open a file, folder or program by its path, as a double-click does
     /// (a Start pin's menu).
     OpenPath(alloc::string::String),
+    /// Shortcuts (gui::shortcuts): one to this path, or to this app of
+    /// VEILOS's, on the desktop; the folder what this one is to is in; the
+    /// desktop's panel of apps.
+    AddToDesktop(alloc::string::String),
+    AddAppToDesktop(&'static str),
+    OpenLocation(alloc::string::String),
+    AddApps,
+    /// Open an app of VEILOS's (its Start menu entry's menu).
+    OpenApp(&'static str),
 }
 
 pub struct ContextMenuItem {
@@ -3333,6 +3342,10 @@ fn run_context_action(action: ContextAction, source: Option<u32>) {
             let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
             return crate::userland::apps::open_file_absolute(path, name);
         }
+        ContextAction::AddToDesktop(path) => return crate::gui::shortcuts::add_path(path),
+        ContextAction::AddAppToDesktop(name) => return crate::gui::shortcuts::add_app(name),
+        ContextAction::OpenLocation(path) => return crate::gui::shortcuts::open_location(path),
+        ContextAction::OpenApp(name) => return crate::gui::shortcuts::open_app(name),
         _ => {}
     }
     // The desktop's own menus.
@@ -3827,8 +3840,8 @@ fn drop_at(sources: &[alloc::string::String], x: i32, y: i32) -> DropAt {
 }
 
 /// Dropped files move, as in Explorer, when they stay on the same disk and
-/// copy to another; Ctrl copies, Shift moves. A file the user may not
-/// delete (or a folder holding a disk) is copied.
+/// copy to another; Ctrl copies, Shift moves (both: drop_links). A file the
+/// user may not delete (or a folder holding a disk) is copied.
 fn drop_moves(sources: &[alloc::string::String], dest: &str) -> bool {
     use crate::security::access::{user_may_quiet, Op};
     use crate::fs::vfs::VFS;
@@ -3840,6 +3853,11 @@ fn drop_moves(sources: &[alloc::string::String], dest: &str) -> bool {
         return may_move;
     }
     may_move && sources.iter().all(|s| VFS.same_volume(s, dest))
+}
+
+/// Ctrl and Shift together make shortcuts to what's dropped, as in Explorer.
+fn drop_links() -> bool {
+    crate::CTRL_HELD.load(Ordering::Relaxed) && crate::SHIFT_HELD.load(Ordering::Relaxed)
 }
 
 /// One of `sources` that VEILOS needs where it is, if letting go would have
@@ -3873,7 +3891,7 @@ fn drop_hint(sources: &[alloc::string::String], x: i32, y: i32) -> Option<alloc:
     if drop_refused(&todo, Some(&dest)).is_some() {
         return Some(alloc::string::String::from("Can't move"));
     }
-    let verb = if drop_moves(&todo, &dest) { "Move" } else { "Copy" };
+    let verb = if drop_links() { "Shortcut" } else if drop_moves(&todo, &dest) { "Move" } else { "Copy" };
     let desktop = DESKTOP_BG.try_lock().map(|bg| bg.get_desktop_dir()).unwrap_or_default();
     let home = crate::userland::recycle::home().unwrap_or_default();
     let place = if dest.trim_end_matches('/').eq_ignore_ascii_case(desktop.trim_end_matches('/')) {
@@ -3930,6 +3948,10 @@ pub fn handle_drop(sources: alloc::vec::Vec<alloc::string::String>, x: i32, y: i
             }
             if let Some(p) = drop_refused(&todo, Some(&dest)) {
                 notify(NotifCategory::Warning, "Move", &alloc::format!("{}. Hold Ctrl to copy it.", crate::security::access::needed_text(p)));
+                return;
+            }
+            if drop_links() {
+                crate::gui::shortcuts::make_in(&todo, &dest);
                 return;
             }
             let is_cut = drop_moves(&todo, &dest);
@@ -4541,7 +4563,7 @@ pub fn paint_all(ms: u64) {
                 drop(state_mouse);
                 let r = crate::gui::gui_toolkit::Renderer::new(0);
                 let what = match state.sources.as_slice() {
-                    [one] => alloc::string::String::from(one.rsplit('/').next().unwrap_or(one)),
+                    [one] => alloc::string::String::from(crate::gui::shortcuts::shown_name(one.rsplit('/').next().unwrap_or(one), false)),
                     many => alloc::format!("{} items", many.len()),
                 };
                 // With what letting go here would do.

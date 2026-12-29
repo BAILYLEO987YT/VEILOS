@@ -479,29 +479,34 @@ var StartMenu: element.menu = {
 
 // -- Menu: quick-launch items ----------------------------------
 // Declared as standalone elements so handlers can reuse them.
-// They get added to StartMenu in the boot sequence.
+// They get added to StartMenu in the boot sequence. A right click
+// has "Add shortcut to desktop" (app_menu).
 var MenuFiles: element.button = {
     ...MenuItem,
     label:    "File Manager",
     on_click: { handle_launch("files"); },
+    on_right_click: { app_menu("files"); },
 };
 
 var MenuTerminal: element.button = {
     ...MenuItem,
     label:    "Terminal",
     on_click: { handle_launch("terminal"); },
+    on_right_click: { app_menu("terminal"); },
 };
 
 var MenuEditor: element.button = {
     ...MenuItem,
     label:    "Text Editor",
     on_click: { handle_launch("editor"); },
+    on_right_click: { app_menu("editor"); },
 };
 
 var MenuClipboard: element.button = {
     ...MenuItem,
     label:    "Clipboard",
     on_click: { handle_launch("clipboard"); },
+    on_right_click: { app_menu("clipboard"); },
 };
 
 // The browser: "Get a browser" until there is one (sys/browser), then
@@ -519,6 +524,7 @@ var MenuLogs: element.button = {
     ...MenuItem,
     label:    "Logs",
     on_click: { handle_launch("logs"); },
+    on_right_click: { app_menu("logs"); },
 };
 
 // The music player.
@@ -526,6 +532,7 @@ var MenuMusic: element.button = {
     ...MenuItem,
     label:    "Music",
     on_click: { handle_launch("music"); },
+    on_right_click: { app_menu("music"); },
 };
 
 // The Task Manager: programs, their CPU and memory, End task
@@ -534,6 +541,7 @@ var MenuTaskManager: element.button = {
     ...MenuItem,
     label:    "Task Manager",
     on_click: { handle_launch("taskmgr"); },
+    on_right_click: { app_menu("taskmgr"); },
 };
 
 // -- Menu: pinned ----------------------------------------------
@@ -574,6 +582,7 @@ var MenuSettings: element.button = {
     ...MenuItem,
     label:    "Settings",
     on_click: { handle_settings(); },
+    on_right_click: { app_menu("settings"); },
 };
 
 var MenuDivider: element.divider = {

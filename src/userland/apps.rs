@@ -836,6 +836,8 @@ pub struct NameEdit {
     /// What a program is asked to open: a name, a path, several names in
     /// quotes or "*.png". Every character is allowed.
     pub free: bool,
+    /// The end of the name that isn't shown, and stays: a shortcut's ".lnk".
+    kept: String,
 }
 
 /// Characters a file name can't hold (FAT, as on Windows).
@@ -861,15 +863,17 @@ impl NameEdit {
     /// Editing `name`, with the part before its extension selected (all of
     /// a folder's name), as Explorer starts a rename.
     pub fn new(name: &str, is_dir: bool) -> Self {
-        let chars: Vec<char> = name.chars().collect();
-        let stem = if is_dir { chars.len() } else { chars.iter().rposition(|&c| c == '.').filter(|&i| i > 0).unwrap_or(chars.len()) };
-        NameEdit { original: String::from(name), chars, caret: stem, anchor: 0, path: false, free: false }
+        let shown = crate::gui::shortcuts::shown_name(name, is_dir);
+        let kept = String::from(&name[shown.len()..]);
+        let chars: Vec<char> = shown.chars().collect();
+        let stem = if is_dir || !kept.is_empty() { chars.len() } else { chars.iter().rposition(|&c| c == '.').filter(|&i| i > 0).unwrap_or(chars.len()) };
+        NameEdit { original: String::from(name), chars, caret: stem, anchor: 0, path: false, free: false, kept }
     }
 
     /// The address bar's path, all of it selected (typing replaces it).
     pub fn for_path(path: &str) -> Self {
         let chars: Vec<char> = path.chars().collect();
-        NameEdit { original: String::from(path), caret: chars.len(), chars, anchor: 0, path: true, free: false }
+        NameEdit { original: String::from(path), caret: chars.len(), chars, anchor: 0, path: true, free: false, kept: String::new() }
     }
 
     /// A box that takes anything (`free`), holding `text`, all of it selected.
@@ -1172,7 +1176,7 @@ impl DeleteAsk {
     /// The question and the line under it.
     fn text(&self) -> (String, String) {
         let n = self.names.len();
-        let one = self.names.first().map(String::as_str).unwrap_or("");
+        let one = crate::gui::shortcuts::shown_name(self.names.first().map(String::as_str).unwrap_or(""), self.any_dir);
         let gone = if self.any_dir { "Folders go with everything in them. This can't be undone." } else { "This can't be undone." };
         match self.how {
             DeleteHow::Recycle if self.to_bin == n => (
@@ -1391,7 +1395,8 @@ pub fn rename_entry(dir: &str, edit: &NameEdit) -> Renamed {
     use crate::gui::desktop::{notify, NotifCategory::Warning};
     let typed = edit.text();
     // Leading and trailing spaces, and trailing dots, go (as on Windows).
-    let name = String::from(typed.trim().trim_end_matches('.').trim_end());
+    let shown = typed.trim().trim_end_matches('.').trim_end();
+    let name = alloc::format!("{}{}", shown, if shown.is_empty() { "" } else { edit.kept.as_str() });
     if name == edit.original { return Renamed::Same; }
     if name.is_empty() {
         notify(Warning, "Rename", "A name can't be empty");
@@ -1400,7 +1405,7 @@ pub fn rename_entry(dir: &str, edit: &NameEdit) -> Renamed {
     let (from, to) = (join_in(dir, &edit.original), join_in(dir, &name));
     // Only a change of case may find the entry itself.
     if !name.eq_ignore_ascii_case(&edit.original) && VFS.stat(&to).is_some() {
-        notify(Warning, "Rename", &alloc::format!("There's already something named {} here", name));
+        notify(Warning, "Rename", &alloc::format!("There's already something named {} here", shown));
         return Renamed::Refused;
     }
     if !crate::security::mode::user_may_change(&from, true) || !crate::security::mode::user_may_change(&to, false) {
@@ -1503,9 +1508,10 @@ pub fn restore_and_report(items: &[crate::userland::recycle::Item]) {
     let what = |n: usize| if n == 1 { String::from("1 item") } else { alloc::format!("{} items", n) };
     if failed == 0 && done == 1 {
         let item = &items[0];
+        let name = crate::gui::shortcuts::shown_name(item.name(), item.is_dir);
         let text = match renamed {
-            Some(n) => alloc::format!("Restored {} to {} as {}, as its name was taken", item.name(), item.folder(), n),
-            None => alloc::format!("Restored {} to {}", item.name(), item.folder()),
+            Some(n) => alloc::format!("Restored {} to {} as {}, as its name was taken", name, item.folder(), crate::gui::shortcuts::shown_name(&n, item.is_dir)),
+            None => alloc::format!("Restored {} to {}", name, item.folder()),
         };
         notify(NotifCategory::Success, "Recycle Bin", &text);
     } else if failed == 0 {
@@ -1531,6 +1537,7 @@ fn report_deleted(one: &str, binned: usize, deleted: usize, failed: usize) {
     let what = |n: usize| if n == 1 { String::from("1 item") } else { alloc::format!("{} items", n) };
     let total = binned + deleted + failed;
     if total == 0 { return; }
+    let one = crate::gui::shortcuts::shown_name(one, false);
     if failed == 0 {
         let text = match (binned, deleted) {
             (1, 0) if total == 1 => alloc::format!("Moved {} to the Recycle Bin", one),
@@ -1607,19 +1614,24 @@ pub fn properties_of(paths: Vec<String>, cwd: &str) -> (String, Vec<(String, Str
     } else {
         let path = paths.into_iter().next().unwrap_or_else(|| String::from(cwd));
         let name = if path == "/" { String::from("/") } else { String::from(path.rsplit('/').next().unwrap_or(&path)) };
-        title = alloc::format!("{} properties", name);
         let st = VFS.stat(&path);
         let is_dir = path == "/" || st.is_some_and(|s| s.is_dir);
-        row(&mut rows, "Name", name.clone());
+        let shown = crate::gui::shortcuts::shown_name(&name, is_dir);
+        title = alloc::format!("{} properties", shown);
+        row(&mut rows, "Name", String::from(shown));
         let kind = if is_dir {
             String::from(if VFS.holds_mount(&path) && path != "/" { "Folder (holds a disk)" } else { "Folder" })
         } else {
             match name.rfind('.').filter(|&i| i > 0 && i + 1 < name.len()) {
+                Some(_) if shown.len() < name.len() => String::from("Shortcut"),
                 Some(i) => alloc::format!("{} file", name[i + 1..].to_uppercase()),
                 None => String::from("File"),
             }
         };
         row(&mut rows, "Type", kind);
+        if shown.len() < name.len() {
+            for (k, v) in crate::gui::shortcuts::properties(&path) { row(&mut rows, k, v); }
+        }
         if path != "/" { row(&mut rows, "Location", crate::userland::file_prefs::show_path(&parent(&path))); }
         if is_dir {
             let (f, d, b, cut) = tally(&path);
@@ -2597,7 +2609,7 @@ impl FileManagerState {
             crate::gui::file_icons::draw_entry(r, || self.entry_path(i), &entry.name, entry.is_dir, entry.size, entry.mtime, false, cx + 8, ey + 3, 16, p);
             // The rename box covers the name while renaming.
             if rename_row != Some(i) {
-                let name = r.fit_text(&entry.name, cols.name_w);
+                let name = r.fit_text(crate::gui::shortcuts::shown_name(&entry.name, entry.is_dir), cols.name_w);
                 r.draw_text(&name, cols.name_x, ey + 6, p.text_primary);
             }
             if entry.name == ".." { continue; }
@@ -2645,7 +2657,7 @@ impl FileManagerState {
             let (ix, iy) = (c.x + (FM_CELL_W - FM_BIG_ICON) / 2, c.y + 4);
             crate::gui::file_icons::draw_entry(r, || self.entry_path(i), &entry.name, entry.is_dir, entry.size, entry.mtime, true, ix, iy, FM_BIG_ICON, p);
             if rename_row == Some(i) { continue; }
-            let (one, two) = label_lines(r, &entry.name, FM_CELL_W - 8);
+            let (one, two) = label_lines(r, crate::gui::shortcuts::shown_name(&entry.name, entry.is_dir), FM_CELL_W - 8);
             let ly = iy + FM_BIG_ICON + 4;
             r.draw_text(&one, c.x + (FM_CELL_W - r.text_width(&one)) / 2, ly, p.text_primary);
             if let Some(two) = two {
@@ -3365,6 +3377,7 @@ impl FileManagerState {
                 items.extend(pin_item(dir));
             }
             if let Some(i) = single {
+                items.extend(crate::gui::shortcuts::menu_items(&self.entry_path(i)));
                 items.extend(crate::userland::start_pins::menu_item(self.entry_path(i)));
             }
             items.push(item("Rename", A::Rename, single.is_some() && may_delete));
@@ -3812,17 +3825,21 @@ impl FileManagerState {
     /// Open a file by reading it from VFS and displaying its contents
     /// in a new terminal window.
     fn open_file(&mut self, name: &str) {
+        // A shortcut to a folder: there, in this window.
+        let path = join_in(&self.cwd, name);
+        if let Some(to) = crate::gui::shortcuts::folder_of(&path) {
+            if crate::security::access::user_may(&to, crate::security::access::Op::Read) { self.go_to(to, true); }
+            return;
+        }
         if let Some(pick) = self.pick.as_mut() {
-            // Chosen, for the program that asked.
+            // Chosen, for the program that asked: what a shortcut is to, not
+            // the shortcut.
+            if let Some(crate::gui::shortcuts::Place::Path { path, .. }) = crate::gui::shortcuts::follow(&path).map(|l| l.place) {
+                pick.name = NameEdit::for_anything(&crate::userland::file_prefs::windows_path(&path));
+            }
             pick.opened = true;
             return;
         }
-        // Build the full VFS path.
-        let path = if self.cwd == "/" {
-            alloc::format!("/{}", name)
-        } else {
-            alloc::format!("{}/{}", self.cwd, name)
-        };
         open_file_absolute(&path, name);
     }
 }
@@ -3851,6 +3868,8 @@ pub struct FrequentFiles {
 impl FrequentFiles {
     pub const fn new() -> Self { Self { files: alloc::vec::Vec::new() } }
     pub fn record(&mut self, path: &str) {
+        // What a shortcut leads to counts, once it's opened.
+        if crate::gui::shortcuts::is_shortcut(path) { return; }
         if let Some(entry) = self.files.iter_mut().find(|(p, _)| p == path) {
             entry.1 += 1;
         } else {
@@ -3892,6 +3911,11 @@ pub fn run_program(exe: &str, args: &str, label: &str) -> bool {
 /// The same, held in `mode` (Open in Security/Performance Mode); None: in
 /// the system's mode. Performance Mode needs the right to enter it.
 pub fn run_program_in(exe: &str, args: &str, label: &str, mode: Option<crate::security::policy::PolicyMode>) -> bool {
+    run_program_at(exe, args, label, mode, None)
+}
+
+/// The same, starting in folder `folder` (None: the program's own).
+pub fn run_program_at(exe: &str, args: &str, label: &str, mode: Option<crate::security::policy::PolicyMode>, folder: Option<&str>) -> bool {
     if mode == Some(crate::security::policy::PolicyMode::Performance) {
         if let Err(e) = crate::security::users::authorize(crate::security::users::Action::EnterPerformanceMode) {
             notify(NotifCategory::Warning, "Couldn't start", &alloc::format!("{} in Performance Mode: {}", label, e));
@@ -3899,7 +3923,7 @@ pub fn run_program_in(exe: &str, args: &str, label: &str, mode: Option<crate::se
         }
     }
     let mut frame_allocator = crate::mm::memory::GlobalFrameAllocator;
-    match crate::exec::loader::load_and_spawn_pe_in(exe, args, mode, &mut frame_allocator) {
+    match crate::exec::loader::load_and_spawn_pe_in(exe, args, mode, folder, &mut frame_allocator) {
         Ok(process) => {
             crate::gui::desktop::notify_passing(NotifCategory::Success, "Started", label);
             // A console program's window: its output appears here. The
@@ -4189,7 +4213,7 @@ impl TerminalEmulator {
         }
         let name = path.rsplit('/').next().unwrap_or(path);
         let mut frame_allocator = crate::mm::memory::GlobalFrameAllocator;
-        match crate::exec::loader::load_and_spawn_pe_in(path, args, mode, &mut frame_allocator) {
+        match crate::exec::loader::load_and_spawn_pe_in(path, args, mode, None, &mut frame_allocator) {
             Ok(process) => match &process.console {
                 // It hasn't run yet (it's queued on the executor this runs
                 // on), so nothing it writes is missed.

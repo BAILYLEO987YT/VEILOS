@@ -11,6 +11,8 @@ pub static TARGETS: &[Target] = &[
     Target { name: "gif", files: &["src/gfx/gif_decoder.rs"], run: gif, seeds: gif_seeds, words: &[], max_len: 1 << 16, fixed: false },
     Target { name: "font", files: &["src/gfx/font.rs"], run: font, seeds: || vec![images::font()], words: &[], max_len: 1 << 14, fixed: true },
     Target { name: "png", files: &["src/gfx/png_write.rs"], run: png, seeds: || vec![vec![7; 300], (0..=255).collect()], words: &[], max_len: 1 << 14, fixed: false },
+    Target { name: "icon", files: &["src/gfx/icon.rs"], run: icon, seeds: || vec![images::ico(), images::icon_program()], words: &[], max_len: 1 << 14, fixed: true },
+    Target { name: "lnk", files: &["src/gui/lnk.rs"], run: lnk, seeds: || vec![images::lnk(), crate::gui::lnk::parse(&images::lnk()).unwrap().to_bytes(true)], words: &[], max_len: 1 << 12, fixed: false },
     Target { name: "pe", files: &["src/exec/executable.rs"], run: pe, seeds: || vec![images::pe(), images::elf()], words: &[], max_len: 1 << 14, fixed: true },
     Target { name: "image", files: &["src/exec/image.rs"], run: image, seeds: || vec![images::pe()], words: &[], max_len: 1 << 14, fixed: true },
     Target { name: "sxs", files: &["src/exec/sxs.rs"], run: sxs, seeds: || vec![SXS_PROGRAM.into(), SXS_ASSEMBLY.into()], words: &["<file name='", "<dependentAssembly>", "<assemblyIdentity name=\"", "<!--", "/>"], max_len: 1 << 13, fixed: false },
@@ -173,7 +175,7 @@ pub fn sxs(d: &[u8]) {
     embedded(0, &|rva, len| d.get(rva as usize..(rva as usize).checked_add(len)?).map(<[u8]>::to_vec));
 }
 
-struct Bin<'a>(&'a [u8]);
+pub struct Bin<'a>(pub &'a [u8]);
 
 impl crate::exec::image::ImageFile for Bin<'_> {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Option<usize> {
@@ -181,6 +183,28 @@ impl crate::exec::image::ImageFile for Bin<'_> {
         let n = rest.len().min(buf.len());
         buf[..n].copy_from_slice(&rest[..n]);
         Some(n)
+    }
+}
+
+pub fn icon(d: &[u8]) {
+    use crate::gfx::icon::{from_ico, from_program, Icon};
+    for want in [16, 48] {
+        for i in [from_ico(d, want), from_program(&Bin(d), 0, want), from_program(&Bin(d), -7, want)] {
+            if let Some(Icon::Pixels(w, h, px)) = i {
+                assert_eq!(px.len(), (w * h * 4) as usize);
+            }
+        }
+    }
+}
+
+/// What's written from what was read reads the same.
+pub fn lnk(d: &[u8]) {
+    use crate::gui::lnk::parse;
+    let Some(l) = parse(d) else { return };
+    let again = parse(&l.to_bytes(false)).expect("one of its own");
+    // (A NUL ends a path, and 0 is written as the usual way to show.)
+    if !l.target.contains('\0') && l.show != 0 {
+        assert_eq!(again, l);
     }
 }
 

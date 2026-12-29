@@ -45,6 +45,15 @@ pub fn open_soon(path: &str) {
     PENDING.lock().push(OsAction::Open(String::from(path)));
 }
 
+/// Open one of `APPS` at the next pump(), or now if no shell is running.
+pub fn launch_soon(app: &str) {
+    if is_active() {
+        PENDING.lock().push(OsAction::Launch(String::from(app)));
+    } else {
+        open_app(app);
+    }
+}
+
 /// The Windows key was pressed alone (or Ctrl+Esc): pump() opens or closes
 /// the Start menu.
 static START_KEY: AtomicBool = AtomicBool::new(false);
@@ -155,6 +164,8 @@ enum OsAction {
     Terminal(String, bool),
     /// pin_menu(path): a Start pin's right-click menu, where it was pressed.
     PinMenu(String),
+    /// app_menu(name): the same for one of the menu's own apps.
+    AppMenu(String),
 }
 
 /// Where the last right press the shell took was (pin_menu's menu opens
@@ -650,6 +661,16 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
                 Ok(VValue::None)
             }
             Ok(other) => Err(format!("pin_menu(path): expected a path from /, got {}", other.to_display())),
+            Err(e) => Err(e),
+        },
+        // app_menu("files"): the same for one of launch()'s apps (Open, Add
+        // shortcut to desktop); "settings" and "browser" too.
+        "app_menu" => match one("app_menu") {
+            Ok(VValue::String(app)) => {
+                PENDING.lock().push(OsAction::AppMenu(app.clone()));
+                Ok(VValue::None)
+            }
+            Ok(other) => Err(format!("app_menu(app): expected an app's name (\"files\"), got {}", other.to_display())),
             Err(e) => Err(e),
         },
         // pins(): what the user pinned to Start, each { "title": label,
@@ -1262,7 +1283,7 @@ pub fn pump(ms: u64) -> bool {
             "volume" | "network_settings" | "battery" | "keyboard" | "search" | "calendar" | "notifications"),
         OsAction::Open(_) | OsAction::Focus(_) | OsAction::Toggle(_) | OsAction::Terminal(..)
             | OsAction::Lock => true,
-        OsAction::Shutdown | OsAction::Restart | OsAction::Sleep | OsAction::PinMenu(_) => false,
+        OsAction::Shutdown | OsAction::Restart | OsAction::Sleep | OsAction::PinMenu(_) | OsAction::AppMenu(_) => false,
     });
     if to_window {
         keyboard_to_windows();
@@ -1402,8 +1423,16 @@ fn run_action(a: OsAction) {
             let (x, y) = ((at >> 32) as u32 as i32, at as u32 as i32);
             let mut items = alloc::vec![ContextMenuItem { label: String::from("Open"), action: A::OpenPath(path.clone()), enabled: true }];
             items.extend(crate::gui::open_with::mode_item(&path));
+            items.extend(crate::gui::shortcuts::menu_items(&path));
             items.extend(crate::userland::start_pins::menu_item(path));
             crate::gui::desktop::CONTEXT_MENU.lock().open(items, x, y, None);
+        }
+        OsAction::AppMenu(app) => {
+            let at = RIGHT_AT.load(Ordering::Relaxed);
+            let items = crate::gui::shortcuts::app_menu(&app);
+            if !items.is_empty() {
+                crate::gui::desktop::CONTEXT_MENU.lock().open(items, (at >> 32) as u32 as i32, at as u32 as i32, None);
+            }
         }
         OsAction::Lock => crate::gui::desktop::lock_desktop(),
         OsAction::Terminal(line, run) => crate::userland::apps::open_terminal_with(&line, run),

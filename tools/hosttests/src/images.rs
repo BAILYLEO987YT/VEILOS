@@ -691,3 +691,130 @@ pub fn gif() -> Vec<u8> {
     g.push(0x3B);
     g
 }
+
+/// A .ico file: 4 x 4 with 8 bits (red, its left column clear) and 8 x 8
+/// with 32 (blue, half clear).
+pub fn ico() -> Vec<u8> {
+    let (small, big) = (icon_small(), icon_big());
+    let mut f = vec![0, 0, 1, 0, 2, 0];
+    let mut at = 6 + 2 * 16;
+    for (side, bits, d) in [(4u8, 8u8, &small), (8, 32, &big)] {
+        f.extend([side, side, 0, 0, 1, 0, bits, 0]);
+        f.extend((d.len() as u32).to_le_bytes());
+        f.extend((at as u32).to_le_bytes());
+        at += d.len();
+    }
+    f.extend(small);
+    f.extend(big);
+    f
+}
+
+fn icon_head(side: u32, bits: u16, colours: u32) -> Vec<u8> {
+    let mut h = vec![0u8; 40];
+    put32(&mut h, 0, 40);
+    put32(&mut h, 4, side);
+    put32(&mut h, 8, side * 2);
+    put16(&mut h, 12, 1);
+    put16(&mut h, 14, bits);
+    put32(&mut h, 32, colours);
+    h
+}
+
+fn icon_small() -> Vec<u8> {
+    let mut d = icon_head(4, 8, 2);
+    d.extend([0, 0, 0, 0, 0, 0, 255, 0]);
+    // Rows from the bottom: the bottom one black.
+    d.extend([0; 4]);
+    d.extend([1; 12]);
+    d.extend([0x80, 0, 0, 0].repeat(4));
+    d
+}
+
+fn icon_big() -> Vec<u8> {
+    let mut d = icon_head(8, 32, 0);
+    d.extend([255, 0, 0, 128].repeat(64));
+    d.extend([0; 32]);
+    d
+}
+
+/// A program whose resources hold that icon as group 7.
+pub fn icon_program() -> Vec<u8> {
+    const RVA: u32 = 0x3000;
+    let mut s = Vec::new();
+    // The directories: kinds; then for each its numbers; then the language.
+    let dir = |s: &mut Vec<u8>, entries: &[(u32, u32)]| {
+        s.extend([0u8; 12]);
+        s.extend(0u16.to_le_bytes());
+        s.extend((entries.len() as u16).to_le_bytes());
+        for (id, to) in entries {
+            s.extend(id.to_le_bytes());
+            s.extend(to.to_le_bytes());
+        }
+    };
+    const DOWN: u32 = 1 << 31;
+    dir(&mut s, &[(3, DOWN | 32), (14, DOWN | 64)]); // 0
+    dir(&mut s, &[(1, DOWN | 88), (2, DOWN | 112)]); // 32
+    dir(&mut s, &[(7, DOWN | 136)]); // 64
+    for leaf in [160, 176, 192] { // 88, 112, 136
+        dir(&mut s, &[(1033, leaf)]);
+    }
+    let (small, big) = (icon_small(), icon_big());
+    let mut group = vec![0, 0, 1, 0, 2, 0];
+    for (side, bits, d, id) in [(4u8, 8u8, &small, 1u8), (8, 32, &big, 2)] {
+        group.extend([side, side, 0, 0, 1, 0, bits, 0]);
+        group.extend((d.len() as u32).to_le_bytes());
+        group.extend([id, 0]);
+    }
+    let mut at = 208u32;
+    for d in [&small, &big, &group] {
+        for v in [RVA + at, d.len() as u32, 0, 0] {
+            s.extend(v.to_le_bytes());
+        }
+        at += d.len() as u32;
+    }
+    for d in [small, big, group] {
+        s.extend(d);
+    }
+    let mut f = pe();
+    let from = f.len() as u32;
+    let o = 0x58;
+    put16(&mut f, 0x46, 2);
+    put32(&mut f, o + 112 + 2 * 8, RVA);
+    put32(&mut f, o + 116 + 2 * 8, s.len() as u32);
+    let h = o + 240 + 40;
+    f[h..h + 5].copy_from_slice(b".rsrc");
+    put32(&mut f, h + 8, s.len() as u32);
+    put32(&mut f, h + 12, RVA);
+    put32(&mut f, h + 16, s.len() as u32);
+    put32(&mut f, h + 20, from);
+    f.extend(s);
+    f
+}
+
+/// A shortcut as Windows writes one: an ID list, the path in single bytes,
+/// texts in UTF-16, a block after them.
+pub fn lnk() -> Vec<u8> {
+    let mut f = vec![0u8; 0x4C];
+    f[..20].copy_from_slice(&[0x4C, 0, 0, 0, 1, 0x14, 2, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+    put32(&mut f, 0x14, 0x80 | 0x20 | 0x10 | 8 | 2 | 1);
+    put32(&mut f, 0x18, 0x20);
+    put32(&mut f, 0x3C, 3);
+    f.extend([6, 0, 4, 0, 0xAA, 0xBB, 0, 0]); // the ID list
+    let base = b"C:\\test\\\0";
+    let rest = b"a.exe\0";
+    let info = 0x1C + 0x11 + base.len() + rest.len();
+    let base_at = 0x1C + 0x11;
+    for v in [info, 0x1C, 1, 0x1C, base_at, 0, base_at + base.len(), 0x11, 3, 0x307A_8A81, 0x10] {
+        f.extend((v as u32).to_le_bytes());
+    }
+    f.push(0);
+    f.extend(base);
+    f.extend(rest);
+    for t in [".\\a.exe", "C:\\test", "-v \"é\""] {
+        let u: Vec<u16> = t.encode_utf16().collect();
+        f.extend((u.len() as u16).to_le_bytes());
+        f.extend(u.iter().flat_map(|c| c.to_le_bytes()));
+    }
+    f.extend([0x10, 0, 0, 0, 5, 0, 0, 0xA0, 0x25, 0, 0, 0, 0xD5, 0, 0, 0, 0, 0, 0, 0]);
+    f
+}
