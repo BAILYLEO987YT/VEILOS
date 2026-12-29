@@ -1192,6 +1192,18 @@ async fn gui_refresh_task() {
                         other => other,
                     };
 
+                    // A built-in app's own Ctrl shortcuts (a terminal's tabs
+                    // and text size), before a program running in it.
+                    if !program_key && on_desktop && ev.state == pc_keyboard::KeyState::Down
+                        && CTRL_HELD.load(core::sync::atomic::Ordering::Relaxed)
+                        && !crate::gui::desktop::dialog_has_keys() && !crate::gui::search::is_open()
+                        && crate::native::builtin::shortcut(ev.code, SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed))
+                    {
+                        crate::security::users::SESSION.lock().touch();
+                        ui_dirty = true;
+                        continue;
+                    }
+
                     // Ctrl+Shift+C / Ctrl+Shift+V copy and paste in a
                     // terminal running a console program, which otherwise
                     // has every key (its Ctrl+C is a break, as on Windows).

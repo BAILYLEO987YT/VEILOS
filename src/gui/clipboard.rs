@@ -922,10 +922,11 @@ fn clipboard_paste_idx(opt_idx: Option<usize>) {
         } else {
             CLIPBOARD.lock().paste_text(0)
         };
-        if let Some(text) = text {
-            crate::native::ui::paste(id, &text);
+        let took = text.is_some_and(|text| crate::native::ui::paste(id, &text));
+        // A built-in app's window with no field in use: files, below.
+        if took || !crate::native::ui::builtin::owns(id) {
+            return;
         }
-        return;
     }
     if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
         // Into the rename box or the address bar: its text, on one line.

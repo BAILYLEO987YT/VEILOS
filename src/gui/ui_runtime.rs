@@ -2198,6 +2198,39 @@ impl Shell {
             .map(|e| e.id)
     }
 
+    /// The canvas at (x, y), topmost: its `id`, and the point in it.
+    pub fn canvas_at(&self, x: i32, y: i32) -> Option<(String, i32, i32)> {
+        let e = self.elems.get(&self.hit(x, y)?).filter(|e| e.kind == Kind::Canvas)?;
+        match e.scope.get("id") {
+            Some(VValue::String(s)) => Some((s.clone(), x - e.rect.x, y - e.rect.y)),
+            _ => None,
+        }
+    }
+
+    /// Where the canvas whose `id` is `name` is on the screen (None if
+    /// there's none, or it isn't shown).
+    pub fn canvas_rect(&self, name: &str) -> Option<IRect> {
+        self.elems.get(&self.canvas_named(name)?).map(|e| e.rect).filter(|r| !r.is_empty())
+    }
+
+    /// Give the keyboard to the field whose `id` is `name`, its caret at the
+    /// end. False if there's no such field on show (it is laid out first).
+    pub fn focus_field(&mut self, name: &str) -> bool {
+        let id = self.elems.values()
+            .find(|e| e.kind == Kind::Field && matches!(e.scope.get("id"), Some(VValue::String(s)) if s == name))
+            .map(|e| e.id);
+        let Some(id) = id.filter(|id| self.focusable(*id)) else { return false };
+        self.kb_engaged = true;
+        self.focus_visible = false;
+        self.focus_picked = false;
+        self.want_pick = false;
+        self.set_focus(id);
+        if let Some(f) = self.elems.get_mut(&id).and_then(|e| e.field.as_mut()) {
+            f.caret = f.chars();
+        }
+        true
+    }
+
     /// The size of the canvas whose `id` is `name` (0 x 0 while it isn't
     /// shown), or None if there's no such canvas.
     pub fn canvas_size(&self, name: &str) -> Option<(i32, i32)> {
@@ -2945,16 +2978,27 @@ impl Shell {
 
     /// An app window's whole tree (`for_window`), back to front, with the
     /// focus ring: the caller has clipped the canvas to the window.
-    pub fn paint_window(&mut self, c: &mut Canvas, cache: &mut Cache, fonts: Option<&FontLibrary>, glyphs: &mut GlyphCache, fonts_ver: u64) {
-        let order = self.desktop_order.clone();
-        for id in order {
+    ///
+    /// From the `from`th element on (0: all). With `views` (a built-in app's
+    /// window), it stops after each canvas shown, whose content somebody
+    /// else paints: the element to go on from, the canvas's `id` and its
+    /// place. None once everything is painted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_window(&mut self, from: usize, views: bool, c: &mut Canvas, cache: &mut Cache, fonts: Option<&FontLibrary>, glyphs: &mut GlyphCache, fonts_ver: u64) -> Option<(usize, String, IRect)> {
+        let order: Vec<u32> = self.desktop_order.iter().chain(self.overlay_order.iter()).copied().collect();
+        for (i, id) in order.into_iter().enumerate().skip(from) {
             self.paint_one(id, c, cache, fonts, glyphs, fonts_ver);
-        }
-        let order = self.overlay_order.clone();
-        for id in order {
-            self.paint_one(id, c, cache, fonts, glyphs, fonts_ver);
+            if !views {
+                continue;
+            }
+            if let Some(e) = self.elems.get(&id).filter(|e| e.kind == Kind::Canvas && !e.rect.is_empty() && e.live.opacity > 0) {
+                if let Some(VValue::String(name)) = e.scope.get("id") {
+                    return Some((i + 1, name.clone(), e.rect));
+                }
+            }
         }
         self.paint_focus_ring(c, cache);
+        None
     }
 
     /// Root bodies: call before the wallpaper is drawn.

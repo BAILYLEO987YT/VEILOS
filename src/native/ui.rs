@@ -38,6 +38,7 @@
 // window_maximize for its buttons. Both are kept in the window's `look` and
 // given to its DesktopWindow with no window locked, as the palette is.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -56,6 +57,10 @@ use crate::gui::ui_runtime::{self, CanvasImage, DateTime, Eval, FieldChange, Fie
 use crate::sched::futex::{self, Key, Waited};
 use crate::sched::process::Process;
 use crate::vsh::vsh_lang::{CallArg, ElementDef, Host, Interp, VValue};
+
+/// Built-in apps whose windows are defined by VSH as these are.
+#[path = "builtin.rs"]
+pub mod builtin;
 
 /// Element handlers run per window per frame, at most.
 const HANDLERS_PER_FRAME: usize = 16;
@@ -85,6 +90,13 @@ enum Ev {
     Mode(veil_abi::ModeEvent),
     /// A field's text (its `id`), wiped once it's given to the app.
     Field(String, FieldChange, FieldText),
+    // A built-in app's only (builtin.rs), never given to a process:
+    /// The wheel over a canvas: steps, with Ctrl held, and where.
+    Wheel(String, i32, bool, i32, i32),
+    /// The right button went down on a canvas, there.
+    RightPress(String, i32, i32),
+    /// The pointer is over a canvas with no button held ("": it left).
+    Hover(String, i32, i32),
 }
 
 struct Queue {
@@ -176,6 +188,9 @@ struct AppUi {
     theme_dirty: bool,
     /// The THEME_GEN the system theme was last read at.
     theme_gen: u64,
+    /// The keys `set APP_OPTIONS` gave (a built-in app's scripts), the
+    /// latest of each.
+    options: BTreeMap<String, VValue>,
     /// What veil_ui_set wrote, written again after a reload.
     app_vars: BTreeMap<String, VValue>,
     /// The frame's colours (None: the system's), and whether the desktop
@@ -197,6 +212,7 @@ impl AppUi {
             app_theme: BTreeMap::new(),
             theme_dirty: true,
             theme_gen: u64::MAX,
+            options: BTreeMap::new(),
             app_vars: BTreeMap::new(),
             palette: None,
             palette_dirty: true,
@@ -225,6 +241,9 @@ pub struct AppWindow {
     /// It was told that `secure`/`private` protect nothing without
     /// sec.input (once a window).
     warned_input: AtomicBool,
+    /// A built-in app's window: its program is in the kernel (builtin.rs),
+    /// and there's no process (`pid` 0).
+    builtin: Option<&'static builtin::Def>,
 }
 
 impl AppWindow {
@@ -313,6 +332,7 @@ struct AppHost<'a> {
     app_theme: &'a mut BTreeMap<String, VValue>,
     theme_dirty: &'a mut bool,
     look: &'a mut Look,
+    options: &'a mut BTreeMap<String, VValue>,
     actions: &'a mut Vec<Action>,
     now: DateTime,
 }
@@ -471,6 +491,7 @@ impl Host for AppHost<'_> {
                 self.look.dirty = true;
                 Ok(())
             }
+            "APP_OPTIONS" if self.win.builtin.is_some() => builtin::take_options(self.options, value),
             _ => Err(format!("an app's script can only set APP_THEME, WINDOW_SHAPE and WINDOW_FRAME, not {}", name)),
         }
     }
@@ -614,7 +635,11 @@ fn apply_theme(ui: &mut AppUi, system: &BTreeMap<String, VValue>) {
 /// The scripts to load: the manifest's (from the app's folder), then the
 /// user's override. A script that can't be read is an error event; the
 /// override without ui.user_script is skipped, and logged.
-fn gather_scripts(win: &AppWindow) -> Vec<(String, Result<String, String>)> {
+///
+/// A built-in app's saved options come between the two (what the user
+/// writes in the override wins over what its window saved); without
+/// `with_user`, only the shipped scripts.
+fn gather_scripts(win: &AppWindow, with_user: bool) -> Vec<(String, Result<String, String>)> {
     let mut out = Vec::new();
     for rel in &win.app.ui_scripts {
         let full = super::file::resolve(&win.app.folder, rel);
@@ -625,7 +650,17 @@ fn gather_scripts(win: &AppWindow) -> Vec<(String, Result<String, String>)> {
         let text = read_script(&full);
         out.push((full, text));
     }
+    if !with_user {
+        return out;
+    }
     if let Some(folder) = user_apps_folder() {
+        if win.builtin.is_some() {
+            let path = builtin::options_file(&folder, &win.app.id);
+            if crate::fs::vfs::VFS.stat(&path).is_some() {
+                let text = read_script(&path);
+                out.push((path, text));
+            }
+        }
         let path = format!("{}/{}.vsh", folder, win.app.id);
         if crate::fs::vfs::VFS.read_file(&path).is_ok() {
             if win.app.abilities() & ability::UI_USER_SCRIPT != 0 {
@@ -643,6 +678,16 @@ fn gather_scripts(win: &AppWindow) -> Vec<(String, Result<String, String>)> {
 /// tree, the scripts loaded in order, the app's variables written again,
 /// THEME, then `start`.
 fn load(win: &AppWindow, scripts: Vec<(String, Result<String, String>)>) {
+    for e in load_scripts(win, scripts) {
+        win.error(e);
+    }
+    if win.ui.lock().shell.is_empty() {
+        win.error(String::from("the window's scripts added no elements (does one have `on_event start`?)"));
+    }
+}
+
+/// `load`, giving what went wrong back.
+fn load_scripts(win: &AppWindow, scripts: Vec<(String, Result<String, String>)>) -> Vec<String> {
     let system = system_theme();
     let theme_gen = crate::vsh::vscript::THEME_GEN.load(Ordering::Acquire);
     let mut errs: Vec<String> = Vec::new();
@@ -652,6 +697,10 @@ fn load(win: &AppWindow, scripts: Vec<(String, Result<String, String>)>) {
         ui.interp = Interp::new();
         ui.shell = Shell::for_window();
         ui.app_theme.clear();
+        ui.options.clear();
+        if win.builtin.is_some() {
+            ui.interp.set_global("OPTIONS", VValue::Object(BTreeMap::new()));
+        }
         ui.theme_dirty = true;
         // Its outline and frame are the scripts' again (dirty: given to the
         // desktop window, even if the same).
@@ -669,6 +718,7 @@ fn load(win: &AppWindow, scripts: Vec<(String, Result<String, String>)>) {
             app_theme: &mut ui.app_theme,
             theme_dirty: &mut ui.theme_dirty,
             look: &mut ui.look,
+            options: &mut ui.options,
             actions: &mut ui.actions,
             now,
         };
@@ -681,6 +731,9 @@ fn load(win: &AppWindow, scripts: Vec<(String, Result<String, String>)>) {
         for (k, v) in &ui.app_vars {
             ui.interp.set_global(k, v.clone());
         }
+        if win.builtin.is_some() {
+            ui.interp.set_global("OPTIONS", VValue::Object(ui.options.clone()));
+        }
         apply_theme(ui, &system);
         let mut host = AppHost {
             win,
@@ -688,6 +741,7 @@ fn load(win: &AppWindow, scripts: Vec<(String, Result<String, String>)>) {
             app_theme: &mut ui.app_theme,
             theme_dirty: &mut ui.theme_dirty,
             look: &mut ui.look,
+            options: &mut ui.options,
             actions: &mut ui.actions,
             now,
         };
@@ -697,13 +751,8 @@ fn load(win: &AppWindow, scripts: Vec<(String, Result<String, String>)>) {
         }
         errs.extend(ui.shell.take_errors());
     }
-    for e in errs {
-        win.error(e);
-    }
-    if win.ui.lock().shell.is_empty() {
-        win.error(String::from("the window's scripts added no elements (does one have `on_event start`?)"));
-    }
     DIRTY.store(true, Ordering::Release);
+    errs
 }
 
 /// Do what scripts asked for outside their window, with no window locked.
@@ -813,8 +862,9 @@ pub fn open(sub: &VeilSubsystem, proc: &Process, spec_ptr: u64, out: u64) -> Res
         closed: AtomicBool::new(false),
         canvas_px: AtomicUsize::new(0),
         warned_input: AtomicBool::new(false),
+        builtin: None,
     });
-    let scripts = gather_scripts(&win);
+    let scripts = gather_scripts(&win, true);
     load(&win, scripts);
 
     // Its frame: the content size asked for (in the frame, or the whole
@@ -1066,6 +1116,8 @@ fn to_abi(ev: Ev, lost: bool) -> UiEvent {
             e.text_len = n;
             cut |= c;
         }
+        // Never queued for a process's window (builtin.rs).
+        Ev::Wheel(..) | Ev::RightPress(..) | Ev::Hover(..) => {}
         Ev::Mode(m) => {
             e.kind = event_kind::MODE;
             let changing = m.kind == veil_abi::mode_event::CHANGING;
@@ -1137,8 +1189,12 @@ pub fn next_event(sub: &VeilSubsystem, h: Handle, ev_ptr: u64, timeout_ms: u64) 
 
 /// Load a window's scripts again from their files.
 fn reload_window(win: &AppWindow) {
-    let scripts = gather_scripts(win);
-    load(win, scripts);
+    if win.builtin.is_some() {
+        builtin::load_checked(win);
+    } else {
+        let scripts = gather_scripts(win, true);
+        load(win, scripts);
+    }
     let actions = take_actions(win);
     run_actions(win, actions);
     // Its canvases start empty: the app is told their sizes again.
@@ -1255,7 +1311,9 @@ pub fn canvas_present(sub: &VeilSubsystem, h: Handle, id_ptr: u64, id_len: u64, 
 
 /// Handlers, live properties and layout for every app window (main loop,
 /// after the shell's pump). True if one needs drawing again.
-pub fn pump(_ms: u64) {
+pub fn pump(ms: u64) {
+    // The built-in apps' programs first: what they write shows this frame.
+    builtin::run(ms);
     let wins: Vec<Arc<AppWindow>> = WINDOWS.lock().clone();
     // Something changed in one of them (not said which).
     let any = DIRTY.swap(false, Ordering::AcqRel);
@@ -1326,6 +1384,7 @@ pub fn pump(_ms: u64) {
                     app_theme: &mut ui.app_theme,
                     theme_dirty: &mut ui.theme_dirty,
                     look: &mut ui.look,
+                    options: &mut ui.options,
                     actions: &mut ui.actions,
                     now,
                 };
@@ -1403,6 +1462,22 @@ pub fn pump(_ms: u64) {
 /// content box). False if `window_id` isn't an app window.
 pub fn paint(window_id: u32) -> bool {
     let Some(win) = find(window_id) else { return false };
+    let mut from = Some(0);
+    while let Some(at) = from {
+        // A built-in app's views (its canvases) are painted by its program,
+        // in their place among the elements, with nothing locked.
+        let view = paint_elements(&win, at);
+        from = view.as_ref().map(|v| v.0);
+        if let Some((_, name, rect)) = view {
+            builtin::paint_view(&win, &name, rect);
+        }
+    }
+    true
+}
+
+/// Draw the window's elements from the `from`th on. A built-in app's stop
+/// at each view: where to go on from, its name and its place.
+fn paint_elements(win: &AppWindow, from: usize) -> Option<(usize, String, crate::gfx::render2d::IRect)> {
     let fonts_guard = crate::gfx::render2d_kernel::FONTS.lock();
     let fonts = if fonts_guard.is_empty() { None } else { Some(&*fonts_guard) };
     let mut ui = win.ui.lock();
@@ -1418,10 +1493,10 @@ pub fn paint(window_id: u32) -> bool {
         Some(g) => &mut **g,
         None => &mut temp,
     };
-    let _ = crate::gfx::render2d_kernel::with_backbuffer(|c, cache| {
-        ui.shell.paint_window(c, cache, fonts, glyphs, ver);
-    });
-    true
+    crate::gfx::render2d_kernel::with_backbuffer(|c, cache| {
+        ui.shell.paint_window(from, win.builtin.is_some(), c, cache, fonts, glyphs, ver)
+    })
+    .flatten()
 }
 
 // =====================================================================
@@ -1454,6 +1529,9 @@ pub fn press(window_id: u32, x: i32, y: i32) -> bool {
 /// The pointer left window `id`: its hover ends.
 fn leave(id: u32) {
     if let Some(w) = find(id) {
+        if w.builtin.is_some() {
+            builtin::hover(&w, i32::MIN / 2, i32::MIN / 2);
+        }
         w.ui.lock().shell.pointer(i32::MIN / 2, i32::MIN / 2, false, false);
         DIRTY.store(true, Ordering::Release);
     }
@@ -1489,7 +1567,39 @@ pub fn pointer_tick(mx: i32, my: i32, left: bool) {
     }
     if let Some(w) = find(under) {
         w.ui.lock().shell.pointer(mx, my, false, false);
+        if w.builtin.is_some() {
+            builtin::hover(&w, mx, my);
+        }
     }
+}
+
+/// A right press on an app window's content: a built-in app's element with
+/// on_right_click runs it, a view tells its program. (A process's window
+/// has no use for one yet.)
+pub fn right_press(window_id: u32, x: i32, y: i32) {
+    let Some(win) = find(window_id).filter(|w| w.builtin.is_some()) else { return };
+    let view = {
+        let mut ui = win.ui.lock();
+        ui.shell.right_press(x, y);
+        ui.shell.canvas_at(x, y)
+    };
+    if let Some((name, vx, vy)) = view {
+        win.push(Ev::RightPress(name, vx, vy));
+    }
+    DIRTY.store(true, Ordering::Release);
+}
+
+/// The wheel over an app window: true if a built-in app's view took it.
+pub fn wheel(x: i32, y: i32, by: i32) -> bool {
+    if by == 0 || WINDOWS.lock().is_empty() {
+        return false;
+    }
+    let Some(id) = crate::gui::desktop::DESKTOP_WM.try_lock().and_then(|wm| wm.content_at(x, y)) else { return false };
+    let Some(win) = find(id).filter(|w| w.builtin.is_some()) else { return false };
+    if let Some((name, vx, vy)) = win.ui.lock().shell.canvas_at(x, y) {
+        win.push(Ev::Wheel(name, by, crate::CTRL_HELD.load(Ordering::Relaxed), vx, vy));
+    }
+    true
 }
 
 /// The close button on an app window (DesktopWindowManager::close, which
@@ -1498,7 +1608,12 @@ pub fn pointer_tick(mx: i32, my: i32, left: bool) {
 pub fn close_requested(window_id: u32) -> bool {
     let Some(win) = find(window_id) else { return false };
     let unread = win.queue.lock().q.iter().any(|e| matches!(e, Ev::Close));
-    if unread {
+    if win.builtin.is_some() {
+        // Its program is asked in the next frame (builtin::run).
+        if !unread {
+            win.push(Ev::Close);
+        }
+    } else if unread {
         crate::serial_println!("[APPUI] {} (pid {}): closed again without answering, ending it", win.app.id, win.pid);
         if let Some(p) = crate::sched::process::PROCESSOR.lock().find(win.pid) {
             crate::nt::process::kill_process(&p, 0);
@@ -1529,6 +1644,9 @@ pub fn nav_key(code: u16, shift: bool) -> bool {
     }
     let Some(win) = focused() else { return false };
     let mut ui = win.ui.lock();
+    if win.builtin.is_some_and(|d| d.takes_tab) && !ui.shell.field_has_keys() {
+        return false;
+    }
     // A field with the keyboard keeps Left/Right/Home/End, Enter and Space
     // (its caret and text); Tab and Up/Down still move the focus.
     if ui.shell.field_has_keys() && matches!(code, 0xE04B | 0xE04D | 0xE047 | 0xE04F | 0x1C | 0xE01C | 0x39) {
