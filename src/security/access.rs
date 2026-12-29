@@ -20,6 +20,11 @@
 //   shared      everyone (/tmp, /desktop, /mnt: other disks)
 //   a user      that user, users they granted it to, and admins (logged)
 //
+// What VEILOS finds by its place (`NEEDED`: the fonts, the themes, the shell's
+// scripts, everybody's home...) stays there: only root deletes, moves or
+// renames it, or a folder it's in. What is in a file or folder there is still
+// its owner's to change, and a file may be replaced by another.
+//
 // Where the owner comes from, most specific first: the user file rules
 // (/home/<name> is that user's, /tmp/guest the guest's), the ownership
 // table (/etc/owners.vdb: owners and grants by path prefix), then its
@@ -174,6 +179,23 @@ const SHIPPED: &[&str] = &[
     "/system", "/lib", "/fonts", "/themes", "/en-us", "/tests", "/shell.vsh", "/config.vsh",
     "/cmd.exe", "/notepad.exe", "/wallpapr.jpg", "/spin.gif", "/data.bin", "/large.txt",
     "/readme.md", "/veilos.vol",
+];
+
+/// What VEILOS looks for by its path and doesn't work right without: it isn't
+/// deleted, moved or renamed, nor is any folder it's in (`is_needed`). What is
+/// `protected` needn't be here, and accounts' homes are asked of the accounts.
+/// Lower case, as the table's entries.
+const NEEDED: &[&str] = &[
+    "/system", "/etc", "/boot", "/var", "/var/log", "/var/cache/mesh", "/home", "/tmp", "/net", "/mnt",
+    "/desktop", MESH_SHARED, "/program files", "/program files (x86)",
+    "/veilos.vol", "/shell.vsh", "/settings.vsh", "/config.vsh", "/wallpapr.jpg",
+    "/themes/dark.vsh", "/themes/light.vsh", "/themes/high_contrast.vsh",
+    // The desktop's two fonts, and those for other scripts, Windows programs
+    // and PDFs.
+    "/fonts/cascadiamono.ttf", "/fonts/poppins-medium.ttf", "/fonts/fallback", "/fonts/liberation", "/fonts/pdf",
+    // Wi-Fi cards' firmware.
+    "/lib/firmware/iwlwifi-7265d-29.ucode",
+    "/lib/firmware/ath10k/qca9377/hw1.0/firmware-6.bin", "/lib/firmware/ath10k/qca9377/hw1.0/board-2.bin",
 ];
 
 /// Shared by default (entries in the table, so admins can change them).
@@ -463,6 +485,28 @@ pub static REMOTE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBo
 /// (admin uid, owner uid, top folder) already logged this session.
 static LOGGED: Mutex<BTreeSet<(u32, u32, String)>> = Mutex::new(BTreeSet::new());
 
+/// Does VEILOS need `path` to stay where it is (NEEDED, a folder one of those
+/// is in, or an account's home)?
+pub fn is_needed(path: &str) -> bool {
+    needed(&Place::of(path))
+}
+
+fn needed(at: &Place) -> bool {
+    if NEEDED.iter().any(|n| at.holds(n)) {
+        return true;
+    }
+    match at.path.strip_prefix("/home/") {
+        Some(name) => !name.contains('/') && users::USER_DB.lock().find(name).is_some(),
+        None => false,
+    }
+}
+
+/// Why what `is_needed` can't be moved or deleted, for people.
+pub fn needed_text(path: &str) -> String {
+    let name = path.trim_end_matches('/').rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("/");
+    format!("VEILOS needs {} where it is, so it can't be moved, renamed or deleted", name)
+}
+
 /// May `who` do `op` to `path`? Admin access to another user's files is
 /// allowed and logged (once per user, owner and top folder a session).
 pub fn may_access(who: Actor, path: &str, op: Op) -> bool {
@@ -506,7 +550,7 @@ fn decide(who: Actor, path: &str, op: Op) -> (bool, Option<(u32, String)>) {
         let ok = op == Op::Read && who.admin;
         return (ok, ok.then(|| (u32::MAX, p.clone())));
     }
-    if protected(p) {
+    if protected(p) || op == Op::Delete && needed(&at) {
         return (op == Op::Read, None);
     }
     let (owner, grants) = {
@@ -613,6 +657,12 @@ impl Permit {
         cap && may_access(self.who, path, op)
     }
 
+    /// May the file at `path` give way to another of its name? What VEILOS
+    /// needs there may: there's still one.
+    pub fn may_replace(&self, path: &str) -> bool {
+        self.caps[2] && self.may(path, Op::Write)
+    }
+
     /// Their uid (note_created).
     pub fn uid(&self) -> u32 {
         self.who.uid
@@ -641,11 +691,8 @@ pub fn user_may(path: &str, op: Op) -> bool {
     let ok = cap_ok && may_access(who, path, op);
     if !ok {
         let what = match op { Op::Read => "open", Op::Write => "change", Op::Delete => "delete" };
-        crate::gui::desktop::notify(
-            crate::gui::desktop::NotifCategory::Warning,
-            "Access",
-            &format!("You can't {} {}", what, path),
-        );
+        let text = if op == Op::Delete && is_needed(path) { needed_text(path) } else { format!("You can't {} {}", what, path) };
+        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Access", &text);
     }
     ok
 }
@@ -737,6 +784,39 @@ pub fn note_renamed(from: &str, to: &str) {
     if changed {
         o.save();
     }
+}
+
+/// Whose a file or folder is, as the table says of its very path (nothing, if
+/// that comes from the folder it's in): kept when it's moved, to be put back
+/// with it (gui::file_ops, Undo).
+#[derive(Clone, Debug)]
+pub struct Ownership(Option<Entry>);
+
+pub fn ownership(path: &str) -> Ownership {
+    let at = Place::of(path);
+    let mut o = OWNERS.lock();
+    o.load();
+    Ownership(o.entries.iter().find(|e| at.is(&e.path)).cloned())
+}
+
+/// `path` is back where `was` was taken: it's whose it was.
+pub fn put_ownership(path: &str, was: &Ownership) {
+    let at = Place::of(path);
+    if sensitive(&at.path) || protected(&at.path) {
+        return;
+    }
+    let mut o = OWNERS.lock();
+    o.load();
+    let same = |a: &Entry, b: &Entry| a.owner == b.owner && a.grants == b.grants;
+    let now = o.entries.iter().find(|e| at.is(&e.path)).cloned();
+    if match (&now, &was.0) { (None, None) => true, (Some(a), Some(b)) => same(a, b), _ => false } {
+        return;
+    }
+    o.entries.retain(|e| !at.is(&e.path));
+    if let Some(e) = &was.0 {
+        o.entries.push(Entry { path: at.path.clone(), ..e.clone() });
+    }
+    o.save();
 }
 
 // -----| changing owners (terminal OWNER, CHOWN, GRANT) |-----

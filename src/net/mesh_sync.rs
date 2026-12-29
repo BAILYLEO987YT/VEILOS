@@ -1039,7 +1039,7 @@ fn to_bin(path: &str) -> Result<(), ()> {
     if !crate::userland::recycle::can_recycle(path) {
         return Err(());
     }
-    crate::userland::recycle::recycle(path).map_err(|_| ())
+    crate::userland::recycle::recycle(path).map(|_| ()).map_err(|_| ())
 }
 
 /// "/mesh/a (PC-NAME).txt" for "/mesh/a.txt": a name nothing has.
