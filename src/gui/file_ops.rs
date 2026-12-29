@@ -26,6 +26,10 @@
 //! again the folders a running copy writes to now and then, and when a job
 //! ends says how it went and reads every folder involved again.
 //!
+//! Every move, rename and delete into the Recycle Bin is remembered, latest
+//! last, until sign-out (Change): undo() puts the latest back, a move with
+//! another job.
+//!
 //! Other work on files that takes a while (making and unpacking zips:
 //! archive_ops) is a Task: one more job in the same queue, with the same
 //! card and Cancel.
@@ -41,7 +45,7 @@ use spin::Mutex;
 use crate::fs::vfs::{VfsError, VFS};
 use crate::gui::clipboard::Clash;
 use crate::gui::gui_toolkit::{Rect, Renderer};
-use crate::security::access::{note_created, Op, Permit};
+use crate::security::access::{self, note_created, Op, Ownership, Permit};
 use crate::userland::apps::{human_size, join_in, parent_dir};
 
 /// Bytes read and written at a time.
@@ -94,6 +98,8 @@ struct Outcome {
     problem: Option<(&'static str, String)>,
     /// A Task's own notifications, in place of the above.
     notes: Vec<Note>,
+    /// Items moved whole, which undo() can put back.
+    moved: Vec<Moved>,
 }
 
 /// A notification: what kind, its title and its text.
@@ -119,6 +125,9 @@ impl Outcome {
 
 pub struct Job {
     paths: Vec<String>,
+    /// Undoing a move: where each of `paths` goes back to (`dest` is the
+    /// folder they were all in). Otherwise empty.
+    back: Vec<Moved>,
     dest: String,
     is_cut: bool,
     clash: Clash,
@@ -201,18 +210,19 @@ pub fn start(paths: Vec<String>, dest: String, is_cut: bool, clash: Clash, title
     if paths.is_empty() {
         return;
     }
-    queue(paths, dest, is_cut, clash, title, verb, None);
+    queue(paths, dest, is_cut, clash, title, verb, None, Vec::new());
 }
 
 /// Do `task` when the jobs before it are done, as the signed-in user; it
 /// changes the folder `dest`.
 pub fn start_task(task: Arc<dyn Task>, dest: String) {
-    queue(Vec::new(), dest, false, Clash::KeepBoth, task.title(), "", Some(task));
+    queue(Vec::new(), dest, false, Clash::KeepBoth, task.title(), "", Some(task), Vec::new());
 }
 
-fn queue(paths: Vec<String>, dest: String, is_cut: bool, clash: Clash, title: &'static str, verb: &'static str, task: Option<Arc<dyn Task>>) {
+fn queue(paths: Vec<String>, dest: String, is_cut: bool, clash: Clash, title: &'static str, verb: &'static str, task: Option<Arc<dyn Task>>, back: Vec<Moved>) {
     let job = Arc::new(Job {
         paths,
+        back,
         dest,
         is_cut,
         clash,
@@ -311,6 +321,8 @@ struct Item {
     replacing: Option<String>,
     /// A folder copied into the folder of the same name that's there.
     merge: bool,
+    /// Whose it was (a move).
+    owner: Option<Ownership>,
 }
 
 /// Why a file wasn't copied.
@@ -318,6 +330,11 @@ pub(crate) enum Fail {
     Cancelled,
     /// (notification title, what happened)
     Problem(&'static str, String),
+}
+
+/// Why `src` can't be moved, where it may not be deleted.
+fn cant_move(src: &str) -> String {
+    if access::is_needed(src) { access::needed_text(src) } else { format!("You can't move {}", src) }
 }
 
 pub(crate) fn access(text: String) -> Fail {
@@ -363,12 +380,12 @@ fn run(job: &Job) -> Outcome {
     let mut o = Outcome::default();
     job.set_phase(Phase::Preparing);
     let mut items = Vec::new();
-    for src in &job.paths {
+    for (i, src) in job.paths.iter().enumerate() {
         if job.cancelled() {
             o.cancelled = true;
             break;
         }
-        match prepare(job, src, &mut o) {
+        match prepare(job, src, job.back.get(i), &mut o) {
             Ok(Some(item)) => items.push(item),
             Ok(None) => {}
             Err(Fail::Cancelled) => o.cancelled = true,
@@ -416,13 +433,22 @@ fn run(job: &Job) -> Outcome {
             o.cancelled = true;
             break;
         }
+        let inside_failed = o.inside_failed;
         let result = if item.is_dir {
             copy_folder(job, item, &mut buf, &mut o)
         } else {
             copy_file(job, &item.src, &item.dest, item.replacing.as_deref(), job.is_cut, &mut buf)
         };
         match result {
-            Ok(()) => o.done += 1,
+            Ok(()) => {
+                o.done += 1;
+                // Not what was put into a folder or in a file's place.
+                if !item.merge && item.replacing.is_none() && o.inside_failed == inside_failed {
+                    if let Some(owner) = item.owner.clone() {
+                        moved(job, &item.src, &item.dest, owner, &mut o);
+                    }
+                }
+            }
             Err(Fail::Cancelled) => {
                 o.cancelled = true;
                 break;
@@ -436,14 +462,29 @@ fn run(job: &Job) -> Outcome {
     o
 }
 
+/// `src` has been moved to `dest`, whole: undo() can move it back. If this
+/// was that, it's whose it was again.
+fn moved(job: &Job, src: &str, dest: &str, owner: Ownership, o: &mut Outcome) {
+    if let Some(back) = job.back.iter().find(|b| b.to == src) {
+        access::put_ownership(dest, &back.owner);
+    }
+    o.moved.push(Moved { from: String::from(src), to: String::from(dest), owner });
+}
+
 /// Settle `src`'s name in the destination and check it may go there; a
-/// move within the volume is done here (Ok(None)), as is a skip.
-fn prepare(job: &Job, src: &str, o: &mut Outcome) -> Result<Option<Item>, Fail> {
+/// move within the volume is done here (Ok(None)), as is a skip. `back`: it's
+/// going back where that says.
+fn prepare(job: &Job, src: &str, back: Option<&Moved>, o: &mut Outcome) -> Result<Option<Item>, Fail> {
     let p = &job.permit;
     let name = name_of(src);
     let st = VFS.stat(src).ok_or_else(|| Fail::Problem(job.title, format!("{} is no longer there", src)))?;
-    let mut dest = join_in(&job.dest, name);
-    let same = dest.eq_ignore_ascii_case(src);
+    let mut dest = back.map_or_else(|| join_in(&job.dest, name), |b| b.from.clone());
+    if back.is_some() && !VFS.stat(&job.dest).is_some_and(|s| s.is_dir) {
+        return Err(Fail::Problem(job.title, format!("{} can't go back: {} is no longer there", name, job.dest)));
+    }
+    // (Undoing a rename may change only the case of its letters.)
+    let recased = back.is_some() && dest != src && dest.eq_ignore_ascii_case(src);
+    let same = dest.eq_ignore_ascii_case(src) && !recased;
     if same && job.is_cut {
         // Moved to where it already is.
         o.done += 1;
@@ -461,7 +502,7 @@ fn prepare(job: &Job, src: &str, o: &mut Outcome) -> Result<Option<Item>, Fail> 
     let taken = || Fail::Problem(job.title, format!("There's no free name for {} in {}", name, job.dest));
     let mut replacing = None;
     let mut merge = false;
-    if let Some(there) = VFS.stat(&dest) {
+    if let Some(there) = VFS.stat(&dest).filter(|_| !recased) {
         match job.clash {
             _ if same => dest = free_name(&dest, st.is_dir).ok_or_else(taken)?,
             Clash::KeepBoth => dest = free_name(&dest, st.is_dir).ok_or_else(taken)?,
@@ -471,7 +512,7 @@ fn prepare(job: &Job, src: &str, o: &mut Outcome) -> Result<Option<Item>, Fail> 
             }
             Clash::Replace => match (st.is_dir, there.is_dir) {
                 (false, false) => {
-                    if !p.may(&dest, Op::Delete) {
+                    if !p.may_replace(&dest) {
                         return Err(access(format!("You can't replace {}", dest)));
                     }
                     replacing = Some(dest.clone());
@@ -494,20 +535,23 @@ fn prepare(job: &Job, src: &str, o: &mut Outcome) -> Result<Option<Item>, Fail> 
         return Err(access(format!("You can't change {}", dest)));
     }
     if job.is_cut && !p.may(src, Op::Delete) {
-        return Err(access(format!("You can't move {}", src)));
+        return Err(access(cant_move(src)));
     }
+    let owner = job.is_cut.then(|| access::ownership(src));
     if job.is_cut && !merge {
         // A move within one volume is a rename (the owner goes with it).
         note_created(p.uid(), &dest);
         if VFS.rename(src, &dest).is_ok() {
-            if let Some(old) = replacing {
-                swap_in(job, &dest, &old)?;
+            match (replacing, owner) {
+                (Some(old), _) => swap_in(job, &dest, &old)?,
+                (None, Some(owner)) => moved(job, src, &dest, owner, o),
+                (None, None) => {}
             }
             o.done += 1;
             return Ok(None);
         }
     }
-    Ok(Some(Item { src: String::from(src), dest, is_dir: st.is_dir, replacing, merge }))
+    Ok(Some(Item { src: String::from(src), dest, is_dir: st.is_dir, replacing, merge, owner }))
 }
 
 /// The new copy at `new` takes the place of `old`. If that fails the new
@@ -644,7 +688,7 @@ fn copy_folder(job: &Job, item: &Item, buf: &mut Vec<u8>, o: &mut Outcome) -> Re
             // a folder just made is empty).
             let result = match VFS.stat(&dest) {
                 Some(st) if st.is_dir => Err(Fail::Problem(job.title, format!("A folder named {} is in the way in {}", e.name, to))),
-                Some(_) if !p.may(&dest, Op::Delete) => Err(access(format!("You can't replace {}", dest))),
+                Some(_) if !p.may_replace(&dest) => Err(access(format!("You can't replace {}", dest))),
                 Some(_) => match free_name(&dest, false) {
                     Some(beside) => copy_file(job, &src, &beside, Some(&dest), job.is_cut, buf),
                     None => Err(Fail::Problem(job.title, format!("There's no free name for {} in {}", e.name, to))),
@@ -687,7 +731,7 @@ fn copy_file(job: &Job, src: &str, dest: &str, replacing: Option<&str>, delete_s
         return Err(access(format!("You can't change {}", dest)));
     }
     if delete_src && !p.may(src, Op::Delete) {
-        return Err(access(format!("You can't move {}", src)));
+        return Err(access(cant_move(src)));
     }
     *job.current.lock() = String::from(name_of(src));
     let unreadable = || Fail::Problem(job.title, format!("{} couldn't be read", src));
@@ -736,6 +780,106 @@ fn copy_file(job: &Job, src: &str, dest: &str, replacing: Option<&str>, delete_s
     Ok(())
 }
 
+// -----| Undo |-----
+
+/// Something moved or renamed, from one path to another, and whose it was
+/// there.
+#[derive(Clone)]
+struct Moved {
+    from: String,
+    to: String,
+    owner: Ownership,
+}
+
+/// What undo() can put back.
+enum Change {
+    Moved(Vec<Moved>),
+    Renamed(Moved),
+    /// Into the Recycle Bin: what they're called there.
+    Deleted(Vec<String>),
+}
+
+/// The latest changes, latest last, and who made them. Forgotten when they
+/// sign out.
+static CHANGES: Mutex<Vec<(u32, Change)>> = Mutex::new(Vec::new());
+const MAX_CHANGES: usize = 50;
+
+fn remember(uid: u32, change: Change) {
+    let mut c = CHANGES.lock();
+    if c.len() >= MAX_CHANGES {
+        c.remove(0);
+    }
+    c.push((uid, change));
+}
+
+/// The signed-in user renamed `from` to `to`; it was `owner`'s.
+pub fn renamed(from: &str, to: &str, owner: Ownership) {
+    remember(access::session_uid(), Change::Renamed(Moved { from: String::from(from), to: String::from(to), owner }));
+}
+
+/// The signed-in user deleted these (their names in the Recycle Bin).
+pub fn deleted(ids: Vec<String>) {
+    if !ids.is_empty() {
+        remember(access::session_uid(), Change::Deleted(ids));
+    }
+}
+
+/// At sign-out: what they did is theirs to undo.
+pub fn forget_changes() {
+    CHANGES.lock().clear();
+}
+
+/// What undo() would do, for a menu. None: nothing.
+pub fn undo_label() -> Option<&'static str> {
+    let me = access::session_uid();
+    CHANGES.lock().last().filter(|(uid, _)| *uid == me).map(|(_, c)| match c {
+        Change::Moved(_) => "Undo move",
+        Change::Renamed(_) => "Undo rename",
+        Change::Deleted(_) => "Undo delete",
+    })
+}
+
+/// Put back what was last moved, renamed or deleted (Ctrl+Z in a File
+/// Manager or on the desktop, or Undo in their menus). No File Manager may be
+/// locked. False if there's nothing.
+pub fn undo() -> bool {
+    let me = access::session_uid();
+    let change = {
+        let mut c = CHANGES.lock();
+        c.retain(|(uid, _)| *uid == me);
+        c.pop()
+    };
+    let (moves, verb) = match change {
+        None => return false,
+        Some((_, Change::Deleted(ids))) => {
+            let mut items = crate::userland::recycle::list();
+            items.retain(|i| ids.contains(&i.id));
+            if items.is_empty() {
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Undo", "What was deleted isn't in the Recycle Bin any more");
+            } else {
+                crate::userland::apps::restore_and_report(&items);
+            }
+            return true;
+        }
+        Some((_, Change::Moved(m))) => (m, "Moved back"),
+        Some((_, Change::Renamed(m))) => (vec![m], "Renamed back"),
+    };
+    put_back(moves, verb);
+    true
+}
+
+/// A job for each folder that `moves` were from.
+fn put_back(mut moves: Vec<Moved>, verb: &'static str) {
+    while let Some(first) = moves.first() {
+        let dir = parent_dir(&first.from);
+        let (these, rest) = moves.into_iter().partition(|m| parent_dir(&m.from) == dir);
+        moves = rest;
+        let these: Vec<Moved> = these;
+        let paths = these.iter().map(|m| m.to.clone()).collect();
+        queue(paths, dir, true, Clash::KeepBoth, "Undo", verb, None, these);
+    }
+}
+
 // -----| The desktop's side |-----
 
 /// From the desktop's loop: report finished jobs, and read again the
@@ -770,7 +914,21 @@ pub fn poll(ms: u64) -> bool {
 /// A job ended: say how it went, and read again every folder it changed.
 fn report(job: &Job) {
     use crate::gui::desktop::{notify, NotifCategory};
-    let Some(o) = job.outcome.lock().take() else { return };
+    let Some(mut o) = job.outcome.lock().take() else { return };
+    let moved = core::mem::take(&mut o.moved);
+    let mut can_undo = false;
+    if job.back.is_empty() {
+        if !moved.is_empty() {
+            can_undo = true;
+            remember(job.permit.uid(), Change::Moved(moved));
+        }
+    } else if o.cancelled {
+        // What hasn't gone back still can.
+        let rest: Vec<Moved> = job.back.iter().filter(|b| !moved.iter().any(|m| m.from == b.to)).cloned().collect();
+        if !rest.is_empty() {
+            remember(job.permit.uid(), Change::Moved(rest));
+        }
+    }
     if job.task.is_some() {
         for (kind, title, text) in &o.notes {
             notify(*kind, title, text);
@@ -797,6 +955,7 @@ fn report(job: &Job) {
         if o.inside_failed > 0 {
             t.push_str(&format!("; {} inside could not be", o.inside_failed));
         }
+        if can_undo { t.push_str(". Ctrl+Z undoes it."); }
         t
     };
     let kind = if o.cancelled {

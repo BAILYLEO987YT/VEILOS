@@ -508,6 +508,11 @@ fn may(path: &str, op: Op, history: &mut Vec<String>) -> bool {
     if crate::security::access::user_may(path, op) {
         return true;
     }
+    if op == Op::Delete && crate::security::access::is_needed(path) {
+        history.push(alloc::format!("Error: VEILOS needs '{}' where it is:", path));
+        history.push(String::from("  it can't be moved, renamed or deleted"));
+        return false;
+    }
     let why = if op != Op::Read && crate::security::access::REMOTE.load(Ordering::Acquire) {
         " (a command from another PC can only save files in /mesh)"
     } else {

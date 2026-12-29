@@ -60,6 +60,12 @@ fn busy() -> bool {
     bg.panel.is_some() || bg.rename.is_some()
 }
 
+/// Ctrl+Z with no window focused: what was last moved, renamed or deleted
+/// goes back.
+pub fn undo_key() {
+    if !busy() { crate::gui::file_ops::undo(); }
+}
+
 /// No window has the keyboard: the desktop does.
 pub fn take_keyboard() {
     DESKTOP_WM.lock().blur();
@@ -116,6 +122,7 @@ pub fn open_menu(icon: Option<String>, x: i32, y: i32) {
         None => {
             let may_write = user_may_quiet(&dir, Op::Write);
             items.push(item("Paste", A::Paste, has_files && may_write));
+            if let Some(undo) = crate::gui::file_ops::undo_label() { items.push(item(undo, A::UndoFiles, true)); }
             items.push(item("New folder", A::NewFolder, may_write));
             items.push(item("New text file", A::NewFile, may_write));
             items.push(item("Refresh", A::Refresh, true));

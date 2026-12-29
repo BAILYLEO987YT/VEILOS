@@ -233,8 +233,8 @@ pub enum Refused {
     Because(&'static str),
 }
 
-/// Move `path` into the bin.
-pub fn recycle(path: &str) -> Result<(), Refused> {
+/// Move `path` into the bin: its name there (Item::id).
+pub fn recycle(path: &str) -> Result<String, Refused> {
     let bin = folder().ok_or(Refused::Because("nobody is signed in"))?;
     if let Some(why) = why_not(path) {
         return Err(Refused::Because(why));
@@ -259,7 +259,7 @@ pub fn recycle(path: &str) -> Result<(), Refused> {
             _ => "",
         }));
     }
-    Ok(())
+    Ok(id)
 }
 
 /// Put `item` back where it was: its folder is made again if it's gone,

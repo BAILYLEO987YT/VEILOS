@@ -988,6 +988,10 @@ pub fn refuse_delete(paths: &[String]) -> bool {
         notify(Warning, "Delete", &alloc::format!("{} is on a read-only disk, so it can't be deleted", name(p)));
         return true;
     }
+    if let Some(p) = paths.iter().find(|p| crate::security::access::is_needed(p)) {
+        notify(Warning, "Delete", &crate::security::access::needed_text(p));
+        return true;
+    }
     false
 }
 
@@ -1282,8 +1286,12 @@ pub fn rename_entry(dir: &str, edit: &NameEdit) -> Renamed {
     if !crate::security::mode::user_may_change(&from, true) || !crate::security::mode::user_may_change(&to, false) {
         return Renamed::Same;
     }
+    let owner = crate::security::access::ownership(&from);
     match VFS.rename(&from, &to) {
-        Ok(()) => Renamed::Done(name),
+        Ok(()) => {
+            crate::gui::file_ops::renamed(&from, &to, owner);
+            Renamed::Done(name)
+        }
         Err(e) => {
             let why = match e {
                 crate::fs::vfs::VfsError::ReadOnly => ": the disk is read-only",
@@ -1309,10 +1317,11 @@ pub fn delete_and_report(paths: &[String], permanent: bool) {
     use crate::userland::recycle::{self, Refused};
     let (mut binned, mut deleted, mut failed) = (0usize, 0usize, 0usize);
     let mut folders: Vec<String> = Vec::new();
+    let mut ids: Vec<String> = Vec::new();
     for p in paths {
         let ok = if !permanent && recycle::can_recycle(p) {
             match recycle::recycle(p) {
-                Ok(()) => { binned += 1; true }
+                Ok(id) => { binned += 1; ids.push(id); true }
                 Err(Refused::Said) => false,
                 Err(Refused::Because(why)) => {
                     // One alone says why; several are counted below.
@@ -1337,6 +1346,7 @@ pub fn delete_and_report(paths: &[String], permanent: bool) {
     }
     let one = paths.first().map(|p| p.rsplit('/').next().unwrap_or(p)).unwrap_or("");
     report_deleted(one, binned, deleted, failed);
+    crate::gui::file_ops::deleted(ids);
     for f in folders { refresh_file_managers_in(&f); }
     recycle::refresh_views();
 }
@@ -3053,6 +3063,7 @@ impl FileManagerState {
         } else {
             let may_write = user_may_quiet(&self.cwd, Op::Write);
             items.push(item("Paste", A::Paste, has_files && may_write));
+            if let Some(undo) = crate::gui::file_ops::undo_label() { items.push(item(undo, A::UndoFiles, true)); }
             items.push(item("New folder", A::NewFolder, may_write));
             items.push(item("New text file", A::NewFile, may_write));
             items.push(item("Select all", A::SelectAll, self.entries.iter().any(|e| e.name != "..")));
@@ -3591,6 +3602,7 @@ pub static FILE_MANAGER_POOL: [Mutex<FileManagerState>; MAX_FILE_MANAGERS] = [
 /// Open a new File Manager window and bind it to a free pool slot.
 pub fn open_file_manager(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
     let id = DESKTOP_WM.lock().open_cascaded("files", "File Manager", x, y, w, h, z);
+    let home = crate::userland::recycle::home().filter(|h| VFS.stat(h).is_some_and(|s| s.is_dir));
     let live_ids: alloc::vec::Vec<u32> = {
         let wm = DESKTOP_WM.lock();
         wm.windows.iter().map(|win| win.id).collect()
@@ -3600,7 +3612,8 @@ pub fn open_file_manager(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32,
             if fm.window_id == 0 || !live_ids.contains(&fm.window_id) {
                 *fm = FileManagerState::new_const();
                 fm.window_id = id;
-                fm.cwd = String::from("/");
+                // The user's own files, not VEILOS's.
+                fm.cwd = home.unwrap_or_else(|| String::from("/"));
                 fm.refresh();
                 return Some((id, idx));
             }

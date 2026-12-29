@@ -2329,6 +2329,8 @@ pub enum ContextAction {
     Copy, Cut, Paste, SelectAll, Delete,
     Open, OpenWith, Rename,
     NewFolder, NewFile, Properties,
+    /// Put back what was last moved, renamed or deleted (gui::file_ops).
+    UndoFiles,
     ChannelSelect(crate::gui::clipboard::ClipboardChannel),
     PasteFromHistory(usize),
     /// Paste the clipboard's files into this folder (a File Manager's
@@ -2992,6 +2994,7 @@ fn remove_contents(dir: &str) {
 pub fn sign_out() {
     // A copy still going was asked about (session_end); stop what's left.
     crate::gui::file_ops::cancel_all();
+    crate::gui::file_ops::forget_changes();
     crate::native::package::cancel();
     // Getting a browser goes on: it's for everybody. Its dialog closes.
     crate::sys::browser::hide();
@@ -3215,6 +3218,10 @@ fn run_context_action(action: ContextAction, source: Option<u32>) {
         ContextAction::PinStart(path) => return crate::userland::start_pins::pin(path),
         ContextAction::UnpinStart(path) => return crate::userland::start_pins::unpin(path),
         ContextAction::SetWallpaper(path) => return crate::gui::personal::set_wallpaper(path),
+        ContextAction::UndoFiles => {
+            crate::gui::file_ops::undo();
+            return;
+        }
         ContextAction::Personalise => return crate::vsh::shell::open_settings_page("personalise"),
         ContextAction::OpenInMode(path, mode) => return crate::gui::open_with::open_in_mode(path, *mode),
         ContextAction::OpenPath(path) => {
@@ -3722,6 +3729,17 @@ fn drop_moves(sources: &[alloc::string::String], dest: &str) -> bool {
     may_move && sources.iter().all(|s| VFS.same_volume(s, dest))
 }
 
+/// One of `sources` that VEILOS needs where it is, if letting go would have
+/// moved it (into `dest`; None: the Recycle Bin). It isn't copied instead, as
+/// what the user just may not delete is: nobody asked for a copy. Ctrl does.
+fn drop_refused<'a>(sources: &'a [alloc::string::String], dest: Option<&str>) -> Option<&'a alloc::string::String> {
+    let moves = |s: &str| dest.is_none_or(|d| {
+        !crate::CTRL_HELD.load(Ordering::Relaxed)
+            && (crate::SHIFT_HELD.load(Ordering::Relaxed) || crate::fs::vfs::VFS.same_volume(s, d))
+    });
+    sources.iter().find(|s| moves(s) && crate::security::access::is_needed(s))
+}
+
 /// The files not already in `dest`.
 fn not_in(sources: alloc::vec::Vec<alloc::string::String>, dest: &str) -> alloc::vec::Vec<alloc::string::String> {
     sources
@@ -3739,6 +3757,9 @@ fn drop_hint(sources: &[alloc::string::String], x: i32, y: i32) -> Option<alloc:
         _ => return None,
     };
     let todo = not_in(sources.to_vec(), &dest);
+    if drop_refused(&todo, Some(&dest)).is_some() {
+        return Some(alloc::string::String::from("Can't move"));
+    }
     let verb = if drop_moves(&todo, &dest) { "Move" } else { "Copy" };
     let desktop = DESKTOP_BG.try_lock().map(|bg| bg.get_desktop_dir()).unwrap_or_default();
     let home = crate::userland::recycle::home().unwrap_or_default();
@@ -3792,6 +3813,10 @@ pub fn handle_drop(sources: alloc::vec::Vec<alloc::string::String>, x: i32, y: i
         DropAt::Folder { dest, fm } => {
             let todo = not_in(sources, &dest);
             if todo.is_empty() {
+                return;
+            }
+            if let Some(p) = drop_refused(&todo, Some(&dest)) {
+                notify(NotifCategory::Warning, "Move", &alloc::format!("{}. Hold Ctrl to copy it.", crate::security::access::needed_text(p)));
                 return;
             }
             let is_cut = drop_moves(&todo, &dest);
@@ -3906,10 +3931,25 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
     }
 }
 
-/// Ctrl+Z, Y, F, H: the focused Text Editor's undo, redo, find, replace.
+/// Ctrl+Z, Y, F, H: the focused Text Editor's undo, redo, find, replace. In a
+/// File Manager and on the desktop, Ctrl+Z puts back what was last moved,
+/// renamed or deleted (not while a name, a path or an answer is awaited).
 pub fn editor_ctrl(c: char) {
     if dialog_has_keys() { return; }
     let focused = DESKTOP_WM.lock().focused_id;
+    if c == 'z' {
+        match focused {
+            None => return crate::gui::desktop_files::undo_key(),
+            Some(id) => if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
+                let waiting = {
+                    let fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
+                    fm.modal() || fm.path_edit.is_some()
+                };
+                if !waiting { crate::gui::file_ops::undo(); }
+                return;
+            }
+        }
+    }
     if let Some(id) = focused {
         if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
             crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().ctrl_key(c);

@@ -536,7 +536,7 @@ impl Target<'_> {
                 if st.is_dir {
                     return Err(self.problem(format!("A folder named {} is in the way in {}", name, dir)));
                 }
-                if !self.job.permit().may(&dest, Op::Delete) {
+                if !self.job.permit().may_replace(&dest) {
                     return Err(access(format!("You can't replace {}", dest)).into());
                 }
                 // Unpacked beside it first: the old one goes only once the
