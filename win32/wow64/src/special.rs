@@ -138,6 +138,16 @@ pub fn find(name: &str) -> Option<Special> {
         "wvsprintfA" => |c| print_narrow(c, c.arg(2) as *const u32),
         "wsprintfW" => |c| print_wide(c, unsafe { c.args.add(2) }),
         "wvsprintfW" => |c| print_wide(c, c.arg(2) as *const u32),
+        "LoadStringW" => |c| {
+            // No room given: where to put the text's address.
+            let mut at = 0u64;
+            let asks = c.arg(3) == 0 && c.arg(2) != 0;
+            let r = call64(c.native, &with(&[if c.arg(0) == 0 { module::main_base() as u64 } else { c.wide(0) }, c.arg(1) as u64, if asks { &raw mut at as u64 } else { c.arg(2) as u64 }, c.wide(3)]), 4);
+            if asks && r as u32 != 0 {
+                unsafe { *(c.arg(2) as *mut u32) = at as u32 };
+            }
+            r
+        },
         "GetObjectA" | "GetObjectW" => object,
         "GetTokenInformation" => token,
         "InitializeSecurityDescriptor" => |c| {

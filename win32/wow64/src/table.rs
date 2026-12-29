@@ -1,7 +1,7 @@
 //! The functions of Windows' DLLs that 32-bit programs can call, and what each
 //! one's arguments are: api.rs says how to read them.
 
-pub const DLLS: &[&str] = &["advapi32.dll", "comctl32.dll", "comdlg32.dll", "crypt32.dll", "dwmapi.dll", "gdi32.dll", "imm32.dll", "kernel32.dll", "mpr.dll", "msi.dll", "msimg32.dll", "msvcrt.dll", "netapi32.dll", "ntdll.dll", "ole32.dll", "oleacc.dll", "oleaut32.dll", "powrprof.dll", "psapi.dll", "rpcrt4.dll", "secur32.dll", "setupapi.dll", "shcore.dll", "shell32.dll", "shlwapi.dll", "ucrtbase.dll", "urlmon.dll", "user32.dll", "uxtheme.dll", "version.dll", "winhttp.dll", "wininet.dll", "winmm.dll", "winspool.drv", "ws2_32.dll", "wsock32.dll", "wtsapi32.dll"];
+pub const DLLS: &[&str] = &["advapi32.dll", "bcrypt.dll", "bcryptprimitives.dll", "comctl32.dll", "comdlg32.dll", "crypt32.dll", "dwmapi.dll", "gdi32.dll", "imm32.dll", "kernel32.dll", "mpr.dll", "msi.dll", "msimg32.dll", "msvcrt.dll", "netapi32.dll", "ntdll.dll", "ole32.dll", "oleacc.dll", "oleaut32.dll", "powrprof.dll", "psapi.dll", "rpcrt4.dll", "secur32.dll", "setupapi.dll", "shcore.dll", "shell32.dll", "shlwapi.dll", "ucrtbase.dll", "urlmon.dll", "user32.dll", "uxtheme.dll", "version.dll", "winhttp.dll", "wininet.dll", "winmm.dll", "winspool.drv", "ws2_32.dll", "wsock32.dll", "wtsapi32.dll"];
 
 /// Functions imported by number.
 pub const ORDINALS: &[(&str, u16, &str)] = &[("comctl32", 17, "InitCommonControls"), ("comctl32", 410, "SetWindowSubclass"), ("comctl32", 412, "RemoveWindowSubclass"), ("comctl32", 413, "DefSubclassProc"), ("shell32", 680, "IsUserAnAdmin"), ("oleaut32", 2, "SysAllocString"), ("oleaut32", 4, "SysAllocStringLen"), ("oleaut32", 5, "SysReAllocStringLen"), ("oleaut32", 6, "SysFreeString"), ("oleaut32", 7, "SysStringLen"), ("oleaut32", 8, "VariantInit"), ("oleaut32", 9, "VariantClear"), ("oleaut32", 10, "VariantCopy"), ("oleaut32", 11, "VariantCopyInd"), ("oleaut32", 12, "VariantChangeType"), ("oleaut32", 147, "VariantChangeTypeEx"), ("oleaut32", 149, "SysStringByteLen"), ("oleaut32", 150, "SysAllocStringByteLen"), ("oleaut32", 200, "GetErrorInfo")];
@@ -62,6 +62,10 @@ advapi32 RegSetValueExW 6
 advapi32 RegUnLoadKeyW 2
 advapi32 SetSecurityDescriptorDacl !4
 advapi32 SystemFunction036 2
+bcrypt BCryptCloseAlgorithmProvider 2
+bcrypt BCryptGenRandom 4
+bcrypt BCryptOpenAlgorithmProvider >h 3
+bcryptprimitives ProcessPrng 2
 comctl32 DefSubclassProc 1 M
 comctl32 FlatSB_GetScrollInfo 3
 comctl32 FlatSB_GetScrollPos 2
@@ -299,7 +303,7 @@ kernel32 DuplicateHandle 3 >h 3
 kernel32 EncodePointer 1
 kernel32 EnterCriticalSection !1
 kernel32 EnumCalendarInfoW P1 3
-kernel32 EnumResourceNamesW 2 P4 1
+kernel32 EnumResourceNamesW I 1 P4 1
 kernel32 EnumSystemLocalesW P1 1
 kernel32 ExitProcess 1
 kernel32 ExitThread !1
@@ -312,9 +316,9 @@ kernel32 FindFirstFileA 2
 kernel32 FindFirstFileW 2
 kernel32 FindNextFileA 2
 kernel32 FindNextFileW 2
-kernel32 FindResourceA 3
-kernel32 FindResourceExW 4
-kernel32 FindResourceW 3
+kernel32 FindResourceA I 2
+kernel32 FindResourceExW I 3
+kernel32 FindResourceW I 2
 kernel32 FlushFileBuffers 1
 kernel32 FlushInstructionCache 3
 kernel32 FormatMessageA !7
@@ -358,8 +362,8 @@ kernel32 GetFileSizeEx 2
 kernel32 GetFileTime 4
 kernel32 GetFileType 1
 kernel32 GetFinalPathNameByHandleW 4
-kernel32 GetFullPathNameA 4
-kernel32 GetFullPathNameW 4
+kernel32 GetFullPathNameA 3 >h
+kernel32 GetFullPathNameW 3 >h
 kernel32 GetLastError
 kernel32 GetLocalTime 1
 kernel32 GetLocaleInfoA 4
@@ -466,7 +470,7 @@ kernel32 LoadLibraryA !1
 kernel32 LoadLibraryExA !3
 kernel32 LoadLibraryExW !3
 kernel32 LoadLibraryW !1
-kernel32 LoadResource 2
+kernel32 LoadResource I 1
 kernel32 LocalAlloc 2
 kernel32 LocalFileTimeToFileTime 2
 kernel32 LocalFree 1
@@ -502,7 +506,7 @@ kernel32 RemoveDirectoryW 1
 kernel32 ResetEvent 1
 kernel32 ResumeThread 1
 kernel32 RtlUnwind !4
-kernel32 SearchPathW 6
+kernel32 SearchPathW 5 >h
 kernel32 SetConsoleCtrlHandler =2:1
 kernel32 SetConsoleTitleW 1
 kernel32 SetCurrentDirectoryA 1
@@ -529,7 +533,7 @@ kernel32 SetStdHandle 2
 kernel32 SetThreadLocale 1
 kernel32 SetThreadPriority 2
 kernel32 SetUnhandledExceptionFilter !1
-kernel32 SizeofResource 2
+kernel32 SizeofResource I 1
 kernel32 Sleep 1
 kernel32 SleepEx 2
 kernel32 SuspendThread 1
@@ -606,7 +610,7 @@ msvcrt strncmp :c 3
 msvcrt strncpy :c 3
 msvcrt strrchr :c 2
 msvcrt strstr :c 2
-msvcrt strtoul :c 3
+msvcrt strtoul :c 1 >h 1
 msvcrt wcscat :c 2
 msvcrt wcschr :c 2
 msvcrt wcscmp :c 2
@@ -719,7 +723,7 @@ ucrtbase strncmp :c 3
 ucrtbase strncpy :c 3
 ucrtbase strrchr :c 2
 ucrtbase strstr :c 2
-ucrtbase strtoul :c 3
+ucrtbase strtoul :c 1 >h 1
 ucrtbase wcscat :c 2
 ucrtbase wcschr :c 2
 ucrtbase wcscmp :c 2
@@ -938,8 +942,8 @@ user32 LoadIconW 2
 user32 LoadImageA 6
 user32 LoadImageW 6
 user32 LoadKeyboardLayoutW 2
-user32 LoadStringA 4
-user32 LoadStringW 4
+user32 LoadStringA I 3
+user32 LoadStringW !4
 user32 MapDialogRect 2
 user32 MapVirtualKeyW 2
 user32 MapWindowPoints 4

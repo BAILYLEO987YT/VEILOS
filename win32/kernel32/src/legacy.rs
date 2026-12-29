@@ -622,10 +622,13 @@ pub unsafe extern "system" fn lstrcpynA(to: *mut u8, from: *const u8, cap: i32) 
     to
 }
 
-/// There are no 32-bit programs, so no folder of their system files: what
-/// Windows answers where that's so.
+/// Where 32-bit programs' system DLLs would be. None are there: they have the
+/// 64-bit ones, through wow64.exe.
 #[no_mangle]
-pub extern "system" fn GetSystemWow64DirectoryW(_out: *mut u16, _cap: u32) -> u32 {
-    crate::SetLastError(120); // ERROR_CALL_NOT_IMPLEMENTED
-    0
+pub unsafe extern "system" fn GetSystemWow64DirectoryW(out: *mut u16, cap: u32) -> u32 {
+    if cap < 12 {
+        return 12;
+    }
+    unsafe { crate::system::put_wide("C:\\SysWOW64", out, cap) };
+    11
 }

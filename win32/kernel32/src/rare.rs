@@ -369,7 +369,7 @@ pub unsafe extern "system" fn IsWow64Process2(_p: Handle, process_machine: *mut 
 }
 
 /// Whether 32-bit programs run here. Installers ask before they start.
-const RUNS_X86: bool = false;
+const RUNS_X86: bool = true;
 
 /// Whether programs for `machine` run, besides this machine's own.
 #[no_mangle]

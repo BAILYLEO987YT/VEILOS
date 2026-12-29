@@ -41,7 +41,7 @@ pub extern "system" fn GetLogicalDrives() -> u32 {
 
 const VOLUME_SERIAL: u32 = 0x5645_494C; // "VEIL"
 
-unsafe fn put_wide(s: &str, out: *mut u16, cap: u32) {
+pub unsafe fn put_wide(s: &str, out: *mut u16, cap: u32) {
     if out.is_null() || cap == 0 {
         return;
     }

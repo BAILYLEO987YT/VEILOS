@@ -11,3 +11,7 @@ test = false
 
 [dependencies]
 nt_abi = { path = "../nt_abi" }
+
+[features]
+# Log every call the program makes.
+trace = []

@@ -5,7 +5,7 @@
 //! sign-extended, as Windows does), `<X`, `>X` and `=X` point at a structure of
 //! layout X that the function reads, fills in, or both, `>h` and `=h` at a
 //! handle or pointer, `#h` at as many handles as the first argument says, `q` is
-//! 64 bits by value, `M` a window message with its parameters (after its
+//! 64 bits by value, `I` a module (0 is the program, not wow64.exe), `M` a window message with its parameters (after its
 //! window), `Pk` a function to be called back (callback.rs), `zX` the size of
 //! X. `:q` first: the result has 64 bits. `:c` first: the caller takes the
 //! arguments off the stack. `!n` is one of special.rs's, with n arguments, and
@@ -145,6 +145,8 @@ pub fn export(dll: &str, name: Result<&[u8], u16>) -> u32 {
 /// The program called stub `n` (gate.rs), with its arguments at `args`.
 pub unsafe extern "C" fn dispatch(n: u32, args: *mut u32, regs: &mut Regs) -> u64 {
     let entry = ENTRIES.lock().all[n as usize];
+    #[cfg(feature = "trace")]
+    trace(n, args, regs);
     match entry {
         Entry::Function { spec, native, special } => match special {
             Some(f) => {
@@ -160,6 +162,14 @@ pub unsafe extern "C" fn dispatch(n: u32, args: *mut u32, regs: &mut Regs) -> u6
         }
         Entry::None => crate::fail("wow64: a call of nothing"),
     }
+}
+
+/// Every call, in the log (`--features trace`).
+#[cfg(feature = "trace")]
+fn trace(n: u32, args: *const u32, regs: &Regs) {
+    let name = ENTRIES.lock().names.iter().find(|e| e.2 == stub(n as usize)).map_or("?", |e| e.1);
+    let a = |i: usize| unsafe { *args.add(i) };
+    crate::say(&alloc::format!("{:x} {name} {:x} {:x} {:x} {:x}", unsafe { *(regs.esp as *const u32) }, a(0), a(1), a(2), a(3)));
 }
 
 fn number(b: &[u8]) -> (u32, usize) {
@@ -221,6 +231,11 @@ pub fn by_spec(native: u64, spec: &str, args: *const u32, regs: &mut Regs, this:
                     n += 1;
                     at += 1;
                 }
+            }
+            b'I' => {
+                a[n] = if get(at) == 0 { crate::module::main_base() as u64 } else { plain(at) };
+                n += 1;
+                at += 1;
             }
             b'q' => {
                 a[n] = get(at) as u64 | (get(at + 1) as u64) << 32;
