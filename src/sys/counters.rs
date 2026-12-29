@@ -6,8 +6,8 @@
 //!     [COUNT] ms=81234 heap=20214016 ... frames=171003 threads=31 ...
 //!
 //! `COUNTERS HEAP` prints how many heap blocks of each size are in use, and
-//! `COUNTERS EVERY ms` prints both lines on the serial port that often, until
-//! `COUNTERS OFF`. Repeat some work, and a number that grows with each
+//! `COUNTERS IDLE` how often each CPU has woken from idle. `COUNTERS EVERY ms`
+//! prints all three lines on the serial port that often, until `COUNTERS OFF`. Repeat some work, and a number that grows with each
 //! repetition is something never given back.
 //!
 //! Nothing here costs anything until asked, but for the heap's block counts
@@ -105,6 +105,15 @@ pub fn line() -> String {
     s
 }
 
+/// How often each CPU has woken from idle: over a while, wakes a second.
+pub fn idle_line() -> String {
+    let mut s = alloc::format!("[IDLE] ms={}", crate::arch::time::now_ms());
+    for (cpu, n) in crate::arch::cpupower::wakes() {
+        let _ = write!(s, " cpu{}={}", cpu, n);
+    }
+    s
+}
+
 /// Blocks in use by size: `16:1234` is 1234 of 9 to 16 bytes.
 pub fn heap_line() -> String {
     let h = crate::mm::allocator::heap_blocks();
@@ -145,6 +154,11 @@ pub fn command(args: &[&str]) -> Vec<String> {
             crate::mm::heap_trace::print(n.parse().unwrap_or(1), age.parse().unwrap_or(0));
             alloc::vec![String::from("  on the serial port")]
         }
+        ["IDLE"] => {
+            let l = idle_line();
+            crate::serial_println!("{}", l);
+            l.split(' ').skip(1).collect::<Vec<_>>().chunks(5).map(|c| alloc::format!("  {}", c.join("  "))).collect()
+        }
         ["OFF"] => {
             EVERY.store(0, Ordering::Relaxed);
             TURN.fetch_add(1, Ordering::Relaxed);
@@ -157,13 +171,13 @@ pub fn command(args: &[&str]) -> Vec<String> {
             // work, and silent if it hangs.
             crate::task::PENDING_SPAWNS.lock().push(crate::task::Task::new(async move {
                 while TURN.load(Ordering::Relaxed) == turn {
-                    let (a, b) = (line(), heap_line());
-                    crate::serial_println!("{}\n{}", a, b);
+                    let (a, b, c) = (line(), heap_line(), idle_line());
+                    crate::serial_println!("{}\n{}\n{}", a, b, c);
                     crate::arch::interrupts::SleepFuture::new(EVERY.load(Ordering::Relaxed)).await;
                 }
             }));
             alloc::vec![alloc::format!("  COUNTERS: on the serial port every {} ms", ms)]
         }
-        _ => alloc::vec![String::from("Usage: COUNTERS [HEAP | EVERY ms | OFF]")],
+        _ => alloc::vec![String::from("Usage: COUNTERS [HEAP | IDLE | EVERY ms | OFF]")],
     }
 }

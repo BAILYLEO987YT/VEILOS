@@ -255,6 +255,11 @@ pub fn serial_tick() {
     }
 }
 
+/// Output is queued for the port (or being queued): the tick is to send it.
+pub fn serial_waiting() -> bool {
+    SERIAL_QUEUE.try_lock().is_none_or(|q| q.len > 0)
+}
+
 /// Send what is queued now, waiting for the port (queueing stays on): for
 /// a stretch without timer ticks, such as waking from sleep.
 pub fn serial_flush() {
@@ -638,6 +643,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Register Windows in WM
     crate::arch::interrupts::init_pit();
     crate::arch::interrupts::check_tick_source();
+    crate::arch::rest::init();
     crate::gui::ui::init_back_buffer();
 
     // Initialize Input Subsystems

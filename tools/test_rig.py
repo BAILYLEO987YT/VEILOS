@@ -1200,7 +1200,7 @@ def boot(name, target, disk, options):
             f.write(str(number))
         qmp = "tcp:127.0.0.1:%d" % number
     qemu = subprocess.Popen(
-        ["qemu-system-x86_64", "-cpu", "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+rdrand", "-smp", str(options.cpus), "-m", options.memory,
+        ["qemu-system-x86_64", "-cpu", "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+rdrand,+arat", "-smp", str(options.cpus), "-m", options.memory,
          "-accel", "tcg,thread=multi", "-vga", "std", "-display", "none", *([] if target.desktop else ["-no-reboot"]),
          # Snapshots: the images are shared, and every run starts from them.
          "-drive", "format=raw,snapshot=on,file=" + kernel_image(),

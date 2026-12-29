@@ -153,7 +153,7 @@ The build scripts run on Linux and in Git Bash on Windows (C needs LLVM; Rust li
 | Path | Contents |
 |---|---|
 | [`main.rs`](src/main.rs) | Entry point, boot sequence, the print and serial macros |
-| [`arch/`](src/arch) | GDT, interrupts, I/O APIC, SMP bring-up, CPU power and temperature, the timebase |
+| [`arch/`](src/arch) | GDT, interrupts, I/O APIC, SMP bring-up, CPU power and temperature, resting when idle, the timebase |
 | [`mm/`](src/mm) | Physical memory, the kernel heap, per-process address spaces, ASLR |
 | [`sched/`](src/sched) | Processes, kernel threads, the scheduler, the worker pool |
 | [`hal/`](src/hal) | The device model and driver binding, PCI, PCIe hot-plug, the IOMMU (VT-d) |

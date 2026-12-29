@@ -142,9 +142,23 @@ pub fn map_kernel_view() -> Result<(), &'static str> {
 }
 
 /// The BSP's timer (or, while it is held off, the hang watchdog on CPU 1):
-/// update the clocks to kernel time `now_ms`.
+/// update the clocks to kernel time `now_ms`. While the BSP rests, any CPU
+/// that is awake (arch/rest.rs). One at a time, and never back.
 pub fn tick(now_ms: u64) {
+    static WRITING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    static LAST: AtomicU64 = AtomicU64::new(0);
     let Some(p) = page() else { return };
+    if WRITING.swap(true, Ordering::Acquire) {
+        return;
+    }
+    if now_ms >= LAST.load(Ordering::Relaxed) {
+        LAST.store(now_ms, Ordering::Relaxed);
+        write_clocks(p, now_ms);
+    }
+    WRITING.store(false, Ordering::Release);
+}
+
+fn write_clocks(p: *mut u8, now_ms: u64) {
     let interrupt_time = now_ms * 10_000;
     write_ksystem_time(p, off::INTERRUPT_TIME, interrupt_time);
     let system = BOOT_FILETIME.load(Ordering::Relaxed) + interrupt_time;
