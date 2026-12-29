@@ -1351,15 +1351,24 @@ pub fn draw_decoded_rgb_ext(pixels: &[u8], width: i32, height: i32, channels: us
             let b  = pixels[off + 2];
             let a  = if channels >= 4 && off + 3 < pixels.len() { pixels[off + 3] } else { 255 };
 
-            if a < 128 { continue; }
+            if a < 8 { continue; }
 
             // Framebuffer is BGRX
             let pixel_val = (b as u32) | ((g as u32) << 8) | ((rd as u32) << 16);
+            // Partly clear (an icon's edges): mixed with what's there.
+            let over = |under: u32| {
+                if a >= 248 { return pixel_val; }
+                let a = a as u32;
+                [0, 8, 16].into_iter().fold(0, |v, s| {
+                    v | (((pixel_val >> s & 0xFF) * a + (under >> s & 0xFF) * (255 - a)) / 255) << s
+                })
+            };
 
+            let at = (py as usize) * screen_w() + (px as usize);
             if direct && !bb_ptr.is_null() {
-                unsafe { *bb_ptr.add((py as usize) * screen_w() + (px as usize)) = pixel_val; }
+                unsafe { *bb_ptr.add(at) = over(*bb_ptr.add(at)); }
             } else if let Some(ref mut vec) = fallback_bb {
-                vec[(py as usize) * screen_w() + (px as usize)] = pixel_val;
+                vec[at] = over(vec[at]);
             }
         }
     }

@@ -2,7 +2,8 @@
 //! to open this file?" (Open with).
 //!
 //! What opens a file, first found:
-//! 1. A program (.exe, .com) runs.
+//! 1. A program (.exe, .com) runs; a shortcut opens what it's to
+//!    (gui::shortcuts).
 //! 2. The user's own choice for its extension ("Always" in the question),
 //!    kept in their home folder (`/home/<user>/file_types.cfg`).
 //! 3. A program registered for it in the registry, as Windows installers do
@@ -417,6 +418,10 @@ pub fn open(path: &str, name: &str) {
         crate::gui::install_dialog::open(path);
         return;
     }
+    if crate::gui::shortcuts::is_shortcut(name) {
+        crate::gui::shortcuts::open(path, None);
+        return;
+    }
     if is_program(path) {
         apps::run_program(path, "", name);
         return;
@@ -431,7 +436,7 @@ pub fn open(path: &str, name: &str) {
 /// "Open in Performance Mode" (in Security Mode): None for anything else.
 pub fn mode_item(path: &str) -> Option<crate::gui::desktop::ContextMenuItem> {
     use crate::security::policy::{self, PolicyMode};
-    if !is_program(path) {
+    if !is_program(path) && crate::gui::shortcuts::program_of(path).is_none() {
         return None;
     }
     let mode = match policy::system() {
@@ -452,6 +457,10 @@ pub fn open_in_mode(path: &str, mode: crate::security::policy::PolicyMode) {
     }
     let name = path.rsplit('/').next().unwrap_or(path);
     crate::userland::apps::FREQUENT_FILES.lock().record(path);
+    if crate::gui::shortcuts::is_shortcut(name) {
+        crate::gui::shortcuts::open(path, Some(mode));
+        return;
+    }
     apps::run_program_in(path, "", name, Some(mode));
 }
 
@@ -584,9 +593,9 @@ pub fn close() {
 }
 
 /// Can Open with choose what opens the file at `path`: a file, not a
-/// program (a program runs itself).
+/// program (a program runs itself), nor a shortcut (it opens what it's to).
 pub fn can_choose(path: &str) -> bool {
-    is_file(path) && !is_program(path)
+    is_file(path) && !is_program(path) && !crate::gui::shortcuts::is_shortcut(path)
 }
 
 /// Open with, from a menu: choose what opens the file at `path`.

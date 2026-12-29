@@ -12,6 +12,8 @@
 //! they would decode to more pixels than a quarter of the kernel heap holds
 //! (at 4 bytes each) are refused before anything is decoded. Failures are
 //! remembered too, so a broken file isn't read again on every frame.
+//!
+//! Programs' own icons (`icon`) are made and kept the same way.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -38,6 +40,9 @@ struct Key {
     path: String,
     size: u64,
     mtime: i64,
+    /// Not the picture the file is, but an icon in it: which, and how
+    /// big (gfx::icon).
+    icon: Option<(i32, i32)>,
 }
 
 enum State {
@@ -73,7 +78,17 @@ pub fn is_picture(name: &str) -> bool {
 /// it is. Only for files the signed-in user may read.
 pub fn get(path: &str, size: u64, mtime: i64) -> Option<Arc<Thumb>> {
     if size == 0 || size > MAX_FILE { return None; }
-    let key = Key { path: String::from(path), size, mtime };
+    ask(Key { path: String::from(path), size, mtime, icon: None })
+}
+
+/// The same for the icon in a program or .ico file: number `index` in it
+/// (gfx::icon), to fill a square of `box_px`. Only the icon's part of a
+/// program is read, so the file can be of any size.
+pub fn icon(path: &str, index: i32, size: u64, mtime: i64, box_px: i32) -> Option<Arc<Thumb>> {
+    ask(Key { path: String::from(path), size, mtime, icon: Some((index, box_px)) })
+}
+
+fn ask(key: Key) -> Option<Arc<Thumb>> {
     let stamp = CLOCK.fetch_add(1, Ordering::Relaxed);
     let start = {
         let mut c = CACHE.lock();
@@ -83,7 +98,7 @@ pub fn get(path: &str, size: u64, mtime: i64) -> Option<Arc<Thumb>> {
         }
         // Asked of the GUI task, which knows who is signed in; the worker
         // only reads what was allowed here.
-        if !crate::security::access::user_may_quiet(path, crate::security::access::Op::Read) {
+        if !crate::security::access::user_may_quiet(&key.path, crate::security::access::Op::Read) {
             c.entries.push(Entry { key, state: State::Failed, used: stamp });
             evict(&mut c);
             return None;
@@ -161,7 +176,7 @@ fn start_worker() {
                 c.queue.pop()
             };
             let Some(key) = key else { continue };
-            let state = match make(&key.path) {
+            let state = match key.icon.map_or_else(|| make(&key.path), |(i, px)| make_icon(&key.path, i, px)) {
                 Some(t) => State::Ready(Arc::new(t)),
                 None => State::Failed,
             };
@@ -201,6 +216,36 @@ fn make(path: &str) -> Option<Thumb> {
     };
     drop(data);
     Some(shrink(&px, w, h, ch))
+}
+
+/// Icon `index` in the program or .ico file at `path`, `px` wide.
+fn make_icon(path: &str, index: i32, px: i32) -> Option<Thumb> {
+    use crate::gfx::icon::{from_ico, from_program, Icon};
+    struct File(crate::fs::vfs::VfsFile);
+    impl crate::exec::image::ImageFile for File {
+        fn read_at(&self, off: u64, buf: &mut [u8]) -> Option<usize> {
+            let mut done = 0;
+            while done < buf.len() {
+                match self.0.read_at(off + done as u64, &mut buf[done..]).ok()? {
+                    0 => break,
+                    n => done += n,
+                }
+            }
+            Some(done)
+        }
+    }
+    let vfs = &crate::fs::vfs::VFS;
+    let found = if path.to_ascii_uppercase().ends_with(".ICO") {
+        if vfs.stat(path)?.size > MAX_FILE { return None; }
+        from_ico(&vfs.read_file(path).ok()?, px as u32)
+    } else {
+        from_program(&File(vfs.open(path).ok()?), index, px as u32)
+    }?;
+    let (w, h, ch, pixels) = match found {
+        Icon::Png(b) => crate::gui::ui::decode_png_within(&b, 512 * 512)?,
+        Icon::Pixels(w, h, pixels) => (w, h, 4, pixels),
+    };
+    Some(shrink_to(&pixels, w, h, ch, px))
 }
 
 /// An uncompressed 24- or 32-bit BMP as RGB(A) rows, top first.

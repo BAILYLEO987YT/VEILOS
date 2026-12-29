@@ -78,7 +78,7 @@ struct Hit {
 }
 
 /// The built-in apps: shell name, title, other names it's found by.
-const APPS: &[(&str, &str, &str)] = &[
+pub const APPS: &[(&str, &str, &str)] = &[
     ("files", "File Manager", "explorer files folders browse"),
     ("terminal", "Terminal", "shell console command line prompt"),
     ("editor", "Text Editor", "notepad edit text write"),
@@ -188,7 +188,10 @@ fn refresh_index() {
     use crate::security::access::{user_may_quiet, Op};
     let mut entries: Vec<(String, String, bool)> = Vec::new();
     // Home first (what the user has most), then the rest of the disk.
-    let mut queue: Vec<(String, usize)> = alloc::vec![(home.clone(), 0), (String::from("/"), 0)];
+    // The Start menus first of all: installed programs' shortcuts, deeper
+    // down than the rest is read.
+    let mut queue: Vec<(String, usize)> = crate::gui::shortcuts::start_menu_folders(&home).into_iter().map(|d| (d, INDEX_DEPTH - 3)).collect();
+    queue.extend([(home.clone(), 0), (String::from("/"), 0)]);
     let mut seen: Vec<String> = Vec::new();
     let mut qi = 0;
     while qi < queue.len() && entries.len() < INDEX_MAX {
@@ -274,18 +277,23 @@ fn find(query: &str) -> Vec<Hit> {
     if !q.is_empty() {
         if let Some(index) = INDEX.lock().as_ref() {
             for (name, path, is_dir) in &index.entries {
+                let name = crate::gui::shortcuts::shown_name(name, *is_dir);
                 let s = score(name, &q);
                 if s == 0 {
                     continue;
                 }
                 let lower = name.to_ascii_lowercase();
                 let program = !is_dir && (lower.ends_with(".exe") || lower.ends_with(".com"));
-                let (group, detail) = if program {
+                // A shortcut an installer put in the Start menu is an app.
+                let in_start = !is_dir && name.len() < path.len() && crate::gui::shortcuts::is_shortcut(path) && path.contains("/Start Menu/");
+                let (group, detail) = if in_start {
+                    (Group::Apps, String::from("App"))
+                } else if program {
                     (Group::Apps, format!("Program: {}", path))
                 } else {
                     (Group::Files, String::from(path.as_str()))
                 };
-                let title = if *is_dir { format!("{}/", name) } else { name.clone() };
+                let title = if *is_dir { format!("{}/", name) } else { String::from(name) };
                 hits.push(Hit { group, title, detail, action: Action::Open(path.clone()), score: s });
             }
         }

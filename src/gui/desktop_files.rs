@@ -36,6 +36,8 @@ pub enum DeskPanel {
     Properties(String, Vec<(String, String)>),
     /// Change icon.
     Icon(crate::userland::icon_panel::IconPanel),
+    /// Add app shortcuts.
+    Apps(crate::gui::shortcuts::AppPanel),
 }
 
 fn desktop_dir() -> String {
@@ -116,6 +118,7 @@ pub fn open_menu(icon: Option<String>, x: i32, y: i32) {
                 let may = has_files && user_may_quiet(&path, Op::Write);
                 items.push(item("Paste into folder", A::PasteInto(path.clone()), may));
             }
+            items.extend(crate::gui::shortcuts::menu_items(&path));
             items.extend(crate::userland::start_pins::menu_item(path));
             items.push(item("Rename", A::Rename, may_delete));
             items.push(item("Delete", A::Delete, may_delete));
@@ -128,6 +131,7 @@ pub fn open_menu(icon: Option<String>, x: i32, y: i32) {
             if let Some(undo) = crate::gui::file_ops::undo_label() { items.push(item(undo, A::UndoFiles, true)); }
             items.push(item("New folder", A::NewFolder, may_write));
             items.push(item("New text file", A::NewFile, may_write));
+            items.push(item("Add app shortcuts...", A::AddApps, may_write));
             items.push(item("Refresh", A::Refresh, true));
             items.push(item("Open in File Manager", A::OpenFolder, true));
             items.push(item("Open Recycle Bin", A::OpenBin, crate::userland::recycle::folder().is_some()));
@@ -159,6 +163,11 @@ pub fn run(action: A) {
             let is_dir = VFS.stat(&path).is_some_and(|s| s.is_dir);
             let panel = crate::userland::icon_panel::IconPanel::new(path, name, is_dir);
             DESKTOP_BG.lock().panel = Some(DeskPanel::Icon(panel));
+        }
+        A::AddApps => {
+            if busy() { return; }
+            let panel = crate::gui::shortcuts::AppPanel::new();
+            DESKTOP_BG.lock().panel = Some(DeskPanel::Apps(panel));
         }
         A::NewFolder => new_item(true),
         A::NewFile => new_item(false),
@@ -315,6 +324,8 @@ fn delete_rect() -> Rect { panel_rect(apps::CONFIRM_H) }
 
 fn properties_rect(rows: usize) -> Rect { panel_rect(apps::properties_height(rows)) }
 
+fn apps_rect(panel: &crate::gui::shortcuts::AppPanel) -> Rect { panel_rect(panel.height(panel_rect(i32::MAX as u32).h)) }
+
 fn replace_layout() -> (Rect, [Rect; 4]) { apps::replace_layout_with(panel_rect) }
 
 /// The open panel, drawn above the windows (desktop::paint_desktop).
@@ -331,6 +342,7 @@ pub fn paint_panel() {
         }
         DeskPanel::Properties(title, rows) => apps::paint_properties_panel(&r, properties_rect(rows.len()), title, rows, p),
         DeskPanel::Icon(panel) => panel.paint(&r, panel_rect(panel.height(panel_rect(i32::MAX as u32).h)), p),
+        DeskPanel::Apps(panel) => panel.paint(&r, apps_rect(panel), p),
     }
 }
 
@@ -372,6 +384,10 @@ pub fn pointer_press(x: i32, y: i32, right: bool) -> bool {
             DeskPanel::Icon(mut panel) => {
                 let rect = panel_rect(panel.height(panel_rect(i32::MAX as u32).h));
                 if rect.contains(x, y) && (right || !panel.click(rect, x, y)) { keep(DeskPanel::Icon(panel)); }
+            }
+            DeskPanel::Apps(mut panel) => {
+                let rect = apps_rect(&panel);
+                if rect.contains(x, y) && (right || !panel.click(rect, x, y)) { keep(DeskPanel::Apps(panel)); }
             }
         }
         return true;
@@ -424,6 +440,7 @@ pub fn on_key(ch: char) -> bool {
                 if !matches!(ch, '\n' | '\r' | '\x1b' | ' ') { keep(DeskPanel::Properties(title, rows)); }
             }
             DeskPanel::Icon(mut panel) => if !panel.key(ch) { keep(DeskPanel::Icon(panel)); }
+            DeskPanel::Apps(mut panel) => if !panel.key(ch) { keep(DeskPanel::Apps(panel)); }
         }
         return true;
     }
@@ -450,7 +467,13 @@ pub fn on_key(ch: char) -> bool {
 /// A key without a character: as on_key.
 pub fn on_raw(key: pc_keyboard::KeyCode) -> bool {
     use pc_keyboard::KeyCode as K;
-    if DESKTOP_BG.lock().panel.is_some() { return true; }
+    if let Some(panel) = DESKTOP_BG.lock().panel.as_mut() {
+        if let DeskPanel::Apps(panel) = panel {
+            let rect = apps_rect(panel);
+            panel.raw_key(key, rect);
+        }
+        return true;
+    }
     if !desktop_has_keyboard() { return false; }
     {
         let mut bg = DESKTOP_BG.lock();
