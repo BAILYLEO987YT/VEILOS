@@ -3,7 +3,8 @@
 # (aaaaaaa), "new" (bbbbbbb, later) and "panics" (ccccccc) and "stalls"
 # (ddddddd), made to fail when they are tried. "signed" (bbbbbbb) and
 # "signed2" (eeeeeee, later still) take only updates signed with a key made
-# here for the test (OUT_DIR/keys). Or only NAME. About two minutes each.
+# here for the test (OUT_DIR/keys), and so do the test builds "test"
+# (fffffff) and "test2" (9999999). Or only NAME. About two minutes each.
 set -e
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 mkdir -p "$1"
@@ -28,3 +29,6 @@ build old aaaaaaa:1700000000:2023-11-14
 export VEILOS_TEST_ROOT_KEY=$(cat "$keys/root.txt")
 build signed bbbbbbb:1800000000:2027-01-15
 build signed2 eeeeeee:1900000000:2030-03-17
+export VEILOS_CHANNEL=test
+build test fffffff:1850000000:2028-08-16
+build test2 9999999:1860000000:2028-12-09

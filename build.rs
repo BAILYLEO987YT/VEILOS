@@ -26,6 +26,9 @@ fn main() {
         _ => (commit, built, date),
     };
     println!("cargo:rerun-if-env-changed=VEILOS_BUILD_ID");
+    // "test" for a test build (.github/workflows/test-build.yml).
+    println!("cargo:rerun-if-env-changed=VEILOS_CHANNEL");
+    println!("cargo:rustc-env=VEILOS_CHANNEL={}", std::env::var("VEILOS_CHANNEL").unwrap_or_default());
     println!("cargo:rustc-env=VEILOS_BUILT={}", built);
     println!("cargo:rustc-env=VEILOS_COMMIT={}", commit);
     println!("cargo:rustc-env=VEILOS_DATE={}", date);

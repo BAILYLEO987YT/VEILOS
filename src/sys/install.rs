@@ -797,7 +797,7 @@ fn copy_boot(src: &Disk, dst: &Disk, boot: &[Part]) -> Result<(), String> {
             advance((n * SECTOR) as u64)?;
         }
     }
-    Ok(())
+    crate::sys::update::bootslot::settle_copy(dst).map_err(|e| format!("{}: {}", dst.name.to_ascii_uppercase(), e))
 }
 
 fn boot_bytes(boot: &[Part]) -> u64 {
