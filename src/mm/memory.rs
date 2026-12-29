@@ -364,8 +364,7 @@ const LARGE_FRAMES: usize = (LARGE_PAGE / 4096) as usize;
 /// (`DMA_LIMIT`); below it where not.
 pub fn allocate_large_frames() -> Option<u64> {
     let high = (DMA_LIMIT / 4096) as usize;
-    with_frames(|b| b.alloc_large_run(high, usize::MAX).or_else(|| b.alloc_large_run(0, high)))
-        .flatten()
+    or_from_files(usize::MAX, || with_frames(|b| b.alloc_large_run(high, usize::MAX).or_else(|| b.alloc_large_run(0, high))).flatten())
         .map(|f| f as u64 * 4096)
 }
 
@@ -781,10 +780,46 @@ pub fn free_frame_count() -> usize {
     with_frames(|b| b.free).unwrap_or(0)
 }
 
+/// Frames a program can have: those free, and those fs/file_cache.rs has
+/// until someone needs them.
+pub fn available_frame_count() -> usize {
+    free_frame_count() + crate::fs::file_cache::kept()
+}
+
+/// `take`, and if there wasn't the memory for it, once more without the
+/// `most` files' pages kept in memory (fs/file_cache.rs) used least recently.
+fn or_from_files<T>(most: usize, take: impl Fn() -> Option<T>) -> Option<T> {
+    take().or_else(|| crate::fs::file_cache::give_back(most).then(&take).flatten())
+}
+
+/// A frame for fs/file_cache.rs, freed on drop.
+pub struct SpareFrame(PhysFrame);
+
+impl SpareFrame {
+    /// None if fewer than `leave` would be free after.
+    pub fn new(leave: usize) -> Option<Self> {
+        let f = with_frames(|b| if b.free > leave { b.alloc_one() } else { None }).flatten()?;
+        #[cfg(feature = "autorun")]
+        freed::check(f as u64);
+        Some(Self(PhysFrame::containing_address(x86_64::PhysAddr::new(f as u64 * 4096))))
+    }
+
+    pub fn bytes(&mut self) -> &mut [u8] {
+        let at = get_phys_mem_offset() + self.0.start_address().as_u64();
+        unsafe { core::slice::from_raw_parts_mut(at.as_mut_ptr(), 4096) }
+    }
+}
+
+impl Drop for SpareFrame {
+    fn drop(&mut self) {
+        deallocate_frame(self.0);
+    }
+}
+
 /// Allocate one 4 KiB frame. Frames freed through `deallocate_frame` come
 /// back zeroed; never-used frames hold whatever was there at boot.
 pub fn allocate_frame() -> Option<PhysFrame> {
-    let f = with_frames(|b| b.alloc_one()).flatten()?;
+    let f = or_from_files(256, || with_frames(|b| b.alloc_one()).flatten())?;
     #[cfg(feature = "autorun")]
     freed::check(f as u64);
     Some(PhysFrame::containing_address(x86_64::PhysAddr::new(f as u64 * 4096)))
@@ -854,7 +889,7 @@ pub fn deallocate_frame(frame: PhysFrame<Size4KiB>) {
 /// `align_frames` frames, all below `limit`. For device DMA; prefer `DmaRegion`.
 pub fn allocate_contiguous(count: usize, align_frames: usize, limit: u64) -> Option<PhysFrame> {
     if count == 0 { return None; }
-    with_frames(|b| b.alloc_run(count, align_frames.max(1), limit)).flatten()
+    or_from_files(usize::MAX, || with_frames(|b| b.alloc_run(count, align_frames.max(1), limit)).flatten())
         .map(|f| PhysFrame::containing_address(x86_64::PhysAddr::new(f as u64 * 4096)))
 }
 

@@ -605,6 +605,7 @@ pub fn suspend() -> Result<String, String> {
     }
     let lines = crate::hal::resume_devices(&saved);
     if slept {
+        crate::fs::block::woke_up();
         if repost && crate::sys::wakevga::reposted(crate::arch::smp::TRAMPOLINE_PAGE) {
             crate::serial_println!("[SLEEP] screen: {}", crate::sys::wakevga::adopt_mode(crate::arch::smp::TRAMPOLINE_PAGE));
         } else {

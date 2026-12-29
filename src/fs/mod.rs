@@ -6,6 +6,7 @@ pub mod crash_test;
 pub mod exfat;
 pub mod fat;
 pub mod fat_check;
+pub mod file_cache;
 pub mod journal;
 pub mod ntfs;
 pub mod vfs;
