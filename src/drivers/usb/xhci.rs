@@ -588,12 +588,20 @@ pub fn status() -> Vec<String> {
     out
 }
 
-/// From the BSP's timer tick (`tick`, every 1 ms): poll when some
-/// controller has no interrupt, else every 10th tick as a safety net.
-pub fn tick(n: u64) {
-    if !ALL_IRQ.load(core::sync::atomic::Ordering::Relaxed) || n % 10 == 0 {
+/// From the BSP's timer tick (`now` in ms): poll when some controller has no
+/// interrupt, else every 10 ms as a safety net (20 while the BSP rests).
+pub fn tick(now: u64) {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if polled() || now.wrapping_sub(LAST.load(Ordering::Relaxed)) >= 10 {
+        LAST.store(now, Ordering::Relaxed);
         poll_all();
     }
+}
+
+/// Some controller has no interrupt: the BSP's tick is to look at it.
+pub fn polled() -> bool {
+    !ALL_IRQ.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Keyboard and mouse reports, on every controller not busy with a

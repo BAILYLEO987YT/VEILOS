@@ -90,7 +90,7 @@ class Vm:
         self.serial, self.at, self.rest = self.path("serial.log"), 0, ""
         # AF_UNIX paths are short; a relative one always fits.
         self.qemu = subprocess.Popen(
-            ["qemu-system-x86_64", "-cpu", "qemu64", "-smp", "2", "-m", "1G", "-accel", "tcg,thread=multi", "-vga", "std", "-display", "none",
+            ["qemu-system-x86_64", "-cpu", "qemu64,+arat", "-smp", "2", "-m", "1G", "-accel", "tcg,thread=multi", "-vga", "std", "-display", "none",
              "-drive", "format=raw,snapshot=on,file=" + os.path.abspath(args.boot),
              "-device", "usb-ehci,id=usb", "-device", "usb-tablet,bus=usb.0",
              "-drive", "id=disk,if=none,format=raw,file=disk.img", "-device", "ahci,id=ahci", "-device", "ide-hd,drive=disk,bus=ahci.0",

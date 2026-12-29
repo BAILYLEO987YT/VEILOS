@@ -63,6 +63,11 @@ pub fn tick(n: u64) {
     xhci::tick(n);
 }
 
+/// `tick` is needed every millisecond.
+pub fn needs_tick() -> bool {
+    xhci::polled()
+}
+
 /// Set up devices plugged in after start-up and forget those pulled out,
 /// every 100 ms. On the executor: setting a device up takes a few hundred
 /// milliseconds, which only happens when something was plugged in.

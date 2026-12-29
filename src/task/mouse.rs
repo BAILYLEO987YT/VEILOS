@@ -767,10 +767,11 @@ pub async fn mouse_tick() {
             }
         }
         
-        // 2. Queue is now empty. Sleep for 1ms instead of `yield_now`.
-        // `yield_now()` immediately queues the task again, which would prevent
-        // the executor's `is_empty()` check from ever succeeding, keeping CPU at 100%.
-        crate::arch::interrupts::SleepFuture::new(1).await;
+        // 2. Movement and buttons don't come this way (`add_byte_and_process`
+        //    takes them in the interrupt): what is left for this loop is the
+        //    keyboard's lights and the set-up after sleep, so it needn't keep
+        //    the CPU awake looking for them.
+        crate::arch::interrupts::SleepFuture::new(50).await;
     }
 }
 

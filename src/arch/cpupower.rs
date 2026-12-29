@@ -157,13 +157,41 @@ pub fn summary() -> alloc::string::String {
     alloc::format!("{}; {}; base {} MHz, TjMax {} C", speed, idle, BASE_MHZ.load(Ordering::Relaxed), TJMAX.load(Ordering::Relaxed))
 }
 
-/// Sleep until an interrupt. Called with interrupts disabled, after the
+/// Times each CPU woke from having nothing to do.
+static WAKES: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// How often each online CPU has woken from having nothing to do, for
+/// COUNTERS: each time costs power, and keeps the CPU out of deep sleep.
+pub fn wakes() -> alloc::vec::Vec<(usize, u64)> {
+    let online = crate::arch::smp::CPU_ONLINE.load(Ordering::Acquire) | 1;
+    (0..MAX_CPUS).filter(|&c| online & (1 << c) != 0).map(|c| (c, WAKES[c].load(Ordering::Relaxed))).collect()
+}
+
+/// Sleep until an interrupt, with this CPU's timer tick stopped if nothing
+/// needs it (arch/rest.rs). Called with interrupts disabled, after the
 /// caller found nothing to do; returns with them enabled, the interrupt
-/// handled.
-pub fn idle() {
+/// handled. `soonest`: when the caller has something to do itself (TICKS).
+pub fn idle(soonest: Option<u64>) {
+    use crate::arch::rest::{self, Rest};
+    use x86_64::instructions::interrupts;
+    let resting = match rest::how_long(soonest) {
+        Rest::Now => {
+            interrupts::enable();
+            return;
+        }
+        Rest::Tick => false,
+        Rest::Until(t) => {
+            rest::begin(t);
+            true
+        }
+    };
+    WAKES[crate::arch::smp::cpu_index().min(MAX_CPUS - 1)].fetch_add(1, Ordering::Relaxed);
     let hint = MWAIT_HINT.load(Ordering::Relaxed);
     if hint == u32::MAX {
-        x86_64::instructions::interrupts::enable_and_hlt();
+        interrupts::enable_and_hlt();
+        if resting {
+            interrupts::without_interrupts(rest::end);
+        }
         crate::sched::kthread::woke();
         return;
     }
@@ -172,7 +200,10 @@ pub fn idle() {
         core::arch::asm!("monitor", in("rax") LINE.as_ptr(), in("ecx") 0u32, in("edx") 0u32, options(nostack));
         core::arch::asm!("mwait", in("eax") hint, in("ecx") 1u32, options(nostack));
     }
-    x86_64::instructions::interrupts::enable();
+    if resting {
+        rest::end();
+    }
+    interrupts::enable();
     crate::sched::kthread::woke();
 }
 
