@@ -338,7 +338,8 @@ fn window_look(w: &DesktopWindow) -> u64 {
 /// where they are now.
 fn watch_windows() {
     // Busy on another CPU: the next pass.
-    let Some(wm) = DESKTOP_WM.try_lock() else { return };
+    let Some(mut wm) = DESKTOP_WM.try_lock() else { return };
+    wm.restack();
     let mut shown: Vec<&DesktopWindow> = wm.windows.iter().filter(|w| w.state != WindowState::Minimized).collect();
     shown.sort_by_key(|w| w.z_order);
     let now: Vec<Seen> = shown.iter().map(|w| Seen { id: w.id, bounds: bounds(w), look: window_look(w) }).collect();

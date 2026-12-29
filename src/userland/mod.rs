@@ -16,6 +16,7 @@ pub mod log_viewer;
 pub mod mesh_manager;
 pub mod music_player;
 pub mod task_manager;
+pub mod settings_app;
 pub mod start_pins;
 pub mod text_buffer;
 pub mod text_editor;

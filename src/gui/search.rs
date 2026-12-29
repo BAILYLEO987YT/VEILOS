@@ -93,14 +93,18 @@ const APPS: &[(&str, &str, &str)] = &[
 
 /// Settings: title, what it does, words it's found by.
 const SETTINGS: &[(Setting, &str, &str, &str)] = &[
-    (Setting::Panel(""), "Settings", "Accounts, sign-in, look, time, apps, system", "settings options preferences control panel"),
+    (Setting::Panel(""), "Settings", "Network, display, sound, look, accounts, system", "settings options preferences control panel"),
     (Setting::Panel("account"), "Your account", "Password, sign-in, locking your screen", "account password sign-in lock timeout pin security key"),
     (Setting::Panel("personalise"), "Personalise", "Theme, accent colour, wallpaper", "personalise personalize theme dark light mode colour color accent wallpaper background picture desktop"),
-    (Setting::Panel("personalise"), "Accessibility", "Text size, magnifier, high contrast", "accessibility ease of access text size bigger larger font zoom magnifier magnify high contrast vision keyboard"),
+    (Setting::Panel("accessibility"), "Accessibility", "Text size, magnifier, high contrast", "accessibility ease of access text size bigger larger font zoom magnifier magnify high contrast vision keyboard"),
     (Setting::Panel("system"), "About this computer", "Version, processor, memory, display", "about version system info processor cpu memory ram display build"),
-    (Setting::Panel("system"), "Storage", "Disks and free space", "storage disk drive space free volume"),
+    (Setting::Panel("network"), "Network settings", "Your address, DNS servers", "network settings internet ethernet ip address dns dhcp static router gateway"),
+    (Setting::Panel("display"), "Display", "Resolution, scale, several displays", "display screen monitor resolution scale size dpi main"),
+    (Setting::Panel("sound"), "Sound settings", "Volume, what it plays on", "sound settings audio output speakers headphones hdmi"),
+    (Setting::Panel("system"), "Updates", "Look for a newer VEILOS", "update updates upgrade new version"),
+    (Setting::Panel("storage"), "Storage", "Disks and free space", "storage disk drive space free volume"),
     (Setting::Panel("apps"), "Default apps", "What opens each kind of file", "default apps programs open with file types associations"),
-    (Setting::Panel("admin"), "Accounts and policies", "Other accounts, guest, sign-in rules (admins)", "accounts users policy guest backoff network dns"),
+    (Setting::Panel("admin"), "Accounts and policies", "Other accounts, guest, sign-in rules (admins)", "accounts users policy guest backoff"),
     (Setting::Password, "Change your password", "In the Terminal (PASSWD)", "password passwd change sign-in security"),
     (Setting::Volume, "Volume", "Sound level and mute", "volume sound audio mute speakers"),
     (Setting::Panel("time"), "Date and time", "Time zone, the clock", "date time clock time zone timezone rtc"),

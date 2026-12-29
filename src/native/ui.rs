@@ -200,8 +200,13 @@ struct AppUi {
     palette_dirty: bool,
     /// WINDOW_SHAPE and WINDOW_FRAME.
     look: Look,
+    /// Where, with which fonts (FONTS_GEN) and at which text size it was
+    /// last laid out.
+    laid: Option<((i32, i32, i32, i32), u64, u32)>,
     /// WINDOW_MAXIMIZED as last written (None: to be written).
     maximized: Option<bool>,
+    /// The text size (ui_runtime::scale) its elements were made at.
+    scale: u32,
     actions: Vec<Action>,
 }
 
@@ -218,7 +223,9 @@ impl AppUi {
             palette: None,
             palette_dirty: true,
             look: Look::new(),
+            laid: None,
             maximized: None,
+            scale: ui_runtime::scale(),
             actions: Vec::new(),
         }
     }
@@ -697,6 +704,7 @@ fn load_scripts(win: &AppWindow, scripts: Vec<(String, Result<String, String>)>)
         let ui = &mut *guard;
         ui.interp = Interp::new();
         ui.shell = Shell::for_window();
+        ui.scale = ui_runtime::scale();
         ui.app_theme.clear();
         ui.options.clear();
         if win.builtin.is_some() {
@@ -1311,7 +1319,7 @@ pub fn canvas_present(sub: &VeilSubsystem, h: Handle, id_ptr: u64, id_len: u64, 
 // =====================================================================
 
 /// Handlers, live properties and layout for every app window (main loop,
-/// after the shell's pump). True if one needs drawing again.
+/// after the shell's pump). What needs drawing again is told to gui::damage.
 pub fn pump(ms: u64) {
     // The built-in apps' programs first: what they write shows this frame.
     builtin::run(ms);
@@ -1409,8 +1417,16 @@ pub fn pump(ms: u64) {
             let fonts = if fonts_guard.is_empty() { None } else { Some(&*fonts_guard) };
             let mut guard = win.ui.lock();
             let ui = &mut *guard;
+            changed |= core::mem::replace(&mut ui.shell.state_changed, false);
             if let Some(a) = area {
-                changed |= ui.shell.layout(a, fonts);
+                // Measuring a page of text every frame is most of what an
+                // idle window costs: only when something in it, its place or
+                // the fonts changed.
+                let laid = Some((a, crate::gfx::render2d_kernel::FONTS_GEN.load(Ordering::Relaxed), ui_runtime::scale()));
+                if changed || ui.shell.reveal || ui.laid != laid {
+                    changed |= ui.shell.layout(a, fonts);
+                    ui.laid = laid;
+                }
             }
             changed |= core::mem::replace(&mut ui.shell.state_changed, false);
             errs.extend(ui.shell.take_errors());
@@ -1599,17 +1615,27 @@ pub fn right_press(window_id: u32, x: i32, y: i32) {
     DIRTY.store(true, Ordering::Release);
 }
 
-/// The wheel over an app window: true if a built-in app's view took it.
+/// The wheel over an app window: a built-in app's view takes it, or what
+/// scrolls there does. True if it isn't for anything else.
 pub fn wheel(x: i32, y: i32, by: i32) -> bool {
     if by == 0 || WINDOWS.lock().is_empty() {
         return false;
     }
     let Some(id) = crate::gui::desktop::DESKTOP_WM.try_lock().and_then(|wm| wm.content_at(x, y)) else { return false };
-    let Some(win) = find(id).filter(|w| w.builtin.is_some()) else { return false };
-    if let Some((name, vx, vy)) = win.ui.lock().shell.canvas_at(x, y) {
+    let Some(win) = find(id) else { return false };
+    let mut ui = win.ui.lock();
+    let view = ui.shell.canvas_at(x, y).filter(|_| win.builtin.is_some());
+    if let Some((name, vx, vy)) = view {
+        drop(ui);
         win.push(Ev::Wheel(name, by, crate::CTRL_HELD.load(Ordering::Relaxed), vx, vy));
+        return true;
     }
-    true
+    let step = ui_runtime::SCROLL_STEP * ui_runtime::scale() as i32 / 100;
+    if ui.shell.scroll_at(x, y, by.saturating_mul(step)) {
+        DIRTY.store(true, Ordering::Release);
+        return true;
+    }
+    win.builtin.is_some()
 }
 
 /// The close button on an app window (DesktopWindowManager::close, which
