@@ -312,6 +312,23 @@ fn normalize(name: &str) -> String {
     n
 }
 
+/// An image ready to go at `base`: its pages come in, relocated, as they're
+/// touched there (nt/demand.rs).
+pub fn ready_image(file: &Arc<SharedFile>, headers: &[u8], pe: &PeFile, base: u64) -> Result<crate::nt::demand::ReadyImage, &'static str> {
+    let opt = u32::from_le_bytes(headers.get(0x3C..0x40).ok_or("image too small")?.try_into().unwrap()) as usize + 24;
+    let field = |at: usize| headers.get(opt + at..opt + at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).ok_or("truncated PE header");
+    let size_of_image = field(56)? as u64;
+    let size_of_headers = field(60)?;
+    let sections = pe.sections.iter().map(|s| Sec {
+        va: s.virtual_address,
+        vsize: s.virtual_size,
+        raw_ptr: s.pointer_to_raw_data,
+        raw_size: s.size_of_raw_data,
+        chars: s.characteristics,
+    }).collect();
+    Ok(crate::nt::demand::ready_image(size_of_image, file.clone(), size_of_headers, sections, base.wrapping_sub(pe.image_base), pe.reloc_dir))
+}
+
 /// The first bytes of an image, exactly up to the end of its headers: parsing
 /// them gives sections and directories, and nothing that needs the rest.
 pub fn read_headers(file: &SharedFile) -> Result<Vec<u8>, &'static str> {
@@ -380,19 +397,9 @@ impl Linker {
     /// Map an image's headers and sections at `base` (writable for now) and
     /// apply its relocations. Returns SizeOfImage.
     fn map_image(file: &Arc<SharedFile>, headers: &[u8], pe: &mut PeFile, base: u64) -> Result<u64, &'static str> {
-        let opt = u32::from_le_bytes(headers.get(0x3C..0x40).ok_or("image too small")?.try_into().unwrap()) as usize + 24;
-        let field = |at: usize| headers.get(opt + at..opt + at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).ok_or("truncated PE header");
-        let size_of_image = field(56)? as u64;
-        let size_of_headers = field(60)?;
-        let sections = pe.sections.iter().map(|s| Sec {
-            va: s.virtual_address,
-            vsize: s.virtual_size,
-            raw_ptr: s.pointer_to_raw_data,
-            raw_size: s.size_of_raw_data,
-            chars: s.characteristics,
-        }).collect();
-        // Only pages that get touched are read from the file (nt/demand.rs).
-        crate::nt::demand::add_image(base, size_of_image, file.clone(), size_of_headers, sections, base.wrapping_sub(pe.image_base), pe.reloc_dir);
+        let image = ready_image(file, headers, pe, base)?;
+        let size_of_image = image.size();
+        crate::nt::demand::add_ready_image(crate::nt::demand::ImageUse::Module, base, image);
         crate::sched::kthread::turn();
         // The import table is in the image; reading it brings in those pages.
         pe.imports = Mapped { base, size: size_of_image }.imports(pe.import_dir)?;

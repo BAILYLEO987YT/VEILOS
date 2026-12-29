@@ -23,7 +23,13 @@
 // maker could load, and that it stays as it was. The loader takes one from a
 // program that can't load the file by itself (LoadLibrary, under the signature
 // policy: security/mitigation.rs): that's how Chromium's browser lets its
-// renderers have chrome.dll. It can't be mapped as a view.
+// renderers have chrome.dll. A view of it is the image as the loader would
+// have it: its sections at their places, with their own protections, and
+// relocated. A page that's written to is the program's own from then on. It
+// isn't a module: nothing it imports is loaded, and nothing in it is run.
+// A section made only to be read (SEC_IMAGE_NO_EXECUTE) promises nothing, so
+// any program may have one, no page of it can be run, and the loader doesn't
+// take it.
 
 use alloc::sync::Arc;
 use nt_abi::{status, NtStatus};
@@ -31,15 +37,19 @@ use x86_64::structures::paging::PageTableFlags;
 
 use crate::arch::interrupts::syscall_stack_arg as stack;
 use crate::nt::file::{out_ok, ptr_ok};
+use crate::nt::memory::{MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER};
 use crate::nt::objects::{KernelObjectRef, SectionObject};
+use crate::nt::syscalls::Requirements;
 use crate::sched::process::Process;
 
 const SEC_IMAGE: u32 = 0x0100_0000;
+const SEC_IMAGE_NO_EXECUTE: u32 = 0x1100_0000;
 const STATUS_INVALID_VIEW_SIZE: NtStatus = 0xC000_001Fu32 as NtStatus;
 const STATUS_NOT_MAPPED_VIEW: NtStatus = 0xC000_0019u32 as NtStatus;
 const STATUS_MAPPED_ALIGNMENT: NtStatus = 0xC000_0220u32 as NtStatus;
 const STATUS_NOT_SUPPORTED: NtStatus = 0xC000_00BBu32 as NtStatus;
 const STATUS_SECTION_NOT_IMAGE: NtStatus = 0xC000_0049u32 as NtStatus;
+const STATUS_IMAGE_NOT_AT_BASE: NtStatus = 0x4000_0003;
 const STATUS_PARTIAL_COPY: NtStatus = 0x8000_000Du32 as NtStatus;
 
 pub const SECTION_QUERY: u32 = 1;
@@ -107,7 +117,7 @@ pub fn create_section(proc: &Arc<Process>, out: u64, access: u64, attrs: u64, ma
     let alloc_attrs = stack(5).unwrap_or(0) as u32;
     let file = stack(6).unwrap_or(0);
     if alloc_attrs & SEC_IMAGE != 0 {
-        return create_image(proc, out, access, attrs, protect, file);
+        return create_image(proc, out, access, attrs, protect, alloc_attrs & SEC_IMAGE_NO_EXECUTE == SEC_IMAGE_NO_EXECUTE, file);
     }
     let shared = if file != 0 {
         match crate::nt::process::object(proc, file) {
@@ -146,8 +156,9 @@ pub fn create_section(proc: &Arc<Process>, out: u64, access: u64, attrs: u64, ma
     })
 }
 
-/// NtCreateSection for SEC_IMAGE. The file's handle has to allow running it.
-fn create_image(proc: &Arc<Process>, out: u64, access: u64, attrs: u64, protect: u32, file: u64) -> NtStatus {
+/// NtCreateSection for SEC_IMAGE. The file's handle has to allow running it,
+/// unless it's only to be read.
+fn create_image(proc: &Arc<Process>, out: u64, access: u64, attrs: u64, protect: u32, no_execute: bool, file: u64) -> NtStatus {
     const FILE_EXECUTE: u32 = 0x20;
     let shared = match crate::nt::process::object(proc, file) {
         Some(KernelObjectRef::File(f)) => match f.shared() {
@@ -159,10 +170,10 @@ fn create_image(proc: &Arc<Process>, out: u64, access: u64, attrs: u64, protect:
     };
     let had = proc.handles.lock().access(file as u32).unwrap_or(0);
     let runs = matches!(protect & 0xFF, 0x10 | 0x20 | 0x40 | 0x80);
-    if !(had & FILE_EXECUTE != 0 || !runs && crate::nt::file::can_read(had)) {
+    if !(had & FILE_EXECUTE != 0 || !runs && crate::nt::file::can_read(had)) || no_execute && !crate::nt::file::can_read(had) {
         return status::ACCESS_DENIED;
     }
-    if !crate::security::mitigation::may_vouch_for(proc, &shared.path()) {
+    if !no_execute && !crate::security::mitigation::may_vouch_for(proc, &shared.path()) {
         return status::INVALID_IMAGE_HASH;
     }
     // Held before it's read: what was looked at is what will be loaded.
@@ -173,7 +184,7 @@ fn create_image(proc: &Arc<Process>, out: u64, access: u64, attrs: u64, protect:
     };
     let Some(size) = size else { return status::INVALID_IMAGE_FORMAT };
     crate::nt::ipc::create_named(proc, out, map_generic(access as u32) as u64, attrs, crate::nt::ipc::KIND_SECTION, move || {
-        KernelObjectRef::Section(Arc::new(SectionObject::of_image(size, protect, hold)))
+        KernelObjectRef::Section(Arc::new(SectionObject::of_image(size, protect, hold, no_execute)))
     })
 }
 
@@ -194,7 +205,7 @@ pub fn image_of(proc: &Process, h: u64) -> Result<Arc<crate::nt::file::SharedFil
     if !allows(proc, h, SECTION_MAP_EXECUTE) {
         return Err(status::ACCESS_DENIED);
     }
-    sec.image.as_ref().map(|i| i.file().clone()).ok_or(STATUS_SECTION_NOT_IMAGE)
+    sec.image.as_ref().filter(|_| !sec.no_execute).map(|i| i.file().clone()).ok_or(STATUS_SECTION_NOT_IMAGE)
 }
 
 /// NtQuerySection(section, class, info*, length, return_length*):
@@ -224,6 +235,7 @@ pub fn query_section(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
         return status::ACCESS_VIOLATION;
     }
     let attributes = match (&sec.image, &sec.file) {
+        (Some(_), _) if sec.no_execute => SEC_FILE | SEC_IMAGE_NO_EXECUTE as u64,
         (Some(_), _) => SEC_FILE | SEC_IMAGE as u64,
         (_, Some(_)) => SEC_FILE,
         _ => SEC_COMMIT,
@@ -281,7 +293,7 @@ pub fn flush_view(proc: &Arc<Process>, process: u64, base_ptr: u64, size_ptr: u6
     if !out_ok(iosb, 16) {
         return status::ACCESS_VIOLATION;
     }
-    let Some((section, from, end)) = crate::mm::address_space::with(target.cr3, || crate::nt::demand::section_at(base)) else {
+    let Some((section, from, end)) = target.in_memory(|| crate::nt::demand::section_at(base)).flatten() else {
         return status::NOT_MAPPED_DATA;
     };
     let to = if size == 0 { end } else { from.saturating_add(size).min(end) };
@@ -312,31 +324,97 @@ fn view_flags(protect: u32) -> (PageTableFlags, bool) {
 /// NtMapViewOfSection(section, process, base*, zero_bits, commit_size,
 /// offset*, view_size*, inherit, alloc_type, protect).
 pub fn map_view(proc: &Arc<Process>, section: u64, process: u64, base_ptr: u64) -> NtStatus {
-    let offset_ptr = stack(5).unwrap_or(0);
-    let size_ptr = stack(6).unwrap_or(0);
-    let protect = stack(9).unwrap_or(0) as u32;
+    let (Some(offset_ptr), Some(size_ptr), Some(kind), Some(protect)) = (stack(5), stack(6), stack(8), stack(9)) else { return status::ACCESS_VIOLATION };
+    // Placeholders are for the call with extended parameters.
+    if kind as u32 & MEM_REPLACE_PLACEHOLDER != 0 {
+        return status::INVALID_PARAMETER;
+    }
+    map(proc, section, process, View { base_ptr, offset_ptr, size_ptr, protect: protect as u32, within: None, replace: false })
+}
+
+/// NtMapViewOfSectionEx(section, process, base*, offset*, view_size*,
+/// alloc_type, protect, params*, count).
+pub fn map_view_ex(proc: &Arc<Process>, section: u64, process: u64, base_ptr: u64, offset_ptr: u64) -> NtStatus {
+    // MEM_EXTENDED_PARAMETER's types.
+    const REQUIREMENTS: u64 = 1;
+    const NUMA_NODE: u64 = 2;
+    const ATTRIBUTES: u64 = 5;
+    const MACHINE: u64 = 6;
+    const AMD64: u64 = 0x8664;
+    // A section's views are committed from the start, so reserving says nothing.
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_TOP_DOWN: u32 = 0x10_0000;
+    let (Some(size_ptr), Some(kind), Some(protect), Some(params), Some(count)) = (stack(4), stack(5), stack(6), stack(7), stack(8)) else {
+        return status::ACCESS_VIOLATION;
+    };
+    let kind = kind as u32;
+    if kind & !(MEM_RESERVE | MEM_TOP_DOWN | MEM_REPLACE_PLACEHOLDER) != 0 {
+        return status::INVALID_PARAMETER;
+    }
+    let list = match crate::nt::syscalls::extended_parameters(params, count as u32) {
+        Ok(l) => l,
+        Err(s) => return s,
+    };
+    let mut within = None;
+    for (what, value) in list {
+        match what {
+            REQUIREMENTS => match crate::nt::syscalls::read_requirements(value) {
+                Ok(r) => within = Some(r),
+                Err(s) => return s,
+            },
+            // A wish, and there's one node.
+            NUMA_NODE => {}
+            ATTRIBUTES if value == 0 => {}
+            MACHINE if matches!(value, 0 | AMD64) => {}
+            _ => {
+                crate::serial_println!("[NT] pid {}: a view's parameter {} ({:#x}) isn't implemented", proc.pid, what, value);
+                return STATUS_NOT_SUPPORTED;
+            }
+        }
+    }
+    let replace = kind & MEM_REPLACE_PLACEHOLDER != 0;
+    map(proc, section, process, View { base_ptr, offset_ptr, size_ptr, protect: protect as u32, within, replace })
+}
+
+/// What a program asks of a view. The pointers are its own.
+struct View {
+    base_ptr: u64,
+    offset_ptr: u64,
+    size_ptr: u64,
+    protect: u32,
+    within: Option<Requirements>,
+    /// In place of the placeholder that's there.
+    replace: bool,
+}
+
+fn map(proc: &Arc<Process>, section: u64, process: u64, v: View) -> NtStatus {
     let sec = match crate::nt::process::object(proc, section) {
         Some(KernelObjectRef::Section(s)) => s,
         Some(_) => return status::OBJECT_TYPE_MISMATCH,
         None => return status::INVALID_HANDLE,
     };
-    if !allows(proc, section, view_access(protect)) {
+    if !allows(proc, section, view_access(v.protect)) {
         return status::ACCESS_DENIED;
     }
-    if sec.image.is_some() {
-        crate::serial_println!("[NT] pid {}: a view of an image's section isn't implemented", proc.pid);
-        return STATUS_NOT_SUPPORTED;
-    }
-    if !fits(sec.page_protection, protect) {
+    if sec.image.is_none() && !fits(sec.page_protection, v.protect) {
         return status::SECTION_PROTECTION;
     }
     let Some(target) = process_of(proc, process) else { return status::INVALID_HANDLE };
+    // An image's pages have the protection its sections say, as when it's
+    // loaded, and running those isn't making code. (Asked here, about the
+    // section that's mapped: the handle may be another's by now.)
+    if sec.image.is_none() {
+        let allowed = crate::security::mitigation::code_allowed(&target, v.protect).and_then(|_| crate::security::mode::wx_check(proc, v.protect));
+        if let Err(s) = allowed {
+            return s;
+        }
+    }
     // Both are written to once the view is there.
-    if !out_ok(base_ptr, 8) || !out_ok(size_ptr, 8) {
+    if !out_ok(v.base_ptr, 8) || !out_ok(v.size_ptr, 8) {
         return status::ACCESS_VIOLATION;
     }
-    let (Some(want), Some(view)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
-    let offset = if offset_ptr != 0 { read_u64(offset_ptr).ok_or(status::ACCESS_VIOLATION).unwrap_or(u64::MAX) } else { 0 };
+    let (Some(want), Some(view)) = (read_u64(v.base_ptr), read_u64(v.size_ptr)) else { return status::ACCESS_VIOLATION };
+    let offset = if v.offset_ptr != 0 { read_u64(v.offset_ptr).ok_or(status::ACCESS_VIOLATION).unwrap_or(u64::MAX) } else { 0 };
     if offset == u64::MAX {
         return status::ACCESS_VIOLATION;
     }
@@ -351,36 +429,75 @@ pub fn map_view(proc: &Arc<Process>, section: u64, process: u64, base_ptr: u64) 
         return STATUS_INVALID_VIEW_SIZE;
     }
     let size = size.next_multiple_of(4096);
-    let (flags, private) = view_flags(protect);
-    let mapped = crate::mm::address_space::with(target.cr3, || {
-        let base = target.vad.lock().record_view(want, size as usize, protect, sec.clone(), offset)?;
-        crate::nt::demand::add_section_view(base, size, sec, offset, flags, private);
-        Ok::<u64, u64>(base)
-    });
-    match mapped {
-        Ok(base) => {
-            unsafe {
-                (base_ptr as *mut u64).write_unaligned(base);
-                (size_ptr as *mut u64).write_unaligned(size);
-            }
-            status::SUCCESS
+    let mapped = if sec.image.is_some() {
+        if size != sec.size.next_multiple_of(4096) {
+            crate::serial_println!("[NT] pid {}: a view of part of an image isn't implemented", proc.pid);
+            return STATUS_NOT_SUPPORTED;
         }
-        Err(e) => e as u32 as NtStatus,
+        map_image(&target, want, size, sec, &v)
+    } else {
+        let (flags, private) = view_flags(v.protect);
+        target.in_memory(|| {
+            let base = target.vad.lock().record_view(want, size as usize, v.protect, sec.clone(), offset, v.within, v.replace)?;
+            crate::nt::demand::add_section_view(base, size, sec, offset, flags, private);
+            Ok((base, status::SUCCESS))
+        })
+        .unwrap_or(Err(status::PROCESS_IS_TERMINATING as u32 as u64))
+        .map_err(|e: u64| e as u32 as NtStatus)
+    };
+    match mapped {
+        Ok((base, s)) => {
+            unsafe {
+                (v.base_ptr as *mut u64).write_unaligned(base);
+                (v.size_ptr as *mut u64).write_unaligned(size);
+            }
+            s
+        }
+        Err(e) => e,
     }
 }
 
-/// NtUnmapViewOfSection(process, base).
-pub fn unmap_view(proc: &Arc<Process>, process: u64, base: u64) -> NtStatus {
+/// A view of all of an image: where it is, and whether that's where it was
+/// made to be.
+fn map_image(target: &Arc<Process>, want: u64, size: u64, sec: Arc<SectionObject>, v: &View) -> Result<(u64, NtStatus), NtStatus> {
+    use crate::nt::demand::ImageUse;
+    let file = sec.image.as_ref().ok_or(STATUS_SECTION_NOT_IMAGE)?.file().clone();
+    let headers = crate::exec::modules::read_headers(&file).map_err(|_| status::INVALID_IMAGE_FORMAT)?;
+    let pe = crate::exec::executable::PeFile::parse(&headers).map_err(|_| status::INVALID_IMAGE_FORMAT)?;
+    let what = if sec.no_execute { ImageUse::DataView } else { ImageUse::View };
+    let base = target
+        .in_memory(|| target.vad.lock().record_view(want, size as usize, v.protect, sec, 0, v.within, v.replace).map_err(|e| e as u32 as NtStatus))
+        .unwrap_or(Err(status::PROCESS_IS_TERMINATING))?;
+    // What has to be read from the file is read here, where waiting for the
+    // disk may give up the CPU. Nothing is at `base` till the image is.
+    let put = crate::exec::modules::ready_image(&file, &headers, &pe, base).ok().and_then(|image| {
+        target.in_memory(|| crate::nt::demand::add_ready_image(what, base, image))
+    });
+    if put.is_none() {
+        target.vad.lock().forget_view(base, v.replace);
+        return Err(status::INVALID_IMAGE_FORMAT);
+    }
+    Ok((base, if base == pe.image_base { status::SUCCESS } else { STATUS_IMAGE_NOT_AT_BASE }))
+}
+
+/// NtUnmapViewOfSection(process, base), and NtUnmapViewOfSectionEx with
+/// `flags`: MEM_PRESERVE_PLACEHOLDER leaves one where the view was.
+pub fn unmap_view(proc: &Arc<Process>, process: u64, base: u64, flags: u32) -> NtStatus {
+    // About how the threads that touch it next are scheduled.
+    const MEM_UNMAP_WITH_TRANSIENT_BOOST: u32 = 1;
+    if flags & !(MEM_UNMAP_WITH_TRANSIENT_BOOST | MEM_PRESERVE_PLACEHOLDER) != 0 {
+        return status::INVALID_PARAMETER;
+    }
     let Some(target) = process_of(proc, process) else { return status::INVALID_HANDLE };
     let base = base & !0xFFF;
     // Sealed (veil_mem_seal): stays until the program ends.
     if target.vad.lock().sealed_region_at(base) {
         return status::ACCESS_DENIED;
     }
-    let removed = crate::mm::address_space::with(target.cr3, || crate::nt::demand::remove_section_view(base));
+    let removed = target.in_memory(|| crate::nt::demand::remove_section_view(base)).flatten();
     match removed {
         Some(_) => {
-            let _ = target.vad.lock().unmap_view_of_section(base);
+            target.vad.lock().forget_view(base, flags & MEM_PRESERVE_PLACEHOLDER != 0);
             status::SUCCESS
         }
         None => STATUS_NOT_MAPPED_VIEW,
@@ -408,7 +525,7 @@ pub fn write_memory(proc: &Arc<Process>, process: u64, addr: u64, buf: u64, size
             break;
         }
         unsafe { core::ptr::copy_nonoverlapping((buf + done) as *const u8, page.as_mut_ptr(), n) };
-        let ok = crate::mm::address_space::with(target.cr3, || {
+        let ok = target.in_memory(|| {
             // Brings the page in if it isn't yet.
             if !ptr_ok(at, n) {
                 return false;
@@ -418,7 +535,7 @@ pub fn write_memory(proc: &Arc<Process>, process: u64, addr: u64, buf: u64, size
             unsafe { core::ptr::copy_nonoverlapping(page.as_ptr(), dst, n) };
             true
         });
-        if !ok {
+        if ok != Some(true) {
             result = STATUS_PARTIAL_COPY;
             break;
         }

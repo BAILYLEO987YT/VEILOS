@@ -655,7 +655,12 @@ pub mod sys {
     pub const NT_QUERY_SECURITY_OBJECT: u32 = BASE + 155;
     /// NtSetSecurityObject(file or token, information, descriptor*).
     pub const NT_SET_SECURITY_OBJECT: u32 = BASE + 156;
-    pub const END: u32 = BASE + 157;
+    /// NtMapViewOfSectionEx(section, process, base*, offset*, view_size*,
+    /// alloc_type, protect, params*, count).
+    pub const NT_MAP_VIEW_OF_SECTION_EX: u32 = BASE + 157;
+    /// NtUnmapViewOfSectionEx(process, base, flags).
+    pub const NT_UNMAP_VIEW_OF_SECTION_EX: u32 = BASE + 158;
+    pub const END: u32 = BASE + 159;
 }
 
 /// VEIL_USER_SENT's ops: SendMessage to another process's window, and the
@@ -728,6 +733,26 @@ pub mod priority {
     /// What CreateProcess, GetPriorityClass and SetPriorityClass call them.
     pub const FLAGS: [(u32, u8); 6] =
         [(0x20, NORMAL), (0x40, IDLE), (0x80, HIGH), (0x100, REALTIME), (0x4000, BELOW_NORMAL), (0x8000, ABOVE_NORMAL)];
+}
+
+/// ProcessTimes and ThreadTimes, for NtQueryInformationProcess and
+/// NtQueryInformationThread: KERNEL_USER_TIMES, in 100 ns.
+pub mod times {
+    pub const PROCESS_TIMES: u32 = 4;
+    pub const THREAD_TIMES: u32 = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct KernelUserTimes {
+        /// When it was created, and when it ended (0: it hasn't), since 1601.
+        pub created: u64,
+        pub exited: u64,
+        /// How long it has run. VEILOS counts a thread's time on a CPU as a
+        /// whole, system calls included, and doesn't tell the kernel's part
+        /// from the program's: all of it is `user`, and `kernel` is 0.
+        pub kernel: u64,
+        pub user: u64,
+    }
 }
 
 /// Mitigation policies (PROCESS_MITIGATION_POLICY): NtSetInformationProcess and

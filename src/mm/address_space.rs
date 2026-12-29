@@ -271,6 +271,45 @@ pub fn with<R>(cr3: u64, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Who's at work in a process's address space, so that it isn't taken down
+/// under them: other programs' system calls (ReadProcessMemory), and the
+/// kernel's own. (`Process::in_memory`.)
+pub struct Hold(core::sync::atomic::AtomicU32);
+
+/// It's going or gone: nobody gets in any more.
+const GONE: u32 = 1 << 31;
+
+impl Hold {
+    pub const fn new() -> Self {
+        Hold(core::sync::atomic::AtomicU32::new(0))
+    }
+
+    /// `with` for the address space at `cr3`, which this is the hold on. None,
+    /// and `f` isn't run, once it's gone.
+    pub fn with<R>(&self, cr3: u64, f: impl FnOnce() -> R) -> Option<R> {
+        self.0.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n & GONE == 0).then(|| n + 1)).ok()?;
+        let r = with(cr3, f);
+        self.0.fetch_sub(1, Ordering::SeqCst);
+        Some(r)
+    }
+
+    /// Let nobody in any more, and wait for those who are. They're on other
+    /// CPUs, don't give theirs up, and answer a TLB flush (an NMI) however this
+    /// one waits. False if one never came out: the tables must stay then.
+    #[must_use]
+    pub fn end(&self) -> bool {
+        self.0.fetch_or(GONE, Ordering::SeqCst);
+        let start = crate::arch::time::now_ms();
+        while self.0.load(Ordering::SeqCst) != GONE {
+            if crate::arch::time::now_ms().saturating_sub(start) > 10_000 {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+        true
+    }
+}
+
 /// Free the page-table frames private to the address space at `cr3`: its
 /// PML4, its low PDPT, and every table under a slot it doesn't share with the
 /// kernel. Leaf frames are not touched: the process's own teardown

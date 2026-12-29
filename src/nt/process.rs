@@ -62,6 +62,9 @@ pub struct ThreadObj {
     pub done: AtomicBool,
     /// Once stopped: the time stamp counter cycles it ran for.
     pub cycles: AtomicU64,
+    /// When it was made and when it stopped (0: it hasn't), as FILETIMEs.
+    pub created: u64,
+    pub exited: AtomicU64,
     pub priority: crate::nt::priority::Priority,
     /// Its TEB pages (the first thread's belong to the process).
     pub pages: Mutex<Vec<u64>>,
@@ -94,11 +97,23 @@ impl ThreadObj {
             exit_code: Mutex::new(None),
             done: AtomicBool::new(false),
             cycles: AtomicU64::new(0),
+            created: crate::nt::kusd::system_time(),
+            exited: AtomicU64::new(0),
             priority: crate::nt::priority::Priority::new(),
             pages: Mutex::new(pages),
             stack: AtomicU64::new(0),
             desktop: Mutex::new(None),
             token: Mutex::new(None),
+        }
+    }
+
+    /// The time stamp counter cycles it has run for.
+    pub fn ran(&self) -> u64 {
+        // In this order: the count goes from one to the other as it stops.
+        let running = crate::sched::kthread::thread_time(self.kthread.load(Ordering::Acquire));
+        match self.cycles.load(Ordering::Acquire) {
+            0 => running,
+            total => total,
         }
     }
 }
@@ -172,6 +187,7 @@ fn thread_stopped(process: &Arc<Process>, thread: &Arc<ThreadObj>) {
         *c.get_or_insert_with(|| process.exit_code.lock().map_or(0, |c| c as u32))
     };
     thread.cycles.store(crate::sched::kthread::thread_time(crate::sched::kthread::current_id()), Ordering::Release);
+    thread.exited.store(crate::nt::kusd::system_time(), Ordering::Release);
     crate::nt::user::thread_exited(thread.tid);
     process.io.thread_stopped(thread.tid);
     *thread.desktop.lock() = None;
@@ -358,7 +374,7 @@ pub fn new_thread(proc: &Arc<Process>, rip: u64, args: [u64; 3], stack_size: u64
     // All of this goes into `proc`'s address space, which needn't be the
     // active one: the kernel starts threads from the terminal (Ctrl+C), and
     // GenerateConsoleCtrlEvent starts them in other processes.
-    let mapped = crate::mm::address_space::with(proc.cr3, || {
+    let mapped = proc.in_memory(|| {
         if !proc.vad.lock().record_stack(stack_base, stack_size as usize) {
             return Err(status::NO_MEMORY);
         }
@@ -389,8 +405,8 @@ pub fn new_thread(proc: &Arc<Process>, rip: u64, args: [u64; 3], stack_size: u64
         }
         Ok(())
     });
-    if let Err(s) = mapped {
-        crate::mm::address_space::with(proc.cr3, || {
+    if let Err(s) = mapped.unwrap_or(Err(status::PROCESS_IS_TERMINATING)) {
+        proc.in_memory(|| {
             free_pages(&mut pages);
             let _ = proc.vad.lock().virtual_free(stack_base, 0, crate::nt::memory::MEM_RELEASE);
         });
@@ -703,7 +719,25 @@ pub fn wait_or_message(proc: &Arc<Process>, count: u64, handles: u64, all: bool,
     r
 }
 
-/// NtQueryInformationProcess(handle, ProcessBasicInformation, info*, length, return_length*).
+/// ProcessTimes and ThreadTimes: one KERNEL_USER_TIMES at `out`.
+fn put_times(out: u64, length: u32, ret_len: u64, created: u64, exited: u64, cycles: u64) -> NtStatus {
+    use nt_abi::times::KernelUserTimes;
+    const SIZE: usize = core::mem::size_of::<KernelUserTimes>();
+    if length as usize != SIZE {
+        return status::INFO_LENGTH_MISMATCH;
+    }
+    if !out_ok(out, SIZE) {
+        return status::ACCESS_VIOLATION;
+    }
+    let user = (cycles as u128 * 10_000_000 / crate::arch::time::tsc_hz().max(1) as u128) as u64;
+    unsafe { (out as *mut KernelUserTimes).write_unaligned(KernelUserTimes { created, exited, kernel: 0, user }) };
+    if out_ok(ret_len, 4) {
+        unsafe { (ret_len as *mut u32).write_unaligned(SIZE as u32) };
+    }
+    status::SUCCESS
+}
+
+/// NtQueryInformationProcess(handle, class, info*, length, return_length*).
 pub fn query_process(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: u64) -> NtStatus {
     let ret_len = stack(4).unwrap_or(0);
     let (class, length) = (class as u32, length as u32);
@@ -720,6 +754,9 @@ pub fn query_process(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
             unsafe { (ret_len as *mut u32).write_unaligned(2) };
         }
         return status::SUCCESS;
+    }
+    if class == nt_abi::times::PROCESS_TIMES {
+        return put_times(out, length, ret_len, p.created, p.exited.load(Ordering::Acquire), p.cycles());
     }
     if class == nt_abi::mitigation::CLASS {
         if length != 8 {
@@ -816,14 +853,14 @@ pub fn read_memory(proc: &Arc<Process>, h: u64, addr: u64, buf: u64, size: u64) 
             result = if done == 0 { status::ACCESS_DENIED } else { status::PARTIAL_COPY };
             break;
         }
-        let ok = crate::mm::address_space::with(p.cr3, || {
+        let ok = p.in_memory(|| {
             if !ptr_ok(at, n) {
                 return false;
             }
             unsafe { core::ptr::copy_nonoverlapping(at as *const u8, page.as_mut_ptr(), n) };
             true
         });
-        if !ok {
+        if ok != Some(true) {
             result = status::PARTIAL_COPY;
             break;
         }
@@ -852,11 +889,14 @@ pub fn secret_refused(proc: &Process, target: &Process, what: &str) {
     crate::security::access::seclog(&line);
 }
 
-/// NtQueryInformationThread(handle, ThreadBasicInformation, info*, length, return_length*).
+/// NtQueryInformationThread(handle, class, info*, length, return_length*).
 pub fn query_thread(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: u64) -> NtStatus {
     let ret_len = stack(4).unwrap_or(0);
     let (class, length) = (class as u32, length as u32);
     let Some(KernelObjectRef::Thread(t)) = object_or_self(proc, h) else { return status::INVALID_HANDLE };
+    if class == nt_abi::times::THREAD_TIMES {
+        return put_times(out, length, ret_len, t.created, t.exited.load(Ordering::Acquire), t.ran());
+    }
     if class != 0 {
         return status::INVALID_INFO_CLASS;
     }
@@ -978,11 +1018,7 @@ pub fn process_info(proc: &Arc<Process>, op: u64, h: u64, out: u64, size: u64) -
     }
     let target = match object_or_self(proc, h) {
         Some(KernelObjectRef::Thread(t)) if op == pinfo::THREAD_CYCLES => {
-            let ran = match t.cycles.load(Ordering::Acquire) {
-                0 => crate::sched::kthread::thread_time(t.kthread.load(Ordering::Acquire)),
-                n => n,
-            };
-            return numbers(&[ran]);
+            return numbers(&[t.ran()]);
         }
         Some(KernelObjectRef::Process(p)) if op != pinfo::THREAD_CYCLES => p,
         Some(_) => return status::OBJECT_TYPE_MISMATCH,
@@ -990,9 +1026,9 @@ pub fn process_info(proc: &Arc<Process>, op: u64, h: u64, out: u64, size: u64) -
     };
     match op {
         pinfo::HANDLE_COUNT => numbers(&[target.handles.lock().live_count() as u64]),
-        pinfo::PROCESS_CYCLES => numbers(&[crate::sched::kthread::cpu_time(target.pid)]),
+        pinfo::PROCESS_CYCLES => numbers(&[target.cycles()]),
         pinfo::MAPPED_FILE => {
-            let path = crate::mm::address_space::with(target.cr3, || crate::nt::demand::mapped_file(arg));
+            let path = target.in_memory(|| crate::nt::demand::mapped_file(arg)).flatten();
             match path {
                 Some(p) => text(&p),
                 None => 0xC000_0098u32 as NtStatus, // STATUS_FILE_INVALID
@@ -1012,7 +1048,7 @@ pub fn process_info(proc: &Arc<Process>, op: u64, h: u64, out: u64, size: u64) -
             for i in 0..size as usize / 16 {
                 let at = (out as usize + i * 16) as *mut u64;
                 let addr = unsafe { core::ptr::read_unaligned(at) };
-                let attrs = crate::mm::address_space::with(target.cr3, || crate::nt::demand::working_set_page(addr));
+                let attrs = target.in_memory(|| crate::nt::demand::working_set_page(addr)).unwrap_or(0);
                 unsafe { core::ptr::write_unaligned(at.add(1), attrs) };
             }
             status::SUCCESS

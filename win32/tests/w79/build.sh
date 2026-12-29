@@ -1,6 +1,6 @@
 #!/bin/sh
-# Build the W79 test, load1.exe (whose turn it is while a program loads
-# a large DLL, starts or ends), and copy it to
+# Build the W79 test, begin1.exe (how soon a new thread runs while
+# others keep the CPUs busy), and copy it to
 # storage/tests. Needs clang, lld-link and llvm-dlltool only: it uses no C
 # runtime and no SDK. Run from anywhere.
 set -e
@@ -17,7 +17,7 @@ dll() {
         *) echo kernel32 ;;
     esac
 }
-for t in load1; do
+for t in begin1; do
     mkdir -p "build/$t"
     rm -f "build/$t"/*
     for f in $(sed -n 's/^ *IMP [^(]*[ *]\([A-Za-z0-9_]*\)(.*/\1/p' $t.c); do
