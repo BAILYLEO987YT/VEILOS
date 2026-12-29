@@ -5,7 +5,8 @@
 // xHCI host controllers (`xhci.rs`), which on a PC since about 2015 carry
 // every USB port, with three kinds of device on them:
 //
-//   * keyboards and mice in HID boot protocol (`hid.rs`): their reports
+//   * keyboards in HID boot protocol, and mice in the report format they
+//     describe themselves (`hid.rs`, `hid_report.rs`): their reports
 //     become the set-1 scancodes and mouse movement the PS/2 drivers produce,
 //     so everything above sees one keyboard and one mouse;
 //   * mass storage, bulk-only transport with SCSI commands (`msc.rs`): a
@@ -31,6 +32,7 @@
 
 pub mod bt;
 pub mod hid;
+pub mod hid_report;
 pub mod msc;
 pub mod sbc;
 pub mod xhci;
@@ -103,6 +105,8 @@ impl Setup {
 
 pub const DESC_DEVICE: u8 = 1;
 pub const DESC_CONFIG: u8 = 2;
+pub const DESC_HID: u8 = 0x21;
+pub const DESC_HID_REPORT: u8 = 0x22;
 pub const DESC_INTERFACE: u8 = 4;
 pub const DESC_ENDPOINT: u8 = 5;
 
@@ -134,6 +138,8 @@ pub struct Interface {
     pub class: u8,
     pub subclass: u8,
     pub protocol: u8,
+    /// A HID interface: how long its report descriptor is (0: it has none).
+    pub report_len: u16,
     pub endpoints: alloc::vec::Vec<Endpoint>,
 }
 
@@ -153,8 +159,16 @@ pub fn parse_config(desc: &[u8]) -> alloc::vec::Vec<Interface> {
                 class: d[5],
                 subclass: d[6],
                 protocol: d[7],
+                report_len: 0,
                 endpoints: alloc::vec::Vec::new(),
             }),
+            // bNumDescriptors, then the type and length of each: the report
+            // descriptor comes first.
+            DESC_HID if len >= 9 && d[6] == DESC_HID_REPORT => {
+                if let Some(i) = out.last_mut() {
+                    i.report_len = u16::from_le_bytes([d[7], d[8]]);
+                }
+            }
             DESC_ENDPOINT if len >= 7 => {
                 if let Some(i) = out.last_mut() {
                     i.endpoints.push(Endpoint {

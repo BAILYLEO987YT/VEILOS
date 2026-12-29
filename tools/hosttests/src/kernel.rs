@@ -11,3 +11,6 @@ pub mod ntos;
 pub mod net;
 #[path = "kernel_usb.rs"]
 pub mod usb;
+/// The touchpad's driver, but for its thread (run.rs).
+#[path = "../../../src/drivers/touchpad/mod.rs"]
+pub mod touchpad;

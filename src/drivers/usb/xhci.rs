@@ -179,7 +179,7 @@ pub enum HidKind {
     BluetoothAcl,
 }
 
-/// An interrupt-IN endpoint delivering boot-protocol reports.
+/// An interrupt-IN endpoint delivering reports.
 struct HidEndpoint {
     /// What `buf` is in, given back with it.
     _mem: DmaRegion,
@@ -196,7 +196,11 @@ struct HidEndpoint {
     /// Non-zero: the last transfer failed with this completion code and the
     /// endpoint waits for `service` to reset it.
     failed: u8,
-    /// Its reports aren't in the boot format (a mouse about to sleep).
+    /// A mouse read in its own report format: where things are in it. None:
+    /// the boot format.
+    layout: Option<super::hid_report::Mouse>,
+    /// Its reports aren't in the format expected (a mouse read in the boot
+    /// format, about to sleep).
     ignore: bool,
 }
 
@@ -226,6 +230,15 @@ struct Slot {
     hub_changes: u32,
     /// Its configuration says it can wake the PC.
     can_wake: bool,
+}
+
+impl Slot {
+    /// The device is gone: so are the keys held on it.
+    fn release_keys(&mut self) {
+        for h in self.hid.iter_mut().filter(|h| h.kind == HidKind::Keyboard) {
+            super::hid::keyboard_gone(&mut h.last);
+        }
+    }
 }
 
 /// A mass-storage interface found while enumerating; attached once the
@@ -730,7 +743,9 @@ impl Controller {
             return Err(String::from("didn't start"));
         }
         for s in self.slots.iter_mut() {
-            *s = None;
+            if let Some(mut s) = s.take() {
+                s.release_keys();
+            }
         }
         for g in self.gens.iter_mut() {
             *g = g.wrapping_add(1);
@@ -831,12 +846,13 @@ impl Controller {
         armed
     }
 
-    /// Tell the mice on `slot` to report in the boot format, or in their own
-    /// (SET_PROTOCOL); what they send in their own isn't read.
+    /// Tell the mice on `slot` that are read in the boot format to report in
+    /// that, or in their own (SET_PROTOCOL), which isn't read. The others
+    /// are in their own already.
     fn mouse_format(&mut self, slot: u8, boot: bool) {
         let Some(s) = self.slots[slot as usize].as_mut() else { return };
         let mut mice = Vec::new();
-        for h in s.hid.iter_mut().filter(|h| h.kind == HidKind::Mouse) {
+        for h in s.hid.iter_mut().filter(|h| h.kind == HidKind::Mouse && h.layout.is_none()) {
             h.ignore = true;
             mice.push(h.iface);
         }
@@ -922,6 +938,9 @@ impl Controller {
                 // nothing. `service` resets it; commands can't be waited
                 // for here, in the timer interrupt.
                 h.failed = done.cc;
+                if h.kind == HidKind::Keyboard {
+                    super::hid::keyboard_gone(&mut h.last);
+                }
                 self.hotplug = true;
                 return;
             }
@@ -930,7 +949,7 @@ impl Controller {
             match h.kind {
                 HidKind::Keyboard => super::hid::keyboard_report(report, &mut h.last),
                 HidKind::Mouse if h.ignore => {}
-                HidKind::Mouse => super::hid::mouse_report(report),
+                HidKind::Mouse => super::hid::mouse_report(report, h.layout.as_ref()),
                 HidKind::Bluetooth => super::bt::event_bytes(slot as u8, report),
                 HidKind::BluetoothAcl => super::bt::acl_bytes(slot as u8, report),
                 HidKind::Hub => {
@@ -1198,16 +1217,22 @@ impl Controller {
         self.configure_endpoints(slot, speed, &eps, None)?;
 
         for (iface, kind, e) in hid {
+            let mut layout = None;
             if !matches!(kind, HidKind::Bluetooth | HidKind::BluetoothAcl) {
-                // Boot protocol (fixed report formats), and reports only on change.
-                let _ = self.control_out(slot, Setup { request_type: 0x21, request: 0x0B, value: 0, index: iface.number as u16, length: 0 });
+                if kind == HidKind::Mouse {
+                    layout = self.mouse_layout(slot, &iface);
+                }
+                // SET_PROTOCOL: a mouse's own format, or the boot protocol
+                // (a fixed one); SET_IDLE: reports only on change.
+                let own = layout.is_some() as u16;
+                let _ = self.control_out(slot, Setup { request_type: 0x21, request: 0x0B, value: own, index: iface.number as u16, length: 0 });
                 let _ = self.control_out(slot, Setup { request_type: 0x21, request: 0x0A, value: 0, index: iface.number as u16, length: 0 });
             }
             let mem = DmaRegion::new(1024).ok_or("no DMA memory")?;
             let (buf_phys, buf) = (mem.phys(), mem.as_mut_ptr());
             let len = (e.max_packet as usize).clamp(3, if kind == HidKind::BluetoothAcl { 1024 } else { 64 });
             let s = self.slots[slot as usize].as_mut().unwrap();
-            s.hid.push(HidEndpoint { _mem: mem, dci: e.dci(), kind, buf_phys, buf, len, last: [0; 8], iface: iface.number, lights: 0xFF, failed: 0, ignore: false });
+            s.hid.push(HidEndpoint { _mem: mem, dci: e.dci(), kind, buf_phys, buf, len, last: [0; 8], iface: iface.number, lights: 0xFF, failed: 0, layout, ignore: false });
             if let Some(ring) = s.rings[e.dci() as usize].as_mut() {
                 ring.push(buf_phys, len as u32, TRB_NORMAL << 10 | TRB_IOC | TRB_ISP);
             }
@@ -1222,6 +1247,26 @@ impl Controller {
             self.bt_found.push(BtFound { slot, generation: self.gens[slot as usize], interface: i.number, vendor: vid, product: pid, acl_out });
         }
         Ok(())
+    }
+
+    /// Where a mouse's own reports have its movement, buttons and wheel, from
+    /// its report descriptor. None, and why in the log: it's read in the boot
+    /// format, which needn't have the wheel.
+    fn mouse_layout(&mut self, slot: u8, iface: &Interface) -> Option<super::hid_report::Mouse> {
+        let setup = Setup { request_type: 0x81, request: 6, value: (super::DESC_HID_REPORT as u16) << 8, index: iface.number as u16, length: iface.report_len.min(4096) };
+        let desc = if iface.report_len == 0 { Err(String::from("it names no report descriptor")) } else { self.control_in(slot, setup) };
+        let why = match desc {
+            Err(why) => why,
+            Ok(desc) => match super::hid_report::Mouse::from_descriptor(&desc) {
+                Some(m) => {
+                    crate::serial_println!("[XHCI]   its own report format, {}", if m.has_wheel() { "with a wheel" } else { "without a wheel" });
+                    return Some(m);
+                }
+                None => format!("nothing like a mouse in {:02x?}", desc),
+            },
+        };
+        crate::serial_println!("[XHCI]   read in the boot format, perhaps without a wheel: {}", why);
+        None
     }
 
     // -----| hubs |-----
@@ -1273,7 +1318,7 @@ impl Controller {
             let (buf_phys, buf) = (mem.phys(), mem.as_mut_ptr());
             let len = (ports as usize / 8 + 1).min(e.max_packet.max(1) as usize);
             let s = self.slots[slot as usize].as_mut().unwrap();
-            s.hid.push(HidEndpoint { _mem: mem, dci: e.dci(), kind: HidKind::Hub, buf_phys, buf, len, last: [0; 8], iface: 0, lights: 0xFF, failed: 0, ignore: false });
+            s.hid.push(HidEndpoint { _mem: mem, dci: e.dci(), kind: HidKind::Hub, buf_phys, buf, len, last: [0; 8], iface: 0, lights: 0xFF, failed: 0, layout: None, ignore: false });
             if let Some(ring) = s.rings[e.dci() as usize].as_mut() {
                 ring.push(buf_phys, len as u32, TRB_NORMAL << 10 | TRB_IOC | TRB_ISP);
             }
@@ -1377,7 +1422,10 @@ impl Controller {
         }
         let off = self.command(0, TRB_DISABLE_SLOT << 10 | (slot as u32) << 24);
         unsafe { self.dcbaa.add(slot as usize).write_volatile(0) };
-        let gone = self.slots[slot as usize].take();
+        let mut gone = self.slots[slot as usize].take();
+        if let Some(s) = gone.as_mut() {
+            s.release_keys();
+        }
         if let Err(why) = off {
             crate::serial_println!("[XHCI] {}: slot {} not given up ({}): its memory is kept", self.name, slot, why);
             core::mem::forget(gone);
