@@ -729,7 +729,7 @@ def save(path, rows):
 # -----| the fit |-----
 
 # Not judged: clocks and totals that only count up.
-SKIP = {"cycle", "ms", "pids", "cached", "cachemax", "ended", "glyphs", "glyphmem"}
+SKIP = {"cycle", "ms", "pids", "filepages", "cached", "cachemax", "ended", "glyphs", "glyphmem"}
 # Growth a repetition below this is nothing (the unit of each).
 FLOOR = {"heap": 16, "held": 2048, "frames": 0.05, "secs": 0.002, "blocks": 0.1, "half_k": 0.1}
 

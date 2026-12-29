@@ -91,7 +91,7 @@ fn about() -> VValue {
     let cpus = crate::arch::smp::CPU_ONLINE.load(core::sync::atomic::Ordering::Acquire).count_ones();
     o.insert(String::from("processor"), VValue::String(format!("{} ({} CPU{})", cpu_name(), cpus, if cpus == 1 { "" } else { "s" })));
     let ram = crate::mm::memory::total_frame_count() as u64 * 4096;
-    let free = crate::mm::memory::free_frame_count() as u64 * 4096;
+    let free = crate::mm::memory::available_frame_count() as u64 * 4096;
     o.insert(String::from("memory"), VValue::String(format!("{} ({} free)", size_text(ram), size_text(free))));
     // Each display (Settings' Display rows have the details).
     let heads = crate::gfx::graphics::heads_info();

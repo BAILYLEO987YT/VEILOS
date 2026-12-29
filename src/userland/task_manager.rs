@@ -291,7 +291,7 @@ impl TaskManager {
         self.rows = rows;
         self.sort_rows();
         let total_frames = crate::mm::memory::total_frame_count() as u64;
-        let free_frames = crate::mm::memory::free_frame_count() as u64;
+        let free_frames = crate::mm::memory::available_frame_count() as u64;
         self.mem_total = total_frames * 4096;
         self.mem_used = total_frames.saturating_sub(free_frames) * 4096;
         if self.picked.is_some_and(|p| !self.rows.iter().any(|r| r.pid == p)) {

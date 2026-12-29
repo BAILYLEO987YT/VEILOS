@@ -12,7 +12,9 @@
 // write-through and holds 1 MiB; in Performance Mode it is write-back (dirty
 // sectors go to the disk within a second, sorted and merged into large
 // commands, and on FlushFileBuffers, power-off and leaving the mode) and holds
-// 64 MiB. Bulk reads bypass it in both modes.
+// 64 MiB. Under it, `file_cache` keeps what was read from any disk in memory
+// nobody else wants, in both modes, bulk reads too; what it has isn't kept in
+// the sector cache as well, which is left with what was written.
 //
 // Neither mode says anything about the order in which writes reach the
 // medium: write-back goes in sector order, and a drive's own volatile cache
@@ -71,6 +73,10 @@ pub trait Transport: Send {
     /// to its medium. True only if that is so. No default: a transport that
     /// can't must say so where it is written.
     fn flush(&mut self) -> bool;
+    /// It is memory itself: a copy of what is read from it saves nothing.
+    fn in_memory(&self) -> bool {
+        false
+    }
 }
 
 /// An AHCI port. Commands go through a DMA bounce buffer: callers' buffers
@@ -170,7 +176,12 @@ impl Transport for RamDisk {
     fn flush(&mut self) -> bool {
         true
     }
+
+    fn in_memory(&self) -> bool {
+        true
+    }
 }
+use crate::fs::file_cache;
 use crate::fs::vfs::BlockDevice;
 
 pub const SECTOR: usize = 512;
@@ -184,9 +195,10 @@ const BOUNCE_SECTORS: u32 = (BOUNCE_BYTES / SECTOR) as u32;
 /// (`cache_limit`).
 const CACHE_SECTORS: usize = 2048;
 const CACHE_SECTORS_PERF: usize = 131_072;
-/// Reads larger than this bypass the cache (bulk file data would only evict
-/// the metadata the cache is for). Measured: caching them sector by sector
-/// cost more than it saved, even in Performance Mode.
+/// Reads larger than this bypass the sector cache (bulk file data would only
+/// evict the metadata the cache is for). Measured: caching them sector by
+/// sector cost more than it saved, even in Performance Mode. `file_cache` has
+/// them, in whole pages.
 const CACHEABLE_READ_SECTORS: u32 = 64;
 /// Performance Mode writes back what's dirty at least this often (ms).
 const WRITE_BACK_MS: u64 = 1000;
@@ -275,6 +287,8 @@ impl SectorCache {
 struct DiskInner {
     transport: alloc::boxed::Box<dyn Transport>,
     cache: SectorCache,
+    /// Its number in `file_cache`, if what is read from it is kept there.
+    kept_as: Option<u16>,
     /// Absolute sector ranges [start, end) writes may touch: the root
     /// volume's partition, or nothing.
     writable: Vec<(u64, u64)>,
@@ -292,9 +306,33 @@ impl DiskInner {
         self.writable.iter().chain(&self.volumes).any(|&(s, e)| lba >= s && end <= e)
     }
 
+    /// Every write but a panic's. (Whether it fails or not, what was there
+    /// is no longer known.)
     fn write_disk(&mut self, lba: u64, src: &[u8]) -> bool {
         self.unflushed = true;
+        self.forget_kept(lba, (src.len() / SECTOR) as u64);
         self.transport.write(lba, src)
+    }
+
+    /// What is on the disk at `lba`, from memory if it was read before; and
+    /// whether it is in memory now.
+    fn read_disk(&mut self, lba: u64, buf: &mut [u8]) -> Option<bool> {
+        let Some(id) = self.kept_as else { return self.transport.read(lba, buf).then_some(false) };
+        if file_cache::read(id, lba, buf) {
+            return Some(true);
+        }
+        if !self.transport.read(lba, buf) {
+            // Unplugged, perhaps: then none of it is to be had any more.
+            file_cache::forget(id, 0, u64::MAX >> 16);
+            return None;
+        }
+        Some(file_cache::keep(id, lba, buf))
+    }
+
+    fn forget_kept(&self, lba: u64, sectors: u64) {
+        if let Some(id) = self.kept_as {
+            file_cache::forget(id, lba, sectors);
+        }
     }
 
     /// Everything written so far onto the medium: the dirty sectors, then the
@@ -466,6 +504,15 @@ pub fn write_back_here() -> bool {
 static DISKS: Mutex<Vec<Arc<Disk>>> = Mutex::new(Vec::new());
 static LAST_FLUSH_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// The PC woke up: a stick may have been in another one meanwhile, or not be
+/// the same one.
+pub fn woke_up() {
+    let disks = DISKS.lock().clone();
+    for d in disks.iter().filter(|d| d.name.starts_with("usb")) {
+        d.reread(0, d.sectors);
+    }
+}
+
 /// Sectors every disk's cache holds (sys/counters.rs).
 pub fn cached_sectors() -> usize {
     let disks = DISKS.lock().clone();
@@ -503,6 +550,7 @@ pub fn tick(now_ms: u64) {
         return;
     }
     LAST_FLUSH_MS.store(now_ms, Ordering::Relaxed);
+    file_cache::tick();
     crate::fs::volume_writes::settle(false);
     crate::fs::vfs::VFS.tick_all();
     let disks: Vec<Arc<Disk>> = match DISKS.try_lock() {
@@ -518,10 +566,11 @@ pub fn tick(now_ms: u64) {
 
 impl Disk {
     pub fn new(transport: alloc::boxed::Box<dyn Transport>, name: String, sectors: u64) -> Arc<Self> {
+        let kept_as = if transport.in_memory() { None } else { file_cache::new_disk() };
         let disk = Arc::new(Self {
             name,
             sectors,
-            inner: Mutex::new(DiskInner { transport, cache: SectorCache::new(), writable: Vec::new(), volumes: Vec::new(), unflushed: false }),
+            inner: Mutex::new(DiskInner { transport, kept_as, cache: SectorCache::new(), writable: Vec::new(), volumes: Vec::new(), unflushed: false }),
         });
         DISKS.lock().push(disk.clone());
         disk
@@ -550,9 +599,7 @@ impl Disk {
         }
         d.cache.misses += 1;
 
-        if !d.transport.read(lba, &mut buf[..count as usize * SECTOR]) {
-            return false;
-        }
+        let Some(kept) = d.read_disk(lba, &mut buf[..count as usize * SECTOR]) else { return false };
         // What the cache holds is at least as new as the disk.
         let end = lba + count as u64;
         let cached: Vec<u64> = d.cache.map.range(lba..end).map(|(&l, _)| l).collect();
@@ -561,7 +608,7 @@ impl Disk {
             let s = d.cache.get(*l).unwrap();
             buf[i * SECTOR..(i + 1) * SECTOR].copy_from_slice(s);
         }
-        if cacheable {
+        if cacheable && !kept {
             for i in 0..count as usize {
                 d.cache.put(lba + i as u64, &buf[i * SECTOR..(i + 1) * SECTOR], false, true);
             }
@@ -627,7 +674,11 @@ impl Disk {
             unsafe { self.inner.force_unlock() };
         }
         match self.inner.try_lock() {
-            Some(mut d) if d.may_write(lba, (data.len() / SECTOR) as u64) => d.write_disk(lba, data),
+            // (Not `write_disk`, which also takes file_cache's lock.)
+            Some(mut d) if d.may_write(lba, (data.len() / SECTOR) as u64) => {
+                d.unflushed = true;
+                d.transport.write(lba, data)
+            }
             _ => false,
         }
     }
@@ -673,6 +724,7 @@ impl Disk {
         for l in clean {
             d.cache.forget(l);
         }
+        d.forget_kept(start, sectors);
     }
 
     /// False once the device has been unplugged (true if it is busy now).

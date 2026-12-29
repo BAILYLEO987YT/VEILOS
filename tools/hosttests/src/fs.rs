@@ -6,6 +6,8 @@ pub mod exfat;
 pub mod fat;
 #[path = "../../../src/fs/fat_check.rs"]
 pub mod fat_check;
+#[path = "../../../src/fs/file_cache.rs"]
+pub mod file_cache;
 #[path = "../../../src/fs/journal.rs"]
 pub mod journal;
 #[path = "../../../src/fs/ntfs.rs"]

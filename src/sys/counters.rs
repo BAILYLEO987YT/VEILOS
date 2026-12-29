@@ -66,7 +66,10 @@ pub fn read() -> Vec<(&'static str, u64)> {
         ("blocks", heap.live_blocks() as u64),
         // What the list allocator gave out (slab chunks whole).
         ("list", heap.list_used as u64),
-        ("frames", crate::mm::memory::free_frame_count() as u64),
+        // Those free, or kept only until someone needs them, and how many
+        // of the latter there are.
+        ("frames", crate::mm::memory::available_frame_count() as u64),
+        ("filepages", crate::fs::file_cache::kept() as u64),
         ("threads", crate::sched::kthread::thread_count() as u64),
         ("ended", crate::sched::kthread::ended_count() as u64),
         ("pids", next_pid as u64),

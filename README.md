@@ -150,7 +150,7 @@ The build scripts run on Linux and in Git Bash on Windows (C needs LLVM; Rust li
 | [`sched/`](src/sched) | Processes, kernel threads, the scheduler, the worker pool |
 | [`hal/`](src/hal) | The device model and driver binding, PCI, PCIe hot-plug, the IOMMU (VT-d) |
 | [`drivers/`](src/drivers) | Storage (AHCI, IDE, NVMe), network (e1000, r8169, virtio-net, iwlwifi, ath10k, WPA2), USB (storage, input, Bluetooth), audio |
-| [`fs/`](src/fs) | The VFS, the block layer, FAT, exFAT, NTFS |
+| [`fs/`](src/fs) | The VFS, the block layer, what was read kept in memory (`file_cache.rs`), FAT, exFAT, NTFS |
 | [`net/`](src/net) | The network stack and its settings, TLS, the distributed mesh (task capsules, checkpoints) |
 | [`security/`](src/security) | Security Mode, execution policy, capabilities, sandboxing, users, file ownership, sign-in methods, credentials, encryption |
 | [`exec/`](src/exec) | PE parsing, the loaders, the DLL registry |

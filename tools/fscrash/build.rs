@@ -9,7 +9,7 @@ fn main() {
     let dir = env::var("FSCRASH_FS").unwrap_or(format!("{here}/../../src/fs"));
     let dir = fs::canonicalize(&dir).expect("the kernel's src/fs");
     let mut out = String::new();
-    for m in ["block", "fat", "fat_check", "journal", "vfs"] {
+    for m in ["block", "fat", "fat_check", "file_cache", "journal", "vfs"] {
         let f = dir.join(format!("{m}.rs"));
         println!("cargo:rerun-if-changed={}", f.display());
         if f.exists() {
