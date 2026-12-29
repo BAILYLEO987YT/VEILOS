@@ -247,9 +247,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             status::SUCCESS
         }
         sys::NT_YIELD_EXECUTION => {
-            if crate::sched::kthread::others_ready() {
-                crate::sched::kthread::yield_now();
-            }
+            crate::sched::kthread::give_way();
             status::SUCCESS
         }
         sys::VEIL_USER_CREATE_WINDOW => crate::nt::user::create_window(proc, a0, a1),
@@ -636,9 +634,7 @@ fn delay_execution(interval: u64) -> NtStatus {
     let Some(until) = deadline(interval) else { return status::ACCESS_VIOLATION };
     if until <= crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed) {
         // Sleep(0): give up the rest of the slice.
-        if crate::sched::kthread::others_ready() {
-            crate::sched::kthread::yield_now();
-        }
+        crate::sched::kthread::give_way();
         return status::SUCCESS;
     }
     if let Err(crate::sched::futex::Waited::Stopped) = crate::sched::futex::wait_any(&[], || None::<()>, Some(until)) {

@@ -199,7 +199,39 @@ impl SharedFile {
 
     /// Make it `len` long, which an image can't be, nor a mapped file be cut
     /// shorter.
+    ///
+    /// Growing one can mean writing zeros to all of the new part. A thread in
+    /// a system call keeps its CPU, so that goes in steps, with a turn for
+    /// others in between: Chrome makes a large file soon after it starts, and the
+    /// sound it was playing broke off for as long as that took in one go.
+    /// Call it holding no lock.
     fn set_len(&self, len: u64) -> NtStatus {
+        const STEP: u64 = 128 << 10;
+        let before = self.len();
+        let mut at = before;
+        while self.file.growing_writes() && len > at && len - at > STEP {
+            let s = self.set_len_now(at + STEP);
+            if s != status::SUCCESS {
+                // As long as it was, unless another changed it since.
+                if at != before && self.len() == at {
+                    self.set_len_now(before);
+                }
+                return s;
+            }
+            at += STEP;
+            crate::sched::kthread::yield_if_slice_used(2);
+            if self.len() != at {
+                break; // another is changing it too: the rest at once
+            }
+        }
+        let s = self.set_len_now(len);
+        if s != status::SUCCESS && at != before && self.len() == at {
+            self.set_len_now(before);
+        }
+        s
+    }
+
+    fn set_len_now(&self, len: u64) -> NtStatus {
         let pages = self.pages.lock();
         if self.images.load(Ordering::Acquire) != 0 {
             return status::ACCESS_DENIED;

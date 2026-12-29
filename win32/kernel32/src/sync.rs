@@ -5,7 +5,7 @@
 //! can't take a lock lets others run instead of burning its slice. One
 //! thread per process for now (threads are W6), so they are rarely contended.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use nt_abi::{layout, status};
 
 use crate::{check, fail, Bool, Handle};
@@ -172,11 +172,20 @@ pub unsafe extern "system" fn ReleaseSRWLockShared(lock: *mut u64) {
 
 // -----| condition variables |-----
 //
-// The variable is a generation counter: waking bumps it, a sleeper waits
-// (yielding) until it changes or its timeout passes.
+// The variable is a generation counter, which waking bumps, and beside it a
+// flag that somebody sleeps until it changes: waking asks the kernel only then.
+//
+// A sleeper notes the generation first and sets the flag second, and a waker
+// clears the flag first and bumps the generation second: so one that sleeps on
+// while the flag is clear can't be. A sleeper touches the variable only before
+// it lets go of the lock, as the one that wakes it may free it right after.
 
-unsafe fn generation<'a>(cv: *mut u64) -> &'a AtomicU64 {
-    unsafe { AtomicU64::from_ptr(cv) }
+unsafe fn generation<'a>(cv: *mut u64) -> &'a AtomicU32 {
+    unsafe { AtomicU32::from_ptr(cv as *mut u32) }
+}
+
+unsafe fn slept_on<'a>(cv: *mut u64) -> &'a AtomicU32 {
+    unsafe { AtomicU32::from_ptr((cv as *mut u32).add(1)) }
 }
 
 #[no_mangle]
@@ -184,20 +193,36 @@ pub unsafe extern "system" fn InitializeConditionVariable(cv: *mut u64) {
     unsafe { *cv = 0 };
 }
 
-fn wait_for_change(cv: *mut u64, start: u64, ms: u32) -> bool {
-    let until = crate::time::GetTickCount64().saturating_add(ms as u64);
-    while unsafe { generation(cv) }.load(Ordering::Acquire) == start {
-        if ms != u32::MAX && crate::time::GetTickCount64() >= until {
-            return false;
-        }
-        crate::time::Sleep(1);
+/// To sleep on `cv`, before letting go of the lock: what `wait_for_change`
+/// wants.
+unsafe fn about_to_wait(cv: *mut u64) -> u32 {
+    unsafe {
+        let start = generation(cv).load(Ordering::SeqCst);
+        slept_on(cv).store(1, Ordering::SeqCst);
+        start
     }
-    true
+}
+
+/// False if `ms` passed first. It may wake for no reason, as on Windows.
+fn wait_for_change(cv: *mut u64, start: u32, ms: u32) -> bool {
+    let ms = if ms == u32::MAX { u64::MAX } else { ms as u64 };
+    unsafe { crate::VeilWaitAddress(cv as u64, &raw const start as u64, 4, ms) != status::TIMEOUT }
+}
+
+/// Every sleeper wakes.
+unsafe fn wake(cv: *mut u64) {
+    unsafe {
+        let anyone = slept_on(cv).swap(0, Ordering::SeqCst) != 0;
+        generation(cv).fetch_add(1, Ordering::SeqCst);
+        if anyone {
+            crate::VeilWakeAddress(cv as u64);
+        }
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn SleepConditionVariableCS(cv: *mut u64, cs: *mut CriticalSection, ms: u32) -> Bool {
-    let start = unsafe { generation(cv) }.load(Ordering::Acquire);
+    let start = unsafe { about_to_wait(cv) };
     unsafe { LeaveCriticalSection(cs) };
     let woken = wait_for_change(cv, start, ms);
     unsafe { EnterCriticalSection(cs) };
@@ -207,7 +232,7 @@ pub unsafe extern "system" fn SleepConditionVariableCS(cv: *mut u64, cs: *mut Cr
 #[no_mangle]
 pub unsafe extern "system" fn SleepConditionVariableSRW(cv: *mut u64, lock: *mut u64, ms: u32, flags: u32) -> Bool {
     let shared = flags & 1 != 0; // CONDITION_VARIABLE_LOCKMODE_SHARED
-    let start = unsafe { generation(cv) }.load(Ordering::Acquire);
+    let start = unsafe { about_to_wait(cv) };
     unsafe { if shared { ReleaseSRWLockShared(lock) } else { ReleaseSRWLockExclusive(lock) } };
     let woken = wait_for_change(cv, start, ms);
     unsafe { if shared { AcquireSRWLockShared(lock) } else { AcquireSRWLockExclusive(lock) } };
@@ -216,12 +241,12 @@ pub unsafe extern "system" fn SleepConditionVariableSRW(cv: *mut u64, lock: *mut
 
 #[no_mangle]
 pub unsafe extern "system" fn WakeConditionVariable(cv: *mut u64) {
-    unsafe { generation(cv) }.fetch_add(1, Ordering::Release);
+    unsafe { wake(cv) };
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn WakeAllConditionVariable(cv: *mut u64) {
-    unsafe { generation(cv) }.fetch_add(1, Ordering::Release);
+    unsafe { wake(cv) };
 }
 
 // -----| one-time initialisation |-----

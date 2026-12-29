@@ -108,24 +108,21 @@ impl ThreadObj {
 /// Run `thread` (counted as live already) on the least-loaded CPU: of the
 /// process's placement if it has one (native/hw.rs), else of the APs. CPUs
 /// reserved for another program (perf.cores) are never chosen.
+///
+/// It's on that CPU's list at once. The CPU's own loop (smp.rs) used to take
+/// it from a queue, but on a busy CPU that loop waits for its turn, up to
+/// 30 ms, and so did the new thread before it was even there to be chosen.
 pub fn start_thread(process: Arc<Process>, thread: Arc<ThreadObj>) {
     let placed = process.placed_cpus.load(Ordering::Acquire) & crate::arch::smp::usable_by(process.pid);
     if let Some(cpu) = (placed != 0).then(|| crate::arch::smp::least_loaded_in(placed)).flatten() {
         run_thread_on(cpu, process, thread);
-    } else if crate::arch::smp::CPU_COUNT.load(Ordering::Relaxed) > 1 {
-        crate::arch::smp::AP_WORK_QUEUE.lock().push(crate::arch::smp::ApWorkItem { pid: process.pid, tid: thread.tid });
-        crate::arch::smp::wake_aps();
     } else {
-        run_thread_here(process, thread);
+        // When it waits for its turn there and another CPU has nothing to do,
+        // that one takes it over.
+        let cpu = crate::arch::smp::least_loaded_ap().unwrap_or_else(crate::arch::smp::cpu_index);
+        run_thread_on(cpu, process, thread.clone());
+        crate::sched::kthread::let_move(thread.kthread.load(Ordering::Acquire));
     }
-}
-
-/// Start `thread`, of a process with no placement, on a new kthread on this
-/// CPU. When it waits for its turn there and another CPU has nothing to do,
-/// that one takes it over.
-pub fn run_thread_here(process: Arc<Process>, thread: Arc<ThreadObj>) {
-    run_thread_on(crate::arch::smp::cpu_index(), process, thread.clone());
-    crate::sched::kthread::let_move(thread.kthread.load(Ordering::Acquire));
 }
 
 /// Start `thread` (counted as live already) on a new kthread on CPU `cpu`

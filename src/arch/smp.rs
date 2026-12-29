@@ -1120,43 +1120,24 @@ pub fn parse_madt() -> Option<Madt> {
 
 // ── AP entry point ─────────────────────────────────────────────────────
 
-/// A Windows process queued for an AP. The AP looks the process up by pid and
-/// runs it with `loader::spawn_user_thread`, the same path the BSP uses
-/// (entry point, stack and page tables all come from the `Process`).
-pub struct ApWorkItem {
-    /// A Windows thread to start: process `pid`'s thread `tid`.
-    pub pid: u32,
-    pub tid: u32,
-}
-
-pub static AP_WORK_QUEUE: spin::Mutex<alloc::vec::Vec<ApWorkItem>> = spin::Mutex::new(alloc::vec::Vec::new());
-
 /// How many user-process threads each CPU runs. A CPU can run any number
 /// (kthread switches between them); APs take new processes least-loaded first.
 pub static USER_THREADS: [core::sync::atomic::AtomicU32; MAX_CPUS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; MAX_CPUS];
 
-/// True if `cpu` isn't reserved and no other online AP that isn't runs
-/// fewer user threads than it: the AP that takes the next queued thread.
-fn least_loaded_ap(cpu: usize) -> bool {
-    let free = CPU_ONLINE.load(Ordering::Acquire) & !reserved_mask();
-    if free & (1u64 << cpu) == 0 {
-        return false;
-    }
-    let mine = USER_THREADS[cpu].load(Ordering::Acquire);
-    (1..MAX_CPUS)
-        .filter(|&c| free & (1u64 << c) != 0)
-        .all(|c| USER_THREADS[c].load(Ordering::Acquire) >= mine)
+/// The online AP that isn't reserved and runs the fewest user threads: where
+/// a program's new thread goes. None: there's no such AP.
+pub fn least_loaded_ap() -> Option<usize> {
+    least_loaded_in(CPU_ONLINE.load(Ordering::Acquire) & !reserved_mask() & !1)
 }
 
 // -----| reserved CPUs (NATIVE_ABI_DESIGN.md §10, perf.cores) |-----
 //
 // A native app with the perf.cores grant can have CPUs to itself
 // (native/hw.rs reserve): while one is reserved, no other process's thread
-// starts there (nt::process::run_thread_on and start_thread, the AP queue
-// below), kernel threads asked for it go elsewhere (kthread::spawn_on), its
-// park loop doesn't help with `workers` batches, and device interrupts are
-// moved off it (nt::ntos::pnp; the I/O APIC and the USB controller already
+// starts there (nt::process::run_thread_on and start_thread), kernel threads
+// asked for it go elsewhere (kthread::spawn_on), its park loop doesn't help
+// with `workers` batches, and device interrupts are moved off it (nt::ntos::pnp; the I/O APIC and the USB controller already
 // go to CPU 0, which is never reserved). Threads move only when
 // another CPU takes them (kthread::take_waiting), so only a CPU nothing else
 // runs on can be reserved: deciding that, and starting a thread on a CPU or moving
@@ -1291,10 +1272,9 @@ pub fn least_loaded_in(mask: u64) -> Option<usize> {
 
 /// An AP's boot thread: the CPU's worker loop (HAL step 7B).
 ///
-/// Each pass it helps with any posted `workers::for_each` batch, starts a
-/// queued Windows process on its own kernel thread if this CPU has none,
-/// gives the CPU to that thread if it is waiting, takes over one that waits
-/// for its turn on another CPU, and otherwise halts until an interrupt: the
+/// Each pass it helps with any posted `workers::for_each` batch, gives the
+/// CPU to a thread that waits for it, takes over one that waits for its turn
+/// on another CPU, and otherwise halts until an interrupt: the
 /// 1 ms LAPIC tick or a wake IPI from `wake_aps`. A running process is preempted back to this loop every slice (the AP timer
 /// handler calls `kthread::preempt_from_timer`), so batches never wait
 /// behind it for long. APs used to run one process to completion here and
@@ -1312,18 +1292,6 @@ pub fn park_and_wait_for_work() -> ! {
         if !reserved && crate::sched::workers::help() {
             continue;
         }
-        if least_loaded_ap(cpu) {
-            let work = AP_WORK_QUEUE.lock().pop();
-            if let Some(ApWorkItem { pid, tid }) = work {
-                let process = crate::sched::process::PROCESSOR.lock().find(pid);
-                let thread = process.as_ref().and_then(|p| p.threads.lock().iter().find(|t| t.tid == tid).cloned());
-                match (process, thread) {
-                    (Some(process), Some(thread)) => crate::nt::process::run_thread_here(process, thread),
-                    _ => crate::serial_println!("[SMP] queued thread {} of pid {} no longer exists", tid, pid),
-                }
-                continue;
-            }
-        }
         if crate::sched::kthread::idle_yield() {
             continue;
         }
@@ -1333,7 +1301,7 @@ pub fn park_and_wait_for_work() -> ! {
             continue;
         }
         x86_64::instructions::interrupts::disable();
-        if (!reserved && crate::sched::workers::pending()) || (least_loaded_ap(cpu) && !AP_WORK_QUEUE.lock().is_empty()) {
+        if !reserved && crate::sched::workers::pending() {
             x86_64::instructions::interrupts::enable();
         } else {
             let t0 = unsafe { core::arch::x86_64::_rdtsc() };

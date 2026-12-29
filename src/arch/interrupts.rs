@@ -78,7 +78,7 @@ impl InterruptIndex {
 /// clock, runs the scheduler tick and acks the legacy PIC. On an AP it would also never send
 /// a LAPIC EOI, so the AP would take one timer interrupt and then never receive another.
 /// This vector's handler only EOIs the local APIC; its whole job is to wake a parked AP from
-/// `hlt` so it re-checks `smp::AP_WORK_QUEUE`.
+/// `hlt` so it looks for work again (`smp::park_and_wait_for_work`).
 pub const AP_TIMER_VECTOR: u8 = 0x40;
 
 /// xHCI controllers' MSI/MSI-X interrupt, on the BSP (usb::xhci).

@@ -162,6 +162,9 @@ TARGETS = {
     "begin1": Target(
         "how soon a new thread runs while others keep the CPUs busy (win32/tests/w77)",
         "/tests/begin1.exe", expect=(r"begin1: all passed",)),
+    "turns1": Target(
+        "whose turn it is while threads wait for a lock, a condition variable or a file (win32/tests/w78)",
+        "/tests/turns1.exe", expect=(r"turns1: all passed",)),
     "node": Target(
         "Node 26: V8, workers, sockets, pipes and child processes, without a browser",
         "/rig/node/node.exe", "C:\\rig\\node.js", needs="node",
@@ -939,6 +942,13 @@ def use_chrome(hands):
     hands.wait(r"^\[AUTORUN\] exit 0x0", 60)
 
 
+def dialog(hands):
+    """Until a file dialog is there to be typed in. Chromium starts a process
+    of its own for each, which takes a while on a busy machine."""
+    hands.wait(r"^\[USER\] pid \d+ window \S+ '.*' 490x340 ", 60)
+    time.sleep(2)
+
+
 def use_daily(hands, brave=False):
     """daily.html: sound, files, a second Chrome, a second tab; then closed and
     started again."""
@@ -949,7 +959,7 @@ def use_daily(hands, brave=False):
     hands.wait(r"RIG played a file")
     # The system's own file dialogs.
     hands.click(*page.open)
-    time.sleep(5)
+    dialog(hands)
     hands.picture("opening")
     hands.type("C:\\rig\\page.html\n")
     with open(os.path.join(SOURCES, "page.html"), "rb") as f:
@@ -961,7 +971,7 @@ def use_daily(hands, brave=False):
         time.sleep(2)
         hands.picture("link")
         hands.type("k")  # Save link as...
-    time.sleep(5)
+    dialog(hands)
     hands.picture("saving")
     hands.key("ctrl-a")
     hands.type("C:\\home\\rig\\saved.txt\n")
@@ -972,7 +982,7 @@ def use_daily(hands, brave=False):
     hands.click(*page.download)
     if brave:
         # Brave asks where each download goes, unless told not to.
-        time.sleep(5)
+        dialog(hands)
         hands.key("ctrl-a")
         hands.type("C:\\home\\rig\\Downloads\\rig.bin\n")
     # That done, Chrome is started a second time (`beside`): it hands what it

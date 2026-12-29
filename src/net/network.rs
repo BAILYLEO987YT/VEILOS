@@ -67,7 +67,7 @@ use alloc::vec;
 use alloc::collections::BTreeMap;
 use spin::Mutex;
 use lazy_static::lazy_static;
-use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use smoltcp::iface::{Config, Interface, SocketSet, SocketHandle};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -733,6 +733,7 @@ impl NetworkStack {
         let now = Instant::from_millis(
             crate::arch::interrupts::TICKS.load(Ordering::Relaxed) as i64
         );
+        POLLED.store(now.total_millis() as u64, Ordering::Relaxed);
         self.device.poll_rx();
         // Settings changed (or read at boot): DHCP or a given address, DNS.
         let mut told = crate::net::netconfig::take_dirty();
@@ -1680,6 +1681,17 @@ pub fn resume_nic(key: u64) -> Result<(), alloc::string::String> {
 ///   }
 pub fn poll() {
     if let Some(ref mut stack) = *NETWORK.lock() {
+        stack.poll();
+    }
+}
+
+/// When (TICKS) the stack last moved.
+static POLLED: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Let the stack move, unless it has in this very millisecond: for those who
+/// only look at how a socket is, many at a time and every tick.
+pub fn poll_to_look(stack: &mut NetworkStack) {
+    if POLLED.load(Ordering::Relaxed) != crate::arch::interrupts::TICKS.load(Ordering::Relaxed) {
         stack.poll();
     }
 }
