@@ -489,7 +489,7 @@ fn add_cpu_time(pid: u32, cycles: u64) {
     for i in 0..CPU_TIME_SLOTS {
         let p = CPU_TIME_PID[i].load(AtomicOrdering::Acquire);
         if p == pid {
-            CPU_TIME[i].fetch_add(cycles, AtomicOrdering::Relaxed);
+            CPU_TIME[i].fetch_add(cycles, AtomicOrdering::Release);
             return;
         }
         if p == 0 && CPU_TIME_PID[i].compare_exchange(0, pid, AtomicOrdering::AcqRel, AtomicOrdering::Acquire).is_ok() {
@@ -502,10 +502,30 @@ fn add_cpu_time(pid: u32, cycles: u64) {
 
 /// Process `pid`'s time on the CPUs so far, in TSC cycles.
 pub fn cpu_time(pid: u32) -> u64 {
-    let mut t = (0..CPU_TIME_SLOTS)
-        .find(|&i| CPU_TIME_PID[i].load(AtomicOrdering::Acquire) == pid)
-        .map_or(0, |i| CPU_TIME[i].load(AtomicOrdering::Relaxed));
-    // Its threads running now, up to now.
+    let counted = || {
+        (0..CPU_TIME_SLOTS)
+            .find(|&i| CPU_TIME_PID[i].load(AtomicOrdering::Acquire) == pid)
+            .map_or(0, |i| CPU_TIME[i].load(AtomicOrdering::Acquire))
+    };
+    // A thread switched away from between the two looks would be missed by
+    // both, with all it ran since it was switched to: look again then. (Not
+    // for ever: a process that switches all the time has short turns.)
+    let mut before = counted();
+    for _ in 0..8 {
+        let running = running_time(pid);
+        let after = counted();
+        if after == before {
+            return before.saturating_add(running);
+        }
+        before = after;
+    }
+    before
+}
+
+/// How long process `pid`'s threads that are running now have been, since
+/// each was switched to, in TSC cycles.
+fn running_time(pid: u32) -> u64 {
+    let mut t = 0u64;
     let now = rdtsc();
     let online = crate::arch::smp::CPU_ONLINE.load(AtomicOrdering::Acquire);
     for cpu in 0..MAX_CPUS {

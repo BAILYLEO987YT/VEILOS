@@ -354,17 +354,20 @@ pub struct SectionObject {
     /// this lives. Made only by a program that could load that file itself,
     /// so another that's given it may load it too (nt/section.rs).
     pub image: Option<crate::nt::file::ImageHold>,
+    /// Of an image that's only to be read (SEC_IMAGE_NO_EXECUTE): it isn't
+    /// one its maker could load, and nobody can by this.
+    pub no_execute: bool,
 }
 
 impl SectionObject {
-    pub fn of_image(size: u64, page_protection: u32, image: crate::nt::file::ImageHold) -> Self {
-        Self { name: None, size, page_protection, frames: Mutex::new(Vec::new()), file: None, guarded: false, image: Some(image) }
+    pub fn of_image(size: u64, page_protection: u32, image: crate::nt::file::ImageHold, no_execute: bool) -> Self {
+        Self { name: None, size, page_protection, frames: Mutex::new(Vec::new()), file: None, guarded: false, image: Some(image), no_execute }
     }
 
     pub fn new(size: u64, page_protection: u32, file: Option<Arc<crate::nt::file::SharedFile>>) -> Self {
         let pages = if file.is_some() { 0 } else { size.div_ceil(4096) as usize };
         let file = file.map(crate::nt::file::MappedFile::new);
-        Self { name: None, size, page_protection, frames: Mutex::new(alloc::vec![0; pages]), file, guarded: false, image: None }
+        Self { name: None, size, page_protection, frames: Mutex::new(alloc::vec![0; pages]), file, guarded: false, image: None, no_execute: false }
     }
 
     /// Whether views of it can write to its pages.

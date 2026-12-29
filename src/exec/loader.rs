@@ -886,7 +886,7 @@ fn load_and_spawn_pe_inner(
         const PAGE_READWRITE: u32 = 0x04;
         let section = c.section();
         let mapped = c.cell.mapped;
-        let view = process.vad.lock().record_view(0, mapped as usize, PAGE_READWRITE, section.clone(), 0).map_err(|_| OVER_MEMORY_LIMIT)?;
+        let view = process.vad.lock().record_view(0, mapped as usize, PAGE_READWRITE, section.clone(), 0, None, false).map_err(|_| OVER_MEMORY_LIMIT)?;
         crate::nt::demand::add_section_view(
             view,
             mapped,
@@ -1141,6 +1141,9 @@ pub fn on_process_exit(process: &Arc<Process>) {
         process.terminate(0);
     }
     crate::nt::job::count_time(process);
+    // Kept for whoever has a handle to it (GetProcessTimes).
+    process.cycles.store(crate::sched::kthread::cpu_time(process.pid), core::sync::atomic::Ordering::Release);
+    process.exited.store(crate::nt::kusd::system_time(), core::sync::atomic::Ordering::Release);
     // Its CPU-time slot goes back (the Task Manager's figures).
     crate::sched::kthread::forget_cpu_time(process.pid);
     // A drag it started is over (nt::clip).
@@ -1191,13 +1194,21 @@ pub fn on_process_exit(process: &Arc<Process>) {
     //    it here means the frames are back on the free list immediately —
     //    relaunching the same EXE no longer has to wait up to a second for
     //    the reaper, and no longer collides with its own stale mapping.
-    release_process_memory(process);
+    //    First nobody may be at work in it any more (Process::in_memory).
+    let nobody = process.space.end();
+    if nobody {
+        release_process_memory(process);
+    } else {
+        crate::serial_println!("[EXIT] pid {}: a CPU is still at work in its memory, which stays", process.pid);
+    }
 
     // 6. Drop the page tables. release_process_memory needed them active; now
     //    move this CPU (and this thread's record) back to the kernel's tables.
     crate::sched::kthread::set_current_cr3(0);
     crate::mm::address_space::activate(0);
-    crate::mm::address_space::destroy(process.cr3);
+    if nobody {
+        crate::mm::address_space::destroy(process.cr3);
+    }
 
     // Reset LAST_USER_MODE_TICK so the timer ISR's recently_in_user_mode
     // grace period ends immediately, preventing the ISR from painting

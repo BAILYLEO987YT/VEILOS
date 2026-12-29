@@ -1,6 +1,6 @@
 #!/bin/sh
-# Build the W74 test, chrome1.exe (what
-# Google's build of Chrome asks for beyond Chromium), and copy it to
+# Build the W74 test, view2.exe (views of images,
+# placeholders, hearing of DLLs), and copy it to
 # storage/tests. Needs clang, lld-link and llvm-dlltool only: it uses no C
 # runtime and no SDK. Run from anywhere.
 set -e
@@ -10,17 +10,15 @@ mkdir -p build "$OUT"
 # The DLL each IMP function comes from; kernel32 unless it's said here.
 dll() {
     case $1 in
-        CoGetMalloc|CoTask*) echo ole32 ;;
-        Sys*|Var*) echo oleaut32 ;;
-        _invoke_watson) echo api-ms-win-crt-runtime-l1-1-0 ;;
-        _*) echo api-ms-win-crt-stdio-l1-1-0 ;;
+        *ViewOfFile3|*ViewOfFileNuma2|*ViewOfFile2|VirtualAlloc2) echo KernelBase ;;
+        Ldr*|Nt*) echo ntdll ;;
         *) echo kernel32 ;;
     esac
 }
-for t in chrome1; do
+for t in view2; do
     mkdir -p "build/$t"
     rm -f "build/$t"/*
-    for f in $(sed -n 's/^ *IMP [^(]*[ *]\([A-Za-z0-9_]*\)(.*/\1/p' $t.c); do
+    for f in $(sed -n 's/^ *IMP [^(]*[ *]\([A-Za-z0-9]*\)(.*/\1/p' $t.c); do
         d=$(dll "$f")
         [ -f "build/$t/$d.def" ] || printf 'LIBRARY %s.dll\nEXPORTS\n' "$d" > "build/$t/$d.def"
         echo " $f" >> "build/$t/$d.def"

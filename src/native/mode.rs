@@ -226,7 +226,7 @@ fn complete(proc: &Process, v: &VeilSubsystem, answered: bool) {
         // the app did: writable code (a native app's own; a Windows
         // program's memory is Win32's), and data only in the cache.
         if !v.is_bridge() {
-            let ranges = crate::mm::address_space::with(proc.cr3, || crate::nt::demand::revoke_writable_code());
+            let ranges = proc.in_memory(crate::nt::demand::revoke_writable_code).unwrap_or_default();
             for &(a, b) in &ranges {
                 revoked += b - a;
             }

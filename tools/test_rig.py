@@ -154,16 +154,25 @@ TARGETS = {
         "memory a program may only read, given to system calls to write to (win32/tests/w71)",
         "/tests/only1.exe", expect=(r"only1: ok",)),
     "chrome1": Target(
-        "what Google's build of Chrome asks for beyond Chromium (win32/tests/w74)",
+        "what Google's build of Chrome asks for beyond Chromium (win32/tests/w77)",
         "/tests/chrome1.exe", expect=(r"chrome1: all passed",)),
     "wait1": Target(
-        "registered waits: unregistering one waits for a running callback, and not for its thread",
+        "registered waits: unregistering one waits for a running callback, and not for its thread (win32/tests/w76)",
         "/tests/wait1.exe", expect=(r"wait1: all passed",)),
+    "view2": Target(
+        "views of images, placeholders, and hearing of DLLs (win32/tests/w74)",
+        "/tests/view2.exe", expect=(r"view2: all passed",)),
+    "gone1": Target(
+        "the memory of a process that has ended (win32/tests/w75)",
+        "/tests/gone1.exe", expect=(r"gone1: all passed",)),
+    "times1": Target(
+        "how long threads and processes have run: GetThreadTimes, GetProcessTimes (win32/tests/w78)",
+        "/tests/times1.exe", expect=(r"times1: all passed",)),
     "begin1": Target(
-        "how soon a new thread runs while others keep the CPUs busy (win32/tests/w77)",
+        "how soon a new thread runs while others keep the CPUs busy (win32/tests/w79)",
         "/tests/begin1.exe", expect=(r"begin1: all passed",)),
     "turns1": Target(
-        "whose turn it is while threads wait for a lock, a condition variable or a file (win32/tests/w78)",
+        "whose turn it is while threads wait for a lock, a condition variable or a file (win32/tests/w80)",
         "/tests/turns1.exe", expect=(r"turns1: all passed",)),
     "node": Target(
         "Node 26: V8, workers, sockets, pipes and child processes, without a browser",

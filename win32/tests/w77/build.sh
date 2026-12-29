@@ -1,6 +1,6 @@
 #!/bin/sh
-# Build the W77 test, begin1.exe (how soon a new thread runs while
-# others keep the CPUs busy), and copy it to
+# Build the W77 test, chrome1.exe (what
+# Google's build of Chrome asks for beyond Chromium), and copy it to
 # storage/tests. Needs clang, lld-link and llvm-dlltool only: it uses no C
 # runtime and no SDK. Run from anywhere.
 set -e
@@ -17,7 +17,7 @@ dll() {
         *) echo kernel32 ;;
     esac
 }
-for t in begin1; do
+for t in chrome1; do
     mkdir -p "build/$t"
     rm -f "build/$t"/*
     for f in $(sed -n 's/^ *IMP [^(]*[ *]\([A-Za-z0-9_]*\)(.*/\1/p' $t.c); do
