@@ -278,6 +278,9 @@ TARGETS = {
     "load1": Target(
         "how long a time-critical thread waits while a 350 MB DLL is loaded, or a program starts or ends (win32/tests/w81)",
         "/tests/load1.exe", expect=(r"load1: all passed",)),
+    "beside1": Target(
+        "a DLL that needs the one beside it, loaded by its full path (win32/tests/w85)",
+        "/tests/beside1.exe", expect=(r"beside1: all passed",)),
     "node": Target(
         "Node 26: V8, workers, sockets, pipes and child processes, without a browser",
         "/rig/node/node.exe", "C:\\rig\\node.js", needs="node",

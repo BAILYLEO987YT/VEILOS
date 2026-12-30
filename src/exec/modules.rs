@@ -276,7 +276,8 @@ pub fn api_set_host(name: &str) -> Option<&'static str> {
         return None;
     } else if n.starts_with("api-ms-win-mm-time-") {
         "winmm.dll"
-    } else if n.starts_with("api-ms-win-rtcore-ntuser-") {
+    } else if n.starts_with("api-ms-win-rtcore-ntuser-") || n.starts_with("api-ms-win-core-string-l2-") {
+        // (The second is CharLower, CharNext and the like.)
         "user32.dll"
     } else if let Some(n) = n.strip_prefix("api-ms-win-downlevel-") {
         // These say whose they are. Chromium gets CommandLineToArgvW from the

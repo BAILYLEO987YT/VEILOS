@@ -307,7 +307,7 @@ thunk_dll shlwapi.dll kernel32.dll.lib SHCreateMemStream=VeilCryptUnsupported:12
 # secur32.dll: as on Windows, sspicli.dll's functions under the name programs
 # use, and the account's name. No logons through the LSA.
 { printf 'LIBRARY secur32.dll\nEXPORTS\n    GetUserNameExW=kernel32.GetUserNameExW\n    GetUserNameExA=kernel32.GetUserNameExA\n    SspiLocalFree=kernel32.LocalFree\n'
-  objdump -p "$SYSTEM/sspicli.dll" | awk '/^ *[0-9]+ +0x[0-9a-f]+ +[A-Za-z_]/ && $3 !~ /^(Cert|Crypt|WTHelper|WinVerify)/ { print "    " $3 "=sspicli." $3 }'
+  objdump -p "$SYSTEM/sspicli.dll" | awk '/^ *[0-9]+ +0x[0-9a-f]+ +[A-Za-z_]/ && $3 !~ /^(Cert|Crypt|WTHelper|WinVerify|GetUserNameEx)/ { print "    " $3 "=sspicli." $3 }'
   unsup VeilCngUnsupported SspiEncodeAuthIdentityAsStrings LsaConnectUntrusted LsaDeregisterLogonProcess LsaLogonUser LsaLookupAuthenticationPackage
   unsup VeilNothingToFree LsaFreeReturnBuffer SspiFreeAuthIdentity
 } > target/forwarders/secur32.dll.def
@@ -356,7 +356,7 @@ none pdh.dll VeilErrorNotSupported PdhAddEnglishCounterW PdhCloseQuery PdhCollec
 none wevtapi.dll VeilCryptUnsupported EvtCreateBookmark EvtFormatMessage EvtGetChannelConfigProperty EvtGetEventMetadataProperty EvtGetLogInfo EvtGetObjectArrayProperty EvtGetObjectArraySize \
     EvtGetPublisherMetadataProperty EvtNextChannelPath EvtNextEventMetadata EvtNextPublisherId EvtOpenChannelConfig EvtOpenChannelEnum EvtOpenEventMetadataEnum EvtOpenLog EvtOpenPublisherEnum EvtOpenPublisherMetadata EvtSubscribe EvtUpdateBookmark \
     EvtClose EvtCreateRenderContext EvtNext EvtQuery EvtRender
-none wininet.dll VeilCryptUnsupported DeleteUrlCacheContainerW FindCloseUrlCache FindFirstUrlCacheEntryA FindNextUrlCacheEntryA InternetCombineUrlW InternetSetCookieExW HttpOpenRequestA HttpQueryInfoA HttpSendRequestA InternetCloseHandle InternetConnectA InternetOpenA InternetReadFile InternetSetOptionW GetUrlCacheEntryInfoExW \
+none wininet.dll VeilCryptUnsupported DeleteUrlCacheContainerW FindCloseUrlCache FindFirstUrlCacheEntryA FindNextUrlCacheEntryA InternetCombineUrlW InternetSetCookieExW HttpOpenRequestA HttpQueryInfoA HttpQueryInfoW HttpSendRequestA InternetCloseHandle InternetConnectA InternetOpenA InternetReadFile InternetSetOptionW GetUrlCacheEntryInfoExW \
     -- VeilErrorNotSupported InternetGetCookieEx2 -- VeilNothingToFree InternetFreeCookies \
     -- VeilMinusOne InternetSetStatusCallbackW
 none dcomp.dll VeilHresultNotImpl DCompositionCreateDevice3 DCompositionCreateDevice DCompositionCreateSurfaceHandle

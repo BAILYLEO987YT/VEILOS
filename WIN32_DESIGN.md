@@ -181,6 +181,7 @@ There is one Terminal (2026-12-30). Its window is the kernel's (`userland/apps.r
 - **PowerShell isn't there.** VS Code opens its terminal with it when nothing else is chosen, without looking whether it's there, so the same program is at `/SYSTEM/WindowsPowerShell/v1.0/powershell.exe`. It says what it is, takes the Terminal's commands, and refuses a command or script meant for PowerShell.
 - **`conpty.dll`.** Programs bring Windows Terminal's (VS Code), which needs Windows' console driver (`\Device\ConDrv\Server`). The loader gives them the system's, whose pseudo-consoles are kernel32's.
 - **VS Code gives a new terminal five seconds** to open its output, and ends it otherwise, leaving it blank. That happened in the emulator while something else kept the processors busy.
+- **Signing in to Microsoft from VS Code.** Its add-on is a front for Windows' account service, which VEILOS doesn't have: the add-on starts, finds no accounts, and answers a sign-in with an error. VS Code has other ways to sign in after that (not tried). A DLL loaded by its full path with `LOAD_WITH_ALTERED_SEARCH_PATH`, as Node loads every add-on, gets the DLLs beside it (`win32/tests/w85`).
 - Not there: `assoc`, `ftype`, `mklink`, `choice`, `xcopy`, `find`, `findstr` and other programs Windows has beside it, code pages other than UTF-8, and a list of earlier lines in a program's terminal (`doskey`).
 
 ## Open questions (decided as each step starts)

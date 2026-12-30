@@ -212,6 +212,14 @@ type DllEntry = unsafe extern "system" fn(u64, u32, usize) -> i32;
 /// (SetDefaultDllDirectories); 0: the system's folder and the program's.
 static DLL_DIRS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+/// Whether `name` is a full path on a drive: C:\..., or \\?\C:\...
+fn on_a_drive(name: &[u16]) -> bool {
+    let slash = |c: &u16| *c == b'\\' as u16 || *c == b'/' as u16;
+    let long = [b'\\', b'\\', b'?', b'\\'].map(u16::from);
+    let name = name.strip_prefix(&long).unwrap_or(name);
+    name.get(1) == Some(&(b':' as u16)) && name.get(2).is_some_and(slash)
+}
+
 /// `flags` with LOAD_LIBRARY_SEARCH_DEFAULT_DIRS taken apart.
 fn dll_dirs(flags: u32) -> u32 {
     use nt_abi::dll_dirs::*;
@@ -276,10 +284,13 @@ pub unsafe extern "system" fn LoadLibraryExW(name: *const u16, _file: Handle, fl
     const ALTERED_SEARCH_PATH: u32 = 8;
     let mut dirs = dll_dirs(flags);
     if dirs == 0 {
+        use nt_abi::dll_dirs::*;
         dirs = DLL_DIRS.load(core::sync::atomic::Ordering::Relaxed);
-        // The older way to ask for the DLL's own folder.
-        if dirs != 0 && flags & ALTERED_SEARCH_PATH != 0 && unsafe { wstr(name) }.get(1) == Some(&(b':' as u16)) {
-            dirs |= nt_abi::dll_dirs::OF_THE_DLL;
+        // The older way to ask for the DLL's own folder. (Node loads every
+        // add-on so, by its \\?\ path.)
+        if flags & ALTERED_SEARCH_PATH != 0 && on_a_drive(unsafe { wstr(name) }) {
+            // Nothing chosen (0) is these two, which stay.
+            dirs = if dirs == 0 { SYSTEM | APPLICATION } else { dirs } | OF_THE_DLL;
         }
     }
     let name = unsafe { wstr(name) };
