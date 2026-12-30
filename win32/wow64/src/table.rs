@@ -266,6 +266,7 @@ imm32 ImmNotifyIME 4
 imm32 ImmReleaseContext 2
 imm32 ImmSetConversionStatus 3
 imm32 ImmSetOpenStatus 2
+kernel32 AddVectoredExceptionHandler =2:1
 kernel32 AllocConsole
 kernel32 AttachConsole 1
 kernel32 CloseHandle 1
@@ -292,6 +293,8 @@ kernel32 CreateProcessW 2 <SA <SA 4 <SI >PI
 kernel32 CreateSemaphoreA <SA 3
 kernel32 CreateSemaphoreW <SA 3
 kernel32 CreateThread !6
+kernel32 CreateToolhelp32Snapshot 2
+kernel32 CreateWaitableTimerExW <SA 3
 kernel32 DecodePointer 1
 kernel32 DeleteCriticalSection !1
 kernel32 DeleteFileA 1
@@ -313,6 +316,7 @@ kernel32 FileTimeToLocalFileTime 2
 kernel32 FileTimeToSystemTime 2
 kernel32 FindClose 1
 kernel32 FindFirstFileA 2
+kernel32 FindFirstFileExW 6
 kernel32 FindFirstFileW 2
 kernel32 FindNextFileA 2
 kernel32 FindNextFileW 2
@@ -335,6 +339,7 @@ kernel32 GetCommandLineW !0
 kernel32 GetComputerNameW 2
 kernel32 GetConsoleCP
 kernel32 GetConsoleMode 2
+kernel32 GetConsoleOutputCP 0
 kernel32 GetConsoleWindow
 kernel32 GetCurrentDirectoryA 2
 kernel32 GetCurrentDirectoryW 2
@@ -357,6 +362,7 @@ kernel32 GetFileAttributesExA 3
 kernel32 GetFileAttributesExW 3
 kernel32 GetFileAttributesW 1
 kernel32 GetFileInformationByHandle 2
+kernel32 GetFileInformationByHandleEx 4
 kernel32 GetFileSize 2
 kernel32 GetFileSizeEx 2
 kernel32 GetFileTime 4
@@ -403,6 +409,7 @@ kernel32 GetSystemDirectoryW 2
 kernel32 GetSystemInfo !1
 kernel32 GetSystemTime 1
 kernel32 GetSystemTimeAsFileTime 1
+kernel32 GetSystemTimePreciseAsFileTime 1
 kernel32 GetSystemTimes 3
 kernel32 GetSystemWindowsDirectoryW 2
 kernel32 GetSystemWow64DirectoryA 2
@@ -454,11 +461,14 @@ kernel32 HeapValidate 3
 kernel32 InitializeCriticalSection !1
 kernel32 InitializeCriticalSectionAndSpinCount !2
 kernel32 InitializeCriticalSectionEx !3
+kernel32 InitializeSListHead !1
 kernel32 InterlockedCompareExchange !3
 kernel32 InterlockedDecrement !1
 kernel32 InterlockedExchange !2
 kernel32 InterlockedExchangeAdd !2
+kernel32 InterlockedFlushSList !1
 kernel32 InterlockedIncrement !1
+kernel32 InterlockedPushEntrySList !2
 kernel32 IsDBCSLeadByteEx 2
 kernel32 IsDebuggerPresent
 kernel32 IsProcessorFeaturePresent 1
@@ -496,6 +506,8 @@ kernel32 OpenProcess 3
 kernel32 OutputDebugStringA 1
 kernel32 OutputDebugStringW 1
 kernel32 PeekNamedPipe 6
+kernel32 Process32FirstW 1 =PE32W
+kernel32 Process32NextW 1 =PE32W
 kernel32 ProcessIdToSessionId 2
 kernel32 QueryFullProcessImageNameW 4
 kernel32 QueryPerformanceCounter 1
@@ -506,8 +518,10 @@ kernel32 ReleaseMutex 1
 kernel32 ReleaseSemaphore 3
 kernel32 RemoveDirectoryA 1
 kernel32 RemoveDirectoryW 1
+kernel32 RemoveVectoredExceptionHandler =1:1
 kernel32 ResetEvent 1
 kernel32 ResumeThread 1
+kernel32 RtlCaptureContext !1
 kernel32 RtlUnwind !4
 kernel32 SearchPathW 5 >h
 kernel32 SetConsoleCtrlHandler =2:1
@@ -535,7 +549,9 @@ kernel32 SetProcessWorkingSetSize 3
 kernel32 SetStdHandle 2
 kernel32 SetThreadLocale 1
 kernel32 SetThreadPriority 2
+kernel32 SetThreadStackGuarantee =1:1
 kernel32 SetUnhandledExceptionFilter !1
+kernel32 SetWaitableTimer 6
 kernel32 SizeofResource I 1
 kernel32 Sleep 1
 kernel32 SleepEx 2
@@ -565,6 +581,9 @@ kernel32 WaitForMultipleObjects 1 #h 2
 kernel32 WaitForMultipleObjectsEx 1 #h 3
 kernel32 WaitForSingleObject 2
 kernel32 WaitForSingleObjectEx 3
+kernel32 WaitOnAddress 4
+kernel32 WakeByAddressAll 1
+kernel32 WakeByAddressSingle 1
 kernel32 WideCharToMultiByte 8
 kernel32 Wow64DisableWow64FsRedirection =1:1
 kernel32 Wow64RevertWow64FsRedirection =1:1
@@ -622,6 +641,11 @@ msvcrt wcslen :c 1
 msvcrt wcsncpy :c 3
 msvcrt wcsrchr :c 2
 msvcrt wcsstr :c 2
+ntdll NtCreateFile !11
+ntdll NtOpenFile !6
+ntdll NtReadFile 4 >IOSB 4
+ntdll NtWriteFile 4 >IOSB 4
+ntdll RtlNtStatusToDosError 1
 ole32 CLSIDFromProgID 2
 ole32 CLSIDFromString 2
 ole32 CoCreateGuid 1
@@ -706,33 +730,128 @@ shlwapi PathRemoveFileSpecW 1
 shlwapi SHAutoComplete 2
 shlwapi StrStrIW 2
 shlwapi StrToIntW 1
+ucrtbase __acrt_iob_func :c 1
+ucrtbase __p___argc :c
+ucrtbase __p___argv !0
+ucrtbase __p___wargv !0
+ucrtbase __p__commode :c
+ucrtbase __p__fmode :c
+ucrtbase __setusermatherr =0:0
+ucrtbase __stdio_common_vfprintf !0
+ucrtbase __stdio_common_vfprintf_s !0
+ucrtbase __stdio_common_vfwprintf !0
+ucrtbase __stdio_common_vfwprintf_s !0
+ucrtbase __stdio_common_vsnprintf_s !0
+ucrtbase __stdio_common_vsnwprintf_s !0
+ucrtbase __stdio_common_vsprintf !0
+ucrtbase __stdio_common_vsprintf_s !0
+ucrtbase __stdio_common_vswprintf !0
+ucrtbase __stdio_common_vswprintf_s !0
+ucrtbase _c_exit :c
+ucrtbase _callnewh :c 1
+ucrtbase _calloc_base :c 2
+ucrtbase _cexit !0
+ucrtbase _configthreadlocale :c 1
+ucrtbase _configure_narrow_argv :c 1
+ucrtbase _configure_wide_argv :c 1
+ucrtbase _controlfp_s :c 3
+ucrtbase _crt_atexit !0
+ucrtbase _errno :c
+ucrtbase _execute_onexit_table !0
+ucrtbase _exit :c 1
+ucrtbase _free_base :c 1
+ucrtbase _get_errno :c 1
+ucrtbase _get_initial_narrow_environment !0
+ucrtbase _get_initial_wide_environment !0
+ucrtbase _initialize_narrow_environment :c
+ucrtbase _initialize_onexit_table !0
+ucrtbase _initialize_wide_environment :c
+ucrtbase _initterm !0
+ucrtbase _initterm_e !0
+ucrtbase _invalid_parameter_noinfo :c
+ucrtbase _invalid_parameter_noinfo_noreturn :c
+ucrtbase _malloc_base :c 1
+ucrtbase _msize :c 1
+ucrtbase _realloc_base :c 2
+ucrtbase _recalloc :c 3
+ucrtbase _register_onexit_function !0
+ucrtbase _register_thread_local_exe_atexit_callback =0:0
+ucrtbase _seh_filter_dll =0:0
+ucrtbase _seh_filter_exe =0:0
+ucrtbase _set_app_type :c 1
+ucrtbase _set_errno :c 1
+ucrtbase _set_fmode :c 1
+ucrtbase _set_new_mode :c 1
+ucrtbase _strdup :c 1
+ucrtbase _stricmp :c 2
+ucrtbase _strnicmp :c 3
+ucrtbase _wcsdup :c 1
+ucrtbase _wcsicmp :c 2
+ucrtbase _wcsnicmp :c 3
+ucrtbase _wfopen :c 2
 ucrtbase _wtoi :c 1
 ucrtbase abort :c
+ucrtbase atexit !0
 ucrtbase atoi :c 1
+ucrtbase atol :c 1
 ucrtbase calloc :c 2
+ucrtbase exit !0
+ucrtbase fclose :c 1
+ucrtbase fflush :c 1
+ucrtbase fgets :c 3
+ucrtbase fopen :c 2
+ucrtbase fputc :c 2
+ucrtbase fputs :c 2
+ucrtbase fread :c 4
 ucrtbase free :c 1
+ucrtbase fwrite :c 4
+ucrtbase isalnum :c 1
+ucrtbase isalpha :c 1
+ucrtbase isdigit :c 1
+ucrtbase isspace :c 1
+ucrtbase iswalpha :c 1
+ucrtbase iswdigit :c 1
+ucrtbase iswspace :c 1
 ucrtbase malloc :c 1
 ucrtbase memcmp :c 3
 ucrtbase memcpy :c 3
+ucrtbase memcpy_s :c 4
 ucrtbase memmove :c 3
+ucrtbase memmove_s :c 4
 ucrtbase memset :c 3
+ucrtbase puts :c 1
+ucrtbase rand :c
 ucrtbase realloc :c 2
+ucrtbase srand :c 1
 ucrtbase strcat :c 2
+ucrtbase strcat_s :c 3
 ucrtbase strchr :c 2
 ucrtbase strcmp :c 2
 ucrtbase strcpy :c 2
+ucrtbase strcpy_s :c 3
 ucrtbase strlen :c 1
 ucrtbase strncmp :c 3
 ucrtbase strncpy :c 3
+ucrtbase strncpy_s :c 4
+ucrtbase strnlen :c 2
 ucrtbase strrchr :c 2
 ucrtbase strstr :c 2
 ucrtbase strtoul :c 1 >h 1
+ucrtbase terminate :c
+ucrtbase tolower :c 1
+ucrtbase toupper :c 1
+ucrtbase towlower :c 1
+ucrtbase towupper :c 1
 ucrtbase wcscat :c 2
+ucrtbase wcscat_s :c 3
 ucrtbase wcschr :c 2
 ucrtbase wcscmp :c 2
 ucrtbase wcscpy :c 2
+ucrtbase wcscpy_s :c 3
 ucrtbase wcslen :c 1
 ucrtbase wcsncpy :c 3
+ucrtbase wcsncpy_s :c 4
+ucrtbase wcsnlen :c 2
 ucrtbase wcsrchr :c 2
 ucrtbase wcsstr :c 2
 user32 ActivateKeyboardLayout 2
@@ -1042,6 +1161,8 @@ user32 ShowCaret 1
 user32 ShowOwnedPopups 2
 user32 ShowScrollBar 3
 user32 ShowWindow 2
+user32 ShutdownBlockReasonCreate =2:1
+user32 ShutdownBlockReasonDestroy =1:1
 user32 SystemParametersInfoA 4
 user32 SystemParametersInfoForDpi 5
 user32 SystemParametersInfoW 4

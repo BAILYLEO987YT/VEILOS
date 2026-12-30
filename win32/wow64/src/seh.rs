@@ -63,6 +63,21 @@ pub unsafe extern "system" fn from_native(rec: *const u8, context: *const u8) ->
     }
 }
 
+/// RtlCaptureContext: as it was in the function that calls it. (The registers
+/// a function may change are 0.)
+pub fn capture(call: &mut crate::api::Call) {
+    let to = call.arg(0) as *mut u32;
+    let r = &call.regs;
+    unsafe {
+        core::ptr::write_bytes(to, 0, ctx::EXTENDED);
+        *to = 0x1_0007;
+        let caller = *(r.esp as *const u32);
+        for (i, v) in [(ctx::EDI, r.edi), (ctx::ESI, r.esi), (ctx::EBX, r.ebx), (ctx::EBP, r.ebp), (ctx::EIP, caller), (ctx::ESP, r.esp + 4), (ctx::EFLAGS, 0x202), (ctx::CS, 0x23), (ctx::SS, 0x2B)] {
+            *to.add(i) = v;
+        }
+    }
+}
+
 /// The segments, and the floating point registers as both saving
 /// instructions have them, from an FXSAVE area.
 unsafe fn floats(c: &mut Context32, fx: *const u8) {

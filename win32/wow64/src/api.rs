@@ -129,7 +129,8 @@ pub fn export(dll: &str, name: Result<&[u8], u16>) -> u32 {
     if !spec.starts_with("=") || spec.as_bytes().get(1).is_some_and(|c| !c.is_ascii_digit()) {
         let mut n = String::from(full_name(dll));
         n.push('\0');
-        let mut f = String::from(name);
+        // (The C runtime's own names for its heap's functions.)
+        let mut f = String::from(name.strip_prefix('_').and_then(|n| n.strip_suffix("_base")).unwrap_or(name));
         f.push('\0');
         native = unsafe { sys::GetProcAddress(sys::LoadLibraryA(n.as_ptr()), f.as_ptr()) };
         if native == 0 && call.is_none() {

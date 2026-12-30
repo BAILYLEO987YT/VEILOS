@@ -6,7 +6,7 @@ use crate::gate::call32;
 use crate::layout::{narrow, sizes, widen, Room};
 use crate::{callback, com, message, module, seh, sys, thread};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub type Special = fn(&mut Call) -> u64;
 
@@ -209,11 +209,51 @@ pub fn find(name: &str) -> Option<Special> {
             put_variant(&to, c.arg(0));
             r
         },
-        _ => return None,
+        "NtOpenFile" | "NtCreateFile" => |c| {
+            // (handle, access, OBJECT_ATTRIBUTES with a UNICODE_STRING, status, ...)
+            let mut rooms: [Room; 3] = [[0; 128]; 3];
+            let [attributes, name, status] = &mut rooms;
+            widen("OA", c.arg(2), attributes.as_mut_ptr() as *mut u8);
+            if attributes[2] != 0 {
+                widen("UNICODE_STRING", attributes[2] as u32, name.as_mut_ptr() as *mut u8);
+                attributes[2] = name.as_ptr() as u64;
+            }
+            let mut handle = 0u64;
+            let mut a = [&raw mut handle as u64, c.wide(1), attributes.as_ptr() as u64, status.as_mut_ptr() as u64, 0, 0, 0, 0, 0, 0, 0];
+            let n = c.regs.pop as usize / 4;
+            (4..n).for_each(|i| a[i] = c.wide(i));
+            let r = call64(c.native, &with(&a), n);
+            unsafe { *(c.arg(0) as *mut u32) = handle as u32 };
+            narrow("IOSB", status.as_mut_ptr() as *mut u8, c.arg(3));
+            r
+        },
+        "RtlCaptureContext" => |c| {
+            seh::capture(c);
+            0
+        },
+        // SLIST_HEADER: the first entry, how many (16 bits), and a number that
+        // changes with each change.
+        "InitializeSListHead" => |c| {
+            list(c).store(0, Ordering::SeqCst);
+            0
+        },
+        "InterlockedPushEntrySList" => |c| {
+            let entry = c.arg(1);
+            list(c).fetch_update(Ordering::SeqCst, Ordering::SeqCst, |old| {
+                unsafe { *(entry as *mut u32) = old as u32 };
+                Some(entry as u64 | ((old >> 32) as u32).wrapping_add(0x1_0001) as u64 * (1 << 32))
+            }).unwrap_or(0) as u32 as u64
+        },
+        "InterlockedFlushSList" => |c| list(c).fetch_and(0xFFFF_0000_0000_0000, Ordering::SeqCst) as u32 as u64,
+        _ => return crate::crt::find(name),
     })
 }
 
-fn with(a: &[u64]) -> [u64; 20] {
+fn list<'a>(c: &Call) -> &'a AtomicU64 {
+    unsafe { &*(c.arg(0) as *const AtomicU64) }
+}
+
+pub fn with(a: &[u64]) -> [u64; 20] {
     let mut all = [0; 20];
     all[..a.len()].copy_from_slice(a);
     all
@@ -477,7 +517,7 @@ fn print_wide(c: &mut Call, args: *const u32) -> u64 {
 
 /// A printf's arguments as 32-bit code has them in a row, each in the 8 bytes that
 /// 64-bit code gives it.
-fn variable(fmt: impl Iterator<Item = u16>, args: *const u32) -> Vec<u64> {
+pub fn variable(fmt: impl Iterator<Item = u16>, args: *const u32) -> Vec<u64> {
     let arg = |n: usize| unsafe { *args.add(n) };
     let fmt: Vec<u8> = fmt.map(|c| c.min(255) as u8).collect();
     let mut out = Vec::new();
@@ -496,7 +536,8 @@ fn variable(fmt: impl Iterator<Item = u16>, args: *const u32) -> Vec<u64> {
                     out.push(arg(at) as i32 as i64 as u64);
                     at += 1;
                 }
-                b'-' | b'+' | b' ' | b'#' | b'.' | b'0'..=b'9' | b'h' | b'w' => {}
+                b'-' | b'+' | b' ' | b'#' | b'.' | b'0'..=b'9' | b'h' | b'w' | b'z' | b't' | b'L' => {}
+                b'j' => long = 2,
                 b'l' => long += 1,
                 b'I' if fmt[i..].starts_with(b"64") => {
                     long = 2;
@@ -506,8 +547,9 @@ fn variable(fmt: impl Iterator<Item = u16>, args: *const u32) -> Vec<u64> {
                 b'I' => {}
                 b'%' => break,
                 _ => {
-                    out.push(if long >= 2 && matches!(ch, b'd' | b'i' | b'u' | b'x' | b'X') { arg(at) as u64 | (arg(at + 1) as u64) << 32 } else { arg(at) as i32 as i64 as u64 });
-                    at += if long >= 2 { 2 } else { 1 };
+                    let two = long >= 2 && matches!(ch, b'd' | b'i' | b'u' | b'o' | b'x' | b'X') || matches!(ch, b'a' | b'A' | b'e'..=b'g' | b'E'..=b'G');
+                    out.push(if two { arg(at) as u64 | (arg(at + 1) as u64) << 32 } else { arg(at) as i32 as i64 as u64 });
+                    at += if two { 2 } else { 1 };
                     break;
                 }
             }
