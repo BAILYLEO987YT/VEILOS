@@ -258,19 +258,30 @@ pub fn init() {
         if sltcap & SLTCAP_HPC == 0 {
             continue;
         }
+        let bus = (port.read_u32(0x18) >> 8) as u8;
+        let sltsta = port.read_u16(cap + SLTSTA);
+        // Presence Detect alone is not enough: QEMU's q35, with its default
+        // ACPI hot-plug, leaves it clear with a card in the slot since power-on,
+        // and powering that slot off makes the card vanish (config reads 0xFFFF).
+        // A card is there if enumeration found a function behind the port
+        // or the link is up (as Linux's pciehp checks presence or link).
+        let enumerated = bus != 0 && pci::devices().iter().any(|d| d.bus == bus);
+        let link_up = port.read_u32(cap + LNKCAP) & LNKCAP_DLLLA_REPORTING != 0
+            && port.read_u16(cap + LNKSTA) & LNKSTA_DLLLA != 0;
         let slot = Slot {
             port,
             cap,
-            bus: (port.read_u32(0x18) >> 8) as u8,
+            bus,
             number: sltcap >> 19,
             sltcap,
-            occupied: port.read_u16(cap + SLTSTA) & SLTSTA_PDS != 0,
+            occupied: sltsta & SLTSTA_PDS != 0 || enumerated || link_up,
         };
         slot.clear_status(SLTSTA_EVENTS);
         slot.power(slot.occupied);
         let w = windows(port);
-        crate::serial_println!("[HOTPLUG] slot {} at {} (bus {}): {}, windows io {:x?} mem {:x?} pref {:x?}",
-            slot.number, slot.location(), slot.bus, if slot.occupied { "occupied" } else { "empty, powered off" },
+        crate::serial_println!("[HOTPLUG] slot {} at {} (bus {}, status {:#06x}{}): {}, windows io {:x?} mem {:x?} pref {:x?}",
+            slot.number, slot.location(), slot.bus, sltsta, if enumerated { ", card enumerated" } else { "" },
+            if slot.occupied { "occupied" } else { "empty, powered off" },
             w.io.map(|w| (w.next, w.end)), w.mem.map(|w| (w.next, w.end)), w.pref.map(|w| (w.next, w.end)));
         slots.push(slot);
     }
