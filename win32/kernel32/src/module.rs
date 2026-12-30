@@ -45,6 +45,25 @@ fn is_kernel_base(name: &[u16]) -> bool {
     is("kernelbase") || is("kernelbase.dll")
 }
 
+/// The DLL behind an API set's name, which is no file and so in no list of
+/// modules (the kernel's `api_set_host` has them all, for loading). Rust's
+/// parking_lot looks for WaitOnAddress in api-ms-win-core-synch-l1-2-0.dll
+/// this way, and ends the program without it.
+fn api_set_host(name: &[u16]) -> Option<&'static str> {
+    let starts = |s: &str| {
+        let mut w = WBuf::new();
+        w.push_str(s);
+        name.len() >= s.len() && eq_ignore_case(&name[..s.len()], w.as_slice())
+    };
+    if starts("api-ms-win-core-") {
+        Some("kernel32.dll")
+    } else if starts("api-ms-win-crt-") {
+        Some("ucrtbase.dll")
+    } else {
+        None
+    }
+}
+
 fn find(name: &[u16]) -> Option<u64> {
     let file = match name.iter().rposition(|&u| u == b'\\' as u16 || u == b'/' as u16) {
         Some(i) => &name[i + 1..],
@@ -54,6 +73,10 @@ fn find(name: &[u16]) -> Option<u64> {
     want.extend(file);
     if !file.contains(&(b'.' as u16)) {
         want.push_str(".dll");
+    }
+    if let Some(host) = api_set_host(want.as_slice()) {
+        want = WBuf::new();
+        want.push_str(host);
     }
     let mut found = None;
     modules(|base, _, _, short| {
