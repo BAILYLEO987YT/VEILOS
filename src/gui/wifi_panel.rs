@@ -339,15 +339,13 @@ fn button(r: &Renderer, b: Rect, label: &str, fill: Color, text: Color, border: 
 }
 
 fn bars(r: &Renderer, x: i32, bottom: i32, signal: i8, p: &ColorPalette) {
-    let n = match signal {
-        -55..=i8::MAX => 4,
-        -67..=-56 => 3,
-        -78..=-68 => 2,
-        _ => 1,
-    };
+    let n = crate::drivers::net::signal::bars(signal) as i32;
     for i in 0..4 {
         let h = 4 + 4 * i;
-        r.fill_rect(Rect::new(x + i * 5, bottom - h, 3, h as u32), if i < n { p.text_primary } else { p.border });
+        // In high contrast the border is as bright as the text: only the lit ones.
+        if i < n || p.border != p.text_primary {
+            r.fill_rect(Rect::new(x + i * 5, bottom - h, 3, h as u32), if i < n { p.text_primary } else { p.border });
+        }
     }
 }
 

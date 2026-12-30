@@ -49,6 +49,7 @@ use super::ampdu::{self, Reorder};
 use super::ht;
 use super::rates::{self, Kind, Rate, Rates};
 use super::wifi_saved::Band;
+use super::signal::Level;
 use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
 use spin::Mutex;
 
@@ -1999,8 +2000,11 @@ impl Iwl {
         if len < 24 {
             return;
         }
+        let signal = self.signal();
+        if let Some(l) = self.link.as_mut().filter(|l| frame[10..16] == l.bss.bssid) {
+            l.signal.hear(signal as i32);
+        }
         if ty == 0 && (sub == 8 || sub == 5) && len >= 36 {
-            let signal = self.signal();
             let phy_ch = if self.last_phy.len() >= 24 { le16(&self.last_phy, 22) as u8 } else { 0 };
             self.add_bss(frame, signal, phy_ch);
         } else if ty == 0 && frame[4..10] == self.mac && matches!(sub, 1 | 3 | 10 | 11 | 12 | 13) {
@@ -2084,6 +2088,8 @@ pub struct Link {
     sent: u64,
     heard: u64,
     open_ms: u64,
+    /// How strong its frames come in.
+    signal: Level,
     pmk: [u8; 32],
     ptk: Option<crate::drivers::net::wpa::Ptk>,
     anonce: [u8; 32],
@@ -2526,6 +2532,7 @@ impl Iwl {
                 rates: Self::data_rates(&bss, None, now), plan, short_gi: false,
                 data_seq: 0, key_seq: 0, tx_blocks: Blocks::Off(u64::MAX), token: 0, tx_window: 64, gave_up: None,
                 rx_blocks: Default::default(), moved_ms: now, sent: 0, heard: 0, open_ms: now,
+                signal: Level::new(bss.signal),
                 bss: bss.clone(), aid: 0, associated: false, authorized: false, wpa,
                 pmk, ptk: None, anonce: [0; 32], snonce,
                 replay: None, rsn_ie: rsn_ie.clone(), tx_pn: 1, gtk_id: 0, last_rx_seq: [0xFFFF; 9], since_ms: now,
@@ -3650,6 +3657,10 @@ impl super::wifi::Card for Iwl {
     }
     fn channel(&self) -> Option<u8> {
         self.link.as_ref().map(|l| l.bss.channel)
+    }
+
+    fn signal(&self) -> Option<i8> {
+        self.link.as_ref().filter(|l| l.authorized && self.running).map(|l| l.signal.dbm())
     }
     fn connect(&mut self, ssid: &[u8], pass: Option<&[u8]>) -> Result<(), String> {
         Iwl::connect(self, ssid, pass)
