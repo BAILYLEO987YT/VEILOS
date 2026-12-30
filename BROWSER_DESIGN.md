@@ -148,6 +148,8 @@ What happens, in order:
 
 If it fails or is cancelled, the download and what was unpacked are deleted and the dialog says why. VEILOS starts Brave without any option of its own: its sandbox is as its maker set it.
 
+**Links.** While it's installed, `http:` and `https:` links in other programs open in it (`sys/browser/links.rs` writes `HKCR\http` and `HKCR\https`, as a browser's own installer would), unless another browser is registered for them. VS Code needs that to sign in to Microsoft or GitHub.
+
 **Updates.** Once there's a browser, VEILOS asks for the newest version once a day and says when there's one; it's downloaded only when an administrator says so. If it couldn't find out for 14 days, it says that too. The version alone comes from GitHub unsigned, so someone who controls that answer could hide an update, but not put in another program. Brave's own updater isn't in the zip.
 
 **What it needs:** about 880 MB of free disk during an install and 550 MB after, and 4 GB of memory. The release's disk image is 2 GB for that, and its scripts start QEMU with 4 GB.

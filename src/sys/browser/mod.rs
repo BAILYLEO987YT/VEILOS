@@ -16,8 +16,12 @@
 //! once a day which version is the newest and says so if there's a newer one;
 //! getting it is asked for again. If it can't find out for two weeks, it
 //! says that.
+//!
+//! It opens the links in other programs, unless another browser says it does
+//! (links.rs).
 
 mod files;
+mod links;
 #[allow(dead_code)]
 pub mod pgp;
 pub mod release;
@@ -396,6 +400,7 @@ fn install(v: Version) {
         l.ready = None;
         l.offer = None;
     });
+    links::set(LIVE.lock().installed.is_some());
     match r {
         Ok(()) => tell(false, format!("Brave {} is installed. Open it from Start.", v)),
         Err(e) => tell(true, format!("Brave {} wasn't installed: {}.", v, e)),
@@ -434,6 +439,7 @@ pub fn remove() -> Result<(), String> {
             l.installed = files::installed();
             (l.ready, l.offer) = (None, None);
         });
+        links::set(LIVE.lock().installed.is_some());
         match r {
             Ok(()) => {
                 crate::security::access::seclog_line(&user, "browser: removed Brave");
@@ -453,6 +459,7 @@ pub fn at_start() {
     let mut l = LIVE.lock();
     l.installed = files::installed();
     l.asked = VFS.read_file(ASKED).ok().and_then(|b| Asked::parse(&b));
+    links::set(l.installed.is_some());
     if let Some(r) = &l.installed {
         serial_println!("[BROWSER] Brave {} is installed{}", r.version, if swapped { " (from now on)" } else { "" });
     }
