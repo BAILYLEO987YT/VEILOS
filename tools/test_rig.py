@@ -129,10 +129,15 @@ class Target:
     # folder), by an account of this role. It gets a disk of its own.
     desktop: object = None
     network: bool = True  # there's a network card
+    # The screen locks after this many seconds without a key or the mouse.
+    idle: int = None
     role: str = "Admin"
     # Its user is an administrator, as with --admin: installers want one.
     admin: bool = False
 
+
+# How soon the screen locks for the -video targets, in seconds.
+IDLE = 40
 
 # The account the programs run as: an ordinary user with no password, signed in
 # by itself (UserDatabase::auto_login_user), so the first-boot setup isn't in
@@ -281,6 +286,9 @@ TARGETS = {
     "beside1": Target(
         "a DLL that needs the one beside it, loaded by its full path (win32/tests/w85)",
         "/tests/beside1.exe", expect=(r"beside1: all passed",)),
+    "awake1": Target(
+        "what a program can do to hold off the idle lock (win32/tests/w86)",
+        "/tests/awake1.exe", idle=12, expect=(r"awake1: all passed",), check=lambda home: locked_after(home, "awake1: over")),
     "node": Target(
         "Node 26: V8, workers, sockets, pipes and child processes, without a browser",
         "/rig/node/node.exe", "C:\\rig\\node.js", needs="node",
@@ -374,6 +382,11 @@ TARGETS = {
         logged=CONTAINED["logged"], unwanted=(*CONTAINED["unwanted"], r"refused sound", r"RIG no sound"),
         needs="chrome", stdout=True, expect=(r"RIG played a stream",), stays=True, timeout=400, check=lambda home: heard(home),
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("a tone", r"RIG played a tone"), ("a stream", r"RIG played a stream"))),
+    "chrome-sandbox-video": Target(
+        "Chromium with its sandbox: a video fills the whole screen, taskbar included, and the PC locks only once it has stopped",
+        "/rig/chrome/chrome.exe", SANDBOX_FLAGS + " file:///C:/rig/video.html",
+        **CONTAINED, needs="chrome", stdout=True, expect=(r"RIG paused",), stays=True, idle=IDLE, timeout=500, drive=lambda hands: use_video(hands),
+        steps=(("the page loaded", r"RIG ready"), ("a video playing", r"RIG playing"), ("full screen", r"RIG full"), ("back", r"RIG not full"))),
     "chrome-daily": Target(
         "Chromium as people use it: sound, opening, saving and downloading files, tabs, and what's kept for the next time",
         "/rig/chrome/chrome.exe", CHROME_FLAGS + SITE + "/daily.html", then=(CHROME_FLAGS + SITE + "/daily.html",),
@@ -1275,6 +1288,86 @@ def use_chrome(hands):
     hands.wait(r"^\[AUTORUN\] exit 0x0", 60)
 
 
+LOCKED = r"^\[SESSION\] Screen locked"
+
+
+def locked_after(home, sign):
+    """What's wrong with when the screen locked: it should have once, after
+    the program wrote `sign`."""
+    with open(os.path.join(home, "serial.log"), encoding="utf-8", errors="replace") as f:
+        before, _, after = f.read().partition(sign)
+    if re.search(LOCKED, before, re.M):
+        return ["it locked too early"]
+    return [] if re.search(LOCKED, after, re.M) else ["it never locked"]
+
+
+def use_video(hands):
+    """video.html: full screen and back, and what holds off the lock."""
+    # It mustn't lock while the browser starts: someone moves the mouse.
+    for left in range(20, -1, -1):
+        try:
+            hands.wait(r"RIG ready", 10)
+            break
+        except Stuck:
+            if not left:
+                raise
+            hands.by(20, 0)
+            hands.by(-20, 0)
+    hands.by(20, 0)
+    page = Page(hands)
+    rows = lambda name: hands.picture(name)[728:]  # where the taskbar is
+    before = rows("window")
+    # (Its clock, buttons and figures change.)
+    has_bar = lambda now: sum(a == b for x, y in zip(before, now) for a, b in zip(x, y)) > 0.6 * len(before) * 1024
+    wrong = []
+
+    def look(name, bar, why):
+        if has_bar(rows(name)) != bar:
+            wrong.append("%s.png: %s" % (name, why))
+
+    hands.click(page.x + 600, page.y + 300)  # the page has the keys
+    hands.key("p")
+    hands.wait(r"RIG playing", 60)
+    hands.key("f")
+    hands.wait(r"RIG full", 60)
+    time.sleep(6)
+    look("full", False, "the taskbar is over the video")
+    # The Windows key brings the taskbar back over it, with Start.
+    hands.key("meta_l")
+    time.sleep(4)
+    look("start", True, "no taskbar with Start open")
+    hands.key("esc")
+    time.sleep(4)
+    look("start-closed", False, "the taskbar stayed after Start closed")
+    # Another window in front does too, until the video is back.
+    hands.key("alt-tab")
+    time.sleep(4)
+    look("another", True, "no taskbar with another window in front")
+    hands.key("alt-tab")
+    time.sleep(4)
+    look("full-again", False, "the taskbar stayed when the video was in front again")
+    # Nobody touches anything for longer than it takes to lock.
+    time.sleep(IDLE + 15)
+    if re.search(LOCKED, hands.log(), re.M):
+        raise Stuck("; ".join(wrong + ["it locked in the middle of the video"]))
+    hands.key("f")
+    hands.wait(r"RIG not full", 60)
+    time.sleep(4)
+    look("window-again", True, "no taskbar after full screen")
+    # Not full screen, it holds off the lock as well.
+    time.sleep(IDLE + 15)
+    if re.search(LOCKED, hands.log(), re.M):
+        raise Stuck("; ".join(wrong + ["it locked while the video played in the page"]))
+    hands.key("p")
+    hands.wait(r"RIG paused", 60)
+    try:
+        hands.wait(LOCKED, IDLE + 40)
+    except Stuck:
+        wrong.append("it didn't lock once the video had stopped")
+    if wrong:
+        raise Stuck("; ".join(wrong))
+
+
 def dialog(hands):
     """Until a file dialog is there to be typed in. Chromium starts a process
     of its own for each, which takes a while on a busy machine."""
@@ -1440,6 +1533,8 @@ def boot(name, target, disk, options):
         request.append("stdout=log")
     if options.trace:
         request.append("env=VEILOS_TRACE_SYSCALLS=1")
+    if target.idle:
+        request.append("idle=%d" % target.idle)
     if options.performance:
         request.append("mode=performance")
     if options.zero:
@@ -1500,7 +1595,7 @@ def boot(name, target, disk, options):
             elif re.search(r"^\[AUTORUN\] (exit|failed|nothing)|KERNEL PANIC", text, re.M):
                 time.sleep(1)  # the rest of a panic's report
                 break
-            if target.stays and all(re.search(e, text) for e in target.expect):
+            if target.stays and all(re.search(e, text) for e in target.expect) and not (driver and driver.is_alive()):
                 break
             if qemu.poll() is not None:
                 if qemu.returncode < 0:

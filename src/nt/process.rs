@@ -189,6 +189,7 @@ fn thread_stopped(process: &Arc<Process>, thread: &Arc<ThreadObj>) {
     thread.cycles.store(crate::sched::kthread::thread_time(crate::sched::kthread::current_id()), Ordering::Release);
     thread.exited.store(crate::nt::kusd::system_time(), Ordering::Release);
     crate::nt::user::thread_exited(thread.tid);
+    crate::sys::awake::thread_exited(thread.tid);
     process.io.thread_stopped(thread.tid);
     *thread.desktop.lock() = None;
     *thread.token.lock() = None;

@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>VEILOS test rig: video</title>
+<style>
+  body { margin: 0; background: #fff }
+  #film { position: absolute; left: 40px; top: 20px; width: 320px; height: 240px; background: #c00000 }
+</style>
+<!-- Green all over but for a white square that moves, with a tone; made with
+     ffmpeg (color, drawbox and sine, as VP8 and Opus). 4:3, as the screen. -->
+<video id="film" src="film.webm" loop></video>
+<script src="rig.js"></script>
+<script>
+  // F: full screen, and back. P: play, and pause.
+  const film = $('film');
+  film.onplaying = () => say('playing');
+  film.onpause = () => say('paused');
+  film.onerror = () => say('no film:', film.error.message);
+  document.addEventListener('fullscreenchange', () => say(document.fullscreenElement ? 'full' : 'not full'));
+  addEventListener('resize', () => say('size', innerWidth, innerHeight));
+  addEventListener('keydown', e => {
+    if (e.key === 'f') (document.fullscreenElement ? document.exitFullscreen() : film.requestFullscreen()).catch(e => say('no full screen:', e.message));
+    if (e.key === 'p') film.paused ? film.play().catch(e => say('no film:', e.message)) : film.pause();
+  });
+  placing('film');
+  say('ready');
+</script>

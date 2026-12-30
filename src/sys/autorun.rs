@@ -18,6 +18,8 @@
 //!                            error; for a GUI program, which has neither
 //!   mode=performance         hold it in Performance Mode (default: it
 //!                            follows the system's)
+//!   idle=20                  lock the screen after 20 seconds without a key
+//!                            or the mouse, not the user's own time
 //!   get=/home/rig/x.png      log this file when the program has ended, as
 //!                            "[GET path] base64" lines, then "[GET path] end"
 //!
@@ -92,6 +94,12 @@ pub async fn task() {
             Some(("env", v)) => env.push(String::from(v)),
             Some(("get", v)) => get.push(v),
             Some(("stdout", "log")) => log_output = true,
+            // The screen locks after this many seconds without a key or the
+            // mouse (after the program starts: signing in sets it too).
+            Some(("idle", v)) => {
+                let seconds: u64 = v.parse().unwrap_or(0);
+                crate::security::users::SESSION.lock().idle_timeout_ms = seconds * 1000;
+            }
             Some(("mode", "performance")) => mode = Some(crate::security::policy::PolicyMode::Performance),
             _ => {
                 crate::serial_println!("[AUTORUN] failed: don't know the line {:?}", line);

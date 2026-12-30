@@ -5,6 +5,7 @@ pub mod aml;
 pub mod archive;
 #[cfg(feature = "autorun")]
 pub mod autorun;
+pub mod awake;
 pub mod browser;
 pub mod compression;
 pub mod cooling;

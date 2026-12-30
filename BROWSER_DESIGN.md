@@ -243,6 +243,7 @@ It downloads the pinned builds the first time, about 1.3 GB. On 2026-12-22:
 | `chrome-sandbox` | (2026-12-25) `chrome` without `--no-sandbox`: the same, from sandboxed renderers. See "The sandbox" for what isn't yet |
 | `chrome-sandbox-window` | (2026-12-25) `chrome-window` with the sandbox: all of it |
 | `chrome-sandbox-sound`, `brave-sandbox-sound` | (2026-12-29) With the sandbox: a tone, then Opus through Media Source Extensions, as video sites play, both checked in what the sound card got: passes in both. Silent before #63 |
+| `chrome-sandbox-video`, `brave-sandbox-video` | (2026-12-30) With the sandbox: a video in full screen is over the taskbar, which comes back with Start or another window in front, and the screen locks only once the video has stopped |
 | `desk1` | (2026-12-25) What a low program may do on the user's desktop, and (2026-12-29) that it may play sound and an untrusted one may not: passes |
 | `chrome-sandbox-https` | (2026-12-25) `chrome-https` with the sandbox: the network process fetches the page from its AppContainer |
 | `google-window` | (2026-12-26) `chrome-sandbox-window` in Google's own build, over HTTPS and without `--disable-gpu`: all of it. It isn't downloaded: `--from google=DIR` |

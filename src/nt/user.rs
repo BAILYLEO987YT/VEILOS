@@ -1797,6 +1797,21 @@ pub fn may_have_shape(vid: u32) -> bool {
     WINDOWS.try_lock().is_none_or(|ws| ws.iter().any(|w| w.vid == vid && w.shape.try_lock().is_none_or(|s| s.is_some())))
 }
 
+/// Whether what's under desktop window `vid` may show through it: it has a
+/// shape, or is a layered one with see-through parts (or that can't be told
+/// now).
+pub fn see_through(vid: u32) -> bool {
+    const WS_EX_LAYERED: u32 = 0x0008_0000;
+    WINDOWS.try_lock().is_none_or(|ws| ws.iter().any(|w| {
+        w.vid == vid && {
+            // (Asked with the window manager held: it never waits.)
+            let (Some(shape), Some(look), Some(layer)) = (w.shape.try_lock(), w.look.try_lock(), w.layer.try_lock()) else { return true };
+            let clear = layer.0 & (nt_abi::LAYER_PIXELS | nt_abi::LAYER_KEY) != 0 || layer.1 < 255;
+            shape.is_some() || look.ex_style & WS_EX_LAYERED != 0 && clear
+        }
+    }))
+}
+
 /// Whether desktop window `vid` takes the mouse at (x, y) on the screen: not
 /// outside its shape, nor where a layered window can't be seen, nor
 /// anywhere in one that asks for that (WS_EX_TRANSPARENT).

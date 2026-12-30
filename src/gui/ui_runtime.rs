@@ -48,7 +48,7 @@ pub const SNAPSHOT_KEYS: &[&str] = &[
     "size", "min_width", "max_width", "min_height", "max_height", "position", "anchor", "padding",
     "border_thickness", "shadow", "flow", "rotation", "text_align", "align",
     "cursor", "font_features", "z", "drag_window", "secure", "max_length", "private", "scroll", "wrap",
-    "icon_size", "icon_gap", "reserve",
+    "icon_size", "icon_gap", "reserve", "over_full_screen",
 ];
 
 /// Re-evaluated when a variable they read is written.
@@ -537,6 +537,9 @@ pub struct Snap {
     /// On the desktop: a bar along this edge of the main display, which
     /// windows keep off (`Shell::reserved`).
     pub reserve: Option<VAnchor>,
+    /// On the desktop: shown while a window fills the main display (a film).
+    /// Not said: a bar (`reserve`) isn't, the rest is.
+    pub over_full_screen: Option<bool>,
 }
 
 /// The text size (accessibility), in percent: the shell is laid out and
@@ -634,6 +637,7 @@ impl Snap {
             icon_size: 18,
             icon_gap: 8,
             reserve: None,
+            over_full_screen: None,
         }
     }
 
@@ -669,6 +673,7 @@ impl Snap {
             "wrap" => self.wrap = val_bool(v)?,
             "icon_size" => self.icon_size = val_px(v, 1, vecicon::MAX_PX as i64)?,
             "icon_gap" => self.icon_gap = val_px(v, 0, 256)?,
+            "over_full_screen" => self.over_full_screen = Some(val_bool(v)?),
             "reserve" => {
                 self.reserve = match val_str(v)?.as_str() {
                     "none" => None,
@@ -1205,6 +1210,9 @@ pub struct Shell {
     pub state_changed: bool,
     structure_changed: bool,
     screen: (i32, i32),
+    /// A window fills the main display: what gives way to one isn't shown
+    /// (`gives_way`). Set before `layout`.
+    pub full_screen: bool,
     /// Keyboard focus (accessibility): the element Tab, the arrows, Enter
     /// and Space act on. Only while `kb_engaged`: the shell has the
     /// keyboard then (the Start menu opened, a shell element clicked, a
@@ -1285,6 +1293,7 @@ impl Shell {
             state_changed: false,
             structure_changed: false,
             screen: (1024, 768),
+            full_screen: false,
             focus: None,
             focus_visible: false,
             kb_engaged: false,
@@ -1999,7 +2008,7 @@ impl Shell {
                 Some(x) => x,
                 None => continue,
             };
-            if !ce.live.visible {
+            if !ce.live.visible || self.gives_way(ce) {
                 continue;
             }
             if !Self::in_flow(ce) {
@@ -2152,6 +2161,16 @@ impl Shell {
         self.desktop_order = desktop;
         self.settle_focus();
         moved
+    }
+
+    /// Is it out of the way of a window that fills the main display?
+    fn gives_way(&self, e: &Elem) -> bool {
+        self.full_screen && !e.snap.over_full_screen.unwrap_or(e.snap.reserve.is_none())
+    }
+
+    /// Is something open that a press elsewhere closes (the Start menu)?
+    pub fn menu_open(&self) -> bool {
+        self.elems.values().any(|e| e.on_dismiss.is_some() && e.live.visible && !e.rect.is_empty())
     }
 
     /// Work out every element's box. True if one moved or resized.
@@ -2311,7 +2330,7 @@ impl Shell {
             Some(e) => e,
             None => return,
         };
-        if !e.live.visible || depth > 64 {
+        if !e.live.visible || self.gives_way(e) || depth > 64 {
             return;
         }
         let kids = self.sorted_children(id);
