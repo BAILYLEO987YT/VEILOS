@@ -369,6 +369,9 @@ fn blocked() -> Option<String> {
     if !paired_up() {
         return Some(String::from("no paired PC is up to wake it"));
     }
+    if let holders @ [_, ..] = &crate::sys::awake::holders()[..] {
+        return Some(format!("{} asked it to stay up", holders.join(", ")));
+    }
     None
 }
 
@@ -403,7 +406,7 @@ pub fn sleep_if_idle() {
     }
     look();
     let input = crate::security::users::LAST_INPUT_MS.load(Ordering::Relaxed);
-    let idle = t.saturating_sub(input.max(TOUCHED.load(Ordering::Relaxed)));
+    let idle = t.saturating_sub(input.max(TOUCHED.load(Ordering::Relaxed)).max(crate::sys::awake::system_until()));
     if idle + WARN_MS < after || blocked().is_some() {
         WARNED.store(false, Ordering::Relaxed);
         return;
@@ -438,7 +441,7 @@ pub fn status_lines() -> Vec<String> {
         0 => out.push(String::from("  This PC doesn't sleep by itself.")),
         m => {
             out.push(format!("  This PC sleeps after {} minute(s) with nobody using it and no work; work for it wakes it.", m));
-            let idle = now().saturating_sub(crate::security::users::LAST_INPUT_MS.load(Ordering::Relaxed).max(TOUCHED.load(Ordering::Relaxed)));
+            let idle = now().saturating_sub(crate::security::users::LAST_INPUT_MS.load(Ordering::Relaxed).max(TOUCHED.load(Ordering::Relaxed)).max(crate::sys::awake::system_until()));
             match blocked() {
                 Some(why) => out.push(format!("  It won't for now: {}.", why)),
                 None => out.push(format!("  Idle for {} s; CPUs busy {}% (of one).", idle / 1000, BUSY.load(Ordering::Relaxed))),

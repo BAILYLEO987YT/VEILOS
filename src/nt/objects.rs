@@ -42,6 +42,7 @@ pub enum ObjectType {
     IoCompletion,
     Token,
     Job,
+    PowerRequest,
 }
 
 // =====================================================================
@@ -533,6 +534,8 @@ pub enum KernelObjectRef {
     Desktop(Arc<crate::nt::winsta::Desktop>),
     /// An access token (security/token.rs).
     Token(Arc<crate::security::token::Token>),
+    /// A reason to stay awake (sys/awake.rs).
+    PowerRequest(Arc<crate::sys::awake::PowerRequest>),
 }
 
 impl KernelObjectRef {
@@ -561,6 +564,7 @@ impl KernelObjectRef {
             Self::Desktop(_)   => ObjectType::Desktop,
             Self::Token(_)     => ObjectType::Token,
             Self::Job(_)       => ObjectType::Job,
+            Self::PowerRequest(_) => ObjectType::PowerRequest,
         }
     }
 }
@@ -1042,7 +1046,7 @@ impl KernelObjectRef {
                 }
             };
         }
-        same!(Event Mutex Semaphore Section Console File Process Thread Pipe Port Socket ConsoleBuffer Directory Timer Link Gpu3d Sound Device Station Desktop Token)
+        same!(Event Mutex Semaphore Section Console File Process Thread Pipe Port Socket ConsoleBuffer Directory Timer Link Gpu3d Sound Device Station Desktop Token PowerRequest)
     }
 }
 
@@ -1080,6 +1084,7 @@ impl KernelObjectRef {
             ObjectType::IoCompletion => "IoCompletion",
             ObjectType::Token => "Token",
             ObjectType::Job => "Job",
+            ObjectType::PowerRequest => "PowerRequest",
         }
     }
 

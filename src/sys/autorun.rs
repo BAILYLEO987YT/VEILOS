@@ -20,6 +20,8 @@
 //!                            follows the system's)
 //!   online=ask               its user is asked before it goes online, as people
 //!                            are (default: they aren't, net/online.rs)
+//!   idle=20                  lock the screen after 20 seconds without a key
+//!                            or the mouse, not the user's own time
 //!   get=/home/rig/x.png      log this file when the program has ended, as
 //!                            "[GET path] base64" lines, then "[GET path] end"
 //!
@@ -95,6 +97,12 @@ pub async fn task() {
             Some(("get", v)) => get.push(v),
             Some(("online", "ask")) => ask = true,
             Some(("stdout", "log")) => log_output = true,
+            // The screen locks after this many seconds without a key or the
+            // mouse (after the program starts: signing in sets it too).
+            Some(("idle", v)) => {
+                let seconds: u64 = v.parse().unwrap_or(0);
+                crate::security::users::SESSION.lock().idle_timeout_ms = seconds * 1000;
+            }
             Some(("mode", "performance")) => mode = Some(crate::security::policy::PolicyMode::Performance),
             _ => {
                 crate::serial_println!("[AUTORUN] failed: don't know the line {:?}", line);

@@ -1142,9 +1142,12 @@ pub fn pump(ms: u64) -> bool {
     let mut retitled: Vec<(u32, String)> = Vec::new();
     let mut focused: i64 = 0;
     let mut focus_read = false;
+    // (The window manager is busy: as it was.)
+    let mut full_screen = FULL_SCREEN.load(Ordering::Relaxed);
     if let Some(wm) = crate::gui::desktop::DESKTOP_WM.try_lock() {
         focused = wm.focused_id.map(|f| f as i64).unwrap_or(0);
         focus_read = true;
+        full_screen = wm.full_screen().is_some();
         let mut known = KNOWN_WINDOWS.lock();
         for w in wm.windows.iter().filter(|w| !w.frameless && w.taskbar) {
             // A program in another mode than the system's says so on its
@@ -1348,15 +1351,22 @@ pub fn pump(ms: u64) -> bool {
         let scopes = sh.scopes();
         let mut ev = Eval::new(&mut **eng, scopes, now);
         changed = sh.refresh(&mut ev, now_sec);
+        // The taskbar gives way to a film that fills the screen, unless the
+        // user is doing something with it: Start, or one of its panels.
+        sh.full_screen = full_screen && !sh.menu_open() && !crate::gui::flyout::is_open() && !crate::gui::notif_center::is_open();
         // On the main display: the taskbar, Start and the panels go there.
         let (mx, mw, mh) = crate::gui::desktop::main_display();
         changed |= sh.layout((mx, 0, mw as i32, mh as i32), fonts);
         changed |= core::mem::replace(&mut sh.state_changed, false);
         errs.extend(sh.take_errors());
-        bars = sh.reserved();
+        bars = (!sh.full_screen).then(|| sh.reserved());
         wanted = sh.pictures_wanted();
     }
-    keep_off(bars);
+    FULL_SCREEN.store(full_screen, Ordering::Relaxed);
+    // (While the bars give way, the other windows stay where they are.)
+    if let Some(bars) = bars {
+        keep_off(bars);
+    }
     changed |= find_pictures(wanted, ms);
     if !errs.is_empty() {
         log_errors(&errs);
@@ -1406,6 +1416,9 @@ fn program_of(pid: u32) -> Option<String> {
 /// The rows at the main display's top and bottom the shell's bars take:
 /// what its script says (`reserve`), as they are laid out.
 static BARS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Whether a window filled the main display at the last `pump`.
+static FULL_SCREEN: AtomicBool = AtomicBool::new(false);
 
 pub fn bars() -> (i32, i32) {
     match BARS.load(Ordering::Relaxed) {

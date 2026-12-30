@@ -668,6 +668,10 @@ pub fn tick_animations(ms: u64, half: bool) {
             && damage::window_shown(mv.window_id) && mv.advance(ms)
         {
             damage::window(mv.window_id);
+            // A film (not a moving picture) being watched: no lock.
+            if mv.gif_frames.is_none() {
+                crate::sys::awake::touch_display();
+            }
         }
     }
 }

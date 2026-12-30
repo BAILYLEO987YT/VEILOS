@@ -337,6 +337,10 @@ var Taskbar: element.row = {
     border_thickness: (1, 0, 0, 0),   // top edge only
     border_radius:    0,
     reserve:          "bottom",       // windows keep off it
+    // A bar (`reserve`) is hidden while a window fills the whole screen (a
+    // film, a game), except while Start or a tray panel is open. To keep it:
+    //     over_full_screen: true,
+    // Other elements stay; `over_full_screen: false` hides one as well.
     flow: {
         axis:    "horizontal",
         justify: "space_between",

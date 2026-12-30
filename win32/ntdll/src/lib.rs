@@ -216,6 +216,8 @@ syscall_stubs! {
     NtQuerySecurityObject, ZwQuerySecurityObject => sys::NT_QUERY_SECURITY_OBJECT;
     NtSetSecurityObject, ZwSetSecurityObject => sys::NT_SET_SECURITY_OBJECT;
     NtCompareObjects, ZwCompareObjects => sys::NT_COMPARE_OBJECTS;
+    NtSetThreadExecutionState, ZwSetThreadExecutionState => sys::NT_SET_THREAD_EXECUTION_STATE;
+    VeilPowerRequest, ZwVeilPowerRequest => sys::VEIL_POWER_REQUEST;
 }
 
 #[unsafe(naked)]

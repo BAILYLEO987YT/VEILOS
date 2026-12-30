@@ -671,7 +671,36 @@ pub mod sys {
     /// VEIL_TERMINAL(op, a, b, c): /SYSTEM/cmd.exe and the Terminal
     /// (`terminal`).
     pub const VEIL_TERMINAL: u32 = BASE + 161;
-    pub const END: u32 = BASE + 162;
+    /// NtSetThreadExecutionState(new, previous*): `awake`.
+    pub const NT_SET_THREAD_EXECUTION_STATE: u32 = BASE + 162;
+    /// VEIL_POWER_REQUEST(op, a, b): PowerCreateRequest and what's done with
+    /// one (`awake`).
+    pub const VEIL_POWER_REQUEST: u32 = BASE + 163;
+    pub const END: u32 = BASE + 164;
+}
+
+/// How a program holds off the idle lock and sleep, as a film does.
+pub mod awake {
+    // NtSetThreadExecutionState's bits (EXECUTION_STATE).
+    pub const SYSTEM: u32 = 1;
+    pub const DISPLAY: u32 = 2;
+    pub const USER: u32 = 4;
+    pub const AWAY_MODE: u32 = 0x40;
+    pub const CONTINUOUS: u32 = 0x8000_0000;
+
+    // VEIL_POWER_REQUEST's `op`.
+    /// a: the reason (UTF-16, ends with a 0) or 0; b: its handle*.
+    pub const CREATE: u64 = 0;
+    /// a: the handle; b: the kind. Each SET takes a CLEAR of its own.
+    pub const SET: u64 = 1;
+    pub const CLEAR: u64 = 2;
+
+    // The kinds (POWER_REQUEST_TYPE).
+    pub const KIND_DISPLAY: u32 = 0;
+    pub const KIND_SYSTEM: u32 = 1;
+    pub const KIND_AWAY_MODE: u32 = 2;
+    pub const KIND_EXECUTION: u32 = 3;
+    pub const KINDS: usize = 4;
 }
 
 /// VEIL_TERMINAL: VEILOS's commands for cmd.exe, and what a line the Terminal

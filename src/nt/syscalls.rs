@@ -72,6 +72,8 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::NT_FS_CONTROL_FILE => fs_control(proc, a0, a1, a2, a3),
         sys::NT_FLUSH_VIRTUAL_MEMORY => crate::nt::section::flush_view(proc, a0, a1, a2, a3),
         sys::NT_COMPARE_OBJECTS => crate::nt::objects::compare(proc, a0, a1),
+        sys::NT_SET_THREAD_EXECUTION_STATE => crate::sys::awake::set_thread(proc, a0 as u32, a1),
+        sys::VEIL_POWER_REQUEST => crate::sys::awake::call(proc, a0, a1, a2),
         sys::NT_OPEN_PROCESS_TOKEN | sys::NT_OPEN_PROCESS_TOKEN_EX | sys::NT_OPEN_THREAD_TOKEN | sys::NT_OPEN_THREAD_TOKEN_EX
         | sys::NT_DUPLICATE_TOKEN | sys::NT_FILTER_TOKEN | sys::NT_QUERY_INFORMATION_TOKEN | sys::NT_SET_INFORMATION_TOKEN
         | sys::NT_ACCESS_CHECK | sys::NT_CREATE_LOW_BOX_TOKEN

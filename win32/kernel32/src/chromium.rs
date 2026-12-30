@@ -2,6 +2,8 @@
 //! languages, locked pages, and questions about power, packages, firmware and
 //! priority boosts, most of which VEILOS has none of. Those fail and say so.
 
+use nt_abi::awake;
+
 use crate::util::WBuf;
 use crate::{Bool, Handle};
 
@@ -164,27 +166,55 @@ pub unsafe extern "system" fn FindFirstFileExA(pattern: *const u8, _level: u32, 
 
 // -----| power, firmware, the console's display |-----
 
-/// Nothing sleeps by itself on account of a program, so there's no request to
-/// make: these fail, and SetThreadExecutionState gives its 0.
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NtSetThreadExecutionState(new: u32, previous: *mut u32) -> i32;
+    fn VeilPowerRequest(op: u64, a: u64, b: u64) -> i32;
+}
+
+/// REASON_CONTEXT: Version (0), Flags, then the reason itself or where in a
+/// module's resources it is, which isn't looked up: the request has none then.
 #[no_mangle]
-pub extern "system" fn PowerCreateRequest(_context: *const u8) -> Handle {
-    error(ERROR_NOT_SUPPORTED);
-    crate::INVALID_HANDLE_VALUE
+pub unsafe extern "system" fn PowerCreateRequest(context: *const u8) -> Handle {
+    const SIMPLE_STRING: u32 = 1;
+    const DETAILED_STRING: u32 = 2;
+    let mut reason = 0u64;
+    let known = !context.is_null() && unsafe {
+        let [version, flags] = (context as *const [u32; 2]).read_unaligned();
+        if flags == SIMPLE_STRING {
+            reason = (context.add(8) as *const u64).read_unaligned();
+        }
+        version == 0 && matches!(flags, SIMPLE_STRING | DETAILED_STRING)
+    };
+    if !known {
+        error(ERROR_INVALID_PARAMETER);
+        return crate::INVALID_HANDLE_VALUE;
+    }
+    let mut handle: Handle = 0;
+    if crate::check(unsafe { VeilPowerRequest(awake::CREATE, reason, &raw mut handle as u64) }) == 0 {
+        return crate::INVALID_HANDLE_VALUE;
+    }
+    handle
+}
+
+/// The display on, or the PC up, until as many PowerClearRequests or until the
+/// handle is closed.
+#[no_mangle]
+pub extern "system" fn PowerSetRequest(request: Handle, kind: u32) -> Bool {
+    crate::check(unsafe { VeilPowerRequest(awake::SET, request, kind as u64) })
 }
 
 #[no_mangle]
-pub extern "system" fn PowerSetRequest(_request: Handle, _kind: u32) -> Bool {
-    error(ERROR_NOT_SUPPORTED)
+pub extern "system" fn PowerClearRequest(request: Handle, kind: u32) -> Bool {
+    crate::check(unsafe { VeilPowerRequest(awake::CLEAR, request, kind as u64) })
 }
 
+/// What the thread needs from now on (ES_CONTINUOUS), or as if the PC had been
+/// touched. Gives what it was, or 0.
 #[no_mangle]
-pub extern "system" fn PowerClearRequest(_request: Handle, _kind: u32) -> Bool {
-    error(ERROR_NOT_SUPPORTED)
-}
-
-#[no_mangle]
-pub extern "system" fn SetThreadExecutionState(_state: u32) -> u32 {
-    error(ERROR_NOT_SUPPORTED) as u32
+pub extern "system" fn SetThreadExecutionState(state: u32) -> u32 {
+    let mut previous = 0;
+    if crate::check(unsafe { NtSetThreadExecutionState(state, &mut previous) }) == 0 { 0 } else { previous }
 }
 
 #[no_mangle]
