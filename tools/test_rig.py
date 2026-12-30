@@ -1311,7 +1311,7 @@ def use_online(hands):
     not_asked_again()
     went(1, 0, 0)
     # The program's row there: Block or Allow, then Ask again.
-    CHANGE, AGAIN, SWITCH = (848, 452), (935, 452), (960, 393)
+    CHANGE, AGAIN, SWITCH = (848, 556), (935, 556), (960, 497)
     settings(False)
     hands.picture("settings-allowed")
     hands.click(*CHANGE)
