@@ -400,10 +400,20 @@ def get_and_update(person, site, signer, home):
     # It says there's a newer one, by itself: it knows from before.
     hands.wait(r"^\[BROWSER\] Brave 1\.0\.3 is out, and 1\.0\.2 is installed", 60)
     p.terminal()
+    # Links in other programs open in it, and nothing does without it.
+    link = "/tests/link1.exe -open https://example.com/?a=%3A%2F\n"
+    hands.type(link)
+    hands.wait(r"\[LOADER\] >>> LOADING EXECUTABLE: /Program Files/Brave/brave\.exe", 30)
+    time.sleep(3)
+    hands.picture("link")
+    hands.key("alt-f4")
+    time.sleep(2)
     p.say("remove")
     hands.wait(r"^\[BROWSER\] Brave was removed", 60)
     if (left := p.ended()) < free - (1 << 20):
         raise p.stuck("removed: %d bytes were free before it was got, and %d after" % (free, left))
+    hands.type(link)
+    hands.wait(r"link1: not opened, error 1155", 30)
 
 
 def may_not(person, site, signer, home):

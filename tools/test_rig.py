@@ -281,6 +281,9 @@ TARGETS = {
     "beside1": Target(
         "a DLL that needs the one beside it, loaded by its full path (win32/tests/w85)",
         "/tests/beside1.exe", expect=(r"beside1: all passed",)),
+    "link1": Target(
+        "\"scheme:\" links between programs, and signing in without Windows' account service (win32/tests/w86)",
+        "/tests/link1.exe", expect=(r"link1: all passed",)),
     "node": Target(
         "Node 26: V8, workers, sockets, pipes and child processes, without a browser",
         "/rig/node/node.exe", "C:\\rig\\node.js", needs="node",
