@@ -553,6 +553,8 @@ var StartMenu: element.menu = {
     size:             (408, "auto"),    // as tall as what's in it
     // A click outside the menu, or Esc, closes it.
     on_dismiss:       handle_menu_dismiss,
+    // Typing while it's open searches, from the first letter.
+    type_to_search:   true,
     background:       THEME[surface_raised],
     border_thickness: 1,
     border_radius:    10,

@@ -1,5 +1,6 @@
 //! Search: one box for apps, settings, files and commands, as Windows'
-//! search opens from the taskbar (its Search button, or Win+S).
+//! search opens from the taskbar (its Search button, or Win+S), and from Start
+//! by typing.
 //!
 //! What it finds, in this order:
 //! - Apps: the built-in ones (by name, and by the names they go by on
@@ -171,6 +172,11 @@ pub fn toggle() {
     if now.saturating_sub(CLOSED_BY_PRESS.load(Ordering::Relaxed)) < 1000 {
         return;
     }
+    open();
+}
+
+/// Open it, empty (toggle, and the first character typed in Start: main.rs).
+pub fn open() {
     crate::gui::flyout::close();
     crate::gui::notif_center::close();
     refresh_index();
@@ -444,6 +450,8 @@ pub fn contains(x: i32, y: i32) -> bool {
 /// it, Search closes (and the press goes on: false).
 pub fn pointer_press(x: i32, y: i32) -> bool {
     if !is_open() {
+        // A new press: it may open again.
+        CLOSED_BY_PRESS.store(0, Ordering::Relaxed);
         return false;
     }
     let hit = {

@@ -767,6 +767,15 @@ impl VfsManager {
         m.fs.free_bytes(&*m.device)
     }
 
+    /// The size of the volume holding `path` and the bytes free on it (0
+    /// if read-only). None where it can't say.
+    pub fn space(&self, path: &str) -> Option<(u64, u64)> {
+        let (m, _) = self.resolve(path)?;
+        let total = m.fs.total_bytes()?;
+        let free = if m.is_read_only() { 0 } else { m.fs.free_bytes(&*m.device)? };
+        Some((total, free.min(total)))
+    }
+
     pub fn open(&self, path: &str) -> Result<VfsFile, VfsError> {
         let (mount, rel) = self.resolve(path).ok_or(VfsError::FileNotFound)?;
         let state = mount.fs.open_file(&*mount.device, &rel)?;

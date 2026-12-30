@@ -48,7 +48,7 @@ pub const SNAPSHOT_KEYS: &[&str] = &[
     "size", "min_width", "max_width", "min_height", "max_height", "position", "anchor", "padding",
     "border_thickness", "shadow", "flow", "rotation", "text_align", "align",
     "cursor", "font_features", "z", "drag_window", "secure", "max_length", "private", "scroll", "wrap",
-    "icon_size", "icon_gap", "reserve",
+    "icon_size", "icon_gap", "reserve", "type_to_search",
 ];
 
 /// Re-evaluated when a variable they read is written.
@@ -530,6 +530,10 @@ pub struct Snap {
     pub scroll: bool,
     /// A label's text goes on in more lines when it's wider than the label.
     pub wrap: bool,
+    /// On the desktop: while it shows, a character typed closes it (its
+    /// on_dismiss) and opens Search with that character in it, as in Windows'
+    /// Start menu.
+    pub type_to_search: bool,
     /// The side of the square its icon or picture is drawn in, and the space
     /// between that and the text.
     pub icon_size: i32,
@@ -631,6 +635,7 @@ impl Snap {
             private: false,
             scroll: false,
             wrap: false,
+            type_to_search: false,
             icon_size: 18,
             icon_gap: 8,
             reserve: None,
@@ -667,6 +672,7 @@ impl Snap {
             "private" => self.private = val_bool(v)?,
             "scroll" => self.scroll = val_bool(v)?,
             "wrap" => self.wrap = val_bool(v)?,
+            "type_to_search" => self.type_to_search = val_bool(v)?,
             "icon_size" => self.icon_size = val_px(v, 1, vecicon::MAX_PX as i64)?,
             "icon_gap" => self.icon_gap = val_px(v, 0, 256)?,
             "reserve" => {
@@ -2625,6 +2631,16 @@ impl Shell {
     /// Esc: every showing element with on_dismiss is told. True if any was.
     pub fn dismiss(&mut self) -> bool {
         self.dismiss_outside(None)
+    }
+
+    /// The element typing in opens Search (`type_to_search`), and whether it
+    /// shows. None: the script has none.
+    pub fn typing_searches(&self) -> Option<bool> {
+        let mut shows = None;
+        for e in self.elems.values().filter(|e| e.snap.type_to_search) {
+            shows = Some(shows == Some(true) || (e.live.visible && e.rect.w > 0 && e.rect.h > 0));
+        }
+        shows
     }
 
     /// Queue on_dismiss for the showing elements with one that `at` is

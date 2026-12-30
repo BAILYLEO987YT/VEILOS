@@ -34,9 +34,11 @@ pub enum Flyout {
 static OPEN: AtomicU8 = AtomicU8::new(0);
 /// The slider's thumb is held.
 static DRAGGING: AtomicBool = AtomicBool::new(false);
-/// When a press away from it closed it: that press may have been on its
-/// tray label, whose click then asks to toggle it (shell::run_action).
+/// When the last press closed a flyout by being away from it (0: it didn't),
+/// and which: that press may have been on its own tray label, whose click then
+/// asks to toggle it (shell::run_action). Another label's click opens that one.
 static CLOSED_BY_PRESS: AtomicU64 = AtomicU64::new(0);
+static CLOSED: AtomicU8 = AtomicU8::new(0);
 const REOPEN_GUARD_MS: u64 = 1000;
 
 const VOLUME_W: u32 = 320;
@@ -78,7 +80,7 @@ pub fn toggle(f: Flyout) {
         close();
         return;
     }
-    if open_now().is_none() && now_ms().saturating_sub(CLOSED_BY_PRESS.load(Ordering::Relaxed)) < REOPEN_GUARD_MS {
+    if CLOSED.load(Ordering::Relaxed) == f as u8 && now_ms().saturating_sub(CLOSED_BY_PRESS.load(Ordering::Relaxed)) < REOPEN_GUARD_MS {
         return;
     }
     // One thing over the tray at a time.
@@ -150,10 +152,15 @@ fn set_volume(v: i32) {
 /// A press: inside, its controls (true: the press is the flyout's);
 /// away from it, it closes (false: the press goes on).
 pub fn pointer_press(x: i32, y: i32) -> bool {
-    let Some(f) = open_now() else { return false };
+    let Some(f) = open_now() else {
+        // A new press: whatever closed before it, it may open again.
+        CLOSED_BY_PRESS.store(0, Ordering::Relaxed);
+        return false;
+    };
     let r = rect(f);
     if !r.contains(x, y) {
         close();
+        CLOSED.store(f as u8, Ordering::Relaxed);
         CLOSED_BY_PRESS.store(now_ms(), Ordering::Relaxed);
         return false;
     }

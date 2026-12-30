@@ -254,6 +254,30 @@ pub fn escape() -> bool {
     took
 }
 
+/// A character is about to be typed: with Start open (the element with
+/// `type_to_search`) it closes, and the character is Search's. True if so.
+/// Start may only have been asked for (`start_key`, which pump() has yet to
+/// run) when someone types fast: then it isn't opened at all.
+pub fn type_to_search() -> bool {
+    if !is_active() {
+        return false;
+    }
+    let mut sh = SHELL.lock();
+    let Some(shows) = sh.typing_searches() else { return false };
+    let asked = START_KEY.load(Ordering::Acquire);
+    if shows == asked {
+        return false; // Closed, or about to be.
+    }
+    if asked {
+        START_KEY.store(false, Ordering::Release);
+        KB_ENGAGE.store(false, Ordering::Release);
+    } else {
+        sh.dismiss();
+    }
+    DIRTY.store(true, Ordering::Release);
+    true
+}
+
 /// The shell's elements without a mouse (accessibility): while the shell
 /// has the keyboard (Start opened, a shell element clicked, Settings
 /// opened from Search), Tab / Shift+Tab and the arrows move the focus ring,
