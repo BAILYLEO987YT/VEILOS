@@ -1,7 +1,8 @@
 // Memory that is writable and executable, which is one or the other at a time
 // (demand.rs, `swap`): code that writes the page it runs in, that writes
 // another and runs it, over and over, and from two threads. And MoveFileEx's
-// "at the next start" (nt/restart.rs): what is asked for is only noted.
+// "at the next start" (nt/restart.rs): what is asked for is only noted. And
+// RegGetValue on text stored without its terminator (kernel32/registry.rs).
 typedef unsigned U32;
 typedef unsigned char B;
 typedef unsigned short W;
@@ -20,6 +21,9 @@ IMP int MoveFileExW(const W *, const W *, U32);
 IMP U32 GetFileAttributesW(const W *);
 IMP U32 GetLastError(void);
 IMP long RegGetValueW(H, const W *, const W *, U32, U32 *, void *, U32 *);
+IMP long RegGetValueA(H, const char *, const char *, U32, U32 *, void *, U32 *);
+IMP long RegSetKeyValueW(H, const W *, const W *, U32, const void *, U32);
+IMP long RegDeleteTreeW(H, const W *);
 
 static int failed;
 static void out(const char *s) {
@@ -84,6 +88,33 @@ void start(void) {
     static W pending[8192];
     U32 size = sizeof pending;
     check("and are in the registry's list", !RegGetValueW((H)0xFFFFFFFF80000002, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager", L"PendingFileRenameOperations", 0x20, 0, pending, &size) && size > 40);
+    // Text stored without its terminator (as VS Code stores its device's ID):
+    // the size asked for first is the size it then takes.
+#define USER ((H)0xFFFFFFFF80000001)
+#define KEY L"Software\\VeilTestWx1"
+    RegSetKeyValueW(USER, KEY, L"bare", 1, L"abc", 6);
+    RegSetKeyValueW(USER, KEY, L"exp", 2, L"a%SystemDrive%", 28);
+    RegSetKeyValueW(USER, KEY, L"list", 7, L"one\0two", 14);
+    RegSetKeyValueW(USER, KEY, L"none", 1, L"", 0);
+    static const struct { const W *w; const char *a; U32 flags, wide, narrow; } T[] = {
+        {L"bare", "bare", 2, 8, 4}, {L"exp", "exp", 2, 30, 15}, {L"list", "list", 0x20, 18, 9}, {L"none", "none", 2, 2, 1},
+    };
+    for (int i = 0; i < 4; i++) {
+        W w[20];
+        char a[20];
+        for (int j = 0; j < 20; j++) w[j] = 0x5555, a[j] = 0x55;
+        U32 n = 0, m = 0;
+        int ok = !RegGetValueW(USER, KEY, T[i].w, T[i].flags, 0, 0, &n) && n == T[i].wide;
+        ok = ok && !RegGetValueW(USER, KEY, T[i].w, T[i].flags, 0, w, &n) && w[T[i].wide / 2] == 0x5555;
+        n = T[i].wide - 1;
+        ok = ok && RegGetValueW(USER, KEY, T[i].w, T[i].flags, 0, w, &n) == 234 && n == T[i].wide;
+        ok = ok && !RegGetValueA(USER, "Software\\VeilTestWx1", T[i].a, T[i].flags, 0, 0, &m) && m == T[i].narrow;
+        ok = ok && !RegGetValueA(USER, "Software\\VeilTestWx1", T[i].a, T[i].flags, 0, a, &m) && a[T[i].narrow] == 0x55;
+        check("a registry text's size is what it takes", ok);
+        if (!i) check("and it is terminated", w[0] == 'a' && w[2] == 'c' && !w[3] && a[2] == 'c' && !a[3]);
+        if (i == 1) check("and expanded", w[1] == 'C' && w[2] == ':' && !w[3] && a[1] == 'C' && !a[3]);
+    }
+    RegDeleteTreeW(USER, KEY);
     out(failed ? "wx1: failed\n" : "wx1: all passed\n");
     ExitProcess(failed);
 }

@@ -163,6 +163,31 @@ the GTX 745 reads 24 C at start and 44 to 49 C after; its two zones are placehol
 behind them, so `_TMP` gives a constant 27.8 and 29.8 C, and `_ON` of their fans reaches nothing). No AMD
 processor has been read yet.
 
+### Power modes and the power meter
+
+Processors with Intel's hardware P-states choose their own speed; the OS gives each CPU a hint
+(`IA32_HWP_REQUEST`): a range of speeds, and a preference from 0 (speed) to 0xFF (saving). `arch/powermode.rs`
+decides the hint and `arch/cpupower.rs` gives it, on the CPU itself, when it changes.
+
+| Mode | Ordinary work | Background work |
+|---|---|---|
+| Efficient | 0xC0, up to the base speed | 0xFF, up to the base speed |
+| Balanced (the start) | 0x80; 0xC0 on battery | 0xFF, up to the base speed |
+| Performance | 0 | 0x80 |
+
+- Background work is a thread at a low priority, or one whose Windows program asked to run
+  efficiently (EcoQoS: `ThreadPowerThrottling`, `ProcessPowerThrottling`; `nt/priority.rs`). A minimised
+  window alone doesn't count. The scheduler gives the hint when it switches threads.
+- The mode is one for the PC, in `/etc/power.cfg`: Settings, System; the battery's flyout; `CPU MODE`.
+  On a processor without these hints the flyout leaves it out, and Settings says it changes nothing.
+- `arch/meter.rs` reads the processor's own energy counters and how long the whole of it, and
+  built-in graphics of the ninth generation, slept, every 2 s; `CPU` shows them. A register
+  a processor lacks faults, and that is caught, so there is no list of models.
+
+`tools/power_test/run.py` tests this in QEMU on a `power-test` build, which makes up the processor and a battery:
+no emulator can show whether a real one uses less. Not measured on a real PC yet.
+Not done: AMD's equivalent (CPPC), and anything for graphics cards.
+
 ### Sleep, network cards and Wake-on-LAN
 
 `sys/sleep.rs` puts the PC in S3. The firmware's `_PTS(3)` runs once the devices have stopped and

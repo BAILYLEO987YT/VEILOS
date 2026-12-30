@@ -47,6 +47,13 @@ lld /nologo /Brepro /SUBSYSTEM:WINDOWS /ENTRY:start /NODEFAULTLIB /MACHINE:X64 t
 # wow64.exe, which runs 32-bit programs.
 cp "$OUT/wow64.exe" "$SYSTEM/wow64.exe"
 
+# cmd.exe, VEILOS's own command prompt.
+cp "$OUT/cmd.exe" "$SYSTEM/cmd.exe"
+# And where Windows has PowerShell: VS Code opens its terminal with that when
+# nothing else is chosen (cmd/src/main.rs).
+mkdir -p "$SYSTEM/WindowsPowerShell/v1.0"
+cp "$OUT/cmd.exe" "$SYSTEM/WindowsPowerShell/v1.0/powershell.exe"
+
 # msftedit.dll (and the older riched32.dll): the same rich edit DLL.
 cp "$OUT/riched20.dll" "$SYSTEM/msftedit.dll"
 cp "$OUT/riched20.dll" "$SYSTEM/riched32.dll"
@@ -300,7 +307,7 @@ thunk_dll shlwapi.dll kernel32.dll.lib SHCreateMemStream=VeilCryptUnsupported:12
 # secur32.dll: as on Windows, sspicli.dll's functions under the name programs
 # use, and the account's name. No logons through the LSA.
 { printf 'LIBRARY secur32.dll\nEXPORTS\n    GetUserNameExW=kernel32.GetUserNameExW\n    GetUserNameExA=kernel32.GetUserNameExA\n    SspiLocalFree=kernel32.LocalFree\n'
-  objdump -p "$SYSTEM/sspicli.dll" | awk '/^ *[0-9]+ +0x[0-9a-f]+ +[A-Za-z_]/ && $3 !~ /^(Cert|Crypt|WTHelper|WinVerify)/ { print "    " $3 "=sspicli." $3 }'
+  objdump -p "$SYSTEM/sspicli.dll" | awk '/^ *[0-9]+ +0x[0-9a-f]+ +[A-Za-z_]/ && $3 !~ /^(Cert|Crypt|WTHelper|WinVerify|GetUserNameEx)/ { print "    " $3 "=sspicli." $3 }'
   unsup VeilCngUnsupported SspiEncodeAuthIdentityAsStrings LsaConnectUntrusted LsaDeregisterLogonProcess LsaLogonUser LsaLookupAuthenticationPackage
   unsup VeilNothingToFree LsaFreeReturnBuffer SspiFreeAuthIdentity
 } > target/forwarders/secur32.dll.def
@@ -349,7 +356,7 @@ none pdh.dll VeilErrorNotSupported PdhAddEnglishCounterW PdhCloseQuery PdhCollec
 none wevtapi.dll VeilCryptUnsupported EvtCreateBookmark EvtFormatMessage EvtGetChannelConfigProperty EvtGetEventMetadataProperty EvtGetLogInfo EvtGetObjectArrayProperty EvtGetObjectArraySize \
     EvtGetPublisherMetadataProperty EvtNextChannelPath EvtNextEventMetadata EvtNextPublisherId EvtOpenChannelConfig EvtOpenChannelEnum EvtOpenEventMetadataEnum EvtOpenLog EvtOpenPublisherEnum EvtOpenPublisherMetadata EvtSubscribe EvtUpdateBookmark \
     EvtClose EvtCreateRenderContext EvtNext EvtQuery EvtRender
-none wininet.dll VeilCryptUnsupported DeleteUrlCacheContainerW FindCloseUrlCache FindFirstUrlCacheEntryA FindNextUrlCacheEntryA InternetCombineUrlW InternetSetCookieExW HttpOpenRequestA HttpQueryInfoA HttpSendRequestA InternetCloseHandle InternetConnectA InternetOpenA InternetReadFile InternetSetOptionW GetUrlCacheEntryInfoExW \
+none wininet.dll VeilCryptUnsupported DeleteUrlCacheContainerW FindCloseUrlCache FindFirstUrlCacheEntryA FindNextUrlCacheEntryA InternetCombineUrlW InternetSetCookieExW HttpOpenRequestA HttpQueryInfoA HttpQueryInfoW HttpSendRequestA InternetCloseHandle InternetConnectA InternetOpenA InternetReadFile InternetSetOptionW GetUrlCacheEntryInfoExW \
     -- VeilErrorNotSupported InternetGetCookieEx2 -- VeilNothingToFree InternetFreeCookies \
     -- VeilMinusOne InternetSetStatusCallbackW
 none dcomp.dll VeilHresultNotImpl DCompositionCreateDevice3 DCompositionCreateDevice DCompositionCreateSurfaceHandle
@@ -416,3 +423,11 @@ printf 'LIBRARY psapi.dll\nEXPORTS\n' > target/forwarders/psapi.dll.def
 for f in EmptyWorkingSet EnumProcessModules EnumProcessModulesEx EnumProcesses GetMappedFileNameW GetModuleBaseNameW GetModuleFileNameExA GetModuleFileNameExW \
     GetModuleInformation GetPerformanceInfo GetProcessImageFileNameA GetProcessImageFileNameW GetProcessMemoryInfo QueryWorkingSetEx; do printf '    %s=kernel32.K32%s\n' "$f" "$f" >> target/forwarders/psapi.dll.def; done
 fwd_link psapi.dll
+# conpty.dll: programs bring Windows Terminal's (VS Code), which talks to
+# Windows' console driver. The loader takes this one in its place: the pseudo-
+# consoles are kernel32's.
+printf 'LIBRARY conpty.dll\nEXPORTS\n' > target/forwarders/conpty.dll.def
+for f in Create Resize Close; do printf '    %sPseudoConsole=kernel32.%sPseudoConsole\n    Conpty%sPseudoConsole=kernel32.%sPseudoConsole\n' $f $f $f $f >> target/forwarders/conpty.dll.def; done
+printf '    ReleasePseudoConsole=kernel32.VeilNothingToFree\n    ConptyReleasePseudoConsole=kernel32.VeilNothingToFree\n' >> target/forwarders/conpty.dll.def
+unsup VeilHresultNotImpl ClearPseudoConsole ConptyClearPseudoConsole ConptyShowHidePseudoConsole ConptyReparentPseudoConsole ConptyCreatePseudoConsoleAsUser ConptyPackPseudoConsole >> target/forwarders/conpty.dll.def
+fwd_link conpty.dll

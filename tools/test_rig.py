@@ -175,7 +175,7 @@ MSI_ONE = (r"+C:\Program Files\HelloMSI\hello.exe", "+" + MENU + r"\Hello MSI.ln
 
 TARGETS = {
     "wx1": Target(
-        "memory that is writable and executable, and files that go at the next start (win32/tests/w83)",
+        "memory that is writable and executable, and files that go at the next start, and what RegGetValue says a text takes (win32/tests/w83)",
         "/tests/wx1.exe", expect=(r"wx1: all passed",)),
     "install-nsis": Target(
         "an NSIS installer, the program it installs, and its uninstaller (tools/rig/installers)",
@@ -203,6 +203,12 @@ TARGETS = {
             "-" + MENU + r"\Hello NSIS.lnk",
             "!" + NSIS_KEY),
         expect=(r"inst2: all passed",), admin=True),
+    "cmd1": Target(
+        "VEILOS's command prompt, running a batch file (storage/tests/cmd1.bat)",
+        "/SYSTEM/cmd.exe", args=r"/d /c C:\tests\cmd1.bat", expect=(r"cmd1: all passed",)),
+    "term1": Target(
+        "the Terminal's window: its own commands, Windows' and a batch file, each from where the last left off",
+        "/SYSTEM/cmd.exe", args=r"/d /c for /l %i in (1,0,2) do @if exist C:\tmp\term1.end exit 0", drive=lambda hands: use_terminal(hands)),
     "x86a": Target(
         "a 32-bit program: calls, threads, files, exceptions, windows (win32/tests/w84)",
         "/tests/x86a.exe", expect=(r"x86a: all passed",)),
@@ -272,6 +278,9 @@ TARGETS = {
     "load1": Target(
         "how long a time-critical thread waits while a 350 MB DLL is loaded, or a program starts or ends (win32/tests/w81)",
         "/tests/load1.exe", expect=(r"load1: all passed",)),
+    "beside1": Target(
+        "a DLL that needs the one beside it, loaded by its full path (win32/tests/w85)",
+        "/tests/beside1.exe", expect=(r"beside1: all passed",)),
     "node": Target(
         "Node 26: V8, workers, sockets, pipes and child processes, without a browser",
         "/rig/node/node.exe", "C:\\rig\\node.js", needs="node",
@@ -770,7 +779,9 @@ def tell_qemu(home, *commands, seconds=10):
 
 
 class Hands:
-    KEYS = {"\\": "backslash", "\n": "ret", " ": "spc", ".": "dot", "/": "slash", ",": "comma", "-": "minus", "=": "equal", ";": "semicolon", ":": "shift-semicolon", "!": "shift-1", "#": "shift-3"}
+    KEYS = {"\\": "backslash", "\n": "ret", " ": "spc", ".": "dot", "/": "slash", ",": "comma", "-": "minus", "=": "equal", ";": "semicolon", ":": "shift-semicolon", "!": "shift-1", "#": "shift-3",
+            "%": "shift-5", "&": "shift-7", "*": "shift-8", "(": "shift-9", ")": "shift-0", "+": "shift-equal", "_": "shift-minus", "|": "shift-backslash",
+            '"': "shift-apostrophe", "<": "shift-comma", ">": "shift-dot", "?": "shift-slash", "@": "shift-2", "~": "shift-grave_accent", "^": "shift-6", "'": "apostrophe"}
 
     def __init__(self, home, port=None, mouse=None):
         self.home = home
@@ -1063,6 +1074,50 @@ def usb_pointer(hands):
             hands.mouse.report(d, d)
             time.sleep(0.02)
     time.sleep(0.5)
+
+
+def use_terminal(hands):
+    hands.wait(r"^\[AUTORUN\] pid", 60)
+    time.sleep(3)
+    hands.key("meta_l-s")
+    time.sleep(2)
+    hands.type("terminal\n")
+    time.sleep(3)
+
+    def line(text, says=None):
+        hands.type(text + "\n")
+        if says:
+            hands.wait(r"^\[CONSOLE \d+\] " + says + "$", 20)
+        time.sleep(1)
+
+    line("cd /tmp")
+    line("mkdir term1")  # VEILOS's own, in that folder
+    line("cd term1", None)
+    line("cd", r"C:\\tmp\\term1")
+    line("set A=one two")
+    line("echo %A%>\"a b.txt\"")
+    line("cat \"a b.txt\"", "one two")
+    line("cp \"a b.txt\" c.txt")
+    line("cat c.txt")
+    line("pwd")
+    line("pushd ..")
+    line("popd & cd", r"C:\\tmp\\term1")
+    line("cmd /c exit 7")
+    line("echo %errorlevel%", "7")
+    line("echo @echo from a batch file %~1 >x.bat")
+    line("x \"1 2\"", "from a batch file 1 2 ")
+    line("(echo b& echo a) | cat c.txt", "one two")
+    line("free > f.txt & for /f \"tokens=1\" %i in (f.txt) do @echo free %i", "free Memory:")
+    line("useradd me | cat c.txt", None)  # (all of it is VEILOS's: it asks for a password)
+    hands.key("esc")
+    # Ctrl+C ends a loop, and the Terminal goes on.
+    line("for /l %i in (1,0,2) do @cd .")
+    hands.key("ctrl-c")
+    time.sleep(1)
+    line("echo %errorlevel%", "-1073741510")
+    hands.picture("terminal")
+    line("copy c.txt C:\\tmp\\term1.end", None)
+    hands.wait(r"^\[AUTORUN\] exit 0x0", 30)
 
 
 def use_chrome_hold(hands):

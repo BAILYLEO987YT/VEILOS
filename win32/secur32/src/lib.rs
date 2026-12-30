@@ -1099,3 +1099,11 @@ pub extern "system" fn InitSecurityInterfaceA() -> *const Table {
 pub extern "system" fn InitSecurityInterfaceW() -> *const Table {
     TABLE_W.get_or_init(|| table(true))
 }
+
+// GetUserNameEx is sspicli's as well as secur32's (MSAL imports it from here).
+// It's kernel32's, which the linker is told: another DLL's function can't be
+// exported from Rust.
+#[used]
+#[link_section = ".drectve"]
+static NAMES: [u8; NAMES_ARE.len()] = *NAMES_ARE;
+const NAMES_ARE: &[u8; 95] = b" /EXPORT:GetUserNameExA=kernel32.GetUserNameExA /EXPORT:GetUserNameExW=kernel32.GetUserNameExW ";
