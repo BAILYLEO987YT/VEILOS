@@ -9,6 +9,7 @@ use crate::images::{self, Sparse};
 
 pub static TARGETS: &[Target] = &[
     Target { name: "gif", files: &["src/gfx/gif_decoder.rs"], run: gif, seeds: gif_seeds, words: &[], max_len: 1 << 16, fixed: false },
+    Target { name: "vecicon", files: &["src/gfx/vecicon.rs"], run: vecicon, seeds: vecicon_seeds, words: &[], max_len: 1 << 11, fixed: false },
     Target { name: "font", files: &["src/gfx/font.rs"], run: font, seeds: || vec![images::font()], words: &[], max_len: 1 << 14, fixed: true },
     Target { name: "png", files: &["src/gfx/png_write.rs"], run: png, seeds: || vec![vec![7; 300], (0..=255).collect()], words: &[], max_len: 1 << 14, fixed: false },
     Target { name: "icon", files: &["src/gfx/icon.rs"], run: icon, seeds: || vec![images::ico(), images::icon_program()], words: &[], max_len: 1 << 14, fixed: true },
@@ -70,6 +71,20 @@ impl<'a> Bytes<'a> {
 }
 
 // -----| pictures |-----
+
+fn vecicon_seeds() -> Vec<Vec<u8>> {
+    vec![b"M4 12h16M12 4v16".to_vec(), b"M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0zM8.5,4 Q12 2 15 4 c1 2 3 -4 -.5 8 L2 2V9 z".to_vec()]
+}
+
+/// A script's icon: read, then drawn both ways.
+pub fn vecicon(d: &[u8]) {
+    use crate::gfx::vecicon::*;
+    let Ok(text) = std::str::from_utf8(d) else { return };
+    let Ok(icon) = Icon::parse(text) else { return };
+    for (px, stroke) in [(18, 460), (7, 0)] {
+        assert_eq!(icon.mask(px, stroke).len(), (px * px) as usize);
+    }
+}
 
 fn gif_seeds() -> Vec<Vec<u8>> {
     vec![images::gif()]

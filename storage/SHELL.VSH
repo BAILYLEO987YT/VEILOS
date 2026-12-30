@@ -27,6 +27,10 @@
 //       background: THEME[accent]    updates when THEME changes
 //       visible:    MENU_OPEN        updates when MENU_OPEN is
 //                                    reassigned
+//       icon:       ICONS[search]    an icon before the text (see
+//                                    /ICONS.VSH); `picture:` is a
+//                                    file whose own icon is shown
+//                                    instead, if it has one
 //
 //    2. SNAPSHOT PROPERTIES are baked at publish, never change.
 //       border_radius: 4
@@ -66,6 +70,8 @@
 // CHANGED (shell runtime): DARK is defined in the theme file, so it is
 // imported here. Without this, `set THEME = DARK;` in `start` fails.
 import "/THEMES/DARK.VSH";
+// The icons: ICONS and APP_ICONS.
+import "/ICONS.VSH";
 
 // =============================================================
 //  SECTION 1 - System variables
@@ -118,10 +124,18 @@ var BROWSER_LABEL:  string = "Get a browser";  // or the browser's name; the ker
 var BATTERY_PRESENT:  bool = false;  // a laptop's battery; the kernel updates these
 var BATTERY_LEVEL:    int  = 100;    // 0 - 100
 var BATTERY_CHARGING: bool = false;
+var NET_ADDRESS:   string = "";      // the PC's address; the kernel updates these
+var NET_WIRED:     bool   = false;   // by cable, not Wi-Fi
+var WIFI_PRESENT:  bool   = false;   // it has a Wi-Fi card
+var FOCUSED_WINDOW: int   = 0;       // the active window's id
+var POWER_ASK:     string = "";      // what the question asks: "shutdown",
+                                     // "restart", "sign_out"; "" for hidden
 
 // Transient: holds references to open-window taskbar buttons.
 // Populated and drained by handlers in Section 7.
 var window_refs: list = [];
+// Each open window's title now: { id, title }.
+var window_titles: list = [];
 
 
 // =============================================================
@@ -210,18 +224,47 @@ var BarButton: element.button = {
     background:       TRANSPARENT,
 };
 
-// -- TrayLabel: small readout text for the tray region ---------
-// Tabular numerals so digits do not jitter as they tick.
-var TrayLabel: element.label = {
-    ...Surface,
-    padding:       (4, 6),
-    align:         "center",
-    font_size:     THEME[font_size] - 1,
-    color:         THEME[foreground_dim],
-    font_features: "tnum",
+// -- TrayButton: an icon in the tray, with text beside it if it
+//    has a `label` ---------------------------------------------
+// `tip` names what tip_text() says about it while the pointer is
+// on it (Section 7). Tabular numerals, so digits do not jitter.
+var TrayButton: element.button = {
+    ...BarButton,
+    size:           ("auto", 32),
+    padding:        (0, 7),
+    icon_size:      18,
+    icon_gap:       6,
+    font_size:      THEME[font_size] - 1,
+    color:          THEME[foreground],
+    font_features:  "tnum",
+    on_hover_enter: show_tip,
+    on_hover_leave: hide_tip,
 };
 
-// -- MenuItem: base for rows inside the start menu -------------
+// -- Tip: what a tray icon is, above it -------------------------
+var Tip: element.label = {
+    ...Surface,
+    position:         (0, 40),
+    anchor:           ("right", "bottom"),
+    padding:          (6, 10),
+    background:       THEME[surface_raised],
+    border:           THEME[border],
+    border_thickness: 1,
+    border_radius:    6,
+    shadow:           (0, 4, 12, #00000066),
+    font_size:        THEME[font_size] - 1,
+    text:             "{tip_text(tip)}",
+};
+
+// The same for a window's button, from its left edge.
+var WindowTip: element.label = {
+    ...Tip,
+    anchor:    ("left", "bottom"),
+    max_width: 480,
+    text:      "{window_label(window_id)}",
+};
+
+// -- MenuItem: a full-width row for a menu of your own ----------
 // Full width, left-aligned, generous padding.
 var MenuItem: element.button = {
     ...Surface,
@@ -277,10 +320,16 @@ var DesktopRoot: element.panel = {
 };
 
 // -- Taskbar ---------------------------------------------------
+// As high as you like: windows, flyouts and notifications keep off
+// whatever it takes.
+var TASKBAR_HEIGHT: int = 40;
+
 var Taskbar: element.row = {
     ...Surface,
-    size:             ("100%", 32),
-    border_thickness: (0, 0, 1, 0),   // top edge only
+    size:             ("100%", TASKBAR_HEIGHT),
+    border_thickness: (1, 0, 0, 0),   // top edge only
+    border_radius:    0,
+    reserve:          "bottom",       // windows keep off it
     flow: {
         axis:    "horizontal",
         justify: "space_between",
@@ -328,118 +377,143 @@ var WindowList: element.row = {
 };
 
 // -- Start button ----------------------------------------------
-// Live expression on the label means the glyph flips when
-// MENU_OPEN changes without republishing the button.
+// Live expressions, so it lights up while the menu is open without
+// republishing the button.
 var StartButton: element.button = {
     ...BarButton,
-    size:  (72, 24),   // room for "Menu *" (it showed "MENU..." at 60)
-    label: "{if(MENU_OPEN, \"Menu *\", \"Menu\")}",
-    on_click: handle_start_click,
+    size:       ("auto", 32),
+    padding:    (0, 12),
+    icon:       ICONS[start],
+    icon_color: if(MENU_OPEN, THEME[on_accent], THEME[accent_hover]),
+    label:      "Start",
+    color:      if(MENU_OPEN, THEME[on_accent], THEME[foreground]),
+    background: if(MENU_OPEN, THEME[accent], TRANSPARENT),
+    on_click:   handle_start_click,
 };
 
 // -- Search button ---------------------------------------------
-// Opens the search app. Search app itself is not part of the
-// shell; the shell just launches it.
+// Opens Search, which finds apps, settings and files. It isn't part
+// of the shell; the shell just launches it.
 var SearchButton: element.button = {
     ...BarButton,
-    size:  (72, 24),
-    label: "Search",
+    size:     ("auto", 32),
+    padding:  (0, 12),
+    icon:     ICONS[search],
+    label:    "Search",
     on_click: handle_search_click,
 };
 
 // -- Per-window taskbar button ---------------------------------
-// One instance per open window. `label` is a live expression
-// reading `window_title` from the current window record, so the
-// taskbar entry tracks its window's title without republishing.
-//
-// `window_id` and `window_title` are provided by the runtime
-// when a WindowButton instance is published - see Section 6.
+// One instance per open window; the active window's is filled. Its
+// `window_id`, `app` (one of VEILOS's own: "files") and `picture`
+// (a program's file, whose icon it shows) are given when it is
+// added - see Section 7. When there are many they get narrower,
+// down to their icons.
 var WindowButton: element.button = {
     ...BarButton,
-    size:      ("auto", 24),
-    min_width: 80,
-    max_width: 200,
-    label:     "{window_title}",
-    on_click:  handle_window_click,
+    size:       ("auto", 32),
+    padding:    (0, 10),
+    min_width:  38,
+    max_width:  200,
+    text_align: "left",
+    icon:       app_icon(app),
+    label:      "{window_label(window_id)}",
+    color:      if(FOCUSED_WINDOW == window_id, THEME[foreground], THEME[foreground_dim]),
+    background: if(FOCUSED_WINDOW == window_id, THEME[surface_raised], TRANSPARENT),
+    border:     if(FOCUSED_WINDOW == window_id, THEME[border], TRANSPARENT),
+    on_click:   handle_window_click,
+    // Its whole title, for when the button is too narrow for it.
+    on_hover_enter: show_window_tip,
+    on_hover_leave: hide_tip,
 };
 
-// -- Tray: volume indicator ------------------------------------
-// Text-only for now. A real shell would use element.icon here
-// and swap the icon on VOLUME_LEVEL changes via a live
-// expression.
-var VolumeLabel: element.label = {
-    ...TrayLabel,
-    text: "{if(VOLUME_MUTED, \"Muted\", \"Vol\")} {if(VOLUME_MUTED, \"\", format(int, VOLUME_LEVEL))}",
-    on_click: handle_volume_click,
+// -- Tray: volume ----------------------------------------------
+var VolumeButton: element.button = {
+    ...TrayButton,
+    icon:     if(VOLUME_MUTED or VOLUME_LEVEL == 0, ICONS[volume_off],
+                 if(VOLUME_LEVEL < 40, ICONS[volume_low], ICONS[volume])),
+    on_click: { open_tray("volume"); },
 };
 
 // -- Tray: keyboard layout -------------------------------------
 // The layout in use (KBD_SHORT, kept by the kernel), shown when the
 // user has more than one; clicking goes to the next, as Win+Space.
-var KeyboardLabel: element.label = {
-    ...TrayLabel,
-    text:     "{KBD_SHORT}",
+var KeyboardButton: element.button = {
+    ...TrayButton,
+    label:    "{KBD_SHORT}",
     visible:  KBD_COUNT > 1,
     on_click: { launch("keyboard"); },
 };
 
-// -- Tray: network indicator -----------------------------------
-var NetworkLabel: element.label = {
-    ...TrayLabel,
-    text: "{if(NETWORK_UP, \"Net\", \"No net\")}",
-    on_click: handle_network_click,
+// -- Tray: network ---------------------------------------------
+var NetworkButton: element.button = {
+    ...TrayButton,
+    icon:     if(not NETWORK_UP, ICONS[offline], if(NET_WIRED, ICONS[cable], ICONS[wifi])),
+    on_click: { open_tray("network_settings"); },
 };
 
 // -- Tray: battery ---------------------------------------------
-// Only on a laptop with its battery in. "+" while it charges;
-// clicking opens its flyout, with the brightness slider.
-var BatteryLabel: element.label = {
-    ...TrayLabel,
-    text:     "Bat {format(int, BATTERY_LEVEL)}%{if(BATTERY_CHARGING, \"+\", \"\")}",
-    visible:  BATTERY_PRESENT,
-    on_click: { launch("battery"); },
+// Only on a laptop with its battery in. Clicking opens its flyout,
+// with the brightness slider.
+var BatteryButton: element.button = {
+    ...TrayButton,
+    icon:       battery_icon(BATTERY_LEVEL, BATTERY_CHARGING),
+    icon_size:  22,
+    icon_color: if(BATTERY_LEVEL <= 15 and not BATTERY_CHARGING, THEME[danger], THEME[foreground]),
+    label:      "{format(int, BATTERY_LEVEL)}%",
+    visible:    BATTERY_PRESENT,
+    on_click:   { open_tray("battery"); },
 };
 
 // -- Tray: Security / Performance Mode --------------------------
 // PERFORMANCE_MODE is kept up to date by the kernel. Performance
-// Mode relaxes protections, so it shows in the danger colour.
+// Mode relaxes protections, so it is named, in the danger colour.
 // Clicking opens Settings' System page, which switches it.
-var ModeLabel: element.label = {
-    ...TrayLabel,
-    text:     "{if(PERFORMANCE_MODE, \"Perf\", \"Sec\")}",
-    color:    if(PERFORMANCE_MODE, THEME[danger], THEME[foreground_dim]),
-    on_click: { handle_settings_page("system"); },
+var ModeButton: element.button = {
+    ...TrayButton,
+    icon:     if(PERFORMANCE_MODE, ICONS[performance], ICONS[secure]),
+    label:    "{if(PERFORMANCE_MODE, \"Performance\", \"\")}",
+    color:    if(PERFORMANCE_MODE, THEME[danger], THEME[foreground]),
+    on_click: { hide_tip(); handle_settings_page("system"); },
 };
 
-// -- Tray: CPU readout -----------------------------------------
-// Reading CPU_USAGE, which the kernel updates. One decimal
-// place keeps the label width stable.
-var CpuLabel: element.label = {
-    ...TrayLabel,
-    text: "CPU {format(float, CPU_USAGE, 1)}%{format(string, CPU_TEMP)}",
+// -- Tray: CPU --------------------------------------------------
+// The whole PC's, as the Task Manager has it, which a click opens.
+var CpuButton: element.button = {
+    ...TrayButton,
+    icon:      ICONS[cpu],
+    label:     "{format(float, CPU_USAGE, 0)}%{CPU_TEMP}",
+    min_width: 64,
+    on_click:  { hide_tip(); launch("taskmgr"); },
 };
 
 // -- Tray: notifications ---------------------------------------
 // How many came since the notification centre was last opened
 // (NOTIFY_COUNT, kept by the kernel); hidden at none. Clicking
 // opens the notification centre, as the clock does.
-var NotifyLabel: element.label = {
-    ...TrayLabel,
-    text:     "{format(int, NOTIFY_COUNT)} new",
-    color:    THEME[accent],
+var NotifyButton: element.button = {
+    ...TrayButton,
+    icon:     ICONS[bell],
+    label:    "{format(int, NOTIFY_COUNT)}",
+    color:    THEME[accent_hover],
     visible:  NOTIFY_COUNT > 0,
-    on_click: { launch("notifications"); },
+    on_click: { open_tray("notifications"); },
 };
 
 // -- Tray: clock -----------------------------------------------
-// %H:%M - 24-hour time without seconds. Add :%S if you want
-// ticking seconds; it forces a re-render every second.
+// The time over the date. %H:%M is 24-hour time; %I:%M %p is
+// 12-hour. Add :%S if you want ticking seconds; it redraws the
+// clock every second.
 var ClockLabel: element.label = {
-    ...TrayLabel,
-    text:        "{format(string, time(\"%H:%M\"))}",
-    font_weight: 600,
-    color:       THEME[foreground],
-    on_click:    handle_clock_click,
+    ...Surface,
+    background:     TRANSPARENT,
+    padding:        (0, 8),
+    wrap:           true,
+    align:          "right",
+    font_size:      THEME[font_size] - 2,
+    font_features:  "tnum",
+    text:           "{time(\"%H:%M\")}\n{time(\"%d %b %Y\")}",
+    on_click:       handle_clock_click,
 };
 
 
@@ -459,104 +533,119 @@ var ClockLabel: element.label = {
 var StartMenu: element.menu = {
     ...Surface,
     visible:          MENU_OPEN,        // live expression
-    position:         (8, 40, 0),       // 8 from left, 40 from bottom
+    position:         (8, TASKBAR_HEIGHT + 8, 0),   // from the left and the bottom
     anchor:           ("left", "bottom"),
-    size:             (240, "auto"),    // as tall as its items
+    size:             (408, "auto"),    // as tall as what's in it
     // A click outside the menu, or Esc, closes it.
     on_dismiss:       handle_menu_dismiss,
     background:       THEME[surface_raised],
     border_thickness: 1,
-    border_radius:    8,
+    border_radius:    10,
     shadow:           (0, 8, 24, #00000088),
     flow: {
         axis:    "vertical",
         justify: "start",
         align:   "stretch",
-        gap:     2,
-        padding: 6,
+        gap:     4,
+        padding: 12,
     },
 };
 
-// -- Menu: quick-launch items ----------------------------------
-// Declared as standalone elements so handlers can reuse them.
-// They get added to StartMenu in the boot sequence. A right click
-// has "Add shortcut to desktop" (app_menu).
-var MenuFiles: element.button = {
-    ...MenuItem,
-    label:    "File Manager",
-    on_click: { handle_launch("files"); },
-    on_right_click: { app_menu("files"); },
+// -- Menu: the apps ---------------------------------------------
+// In this order, START_COLUMNS to a row. To add, remove or move
+// one, edit this list: `app` is a name launch() knows, and its icon
+// is in /ICONS.VSH. "browser" and "settings" open those.
+var START_COLUMNS: int = 4;
+var START_APPS: list = [
+    { app: "files",     title: "File Manager" },
+    { app: "browser",   title: "Browser" },
+    { app: "terminal",  title: "Terminal" },
+    { app: "editor",    title: "Text Editor" },
+    { app: "music",     title: "Music" },
+    { app: "clipboard", title: "Clipboard" },
+    { app: "taskmgr",   title: "Task Manager" },
+    { app: "logs",      title: "Logs" },
+    { app: "settings",  title: "Settings" },
+];
+
+// A heading: "Apps", "Pinned".
+var MenuHeading: element.label = {
+    ...Surface,
+    background:  TRANSPARENT,
+    padding:     (2, 6),
+    font_size:   THEME[font_size] - 1,
+    color:       THEME[foreground_dim],
 };
 
-var MenuTerminal: element.button = {
-    ...MenuItem,
-    label:    "Terminal",
-    on_click: { handle_launch("terminal"); },
-    on_right_click: { app_menu("terminal"); },
+var TileRow: element.row = {
+    flow: { axis: "horizontal", justify: "start", align: "center", gap: 0 },
 };
 
-var MenuEditor: element.button = {
-    ...MenuItem,
-    label:    "Text Editor",
-    on_click: { handle_launch("editor"); },
-    on_right_click: { app_menu("editor"); },
+// One app or pin: its icon over its name. A right click has "Add
+// shortcut to desktop" (app_menu), or a pin's own menu. `app`, or
+// for a pin `pin_target`, is given when it is added.
+var Tile: element.button = {
+    ...Button,
+    size:          (96, 78),
+    padding:       0,
+    background:    TRANSPARENT,
+    border_radius: 8,
+    flow: {
+        axis:    "vertical",
+        justify: "center",
+        align:   "center",
+        gap:     5,
+    },
 };
 
-var MenuClipboard: element.button = {
-    ...MenuItem,
-    label:    "Clipboard",
-    on_click: { handle_launch("clipboard"); },
-    on_right_click: { app_menu("clipboard"); },
+var AppTile: element.button = {
+    ...Tile,
+    on_click:       handle_tile_click,
+    on_right_click: handle_tile_menu,
 };
 
-// The browser: "Get a browser" until there is one (sys/browser), then
-// it. A right click shows its version and looks for a newer one.
-var MenuBrowser: element.button = {
-    ...MenuItem,
-    label:          "{BROWSER_LABEL}",
-    on_click:       { MENU_OPEN = false; browser_open(); },
-    on_right_click: { MENU_OPEN = false; browser_dialog(); },
+// `tile_color` and `icon` (or a pin's `picture`) are given too.
+var TileIcon: element.icon = {
+    size:             (40, 40),
+    icon_size:        24,
+    color:            #ffffff,
+    background:       if(THEME[high_contrast] == true, TRANSPARENT, tile_color),
+    border_radius:    10,
 };
 
-// Logs: the security and audit logs, crash reports and hardware
-// errors.
-var MenuLogs: element.button = {
-    ...MenuItem,
-    label:    "Logs",
-    on_click: { handle_launch("logs"); },
-    on_right_click: { app_menu("logs"); },
+// A pin with a picture of its own has no tile behind it.
+var PinPicture: element.icon = {
+    size:      (40, 40),
+    icon_size: 32,
+    color:     THEME[foreground],
+    icon:      APP_ICONS[program][icon],
 };
 
-// The music player.
-var MenuMusic: element.button = {
-    ...MenuItem,
-    label:    "Music",
-    on_click: { handle_launch("music"); },
-    on_right_click: { app_menu("music"); },
-};
-
-// The Task Manager: programs, their CPU and memory, End task
-// (Ctrl+Shift+Esc).
-var MenuTaskManager: element.button = {
-    ...MenuItem,
-    label:    "Task Manager",
-    on_click: { handle_launch("taskmgr"); },
-    on_right_click: { app_menu("taskmgr"); },
+var TileLabel: element.label = {
+    ...Surface,
+    background: TRANSPARENT,
+    size:       ("100%", "auto"),
+    padding:    (0, 2),
+    align:      "center",
+    font_size:  THEME[font_size] - 2,
+    // The browser's is "Get a browser" until there is one
+    // (sys/browser), then its name.
+    text:       if(title == "Browser", BROWSER_LABEL, title),
 };
 
 // -- Menu: pinned ----------------------------------------------
 // What the user pinned with "Pin to Start" (a File Manager's or
 // the desktop's menu on a file, program or folder). pins() lists
 // them; the list is rebuilt on `pins_changed` (Section 7). The
-// divider and the list show only when something is pinned.
+// heading and the list show only when something is pinned.
 var pin_count: int = 0;
 var pin_refs:  list = [];
 var pin_list_ref: element_ref;
 
-var PinDivider: element.divider = {
-    visible:    pin_count > 0,
-    size:       ("100%", 1),
-    background: THEME[border],
+var PinHeading: element.label = {
+    ...MenuHeading,
+    visible: pin_count > 0,
+    text:    "Pinned",
 };
 
 var PinList: element.column = {
@@ -566,23 +655,14 @@ var PinList: element.column = {
         axis:    "vertical",
         justify: "start",
         align:   "stretch",
-        gap:     2,
+        gap:     0,
     },
 };
 
-// One per pin; `pin_target` (its path) and `label` are given
-// when it is added.
-var PinButton: element.button = {
-    ...MenuItem,
+var PinTile: element.button = {
+    ...Tile,
     on_click:       handle_pin_click,
     on_right_click: handle_pin_menu,
-};
-
-var MenuSettings: element.button = {
-    ...MenuItem,
-    label:    "Settings",
-    on_click: { handle_settings(); },
-    on_right_click: { app_menu("settings"); },
 };
 
 var MenuDivider: element.divider = {
@@ -592,32 +672,93 @@ var MenuDivider: element.divider = {
     // provides the vertical rhythm.
 };
 
-// -- Menu: power actions ---------------------------------------
-// Danger colour for anything that ends the session.
-var MenuLock: element.button = {
-    ...MenuItem,
-    label:    "Lock",
-    on_click: { lock_session(); },
+// -- Menu: power ------------------------------------------------
+// Along the bottom, each an icon over its name. Those that end the
+// session ask first (PowerQuestion).
+var PowerRow: element.row = {
+    size: ("100%", "auto"),
+    flow: { axis: "horizontal", justify: "space_between", align: "center" },
 };
 
-var MenuSleep: element.button = {
-    ...MenuItem,
-    label:    "Sleep",
-    on_click: { MENU_OPEN = false; sleep(); },
+var PowerButton: element.button = {
+    ...Tile,
+    size:     (70, 54),
+    on_click: handle_power_click,
 };
 
-var MenuRestart: element.button = {
-    ...MenuItem,
-    label:    "Restart",
-    // Closes once it goes ahead (the first click only asks).
-    on_click: { if (restart()) { MENU_OPEN = false; } },
+var PowerIcon: element.icon = {
+    size:      (20, 20),
+    icon_size: 20,
+    color:     if(power == "shutdown", THEME[danger], THEME[foreground]),
 };
 
-var MenuShutdown: element.button = {
-    ...MenuItem,
-    label:    "Shut down",
-    color:    THEME[danger],
-    on_click: { if (shutdown()) { MENU_OPEN = false; } },
+var PowerLabel: element.label = {
+    ...TileLabel,
+    text: title,
+};
+
+// -- The question before the session ends -----------------------
+// In the middle of the screen, until it's answered. Cancel is
+// first, so Enter pressed by mistake ends nothing; a click
+// elsewhere or Esc is Cancel too.
+var PowerQuestion: element.menu = {
+    ...Surface,
+    visible:          POWER_ASK != "",
+    position:         (0, 0, 0),
+    anchor:           ("center", "center"),
+    size:             (380, "auto"),
+    on_dismiss:       handle_power_cancel,
+    background:       THEME[surface_raised],
+    border_thickness: 1,
+    border_radius:    10,
+    shadow:           (0, 8, 24, #00000088),
+    flow: {
+        axis:    "vertical",
+        justify: "start",
+        align:   "stretch",
+        gap:     10,
+        padding: 20,
+    },
+};
+
+var QuestionTitle: element.label = {
+    ...Surface,
+    background:  TRANSPARENT,
+    font_size:   THEME[font_size] + 4,
+    icon_size:   24,
+    icon_gap:    10,
+    icon:        power_icon(POWER_ASK),
+    text:        "{power_question(POWER_ASK)}",
+};
+
+var QuestionText: element.label = {
+    ...Surface,
+    background: TRANSPARENT,
+    wrap:       true,
+    color:      THEME[foreground_dim],
+    text:       "Open programs close. Those with unsaved work ask you to save it first.",
+};
+
+var QuestionButtons: element.row = {
+    size: ("100%", "auto"),
+    flow: { axis: "horizontal", justify: "end", align: "center", gap: 10 },
+};
+
+var QuestionCancel: element.button = {
+    ...Button,
+    size:     (110, 34),
+    border:   THEME[border],
+    label:    "Cancel",
+    on_click: handle_power_cancel,
+};
+
+var QuestionGo: element.button = {
+    ...Button,
+    size:       (130, 34),
+    background: if(POWER_ASK == "shutdown", THEME[danger], THEME[accent]),
+    color:      THEME[on_accent],
+    label:      "{power_name(POWER_ASK)}",
+    on_click:   handle_power_go,
 };
 
 
@@ -719,44 +860,55 @@ function handle_window_click(self) {
     toggle_window(self[window_id]);
 }
 
-on_event window_opened(id, title) {
-    // Publish a new button into the window list. The runtime
-    // provides `window_id` and `window_title` as injectable
-    // values for this specific event; the WindowButton
-    // definition reads them by name.
+// What a window's button says: its title now.
+function window_label(id) {
+    for w in window_titles {
+        if (w.id == id) {
+            return w.title;
+        }
+    }
+    return "";
+}
+
+// The titles without window `id`'s.
+function titles_but(id) {
+    var rest = [];
+    for w in window_titles {
+        if (w.id != id) {
+            rest.append(w);
+        }
+    }
+    return rest;
+}
+
+// `app` is one of VEILOS's own ("files"; "" for others), and
+// `program` the file a program runs from ("" for VEILOS's own).
+on_event window_opened(id, title, app, program) {
+    window_titles.append({ id: id, title: title });
     var btn: element_ref = add element.button(
         WindowButton,
         parent:      window_list_ref,
         id:          "win_" + id,
-        window_id:    id,
-        window_title: title,
+        window_id:   id,
+        app:         app,
+        picture:     program,
     );
     window_refs.append(btn);
 }
 
 on_event window_title_changed(id, title) {
-    // A button's label is fixed when it is published: replace it.
-    for ref in window_refs {
-        if (ref[window_id] == id) {
-            destroy(ref);
-            window_refs.remove(ref);
-            break;
-        }
-    }
-    var btn: element_ref = add element.button(
-        WindowButton,
-        parent:      window_list_ref,
-        id:          "win_" + id,
-        window_id:    id,
-        window_title: title,
-    );
-    window_refs.append(btn);
+    // The button reads window_titles, so it stays where it is.
+    var titles = titles_but(id);
+    titles.append({ id: id, title: title });
+    window_titles = titles;
 }
 
 on_event window_closed(id) {
     // Find the button whose window_id matches, destroy it, and
     // remove it from the tracking list. This is the ONLY way to
     // remove a window button - never mutate in place.
+    hide_tip();
+    window_titles = titles_but(id);
     for ref in window_refs {
         if (ref[window_id] == id) {
             destroy(ref);
@@ -766,17 +918,85 @@ on_event window_closed(id) {
     }
 }
 
-// -- Tray ------------------------------------------------------
+// -- Icons -----------------------------------------------------
 
-function handle_volume_click() {
-    // The volume flyout: its slider and Mute (VOLUME_LEVEL and
-    // VOLUME_MUTED follow them).
-    launch("volume");
+// One of VEILOS's apps' (or "folder", "file"), else a program's.
+function app_icon(app) {
+    if (APP_ICONS.has(app)) {
+        return APP_ICONS[app][icon];
+    }
+    return APP_ICONS[program][icon];
 }
 
-function handle_network_click() {
-    // The network flyout.
-    launch("network_settings");
+function app_color(app) {
+    if (APP_ICONS.has(app)) {
+        return APP_ICONS[app][color];
+    }
+    return APP_ICONS[program][color];
+}
+
+function battery_icon(level, charging) {
+    if (charging) { return ICONS[battery_charging]; }
+    if (level <= 10) { return ICONS[battery_0]; }
+    if (level <= 35) { return ICONS[battery_1]; }
+    if (level <= 60) { return ICONS[battery_2]; }
+    if (level <= 85) { return ICONS[battery_3]; }
+    return ICONS[battery_4];
+}
+
+// -- Tray ------------------------------------------------------
+
+// What a tray icon is, in words, while the pointer is on it.
+function tip_text(tip) {
+    if (tip == "volume") {
+        if (VOLUME_MUTED) { return "Volume: muted"; }
+        return "Volume: {VOLUME_LEVEL}%";
+    }
+    if (tip == "network") {
+        if (not NETWORK_UP) {
+            return if(WIFI_PRESENT, "Not connected. Click to join Wi-Fi", "Not connected. Is the network cable in?");
+        }
+        return "Connected by {if(NET_WIRED, \"cable\", \"Wi-Fi\")}: {NET_ADDRESS}";
+    }
+    if (tip == "battery") {
+        return "Battery: {BATTERY_LEVEL}%{if(BATTERY_CHARGING, \", charging\", \"\")}";
+    }
+    if (tip == "mode") {
+        if (PERFORMANCE_MODE) { return "Performance Mode: some protections are off. Click to change"; }
+        return "Security Mode: all protections are on";
+    }
+    if (tip == "cpu") { return "Processor use{if(CPU_TEMP == \"\", \"\", \" and temperature\")}. Click for the Task Manager"; }
+    if (tip == "keyboard") { return "Keyboard layout. Click for the next"; }
+    return "New notifications";
+}
+
+// One at a time, added above the icon and taken away again.
+var tip_ref: element_ref;
+var tip_shown: bool = false;
+
+function show_tip(self) {
+    hide_tip();
+    tip_ref = add element.label(Tip, parent: self, tip: self[tip]);
+    tip_shown = true;
+}
+
+function show_window_tip(self) {
+    hide_tip();
+    tip_ref = add element.label(WindowTip, parent: self, window_id: self[window_id]);
+    tip_shown = true;
+}
+
+function hide_tip() {
+    if (tip_shown) {
+        tip_shown = false;
+        destroy(tip_ref);
+    }
+}
+
+// One of the tray's flyouts, where the tip was.
+function open_tray(name) {
+    hide_tip();
+    launch(name);
 }
 
 function handle_clock_click() {
@@ -789,6 +1009,83 @@ function handle_clock_click() {
 function handle_launch(app_name) {
     MENU_OPEN = false;
     launch(app_name);
+}
+
+function handle_tile_click(self) {
+    var app = self[app];
+    if (app == "browser") {
+        MENU_OPEN = false;
+        browser_open();
+    } else if (app == "settings") {
+        handle_settings();
+    } else {
+        handle_launch(app);
+    }
+}
+
+// The browser's shows its version and looks for a newer one.
+function handle_tile_menu(self) {
+    if (self[app] == "browser") {
+        MENU_OPEN = false;
+        browser_dialog();
+    } else {
+        app_menu(self[app]);
+    }
+}
+
+// -- Power -----------------------------------------------------
+
+function power_name(what) {
+    if (what == "restart") { return "Restart"; }
+    if (what == "sign_out") { return "Sign out"; }
+    return "Shut down";
+}
+
+function power_question(what) {
+    if (what == "restart") { return "Restart this PC?"; }
+    if (what == "sign_out") { return "Sign out?"; }
+    return "Shut down this PC?";
+}
+
+function power_icon(what) {
+    if (what == "restart") { return ICONS[restart]; }
+    if (what == "sign_out") { return ICONS[sign_out]; }
+    return ICONS[shut_down];
+}
+
+function handle_power_click(self) {
+    var what = self[power];
+    MENU_OPEN = false;
+    if (what == "lock") {
+        lock_session();
+    } else if (what == "sleep") {
+        // Nothing is lost by it, so it doesn't ask.
+        sleep();
+    } else {
+        POWER_ASK = what;
+    }
+}
+
+function handle_power_cancel() {
+    POWER_ASK = "";
+}
+
+function handle_power_go() {
+    var what = POWER_ASK;
+    POWER_ASK = "";
+    // "now": asked already.
+    if (what == "shutdown") {
+        shutdown("now");
+    } else if (what == "restart") {
+        restart("now");
+    } else if (what == "sign_out") {
+        sign_out();
+    }
+}
+
+on_event session_locked(user) {
+    MENU_OPEN = false;
+    POWER_ASK = "";
 }
 
 function handle_open(path) {
@@ -815,13 +1112,43 @@ function refresh_pins() {
     }
     pin_refs = [];
     var n: int = 0;
+    var row: element_ref;
     for p in pins() {
-        var b: element_ref = add element.button(PinButton, parent: pin_list_ref,
-            pin_target: p.target, label: p.title);
-        pin_refs.append(b);
+        if (n % START_COLUMNS == 0) {
+            row = add element.row(TileRow, parent: pin_list_ref);
+            pin_refs.append(row);
+        }
+        var tile: element_ref = add element.button(PinTile, parent: row, pin_target: p.target);
+        if (p.picture != "") {
+            add element.icon(PinPicture, parent: tile, picture: p.picture);
+        } else {
+            add element.icon(TileIcon, parent: tile, icon: app_icon(p.kind), tile_color: app_color(p.kind));
+        }
+        add element.label(TileLabel, parent: tile, title: p.title);
         n = n + 1;
     }
     pin_count = n;
+}
+
+// The apps: once, as the shell starts.
+function add_apps(menu_ref) {
+    var n: int = 0;
+    var row: element_ref;
+    for a in START_APPS {
+        if (n % START_COLUMNS == 0) {
+            row = add element.row(TileRow, parent: menu_ref);
+        }
+        var tile: element_ref = add element.button(AppTile, parent: row, app: a.app);
+        add element.icon(TileIcon, parent: tile, icon: app_icon(a.app), tile_color: app_color(a.app));
+        add element.label(TileLabel, parent: tile, title: a.title);
+        n = n + 1;
+    }
+}
+
+function add_power(row, what, icon_path, title) {
+    var b: element_ref = add element.button(PowerButton, parent: row, power: what);
+    add element.icon(PowerIcon, parent: b, power: what, icon: icon_path);
+    add element.label(PowerLabel, parent: b, title: title);
 }
 
 // Pinned or unpinned, or someone signed in.
@@ -868,8 +1195,8 @@ on_event start {
     taskbar_ref = add element.row(
         Taskbar,
         parent:   desktop_ref,
-        position: (0, "100% - 32", 0),
-        anchor:   ("left", "top"),
+        position: (0, 0, 0),
+        anchor:   ("left", "bottom"),
     );
 
     taskbar_left_ref = add element.row(
@@ -890,15 +1217,15 @@ on_event start {
     // 5. Right group: tray indicators, divider, clock.
     //    Order within the group matters - flow places them left
     //    to right in the order added.
-    add element.label(KeyboardLabel,  parent: taskbar_right_ref);
-    add element.label(VolumeLabel,    parent: taskbar_right_ref);
-    add element.label(NetworkLabel,   parent: taskbar_right_ref);
-    add element.label(BatteryLabel,   parent: taskbar_right_ref);
-    add element.label(ModeLabel,      parent: taskbar_right_ref);
-    add element.label(CpuLabel,       parent: taskbar_right_ref);
-    add element.divider(TrayDivider,  parent: taskbar_right_ref);
-    add element.label(NotifyLabel,    parent: taskbar_right_ref);
-    add element.label(ClockLabel,     parent: taskbar_right_ref);
+    add element.button(KeyboardButton, parent: taskbar_right_ref, tip: "keyboard");
+    add element.button(CpuButton,      parent: taskbar_right_ref, tip: "cpu");
+    add element.button(ModeButton,     parent: taskbar_right_ref, tip: "mode");
+    add element.button(NetworkButton,  parent: taskbar_right_ref, tip: "network");
+    add element.button(VolumeButton,   parent: taskbar_right_ref, tip: "volume");
+    add element.button(BatteryButton,  parent: taskbar_right_ref, tip: "battery");
+    add element.divider(TrayDivider,   parent: taskbar_right_ref);
+    add element.button(NotifyButton,   parent: taskbar_right_ref, tip: "notifications");
+    add element.label(ClockLabel,      parent: taskbar_right_ref);
 
     // 6. Start menu, published last so it sits above the
     //    taskbar in the same z-level (see Z-ORDER RULE header).
@@ -906,23 +1233,27 @@ on_event start {
     //    so the menu's flow engine stacks them vertically.
     var menu_ref: element_ref = add element.menu(StartMenu, parent: desktop_ref);
 
-    add element.button(MenuFiles,      parent: menu_ref);
-    add element.button(MenuBrowser,    parent: menu_ref);
-    add element.button(MenuTerminal,   parent: menu_ref);
-    add element.button(MenuEditor,     parent: menu_ref);
-    add element.button(MenuClipboard,  parent: menu_ref);
-    add element.button(MenuLogs,       parent: menu_ref);
-    add element.button(MenuMusic,      parent: menu_ref);
-    add element.button(MenuTaskManager, parent: menu_ref);
-    add element.button(MenuSettings,   parent: menu_ref);
-    add element.divider(PinDivider,    parent: menu_ref);
+    add element.label(MenuHeading,  parent: menu_ref, text: "Apps");
+    add_apps(menu_ref);
+    add element.label(PinHeading,   parent: menu_ref);
     pin_list_ref = add element.column(PinList, parent: menu_ref);
     refresh_pins();
-    add element.divider(MenuDivider,   parent: menu_ref);
-    add element.button(MenuLock,       parent: menu_ref);
-    add element.button(MenuSleep,      parent: menu_ref);
-    add element.button(MenuRestart,    parent: menu_ref);
-    add element.button(MenuShutdown,   parent: menu_ref);
+    add element.divider(MenuDivider, parent: menu_ref);
+    var power_ref: element_ref = add element.row(PowerRow, parent: menu_ref);
+    add_power(power_ref, "lock",     ICONS[lock],      "Lock");
+    add_power(power_ref, "sleep",    ICONS[sleep],     "Sleep");
+    add_power(power_ref, "sign_out", ICONS[sign_out],  "Sign out");
+    add_power(power_ref, "restart",  ICONS[restart],   "Restart");
+    add_power(power_ref, "shutdown", ICONS[shut_down], "Shut down");
+
+    // The question before Sign out, Restart and Shut down: hidden
+    // until one is chosen.
+    var ask_ref: element_ref = add element.menu(PowerQuestion, parent: desktop_ref);
+    add element.label(QuestionTitle, parent: ask_ref);
+    add element.label(QuestionText,  parent: ask_ref);
+    var answers: element_ref = add element.row(QuestionButtons, parent: ask_ref);
+    add element.button(QuestionCancel, parent: answers);
+    add element.button(QuestionGo,     parent: answers);
 
     // The settings panel (SETTINGS.VSH): hidden until opened.
     settings_build(desktop_ref);

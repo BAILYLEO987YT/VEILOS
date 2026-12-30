@@ -246,7 +246,7 @@ impl TaskManager {
                 let dt = tsc.wrapping_sub(last.tsc);
                 let before = |pid: u32| last.per_pid.iter().find(|x| x.0 == pid).map_or(0, |x| x.1);
                 let cpu_of: Vec<(u32, u32)> = per_pid.iter().map(|&(pid, c)| (pid, share(c.saturating_sub(before(pid)), dt))).collect();
-                let busy = 1000u32.saturating_sub(share(idle.wrapping_sub(last.idle), dt));
+                let busy = crate::sched::kthread::busy_permille((last.tsc, last.idle), (tsc, idle));
                 (cpu_of, busy)
             }
             None => (Vec::new(), 0),

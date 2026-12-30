@@ -188,7 +188,7 @@ The build scripts run on Linux and in Git Bash on Windows (C needs LLVM; Rust li
 | [goal.md](goal.md), [ideas.txt](ideas.txt) | The original goals and the idea backlog | Reference |
 | [AGENTS.md](AGENTS.md) | Checking a change, reading the repository and its conventions, written for AI coding agents | Kept current |
 
-To customise VEILOS, start from the commented scripts it ships with: [SHELL.VSH](storage/SHELL.VSH) (the shell), [config.vsh](storage/config.vsh) (settings) and [DARK.VSH](storage/THEMES/DARK.VSH) (a theme).
+To customise VEILOS, start from the commented scripts it ships with: [SHELL.VSH](storage/SHELL.VSH) (the shell), [ICONS.VSH](storage/ICONS.VSH) (its icons), [config.vsh](storage/config.vsh) (settings) and [DARK.VSH](storage/THEMES/DARK.VSH) (a theme).
 
 ## Roadmap
 

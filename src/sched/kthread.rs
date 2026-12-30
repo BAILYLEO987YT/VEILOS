@@ -767,9 +767,34 @@ pub fn halted(cycles: u64) {
     });
 }
 
-/// Idle cycles on all CPUs so far.
+/// When each CPU resting in its idle loop went to sleep (TSC); 0: it isn't.
+static RESTING_SINCE: [AtomicU64; crate::arch::smp::MAX_CPUS] = [const { AtomicU64::new(0) }; crate::arch::smp::MAX_CPUS];
+
+/// CPU `cpu`'s idle loop: `sleep`, counted as idle time, also while it lasts
+/// (an idle CPU sleeps for up to half a second at a time).
+pub fn rest_counted(cpu: usize, sleep: impl FnOnce()) {
+    let t0 = rdtsc();
+    RESTING_SINCE[cpu].store(t0, AtomicOrdering::Release);
+    sleep();
+    RESTING_SINCE[cpu].store(0, AtomicOrdering::Release);
+    note_idle(rdtsc().wrapping_sub(t0));
+}
+
+/// Idle cycles on all CPUs so far, those resting now included. Asked while a
+/// CPU wakes, it may be a rest short: compare two with `saturating_sub`.
 pub fn idle_time() -> u64 {
-    IDLE_TSC.load(AtomicOrdering::Relaxed)
+    let now = rdtsc();
+    let resting: u64 = RESTING_SINCE.iter().map(|s| s.load(AtomicOrdering::Acquire)).filter(|&s| s != 0).map(|s| now.saturating_sub(s)).sum();
+    IDLE_TSC.load(AtomicOrdering::Acquire).wrapping_add(resting)
+}
+
+/// How busy the whole PC was between two readings, each (TSC, `idle_time`):
+/// thousandths of all its CPUs' time.
+pub fn busy_permille(from: (u64, u64), to: (u64, u64)) -> u32 {
+    let ncpu = crate::arch::smp::CPU_ONLINE.load(AtomicOrdering::Acquire).count_ones().max(1) as u64;
+    let all = to.0.saturating_sub(from.0).saturating_mul(ncpu).max(1);
+    let idle = to.1.saturating_sub(from.1).min(all);
+    1000 - (idle.saturating_mul(1000) / all) as u32
 }
 
 fn now_ms() -> u64 {

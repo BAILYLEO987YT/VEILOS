@@ -9,3 +9,5 @@ pub mod png_write;
 pub mod render2d;
 #[path = "../../../src/gfx/icon.rs"]
 pub mod icon;
+#[path = "../../../src/gfx/vecicon.rs"]
+pub mod vecicon;

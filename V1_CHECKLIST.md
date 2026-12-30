@@ -82,7 +82,7 @@ Updated 2026-12-24 from the merged pull requests, and 2026-12-21 from the code, 
 
 | | Requirement | Status | Notes |
 |---|---|---|---|
-| ✅ | Window manager, taskbar, launcher, snapping/tiling | ✅ | Also Alt+Tab, Windows-key shortcuts, a Start menu with pins, Search, tray flyouts, and windows that reopen where they were (2026-12-07). |
+| ✅ | Window manager, taskbar, launcher, snapping/tiling | ✅ | Also Alt+Tab, Windows-key shortcuts, a Start menu with pins, Search, tray flyouts, and windows that reopen where they were (2026-12-07). Since 2026-12-30: icons (drawn from the paths in `/ICONS.VSH`), one font, tips on the tray and window buttons, a grid of apps in Start, a question before Shut down, Restart and Sign out, and the whole PC's CPU use in the tray, all laid out in `SHELL.VSH`. In a VM. |
 | ✅ | Notifications (toasts) | ✅ | Since 2026-12-07 with a notification centre: history, a calendar and Do not disturb. |
 | ✅ | Terminal, cmd.exe, Git Bash | ✅ | The terminal has line editing, history and Tab completion since 2026-12-07. Since 2026-12-29 its window is a VSH script the user can restyle (`/system/apps/terminal/ui.vsh`), with tabs, terminals side by side, scrolling back, Ctrl+scroll zoom and optional wrapping; the plain window opens if the script can't be used. Checked in QEMU only. `cmd.exe` is Microsoft's, so it isn't shipped since 2026-12-29: batch files, `system()` and Node's `exec` need one the user copies to `/cmd.exe` (with its `/en-US/cmd.exe.mui`). |
 | ✅ | Text editor, image viewer | ✅ | The editor has undo, find and replace, line numbers, word wrap, and UTF-8, UTF-16 and ANSI files (2026-12-07). |

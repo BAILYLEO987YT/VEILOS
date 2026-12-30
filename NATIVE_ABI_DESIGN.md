@@ -70,7 +70,7 @@ app.
 | VNR | `userland/vnr.rs` | Kernel-side ring-buffer IPC and fibers, initialised and never used (October audit, `V1_CHECKLIST.md`). |
 | VSH language | `vsh/vsh_lang.rs` | Pure interpreter with a `Host` trait (`set_system`, `call`, `add_element`, `element_prop`, `read_file`). Bounded steps and recursion. |
 | VSH kernel host | `vsh/vscript.rs` | One global interpreter, `GLOBAL_ENGINE`, for the shell. |
-| Element tree | `gui/ui_runtime.rs` | `panel row column menu button label divider icon`, live/snapshot properties, `border_radius`, gradients, shadows, cached layers. Draws the shell, not app windows. |
+| Element tree | `gui/ui_runtime.rs` | `panel row column menu button label divider icon`, live/snapshot properties, `border_radius`, `icon` and `picture` (drawn by `gfx/vecicon.rs`), gradients, shadows, cached layers. Draws the shell, not app windows. |
 | Windows | `gui/desktop.rs` `DesktopWindow` | Rectangles only (`rect`, `frameless`). Frame painted with `fill_rect`/`stroke_rect` from the global `ACTIVE_THEME`. |
 | Capabilities | `security/capability.rs` | A bitmask (`FsRead`, `IpcSend`, `GpuSubmit`, `NetConnect`, `ProcFork`, ...). No capability for threads, mesh or UI scripting yet. |
 
