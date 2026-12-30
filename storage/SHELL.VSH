@@ -576,7 +576,10 @@ var StartMenu: element.menu = {
     visible:          MENU_OPEN,        // live expression
     position:         (8, TASKBAR_HEIGHT + 8, 0),   // from the left and the bottom
     anchor:           ("left", "bottom"),
-    size:             (408, "auto"),    // as tall as what's in it
+    // As tall as what's in it, up to the top of the screen. Then the
+    // apps scroll (StartList).
+    size:             (408, "auto"),
+    max_height:       "100% - {format(int, TASKBAR_HEIGHT + 16)}",
     // A click outside the menu, or Esc, closes it.
     on_dismiss:       handle_menu_dismiss,
     // Typing while it's open searches, from the first letter.
@@ -590,7 +593,23 @@ var StartMenu: element.menu = {
         justify: "start",
         align:   "stretch",
         gap:     4,
-        padding: 12,
+        padding: (12, 8),
+    },
+};
+
+// The apps, the programs you installed and what you pinned, over the
+// power buttons: this part scrolls when there are more than fit.
+// Its bar goes in its right padding, at the menu's edge; the rest of
+// the padding is room for the focus ring, which is cut off at its edge.
+var StartList: element.column = {
+    size:   (400, "auto"),
+    scroll: true,
+    flow: {
+        axis:    "vertical",
+        justify: "start",
+        align:   "stretch",
+        gap:     4,
+        padding: (0, 12, 4, 4),
     },
 };
 
@@ -708,6 +727,26 @@ var PinTile: element.button = {
     on_right_click: handle_pin_menu,
 };
 
+// -- Menu: installed --------------------------------------------
+// The programs you installed, by name: programs() lists the
+// shortcuts their installers made, and VEILOS packages. The list is
+// rebuilt on `programs_changed` (Section 7). A click opens one; a
+// right click has Remove, which goes to Settings.
+var program_count: int = 0;
+var program_refs:  list = [];
+var program_list_ref: element_ref;
+
+var ProgramHeading: element.label = {
+    ...MenuHeading,
+    visible: program_count > 0,
+    text:    "Installed",
+};
+
+var ProgramList: element.column = {
+    ...PinList,
+    visible: program_count > 0,
+};
+
 var MenuDivider: element.divider = {
     size:       ("100%", 1),
     background: THEME[border],
@@ -720,7 +759,7 @@ var MenuDivider: element.divider = {
 // session ask first (PowerQuestion).
 var PowerRow: element.row = {
     size: ("100%", "auto"),
-    flow: { axis: "horizontal", justify: "space_between", align: "center" },
+    flow: { axis: "horizontal", justify: "space_between", align: "center", padding: (0, 4) },
 };
 
 var PowerButton: element.button = {
@@ -1553,18 +1592,15 @@ function handle_pin_menu(self) {
     pin_menu(self[pin_target]);
 }
 
-// The pinned list: destroy and add again (structural change).
-function refresh_pins() {
-    for ref in pin_refs {
-        destroy(ref);
-    }
-    pin_refs = [];
+// Tiles for what pins() or programs() gave, in rows: the rows.
+function add_tiles(list, parent_ref) {
+    var rows: list = [];
     var n: int = 0;
     var row: element_ref;
-    for p in pins() {
+    for p in list {
         if (n % START_COLUMNS == 0) {
-            row = add element.row(TileRow, parent: pin_list_ref);
-            pin_refs.append(row);
+            row = add element.row(TileRow, parent: parent_ref);
+            rows.append(row);
         }
         var tile: element_ref = add element.button(PinTile, parent: row, pin_target: p.target);
         if (p.picture != "") {
@@ -1575,7 +1611,27 @@ function refresh_pins() {
         add element.label(TileLabel, parent: tile, title: p.title);
         n = n + 1;
     }
-    pin_count = n;
+    return rows;
+}
+
+// The pinned list: destroy and add again (structural change).
+function refresh_pins() {
+    for ref in pin_refs {
+        destroy(ref);
+    }
+    var list = pins();
+    pin_refs = add_tiles(list, pin_list_ref);
+    pin_count = len(list);
+}
+
+// The installed programs: the same.
+function refresh_programs() {
+    for ref in program_refs {
+        destroy(ref);
+    }
+    var list = programs();
+    program_refs = add_tiles(list, program_list_ref);
+    program_count = len(list);
 }
 
 // The apps: once, as the shell starts.
@@ -1602,6 +1658,11 @@ function add_power(row, what, icon_path, title) {
 // Pinned or unpinned, or someone signed in.
 on_event pins_changed {
     refresh_pins();
+}
+
+// Installed or removed, or someone signed in.
+on_event programs_changed {
+    refresh_programs();
 }
 
 // -- Notifications ---------------------------------------------
@@ -1683,11 +1744,15 @@ on_event start {
     //    so the menu's flow engine stacks them vertically.
     var menu_ref: element_ref = add element.menu(StartMenu, parent: desktop_ref);
 
-    add element.label(MenuHeading,  parent: menu_ref, text: "Apps");
-    add_apps(menu_ref);
-    add element.label(PinHeading,   parent: menu_ref);
-    pin_list_ref = add element.column(PinList, parent: menu_ref);
+    var list_ref: element_ref = add element.column(StartList, parent: menu_ref);
+    add element.label(MenuHeading,  parent: list_ref, text: "Apps");
+    add_apps(list_ref);
+    add element.label(PinHeading,   parent: list_ref);
+    pin_list_ref = add element.column(PinList, parent: list_ref);
     refresh_pins();
+    add element.label(ProgramHeading, parent: list_ref);
+    program_list_ref = add element.column(ProgramList, parent: list_ref);
+    refresh_programs();
     add element.divider(MenuDivider, parent: menu_ref);
     var power_ref: element_ref = add element.row(PowerRow, parent: menu_ref);
     add_power(power_ref, "lock",     ICONS[lock],      "Lock");

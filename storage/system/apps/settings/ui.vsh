@@ -626,6 +626,18 @@ function page_apps() {
     var b = valued(c, "Browser", "browser");
     button(b, "Open...", "browser", "");
 
+    c = card("Installed programs");
+    if (len(lists.programs) == 0) {
+        setting(c, "You haven't installed any programs yet", "Open an installer you downloaded, and its program shows here and in Start.");
+    }
+    for i in lists.programs {
+        var r = setting(c, i.name, program_help(i));
+        if (i.can != "") {
+            add element.button(BtnDanger, parent: r, label: if(i.sure, "Sure?", if(i.can == "forget", "Take off the list", "Remove")),
+                act: "program_remove", arg: i.id);
+        }
+    }
+
     c = card("What opens your files");
     if (len(lists.apps) == 0) {
         setting(c, "You haven't chosen any apps yet", "Right-click a file, then Open with..., and pick Always.");
@@ -662,6 +674,13 @@ function online_state(state) {
     if (state == "allowed") { return "Allowed"; }
     if (state == "blocked") { return "Blocked"; }
     return "Waiting for your answer";
+}
+
+function program_help(i) {
+    if (i.can == "")       { return i.about + if(i.about == "", "", ". ") + "It can't be removed"; }
+    if (i.can == "forget") { return "Its own uninstaller is gone, so only this entry is left"; }
+    if (i.sure)            { return "Press again to remove it"; }
+    return i.about;
 }
 
 function page_storage() {

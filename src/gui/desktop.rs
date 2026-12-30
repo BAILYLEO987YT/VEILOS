@@ -2489,6 +2489,8 @@ pub enum ContextAction {
     AddToDesktop(alloc::string::String),
     AddAppToDesktop(&'static str),
     OpenLocation(alloc::string::String),
+    /// Settings' list of installed programs, where they're removed.
+    RemovePrograms,
     AddApps,
     /// Open an app of VEILOS's (its Start menu entry's menu).
     OpenApp(&'static str),
@@ -3367,6 +3369,7 @@ fn run_context_action(action: ContextAction, source: Option<u32>) {
         ContextAction::AddAppToDesktop(name) => return crate::gui::shortcuts::add_app(name),
         ContextAction::OpenLocation(path) => return crate::gui::shortcuts::open_location(path),
         ContextAction::OpenApp(name) => return crate::gui::shortcuts::open_app(name),
+        ContextAction::RemovePrograms => return crate::vsh::shell::open_settings_page("apps"),
         _ => {}
     }
     // The desktop's own menus.
@@ -3439,10 +3442,12 @@ pub fn poll_input() {
     }
     // Windows programs' windows follow the pointer themselves.
     // The notification centre's list, or the volume flyout, if the pointer
-    // is over it.
+    // is over it. Then the shell's own menus, over the windows.
     let (wheel, scroll) = if crate::gui::notif_center::wheel(mx as i32, my as i32, wheel)
         || crate::gui::flyout::wheel(mx as i32, my as i32, wheel) {
         if wheel != 0 { crate::gui::damage::all(); }
+        (0, 0)
+    } else if crate::vsh::shell::wheel(mx as i32, my as i32, wheel) {
         (0, 0)
     } else { (wheel, scroll) };
     crate::nt::user::mouse_tick(mx as i32, my as i32, mb, rmb, wheel, scroll);

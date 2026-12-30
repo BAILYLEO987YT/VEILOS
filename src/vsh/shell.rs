@@ -421,8 +421,10 @@ pub fn drain_session_events() {
                 fire("login", &user);
                 // Their Start pins (the shell lists them).
                 crate::userland::start_pins::mark_changed();
+                crate::userland::programs::mark_changed();
             }
             SessionEvent::Logout(user) => {
+                crate::userland::programs::mark_changed();
                 fire("logout", &user);
                 let had = USER_SCRIPT.lock().take();
                 if let Some(path) = had {
@@ -971,6 +973,23 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             }).collect();
             Ok(VValue::Array(list))
         }
+        // programs(): what the user installed, each { "title", "target",
+        // "kind", "picture" } as pins() has them, by name
+        // (userland::programs).
+        "programs" => {
+            if !args.is_empty() {
+                return Some(Err(String::from("programs() takes no arguments")));
+            }
+            Ok(VValue::Array(crate::userland::programs::list().into_iter().map(|p| {
+                let (kind, picture) = crate::gui::shortcuts::pin_look(&p.path);
+                let mut o = BTreeMap::new();
+                o.insert(String::from("title"), VValue::String(p.title));
+                o.insert(String::from("kind"), VValue::String(String::from(kind)));
+                o.insert(String::from("picture"), VValue::String(if picture { p.path.clone() } else { String::new() }));
+                o.insert(String::from("target"), VValue::String(p.path));
+                VValue::Object(o)
+            }).collect()))
+        }
         "focus_window" | "toggle_window" => match one(name) {
             Ok(VValue::Integer(id)) if *id >= 0 && *id <= u32::MAX as i64 => {
                 let id = *id as u32;
@@ -1252,6 +1271,7 @@ pub fn pump(ms: u64) -> bool {
     if KB_ENGAGE.swap(false, Ordering::AcqRel) {
         SHELL.lock().engage();
     }
+    let programs = crate::userland::programs::refresh();
     let handlers = SHELL.lock().take_handlers();
     let mut errs: Vec<String> = Vec::new();
     let mut changed;
@@ -1274,6 +1294,10 @@ pub fn pump(ms: u64) -> bool {
         // shell rebuilds its list.
         if crate::userland::start_pins::take_changed() {
             errs.extend(eng.trigger_event_with("pins_changed", None, &BTreeMap::new()));
+        }
+        // A program was installed or removed.
+        if programs {
+            errs.extend(eng.trigger_event_with("programs_changed", None, &BTreeMap::new()));
         }
         // The theme or accent chosen in Settings.
         if LOOK_CHANGED.swap(false, Ordering::AcqRel) {
@@ -1775,6 +1799,23 @@ pub fn right_pointer_hook(mx: i32, my: i32) -> bool {
         DIRTY.store(true, Ordering::Release);
     }
     took
+}
+
+/// The wheel over one of the shell's elements, `by` notches down: what
+/// scrolls there does (the Start menu), and it isn't for the window behind.
+pub fn wheel(x: i32, y: i32, by: i32) -> bool {
+    if by == 0 || !is_active() {
+        return false;
+    }
+    let Some(mut s) = SHELL.try_lock() else { return false };
+    if !s.over(x, y) {
+        return false;
+    }
+    let step = crate::gui::ui_runtime::SCROLL_STEP * crate::gui::ui_runtime::scale() as i32 / 100;
+    if s.scroll_at(x, y, by.saturating_mul(step)) {
+        DIRTY.store(true, Ordering::Release);
+    }
+    true
 }
 
 /// Is the shell's taskbar, menu or another of its elements at (x, y)? None

@@ -1259,3 +1259,33 @@ fn command_lines() {
     assert_eq!(calc("1+"), None);
     assert_eq!(set, [("a".to_string(), 10), ("x".to_string(), 4)]);
 }
+
+/// The commands installers register to remove their programs.
+#[test]
+fn uninstall_lines() {
+    use hosttests::userland::uninstall_line::{is_uninstaller, split};
+    let there = [r"C:\Program Files\Foo Bar\uninst.exe", r"C:\Program.exe", r"C:\Old\setup.exe", "MsiExec.exe", r"C:\my.exe files\un.exe"];
+    let find = |p: &str| there.iter().find(|t| t.eq_ignore_ascii_case(p)).map(|t| t.to_string());
+    let is = |line: &str, program: &str, args: &str| assert_eq!(split(line, &find), Some((program.to_string(), args.to_string())), "{line}");
+    is(r#""C:\Program Files\Foo Bar\uninst.exe""#, there[0], "");
+    is(r#" "C:\Program Files\Foo Bar\uninst.exe" /S  /D=C:\a b "#, there[0], r"/S  /D=C:\a b");
+    // Without quotes, and never C:\Program.exe instead.
+    is(r"C:\Program Files\Foo Bar\uninst.exe", there[0], "");
+    is(r"c:\program files\foo bar\UNINST.EXE /S C:\Old\setup.exe", there[0], r"/S C:\Old\setup.exe");
+    is(r"C:\my.exe files\un.exe -x", there[4], "-x");
+    is(r"C:\Program Files\Foo Bar\uninst /S", there[0], "/S");
+    is(r"C:\Old\setup -remove", there[2], "-remove");
+    // Packages: /I asks what to change, /X removes.
+    is("MsiExec.exe /I{AB-1}", "MsiExec.exe", "/X{AB-1}");
+    is("msiexec /i {AB-1} /qb", "MsiExec.exe", "/X{AB-1} /qb");
+    is("MsiExec.exe /X{AB-1}", "MsiExec.exe", "/X{AB-1}");
+    is(r"C:\Old\setup.exe /i{AB-1}", there[2], "/i{AB-1}");
+    for gone in [r#""C:\Gone\u.exe" /S"#, r"C:\Gone\u.exe /S", r#""C:\Old\setup.exe"#, "", "\"\"", "語 語"] {
+        assert_eq!(split(gone, &find), None, "{gone}");
+    }
+    // "C:\Program Files\Gone\u.exe" isn't "C:\Program" with arguments.
+    assert_eq!(split(r"C:\Program Files\Gone\u.exe", &find), None);
+    for (name, yes) in [("Uninstall Foo.lnk", true), ("unins000.exe", true), ("uninst.exe", true), ("Foo uninstaller", true), ("Uninspired.exe", false), ("Reunion", false), ("unins", false)] {
+        assert_eq!(is_uninstaller(name), yes, "{name}");
+    }
+}

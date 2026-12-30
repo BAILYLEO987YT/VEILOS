@@ -49,6 +49,9 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   `python3 tools/bluetooth_test/run.py KERNEL.img OUTDIR`.
   After changing how a network is joined (`bss.rs`, `sae.rs`, `wpa.rs`, `pmf.rs`):
   `bash tools/wpa_test/run.sh` joins a real access point's software, hostapd.
+  After changing the list of installed programs or how they're removed
+  (`userland/programs.rs`): `python3 tools/programs_test/run.py KERNEL.img OUTDIR`
+  (about two minutes).
   `cargo test` doesn't apply to the kernel itself.
 - Runtime verification is a QEMU boot to the desktop:
   `bash tools/boot_test.sh DIR tcg` (CI does this after

@@ -500,6 +500,8 @@ pub struct Snap {
     pub size: (Dim, Dim),
     pub min: (i32, i32),
     pub max: (i32, i32),
+    /// `max_height` as a share of the parent's ("100% - 60"), else Auto.
+    pub max_height: Dim,
     pub position: Option<(Dim, Dim)>,
     pub z: i32,
     pub anchor: (HAnchor, VAnchor),
@@ -523,8 +525,8 @@ pub struct Snap {
     /// In an app window with sec.input in force: left out of screenshots
     /// (a secure field always is).
     pub private: bool,
-    /// In an app window: a column whose children keep their heights when
-    /// there are more than fit, and scroll (the wheel, its bar, the focus
+    /// A column whose children keep their heights when there are more than
+    /// fit, and scroll (the wheel, its bar, the focus
     /// moving). Its right padding is where the bar goes. Not for a built-in
     /// app's canvases, which are drawn past its edges.
     pub scroll: bool,
@@ -594,6 +596,7 @@ impl Snap {
         self.min = (sc(self.min.0), sc(self.min.1));
         let big = |m: i32| if m == i32::MAX { m } else { sc(m) };
         self.max = (big(self.max.0), big(self.max.1));
+        self.max_height = sc_dim(self.max_height);
         self.position = self.position.map(|(x, y)| (sc_dim(x), sc_dim(y)));
         self.padding = self.padding.map(sc);
         self.border_thickness = self.border_thickness.map(sc);
@@ -621,6 +624,7 @@ impl Snap {
             size: (Dim::Auto, Dim::Auto),
             min: (0, 0),
             max: (i32::MAX, i32::MAX),
+            max_height: Dim::Auto,
             position: None,
             z: 0,
             anchor: (HAnchor::Left, VAnchor::Top),
@@ -658,7 +662,10 @@ impl Snap {
             "min_width" => self.min.0 = val_px(v, 0, 1 << 20)?,
             "min_height" => self.min.1 = val_px(v, 0, 1 << 20)?,
             "max_width" => self.max.0 = val_px(v, 0, 1 << 20)?,
-            "max_height" => self.max.1 = val_px(v, 0, 1 << 20)?,
+            "max_height" => match v {
+                VValue::String(_) => self.max_height = val_dim(v)?,
+                _ => self.max.1 = val_px(v, 0, 1 << 20)?,
+            },
             "position" => {
                 let l = list_of(v);
                 if l.len() != 2 && l.len() != 3 {
@@ -1881,7 +1888,7 @@ impl Shell {
             }
         }
         let w = w.max(e.snap.min.0).min(e.snap.max.0).max(0);
-        let h = h.max(e.snap.min.1).min(e.snap.max.1).max(0);
+        let h = h.max(e.snap.min.1).min(e.snap.max.1).min(e.snap.max_height.resolve(avail.1, i32::MAX)).max(0);
         (w, h)
     }
 
@@ -1964,6 +1971,10 @@ impl Shell {
         }
         let pad = Self::content_pad(e);
         let pad_main = if horizontal { pad[1] + pad[3] } else { pad[0] + pad[2] };
+        // What scrolls gives way before what doesn't.
+        if !horizontal && self.scrolls(e) {
+            return pad_main.max(floor).min(full);
+        }
         let mins = kids.iter().map(|&c| self.min_main(c, horizontal, avail, fonts, depth + 1));
         let inner = match &e.snap.flow {
             Some(f) if f.horizontal == horizontal => mins.sum::<i32>() + f.gap * (kids.len() as i32 - 1),
@@ -1990,7 +2001,7 @@ impl Shell {
     }
 
     fn scrolls(&self, e: &Elem) -> bool {
-        self.in_window && e.snap.scroll && e.snap.flow.as_ref().is_some_and(|f| !f.horizontal)
+        e.snap.scroll && e.snap.flow.as_ref().is_some_and(|f| !f.horizontal)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2200,6 +2211,10 @@ impl Shell {
         for (id, e) in self.elems.iter_mut() {
             // Elements not placed (hidden, or under a hidden parent) get an empty box.
             let (r, c) = placed.get(id).copied().unwrap_or((IRect::EMPTY, EVERYWHERE));
+            // A menu that's shown again starts at its top.
+            if r.is_empty() && !self.in_window {
+                e.scrolled.set(0);
+            }
             if r != e.rect || c != e.clip {
                 moved = true;
                 e.rect = r;
@@ -2437,7 +2452,7 @@ impl Shell {
     /// transitions. Returns true if the shell took the press (so it must not
     /// reach the windows underneath). Allocation-free.
     pub fn pointer(&mut self, x: i32, y: i32, down_edge: bool, up_edge: bool) -> bool {
-        if self.in_window && self.bar_pointer(x, y, down_edge, up_edge) {
+        if self.bar_pointer(x, y, down_edge, up_edge) {
             return true;
         }
         let hit = self.hit(x, y);
@@ -3545,6 +3560,7 @@ impl Shell {
         for id in order {
             self.paint_one(id, c, cache, fonts, glyphs, fonts_ver);
         }
+        self.paint_scroll_bars(c, cache);
         self.paint_focus_ring(c, cache);
     }
 
@@ -3577,6 +3593,12 @@ impl Shell {
             h.u32(e.snap.rotation as u32);
             h.u32(e.rect.x as u32);
             h.u32(e.rect.y as u32);
+            // Its scroll bar.
+            if self.scrolls(e) {
+                h.u32(e.scrolled.get() as u32);
+                h.u32(e.scroll_max.get() as u32);
+                h.u32(self.bar_held.is_some_and(|b| b.0 == e.id) as u32);
+            }
             let r = Self::draw_bounds(e);
             // A field's text and a canvas's picture aren't compared: drawn
             // again each time.

@@ -12,7 +12,7 @@
 //! What the scripts read:
 //!   page       the page shown; `event show_page` when it changes
 //!   now        every value shown, as an object of texts and true/false
-//!   lists      { themes, accents, displays, volumes, apps, online, methods,
+//!   lists      { themes, accents, displays, volumes, programs, apps, online, methods,
 //!              accounts, choices, bt_paired, bt_near }; `event lists_changed` when one does, or
 //!              something else a page is laid out by (LAID_OUT_BY)
 //!   narrow     the window is too narrow for a name and its control side by
@@ -226,8 +226,10 @@ struct Settings {
     typed: BTreeMap<String, String>,
     read_ms: u64,
     slow_ms: u64,
-    /// An account whose Delete was pressed once.
+    /// An account whose Delete was pressed once, or a program whose Remove was.
     deleting: String,
+    /// The registry as the Apps page last read it (registry::changed_at).
+    registry_at: u64,
 }
 
 impl Settings {
@@ -242,6 +244,7 @@ impl Settings {
             read_ms: 0,
             slow_ms: 0,
             deleting: String::new(),
+            registry_at: 0,
         }
     }
 
@@ -290,7 +293,10 @@ impl Settings {
             "time" => self.read_time(),
             "apps" => {
                 self.say("browser", crate::sys::browser::summary());
-                if slow {
+                // An uninstaller has done its work: seen within a second.
+                let at = crate::nt::registry::changed_at();
+                if slow || at != self.registry_at {
+                    self.registry_at = at;
                     self.read_apps();
                 }
             }
@@ -450,6 +456,14 @@ impl Settings {
             ])
         }).collect();
         self.list("apps", rows);
+        let rows = crate::userland::programs::installed().into_iter().map(|p| object(alloc::vec![
+            ("can", text(p.can())),
+            ("sure", VValue::Boolean(p.id == self.deleting)),
+            ("name", text(p.name)),
+            ("about", text(p.about)),
+            ("id", text(p.id)),
+        ])).collect();
+        self.list("programs", rows);
         // Who may go online.
         self.put("online_asks", VValue::Boolean(crate::net::online::asks()));
         let rows = crate::net::online::programs().into_iter().map(|k| object(alloc::vec![
@@ -777,6 +791,15 @@ impl Settings {
 
             // Apps, disks, the system.
             "browser" => { call("browser_dialog", &[]); }
+            // Asked for twice: some uninstallers don't ask.
+            "program_remove" => {
+                if self.deleting == name {
+                    self.deleting.clear();
+                    crate::userland::programs::remove(&name);
+                } else {
+                    self.deleting = name;
+                }
+            }
             "app_reset" => { call("default_app_reset", &[value]); }
             "online_asks" => crate::net::online::set_asks(!crate::net::online::asks()),
             "online_allow" => crate::net::online::set(&name, Some(true)),
@@ -821,7 +844,7 @@ impl Settings {
                 return;
             }
         }
-        if what != "account_delete" {
+        if !matches!(what, "account_delete" | "program_remove") {
             self.deleting.clear();
         }
         self.again(win, true);

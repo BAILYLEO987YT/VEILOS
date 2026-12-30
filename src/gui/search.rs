@@ -4,8 +4,10 @@
 //!
 //! What it finds, in this order:
 //! - Apps: the built-in ones (by name, and by the names they go by on
-//!   Windows: "explorer", "notepad", "cmd"), and the programs (.exe) in the
-//!   files below.
+//!   Windows: "explorer", "notepad", "cmd"), and the installed programs
+//!   (userland::programs), by name. After them, other programs (.exe) in the
+//!   files below, by path. Not uninstallers: Settings, Apps removes
+//!   programs.
 //! - Settings: the Settings panel and what's reached elsewhere (password,
 //!   volume, network, notifications, lock, sign out, the mode).
 //! - Files and folders: the signed-in user's home and the system disk, as
@@ -113,6 +115,7 @@ const SETTINGS: &[(Setting, &str, &str, &str)] = &[
     (Setting::Panel("system"), "Power mode", "Efficient, Balanced or Performance", "power mode battery saver efficient balanced performance speed heat fan energy"),
     (Setting::Panel("storage"), "Storage", "Disks and free space", "storage disk drive space free volume"),
     (Setting::Panel("apps"), "Default apps", "What opens each kind of file", "default apps programs open with file types associations"),
+    (Setting::Panel("apps"), "Installed programs", "See and remove them", "installed programs apps uninstall remove delete add software"),
     (Setting::Panel("admin"), "Accounts and policies", "Other accounts, guest, sign-in rules (admins)", "accounts users policy guest backoff"),
     (Setting::Password, "Change your password", "In the Terminal (PASSWD)", "password passwd change sign-in security"),
     (Setting::Volume, "Volume", "Sound level and mute", "volume sound audio mute speakers"),
@@ -152,6 +155,8 @@ const BOX_H: i32 = 40;
 const ROW_H: i32 = 34;
 const HEAD_H: i32 = 22;
 const MAX_HITS: usize = 12;
+/// Programs found only as files, at most.
+const MAX_LOOSE: usize = 4;
 const INDEX_MAX: usize = 6000;
 const INDEX_DEPTH: usize = 6;
 const INDEX_FRESH_MS: u64 = 30_000;
@@ -206,8 +211,8 @@ fn refresh_index() {
     use crate::security::access::{user_may_quiet, Op};
     let mut entries: Vec<(String, String, bool)> = Vec::new();
     // Home first (what the user has most), then the rest of the disk.
-    // The Start menus first of all: installed programs' shortcuts, deeper
-    // down than the rest is read.
+    // The Start menus first of all: what installers put there, deeper down
+    // than the rest is read.
     let mut queue: Vec<(String, usize)> = crate::gui::shortcuts::start_menu_folders(&home).into_iter().map(|d| (d, INDEX_DEPTH - 3)).collect();
     queue.extend([(home.clone(), 0), (String::from("/"), 0)]);
     let mut seen: Vec<String> = Vec::new();
@@ -238,6 +243,11 @@ fn refresh_index() {
     }
     crate::serial_println!("[SEARCH] {} files and folders read in {} ms", entries.len(), crate::arch::time::now_ms().saturating_sub(now));
     *INDEX.lock() = Some(Index { built_ms: now, home, entries });
+}
+
+/// Programs came or went: the files are read again when Search next opens.
+pub fn files_changed() {
+    *INDEX.lock() = None;
 }
 
 // -----| matching |-----
@@ -293,7 +303,17 @@ fn find(query: &str) -> Vec<Hit> {
             hits.push(Hit { group: Group::Settings, title: String::from(title), detail: String::from(detail), action: Action::Setting(setting), score: s });
         }
     }
+    // Programs that are only files: after everything that goes by a name.
+    let mut loose: Vec<Hit> = Vec::new();
     if !q.is_empty() {
+        let programs = crate::userland::programs::list();
+        for p in &programs {
+            let s = score(&p.title, &q);
+            if s > 0 {
+                hits.push(Hit { group: Group::Apps, title: p.title.clone(), detail: String::from("App"), action: Action::Open(p.path.clone()), score: s });
+            }
+        }
+        let known = |path: &str| programs.iter().any(|p| p.path.eq_ignore_ascii_case(path) || p.program.eq_ignore_ascii_case(path));
         if let Some(index) = INDEX.lock().as_ref() {
             for (name, path, is_dir) in &index.entries {
                 let name = crate::gui::shortcuts::shown_name(name, *is_dir);
@@ -303,15 +323,18 @@ fn find(query: &str) -> Vec<Hit> {
                 }
                 let lower = name.to_ascii_lowercase();
                 let program = !is_dir && (lower.ends_with(".exe") || lower.ends_with(".com"));
-                // A shortcut an installer put in the Start menu is an app.
-                let in_start = !is_dir && name.len() < path.len() && crate::gui::shortcuts::is_shortcut(path) && path.contains("/Start Menu/");
-                let (group, detail) = if in_start {
-                    (Group::Apps, String::from("App"))
-                } else if program {
-                    (Group::Apps, format!("Program: {}", path))
-                } else {
-                    (Group::Files, String::from(path.as_str()))
-                };
+                if !is_dir && known(path) {
+                    continue;
+                }
+                if (program || crate::gui::shortcuts::is_shortcut(path)) && crate::userland::uninstall_line::is_uninstaller(name) {
+                    continue;
+                }
+                if program {
+                    let detail = format!("Program: {}", path);
+                    loose.push(Hit { group: Group::Apps, title: String::from(name), detail, action: Action::Open(path.clone()), score: s });
+                    continue;
+                }
+                let (group, detail) = (Group::Files, String::from(path.as_str()));
                 let title = if *is_dir { format!("{}/", name) } else { String::from(name) };
                 hits.push(Hit { group, title, detail, action: Action::Open(path.clone()), score: s });
             }
@@ -323,7 +346,12 @@ fn find(query: &str) -> Vec<Hit> {
         }
     }
     // By group, then how well, then shorter names first.
-    hits.sort_by(|a, b| a.group.cmp(&b.group).then(b.score.cmp(&a.score)).then(a.title.len().cmp(&b.title.len())));
+    let by_score = |a: &Hit, b: &Hit| b.score.cmp(&a.score).then(a.title.len().cmp(&b.title.len()));
+    hits.sort_by(|a, b| a.group.cmp(&b.group).then(by_score(a, b)));
+    loose.sort_by(by_score);
+    loose.truncate(MAX_LOOSE);
+    let named = hits.iter().take_while(|h| h.group == Group::Apps).count();
+    hits.splice(named..named, loose);
     // A few files at most, so the other groups show.
     let mut files = 0;
     hits.retain(|h| {
