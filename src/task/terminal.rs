@@ -2305,7 +2305,23 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             }
         }
         "CPU" => {
-            // Speed, idle state and temperatures (arch/cpupower.rs).
+            // Speed, idle state and temperatures (arch/cpupower.rs), power
+            // (arch/meter.rs). CPU MODE <name>: the power mode.
+            use crate::arch::powermode::{self, Mode};
+            if parts.get(1).copied() == Some("MODE") {
+                match parts.get(2).map(|n| Mode::named(n)) {
+                    None => {}
+                    Some(Some(m)) => {
+                        if let Err(e) = powermode::set(m) {
+                            history.push(alloc::format!("  {}", e));
+                        }
+                    }
+                    Some(None) => history.push(String::from("  CPU MODE EFFICIENT, BALANCED or PERFORMANCE")),
+                }
+                history.push(alloc::format!("  Power mode {}: {}", powermode::mode().name(), powermode::describe()));
+                return;
+            }
+            history.push(alloc::format!("  power mode {} (CPU MODE changes it)", powermode::mode().name()));
             for part in crate::arch::cpupower::summary().split("; ") {
                 history.push(alloc::format!("  {}", part));
             }
@@ -2313,8 +2329,10 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 Some(t) => history.push(alloc::format!("  Package {} C", t)),
                 None => history.push(String::from("  No temperature sensor")),
             }
-            for (cpu, t, mhz, busy) in crate::arch::cpupower::cores() {
-                history.push(alloc::format!("  CPU {}: {} C, {}% busy, {} MHz while running", cpu, t, busy, mhz));
+            history.extend(crate::arch::meter::report().into_iter().map(|l| alloc::format!("  {}", l)));
+            for (cpu, t, mhz, busy, deep) in crate::arch::cpupower::cores() {
+                let deep = deep.map(|d| alloc::format!(", {}% in deep sleep", d)).unwrap_or_default();
+                history.push(alloc::format!("  CPU {}: {} C, {}% busy{}, {} MHz while running", cpu, t, busy, deep, mhz));
             }
         }
         "WORKERS" => {

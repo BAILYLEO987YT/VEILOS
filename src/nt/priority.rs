@@ -18,17 +18,70 @@ use crate::sched::process::Process;
 /// negative.
 const TIME_CRITICAL: i32 = 15;
 
+/// Whether a program said that a thread or a process may run slowly to save
+/// power (Windows' power throttling): 0, it didn't say; 1, it may; 2, it may
+/// not.
+pub struct Speed(AtomicU8);
+
+impl Speed {
+    pub const fn new() -> Self {
+        Speed(AtomicU8::new(0))
+    }
+
+    fn said(&self) -> Option<bool> {
+        match self.0.load(Ordering::Relaxed) {
+            0 => None,
+            v => Some(v == 1),
+        }
+    }
+
+    /// What NtSetInformationThread and -Process are given (nt_abi::priority):
+    /// of `known`, which bits it says something about, and those that are on.
+    fn set(&self, info: u64, length: u32, known: u32) -> NtStatus {
+        if length != 12 {
+            return status::INFO_LENGTH_MISMATCH;
+        }
+        if !ptr_ok(info, 12) {
+            return status::ACCESS_VIOLATION;
+        }
+        let [version, control, state] = unsafe { core::ptr::read_unaligned(info as *const [u32; 3]) };
+        if version != priority::THROTTLING_VERSION || control & !known != 0 || state & !control != 0 {
+            return status::INVALID_PARAMETER;
+        }
+        let said = match (control & priority::THROTTLE_SPEED != 0, state & priority::THROTTLE_SPEED != 0) {
+            (false, _) => 0,
+            (true, true) => 1,
+            (true, false) => 2,
+        };
+        self.0.store(said, Ordering::Relaxed);
+        status::SUCCESS
+    }
+}
+
+/// A thread at this level or below can run slowly, unless its program says
+/// otherwise: the below-normal class's, and THREAD_PRIORITY_LOWEST's.
+const GENTLE_LEVEL: u8 = 6;
+
+/// Whether `thread`'s work can be done slowly to save power
+/// (arch/powermode.rs): what it said, else its process, else by its priority.
+/// Never while it plays sound.
+fn gentle(process: &Process, thread: &ThreadObj) -> bool {
+    let playing = thread.priority.media.load(Ordering::Relaxed) != 0;
+    !playing && thread.priority.speed.said().or(process.speed.said()).unwrap_or_else(|| level(process, thread) <= GENTLE_LEVEL)
+}
+
 /// What a thread asked for.
 pub struct Priority {
     /// Within its process's class: -2 to 2, or one of the ends.
     within: AtomicI32,
     /// The level it has for playing sound, instead (0: none).
     media: AtomicU8,
+    speed: Speed,
 }
 
 impl Priority {
     pub const fn new() -> Self {
-        Priority { within: AtomicI32::new(0), media: AtomicU8::new(0) }
+        Priority { within: AtomicI32::new(0), media: AtomicU8::new(0), speed: Speed::new() }
     }
 
     /// What NtQueryInformationThread gives as its BasePriority: the ends are
@@ -66,7 +119,7 @@ pub fn level(process: &Process, thread: &ThreadObj) -> u8 {
 /// Have the scheduler go by what `thread` asked for (nothing, if it hasn't
 /// started: starting it does this too).
 pub fn apply(process: &Process, thread: &ThreadObj) {
-    kthread::set_level(thread.kthread.load(Ordering::Acquire), level(process, thread));
+    kthread::set_level(thread.kthread.load(Ordering::Acquire), level(process, thread), gentle(process, thread));
 }
 
 /// A new process's class, by its creation flags and its parent's: normal,
@@ -92,8 +145,15 @@ pub fn set_thread(proc: &Arc<Process>, h: u64, class: u32, info: u64, length: u3
     if class == nt_abi::token::THREAD_IMPERSONATION {
         return if length == 8 { crate::security::token::impersonate(proc, &t, info) } else { status::INFO_LENGTH_MISMATCH };
     }
+    if class == priority::THREAD_POWER_THROTTLING {
+        let s = t.priority.speed.set(info, length, priority::THROTTLE_SPEED);
+        if s == status::SUCCESS {
+            apply_to(proc, &t);
+        }
+        return s;
+    }
     if !matches!(class, priority::THREAD_BASE_PRIORITY | priority::THREAD_MEDIA) {
-        // Hints (power throttling, memory and I/O priorities) and names, which
+        // Hints (memory and I/O priorities) and names, which
         // nothing here goes by: taken, and said once each.
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_or(1 << (class & 63), Ordering::Relaxed) & 1 << (class & 63) == 0 {
@@ -123,11 +183,16 @@ pub fn set_thread(proc: &Arc<Process>, h: u64, class: u32, info: u64, length: u3
         };
         t.priority.within.store(within, Ordering::Relaxed);
     }
+    apply_to(proc, &t);
+    status::SUCCESS
+}
+
+/// `apply` for a thread of `proc`, or of another process.
+fn apply_to(proc: &Arc<Process>, t: &ThreadObj) {
     let owner = if t.pid == proc.pid { Some(proc.clone()) } else { crate::sched::process::PROCESSOR.lock().find(t.pid) };
     if let Some(owner) = owner {
-        apply(&owner, &t);
+        apply(&owner, t);
     }
-    status::SUCCESS
 }
 
 /// NtSetInformationProcess(handle, ProcessPriorityClass, info*, length): a
@@ -149,6 +214,13 @@ pub fn set_process(proc: &Arc<Process>, h: u64, class: u32, info: u64, length: u
         let [which, flags] = unsafe { core::ptr::read_unaligned(info as *const [u32; 2]) };
         return crate::security::mitigation::set(&p, which as usize, flags).err().unwrap_or(status::SUCCESS);
     }
+    if class == priority::PROCESS_POWER_THROTTLING {
+        let s = p.speed.set(info, length, priority::THROTTLE_SPEED | priority::THROTTLE_TIMER);
+        if s == status::SUCCESS {
+            apply_all(&p);
+        }
+        return s;
+    }
     if class != priority::PROCESS_PRIORITY_CLASS {
         // As for threads: hints (error mode, memory and I/O priority).
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -168,9 +240,13 @@ pub fn set_process(proc: &Arc<Process>, h: u64, class: u32, info: u64, length: u
         return status::INVALID_PARAMETER;
     }
     p.priority_class.store(without_privilege(wanted), Ordering::Relaxed);
+    apply_all(&p);
+    status::SUCCESS
+}
+
+fn apply_all(p: &Process) {
     let threads = p.threads.lock().clone();
     for t in threads {
-        apply(&p, &t);
+        apply(p, &t);
     }
-    status::SUCCESS
 }

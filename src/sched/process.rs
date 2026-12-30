@@ -99,6 +99,8 @@ pub struct Process {
     pub placed_cpus: core::sync::atomic::AtomicU64,
     /// Its priority class (nt_abi::priority, nt/priority.rs).
     pub priority_class: core::sync::atomic::AtomicU8,
+    /// Whether it asked to run slowly, to save power (nt/priority.rs).
+    pub speed: crate::nt::priority::Speed,
     /// kernel32's CtrlRoutine: where a console control event (Ctrl+C,
     /// Ctrl+Break) starts a thread in this process, as on Windows.
     pub ctrl_routine: core::sync::atomic::AtomicU64,
@@ -210,6 +212,7 @@ impl Process {
             thread_entry: core::sync::atomic::AtomicU64::new(0),
             placed_cpus: core::sync::atomic::AtomicU64::new(0),
             priority_class: core::sync::atomic::AtomicU8::new(nt_abi::priority::NORMAL),
+            speed: crate::nt::priority::Speed::new(),
             ctrl_routine: core::sync::atomic::AtomicU64::new(0),
             console_now: Mutex::new(None),
             threads: Mutex::new(alloc::vec::Vec::new()),
@@ -332,6 +335,7 @@ impl ProcessManager {
             thread_entry: core::sync::atomic::AtomicU64::new(0),
             placed_cpus: core::sync::atomic::AtomicU64::new(0),
             priority_class: core::sync::atomic::AtomicU8::new(nt_abi::priority::NORMAL),
+            speed: crate::nt::priority::Speed::new(),
             ctrl_routine: core::sync::atomic::AtomicU64::new(0),
             console_now: Mutex::new(None),
             threads: Mutex::new(alloc::vec::Vec::new()),

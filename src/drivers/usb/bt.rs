@@ -1350,6 +1350,11 @@ impl Adapter {
 
 /// Give the CPU up for about `ms` (sleeping when nothing else wants it).
 fn sleep_ms(ms: u64) {
+    // Blocked, so that its CPU can stop its tick and sleep deeply meanwhile.
+    if crate::sched::kthread::current_id() != 0 {
+        crate::sched::kthread::sleep_for(ms);
+        return;
+    }
     let end = crate::arch::time::now_ms() + ms;
     while crate::arch::time::now_ms() < end {
         if !crate::sched::kthread::idle_yield() {

@@ -73,7 +73,7 @@ const NARROW: i32 = 620;
 /// is made again. (Not what changes by itself while something is typed.)
 const LAID_OUT_BY: &[&str] = &[
     "admin", "confirmed", "wifi", "dhcp", "dns_auto", "many_displays", "scales", "sound", "text_sizes", "my_lock_own", "update_next",
-    "update_back",
+    "update_back", "power",
 ];
 const SECOND: u64 = 1000;
 const SLOW: u64 = 10 * SECOND;
@@ -489,6 +489,9 @@ impl Settings {
         for k in ["version", "processor", "memory", "uptime"] {
             self.put(k, field(&a, k));
         }
+        use crate::arch::powermode;
+        self.say("power", powermode::mode().name());
+        self.say("power_help", powermode::describe());
         self.put("performance", VValue::Boolean(string(&call("mode", &[])) == "Performance"));
         let (say, next) = crate::sys::update::summary();
         self.say("update", say);
@@ -750,6 +753,11 @@ impl Settings {
             "app_reset" => { call("default_app_reset", &[value]); }
             "install" => shell::open_app("installer"),
             "mode" => { call("mode_switch", &[]); }
+            "power" => {
+                if let Some(m) = crate::arch::powermode::Mode::named(&name) {
+                    told("Power", crate::arch::powermode::set(m));
+                }
+            }
             "safe_mode" => { call("restart", &[text("safe")]); }
             "update" => match crate::sys::update::summary().1 {
                 "restart" => { call("restart", &[]); }

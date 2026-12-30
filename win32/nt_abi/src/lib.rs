@@ -826,6 +826,16 @@ pub mod priority {
     /// ProcessPriorityClass, for setting and asking: two bytes, the second
     /// one of the classes below.
     pub const PROCESS_PRIORITY_CLASS: u32 = 18;
+    /// ThreadPowerThrottlingState and ProcessPowerThrottlingState: three u32,
+    /// a version (1), which of the bits below it says something about, and
+    /// those that are on.
+    pub const THREAD_POWER_THROTTLING: u32 = 49;
+    pub const PROCESS_POWER_THROTTLING: u32 = 77;
+    pub const THROTTLING_VERSION: u32 = 1;
+    /// Run slowly, to save power ("EcoQoS").
+    pub const THROTTLE_SPEED: u32 = 1;
+    /// A process's: its requests for a finer timer don't count.
+    pub const THROTTLE_TIMER: u32 = 4;
     pub const IDLE: u8 = 1;
     pub const NORMAL: u8 = 2;
     pub const HIGH: u8 = 3;

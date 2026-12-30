@@ -137,6 +137,8 @@ pub async fn watch_task() {
     let mut turning_off: Option<Off> = None;
     loop {
         crate::arch::interrupts::SleepFuture::new(EVERY_MS).await;
+        crate::arch::meter::tick();
+        crate::arch::powermode::on_battery(super::acpi::status().ac == Some(false));
         let mut now: Vec<(String, Reading, Limits)> = Vec::new();
         let cpu = crate::arch::cpupower::reading().or_else(|| {
             let a = amd.as_ref()?;

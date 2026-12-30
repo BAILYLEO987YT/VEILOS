@@ -541,6 +541,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::sys::crash::prepare();
     // The time zone kept (local time, and what Windows programs are told).
     crate::sys::timezone::load();
+    crate::arch::powermode::load();
     // The volume, mute and output kept (audio.rs).
     crate::drivers::audio::load_settings();
     // The network's settings kept: DHCP or an address given, DNS.
@@ -848,6 +849,8 @@ async fn gui_refresh_task() {
             crate::serial_println!("[POWER] power button pressed");
             crate::gui::session_end::request(crate::gui::session_end::Action::Shutdown);
         }
+        // A power mode chosen in the battery's flyout.
+        crate::gui::flyout::work();
         // The lid closed: locked, with the light off (acpi.rs).
         if crate::sys::acpi::take_lid_closed() {
             crate::gui::desktop::lock_desktop();

@@ -656,6 +656,15 @@ function page_system() {
         }
     }
 
+    c = card("Power");
+    part(c);
+    var w: element_ref = add element.column(Pad, parent: c);
+    var modes: element_ref = add element.row(Row, parent: w);
+    for m in ["Efficient", "Balanced", "Performance"] {
+        add element.button(Chip, parent: modes, label: m, chosen: now[power] == m, act: "power", arg: m);
+    }
+    add element.label(HelpOf, parent: w, key: "power_help");
+
     c = card("How it runs");
     var m = setting(c, "Performance Mode", "Faster, with fewer checks between programs. Off is Security Mode.");
     switch(m, "performance", "mode", "");

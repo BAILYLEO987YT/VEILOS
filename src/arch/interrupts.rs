@@ -900,9 +900,17 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
 
 // Catches privilege violations (like executing data or invalid segments)
 pub(crate) extern "x86-interrupt" fn general_protection_fault_handler(
-    stack_frame: InterruptStackFrame, error_code: u64)
+    mut stack_frame: InterruptStackFrame, error_code: u64)
 {
     let in_user_mode = (stack_frame.code_segment & 0x3) == 3;
+    // A register this processor doesn't have (arch/meter.rs): said to whoever
+    // asked for it.
+    if !in_user_mode {
+        if let Some(fixup) = crate::arch::meter::fixup_for(stack_frame.instruction_pointer.as_u64()) {
+            unsafe { stack_frame.as_mut().update(|f| f.instruction_pointer = x86_64::VirtAddr::new(fixup)) };
+            return;
+        }
+    }
     let recoverable = in_user_mode || crate::exec::loader::has_exec_context();
 
     crate::serial_println!("EXCEPTION: GENERAL PROTECTION FAULT");

@@ -13,6 +13,7 @@
 //!   browser_dialog()           "Get a browser": what there is, and a newer version
 //!   update_step(what)          online updates: "check", "download", "install", "cancel",
 //!                              "test-on", "test-off" (test builds), "back" (to the build before one)
+//!   power_mode_next()          the next power mode (Efficient, Balanced, Performance)
 //!   default_apps()             [{ ext, app }] the user's choices
 //!   default_app_reset(ext)     forget one: what opens it otherwise does again
 //!   default_app_text(ext)      what opens .ext without a choice
@@ -29,7 +30,7 @@
 //! DISPLAY_CONFIRM (seconds until an unkept change is undone; 0: none) are
 //! kept current by the kernel (`display_globals`), as are UPDATE_1 to
 //! UPDATE_3 (what online updates have to say, in lines) and UPDATE_NEXT (what the button does next),
-//! UPDATE_TEST (test builds are on) and UPDATE_BACK (the build that can be gone
+//! POWER_MODE (arch/powermode.rs), UPDATE_TEST (test builds are on) and UPDATE_BACK (the build that can be gone
 //! back to, or "").
 
 use alloc::collections::BTreeMap;
@@ -182,6 +183,13 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             crate::userland::apps::toggle_policy_mode();
             Ok(VValue::Boolean(mode() != before))
         }
+        "power_mode_next" => {
+            use crate::arch::powermode::{mode, set, MODES};
+            Ok(match set(MODES[(mode() as usize + 1) % MODES.len()]) {
+                Ok(()) => VValue::Boolean(true),
+                Err(e) => warn("Power", e),
+            })
+        }
         "about" => Ok(about()),
         "storage" => Ok(storage()),
         "update_step" => one_str("update_step").map(|what| match crate::sys::update::step(&what) {
@@ -321,6 +329,7 @@ pub fn display_globals(eng: &mut crate::vsh::vscript::VScriptEngine, now_ms: u64
     // Asked for already: the button is Restart now.
     let back = if next == "restart" { None } else { crate::sys::update::previous() };
     eng.set_global("UPDATE_BACK", VValue::String(back.unwrap_or_default()));
+    eng.set_global("POWER_MODE", s(crate::arch::powermode::mode().name()));
     eng.set_global("BROWSER_LABEL", s(crate::sys::browser::label()));
     let mut lines = lines_of(&crate::sys::browser::summary(), 62).into_iter();
     for name in ["BROWSER_1", "BROWSER_2"] {

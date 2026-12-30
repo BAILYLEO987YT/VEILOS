@@ -6,7 +6,7 @@
 //!   gateway, and the adapters. On a PC with a Wi-Fi card, the networks
 //!   around too, to join one (gui/wifi_panel.rs).
 //! - Battery (its percentage, on a laptop): the charge, the time left, the
-//!   charger, and a slider for the screen's brightness.
+//!   charger, a slider for the screen's brightness, and the power modes.
 //!
 //! (The clock opens the notification centre, with the calendar.)
 //!
@@ -20,6 +20,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
+use crate::arch::powermode::{self, mode, MODES};
 use crate::gfx::graphics::Color;
 use crate::gui::desktop::work_area;
 use crate::gui::gui_toolkit::{Rect, Renderer, ACTIVE_THEME};
@@ -47,6 +48,19 @@ const BATTERY_W: u32 = 320;
 const BATTERY_H: u32 = 150;
 /// A step of the wheel or an arrow key.
 const STEP: i32 = 2;
+
+/// The power mode a press asked for, plus 1: set where files can be written.
+static WANTED_MODE: AtomicU8 = AtomicU8::new(0);
+
+/// From the GUI task: do what a press asked for.
+pub fn work() {
+    let wanted = WANTED_MODE.swap(0, Ordering::AcqRel) as usize;
+    if let Some(&m) = wanted.checked_sub(1).and_then(|i| MODES.get(i)) {
+        if let Err(e) = powermode::set(m) {
+            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Power", e);
+        }
+    }
+}
 
 fn now_ms() -> u64 {
     crate::arch::interrupts::TICKS.load(Ordering::Relaxed)
@@ -97,7 +111,7 @@ fn rect(f: Flyout) -> Rect {
         Flyout::Volume => (VOLUME_W, VOLUME_H),
         Flyout::Network if crate::drivers::net::wifi::present() => (crate::gui::wifi_panel::W, crate::gui::wifi_panel::H),
         Flyout::Network => (NETWORK_W, NETWORK_H),
-        Flyout::Battery => (BATTERY_W, BATTERY_H),
+        Flyout::Battery => (BATTERY_W, battery_h()),
     };
     // Over the tray: the main display's bottom right.
     let (mx, mw, _) = crate::gui::desktop::main_display();
@@ -121,6 +135,18 @@ fn output_parts(r: Rect) -> (Rect, Rect) {
     let test = Rect::new(r.x + r.w as i32 - 14 - 64, r.y + 104, 64, 26);
     let output = Rect::new(r.x + 14 + 56, r.y + 104, (test.x - 8 - (r.x + 14 + 56)) as u32, 26);
     (output, test)
+}
+
+/// How tall the battery flyout is: with a row for the power modes where the
+/// processor goes by them.
+fn battery_h() -> u32 {
+    BATTERY_H + if crate::arch::cpupower::takes_hints() { 44 } else { 0 }
+}
+
+/// The battery flyout's power modes: a button each.
+fn power_buttons(r: Rect) -> [Rect; 3] {
+    let w = (r.w as i32 - 28 - 12) / 3;
+    [0, 1, 2].map(|i| Rect::new(r.x + 14 + i * (w + 6), r.y + 148, w as u32, 28))
 }
 
 /// The battery flyout's brightness slider.
@@ -177,6 +203,10 @@ pub fn pointer_press(x: i32, y: i32) -> bool {
         if Rect::new(track.x - 8, track.y - 10, track.w + 16, track.h + 20).contains(x, y) {
             set_brightness(volume_at(track, x) as i32);
             DRAGGING.store(true, Ordering::Relaxed);
+        } else if crate::arch::cpupower::takes_hints() {
+            if let Some(i) = power_buttons(r).iter().position(|b| b.contains(x, y)) {
+                WANTED_MODE.store(i as u8 + 1, Ordering::Release);
+            }
         }
     } else if crate::drivers::net::wifi::present() {
         crate::gui::wifi_panel::press(r, x, y);
@@ -296,6 +326,14 @@ fn paint_battery(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette
     r.fill_rect(Rect::new(track.x, track.y, filled, track.h), p.accent);
     r.fill_rect(Rect::new(track.x + filled as i32 - 5, track.y - 5, 10, track.h + 10), p.text_primary);
     r.draw_text(&format!("{}", v), track.x + track.w as i32 + 14, track.y + 2, p.text_primary);
+    if crate::arch::cpupower::takes_hints() {
+        for (b, m) in power_buttons(b).into_iter().zip(MODES) {
+            let on = m == mode();
+            r.fill_rect(b, if on { p.accent } else { p.surface });
+            r.stroke_rect(b, p.border);
+            r.draw_text(m.name(), b.x + (b.w as i32 - r.text_width(m.name())) / 2, b.y + 10, p.text_primary);
+        }
+    }
 }
 
 fn paint_volume(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette) {

@@ -277,6 +277,8 @@ struct Thread {
     cycles: u64,
     /// Its priority: 1 to `TOP_LEVEL`.
     level: u8,
+    /// Its work can be done slowly, to save power (arch/powermode.rs).
+    gentle: bool,
     /// While Ready: the TICKS it became so at.
     ready_at: u64,
     /// It may be moved to another CPU...
@@ -424,6 +426,7 @@ impl CpuThreads {
                 nt_override: 0,
                 cycles: 0,
                 level: NORMAL_LEVEL,
+                gentle: false,
                 ready_at: 0,
                 movable: false,
                 at_rest: false,
@@ -932,6 +935,7 @@ unsafe fn reschedule_until(cpu: usize, becomes: State, idle: bool, wake_at: u64)
             crate::arch::gdt::set_rsp0(cpu, krsp);
             crate::arch::smp::set_syscall_stack(cpu, krsp);
         }
+        crate::arch::cpupower::running(cpu, ct.threads[next].gentle);
         let program = ct.threads[next].id != 0;
         let to_take = if program { first_to_take(&ct, next) } else { u64::MAX };
         (
@@ -1129,6 +1133,7 @@ fn spawn_for(cpu: usize, name: &'static str, cr3: u64, pid: u32, stack_size: usi
         nt_override: 0,
         cycles: 0,
         level: NORMAL_LEVEL,
+        gentle: false,
         ready_at: now_ms(),
         movable: false,
         at_rest: false,
@@ -1212,6 +1217,15 @@ pub fn idle_yield() -> bool {
     let switched = without_interrupts(|| unsafe { reschedule(cpu, State::Ready, true) });
     reap(cpu);
     switched
+}
+
+/// Sleep for `ms`, whatever wakes come. Not for a CPU's boot thread (id 0),
+/// which is what runs when nothing else can.
+pub fn sleep_for(ms: u64) {
+    let until = now_ms() + ms;
+    while now_ms() < until && !kill_pending() {
+        block(Some(until));
+    }
 }
 
 /// Forget a wake that came before the running thread got ready to wait:
@@ -1750,14 +1764,16 @@ fn kill_where(which: impl Fn(&Thread) -> bool) {
     }
 }
 
-/// Give thread `id` (any CPU) the priority `level`, from now on.
-pub fn set_level(id: u64, level: u8) {
+/// Give thread `id` (any CPU) the priority `level`, from now on, and say
+/// whether its work can be `gentle` (from its next turn on).
+pub fn set_level(id: u64, level: u8, gentle: bool) {
     if id == 0 {
         return;
     }
     on_every_cpu(|_, ct| {
         let i = ct.threads.iter().position(|t| t.id == id)?;
         ct.threads[i].level = level.clamp(1, TOP_LEVEL);
+        ct.threads[i].gentle = gentle;
         if i == ct.current {
             ct.slice_level = ct.threads[i].level;
         }

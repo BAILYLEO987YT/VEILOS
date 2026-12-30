@@ -5,9 +5,10 @@
 // Speed. On a CPU with hardware P-states (Intel Speed Shift, CPUID.06H:EAX[7],
 // Skylake on), `init_cpu` turns them on (IA32_PM_ENABLE) and lets the CPU
 // pick its own speed across the whole range IA32_HWP_CAPABILITIES gives,
-// from the lowest ratio to the highest turbo one, with the balanced energy
-// preference (0x80), as Windows' balanced plan does. Without it the
-// firmware's setting stays (no governor yet).
+// from the lowest ratio to the highest turbo one. How eager it is to speed up
+// is a hint for each CPU (the energy preference), which the scheduler changes
+// with what the CPU runs (`running`) and the power mode gives
+// (powermode.rs). Without it the firmware's setting stays (no governor yet).
 //
 // Idle. `idle` replaces `sti; hlt` where a CPU has nothing to run: with
 // MONITOR/MWAIT (CPUID.01H:ECX[3]) and an APIC timer that keeps running in
@@ -59,7 +60,13 @@ static LINE: Watched = Watched([0; WATCHED]);
 
 /// What the BSP found (the same on every CPU).
 static HWP: AtomicBool = AtomicBool::new(false);
-static HWP_REQUEST: AtomicU64 = AtomicU64::new(0);
+/// It takes an energy preference (CPUID.06H:EAX[10]).
+static PREFERENCE: AtomicBool = AtomicBool::new(false);
+/// Per CPU: its IA32_HWP_CAPABILITIES (0: not started), whether it runs work
+/// that can be gentle, and the IA32_HWP_REQUEST it was last given.
+static CAPABILITIES: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static GENTLE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+static REQUEST: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// MWAIT hint for idle, or u32::MAX for HLT.
 static MWAIT_HINT: AtomicU32 = AtomicU32::new(u32::MAX);
 static THERMAL: AtomicBool = AtomicBool::new(false);
@@ -81,6 +88,9 @@ static LAST_MPERF: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPU
 static LAST_TSC: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Percent of the time each CPU was running (not asleep), last half second.
 static CORE_BUSY: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+/// And its core was in deep sleep (C6 or deeper); u32::MAX: it doesn't say.
+static CORE_DEEP: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(u32::MAX) }; MAX_CPUS];
+static LAST_DEEP: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 fn cpuid(leaf: u32) -> core::arch::x86_64::CpuidResult {
     unsafe { core::arch::x86_64::__cpuid_count(leaf, 0) }
@@ -94,6 +104,25 @@ fn wrmsr(msr: u32, v: u64) {
     unsafe { Msr::new(msr).write(v) }
 }
 
+/// Give the processor its hint.
+fn hint(cpu: usize, wanted: u64) {
+    if cfg!(feature = "power-test") {
+        crate::serial_println!("[HINT] CPU {} {:#x}", cpu, wanted);
+    } else {
+        wrmsr(IA32_HWP_REQUEST, wanted);
+    }
+}
+
+/// The test's processor (Cargo.toml, power-test): 100 to 3400 MHz, 4000 with
+/// the turbo, as the test PC's.
+#[cfg(feature = "power-test")]
+fn made_up(cpu: usize) {
+    HWP.store(true, Ordering::Relaxed);
+    PREFERENCE.store(true, Ordering::Relaxed);
+    CAPABILITIES[cpu].store(0x010C_2228, Ordering::Relaxed);
+    tell(cpu);
+}
+
 fn is_intel() -> bool {
     let v = cpuid(0);
     (v.ebx, v.edx, v.ecx) == (0x756E_6547, 0x4965_6E69, 0x6C65_746E) // "GenuineIntel"
@@ -102,6 +131,8 @@ fn is_intel() -> bool {
 /// Every CPU, early (the BSP first, before the heap): find what the CPU
 /// offers, turn on hardware P-states. Allocates nothing.
 pub fn init_cpu(bsp: bool) {
+    #[cfg(feature = "power-test")]
+    made_up(if bsp { 0 } else { crate::arch::smp::cpu_index() });
     let max = cpuid(0).eax;
     if max < 6 || !is_intel() {
         return;
@@ -136,16 +167,55 @@ pub fn init_cpu(bsp: bool) {
     if pm & (1 << 7) != 0 {
         // Hardware P-states: once on, only a reset turns them off.
         wrmsr(IA32_PM_ENABLE, 1);
-        let caps = rdmsr(IA32_HWP_CAPABILITIES);
-        let (highest, lowest) = (caps & 0xFF, (caps >> 24) & 0xFF);
-        let epp = if pm & (1 << 10) != 0 { 0x80u64 } else { 0 };
-        let request = lowest | highest << 8 | epp << 24;
-        wrmsr(IA32_HWP_REQUEST, request);
         if bsp {
             HWP.store(true, Ordering::Relaxed);
-            HWP_REQUEST.store(request, Ordering::Relaxed);
+            PREFERENCE.store(pm & (1 << 10) != 0, Ordering::Relaxed);
+        }
+        let cpu = if bsp { 0 } else { crate::arch::smp::cpu_index() };
+        if cpu < MAX_CPUS {
+            CAPABILITIES[cpu].store(rdmsr(IA32_HWP_CAPABILITIES), Ordering::Relaxed);
+            // Waking from sleep, it has forgotten what it was told.
+            REQUEST[cpu].store(0, Ordering::Relaxed);
+            tell(cpu);
         }
     }
+}
+
+/// The IA32_HWP_REQUEST for a CPU with these capabilities: any speed from its
+/// lowest up to its highest, or without `turbo` the one it can keep up
+/// (guaranteed performance), and the energy preference.
+fn request(capabilities: u64, preference: u8, turbo: bool) -> u64 {
+    let (highest, guaranteed, lowest) = (capabilities & 0xFF, (capabilities >> 8) & 0xFF, (capabilities >> 24) & 0xFF);
+    let top = if turbo || !(lowest.max(1)..=highest).contains(&guaranteed) { highest } else { guaranteed };
+    lowest | top << 8 | (preference as u64) << 24
+}
+
+/// Give this CPU, `cpu`, the hint for what it runs, if that isn't what it has.
+/// Interrupts are off.
+fn tell(cpu: usize) {
+    let capabilities = CAPABILITIES[cpu].load(Ordering::Relaxed);
+    if capabilities == 0 {
+        return;
+    }
+    let (preference, turbo) = super::powermode::hint(GENTLE[cpu].load(Ordering::Relaxed));
+    let preference = if PREFERENCE.load(Ordering::Relaxed) { preference } else { 0 };
+    let wanted = request(capabilities, preference, turbo);
+    if REQUEST[cpu].swap(wanted, Ordering::Relaxed) != wanted {
+        hint(cpu, wanted);
+    }
+}
+
+/// From the scheduler, interrupts off: this CPU, `cpu`, goes on with a thread
+/// whose work can be `gentle`, or not.
+pub fn running(cpu: usize, gentle: bool) {
+    if cpu < MAX_CPUS && GENTLE[cpu].swap(gentle, Ordering::Relaxed) != gentle {
+        tell(cpu);
+    }
+}
+
+/// The processor picks its speed by the hints given here.
+pub fn takes_hints() -> bool {
+    HWP.load(Ordering::Relaxed) && PREFERENCE.load(Ordering::Relaxed)
 }
 
 /// The base (non-turbo) clock in MHz, from MSR_PLATFORM_INFO (0 if unknown).
@@ -157,7 +227,7 @@ pub fn base_mhz() -> u32 {
 pub fn summary() -> alloc::string::String {
     let hint = MWAIT_HINT.load(Ordering::Relaxed);
     let speed = if HWP.load(Ordering::Relaxed) {
-        let r = HWP_REQUEST.load(Ordering::Relaxed);
+        let r = REQUEST[0].load(Ordering::Relaxed);
         alloc::format!("hardware P-states {}-{} MHz, energy preference {:#x}", (r & 0xFF) * 100, ((r >> 8) & 0xFF) * 100, (r >> 24) & 0xFF)
     } else {
         alloc::string::String::from("speed left to the firmware (no hardware P-states)")
@@ -221,11 +291,16 @@ pub fn idle(soonest: Option<u64>) {
 
 /// This CPU's temperature, speed and how busy it was, at most twice a
 /// second: from its timer tick, so a CPU that never idles is measured too.
+///
+/// Also where a CPU takes up another power mode, or the battery.
 pub fn sample() {
+    let cpu = crate::arch::smp::cpu_index();
+    if cpu < MAX_CPUS {
+        tell(cpu);
+    }
     if !THERMAL.load(Ordering::Relaxed) {
         return;
     }
-    let cpu = crate::arch::smp::cpu_index();
     if cpu >= MAX_CPUS {
         return;
     }
@@ -254,6 +329,10 @@ pub fn sample() {
         let dt = tsc.wrapping_sub(LAST_TSC[cpu].swap(tsc, Ordering::Relaxed));
         if dt > 0 {
             CORE_BUSY[cpu].store((dm as u128 * 100 / dt as u128).min(100) as u32, Ordering::Relaxed);
+            if let Some(deep) = super::meter::core_deep_sleep() {
+                let slept = deep.wrapping_sub(LAST_DEEP[cpu].swap(deep, Ordering::Relaxed));
+                CORE_DEEP[cpu].store((slept as u128 * 100 / dt as u128).min(100) as u32, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -268,13 +347,13 @@ pub fn package_temp() -> Option<i32> {
     CORE_TEMP.iter().map(|t| t.load(Ordering::Relaxed)).filter(|&t| t != i32::MIN).max().or_else(super::amdtemp::last)
 }
 
-/// Per CPU: (index, temperature, MHz while running, percent busy) for
-/// those sampled.
-pub fn cores() -> alloc::vec::Vec<(usize, i32, u32, u32)> {
+/// Per CPU: (index, temperature, MHz while running, percent busy, percent in
+/// deep sleep if it says) for those sampled.
+pub fn cores() -> alloc::vec::Vec<(usize, i32, u32, u32, Option<u32>)> {
     (0..MAX_CPUS)
         .filter_map(|i| {
             let t = CORE_TEMP[i].load(Ordering::Relaxed);
-            (t != i32::MIN).then(|| (i, t, CORE_MHZ[i].load(Ordering::Relaxed), CORE_BUSY[i].load(Ordering::Relaxed)))
+            (t != i32::MIN).then(|| (i, t, CORE_MHZ[i].load(Ordering::Relaxed), CORE_BUSY[i].load(Ordering::Relaxed), Some(CORE_DEEP[i].load(Ordering::Relaxed)).filter(|&d| d != u32::MAX)))
         })
         .collect()
 }

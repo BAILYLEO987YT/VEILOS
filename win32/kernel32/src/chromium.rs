@@ -108,11 +108,6 @@ pub unsafe extern "system" fn GetThreadPriorityBoost(_thread: Handle, disabled: 
     1
 }
 
-#[no_mangle]
-pub extern "system" fn SetProcessInformation(_process: Handle, _class: u32, _info: *const u8, _size: u32) -> Bool {
-    error(ERROR_NOT_SUPPORTED)
-}
-
 /// (CreateToolhelp32Snapshot fails, so there's no snapshot to read.)
 #[no_mangle]
 pub extern "system" fn Module32FirstW(_snapshot: Handle, _entry: *mut u8) -> Bool {

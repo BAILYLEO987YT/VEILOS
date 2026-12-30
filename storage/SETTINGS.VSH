@@ -89,6 +89,7 @@ var UPDATE_3: string       = "";
 var UPDATE_NEXT: string    = "";
 var UPDATE_TEST: bool      = false;
 var UPDATE_BACK: string    = "";
+var POWER_MODE: string     = "";
 // And what there is of a browser.
 var BROWSER_1: string      = "";
 var BROWSER_2: string      = "";
@@ -231,6 +232,7 @@ var WallText:     element.label = { ...SettingsText, text: "Wallpaper: {S_WALL}"
 var WallPosText:  element.label = { ...SettingsText, text: "Fit: {S_WALLPOS}" };
 var TextSizeText: element.label = { ...SettingsText, text: "Text size: {S_TEXT_SIZE}" };
 var MagnifierText: element.label = { ...SettingsText, text: "Magnifier: {MAGNIFIER}" };
+var PowerText:    element.label = { ...SettingsText, text: "Power: {POWER_MODE}" };
 var ModeText:     element.label = { ...SettingsText, text: "Mode: {S_MODE}" };
 var VersionText:  element.label = { ...SettingsText, text: "Version: {S_VERSION}" };
 var CpuText:      element.label = { ...SettingsText, text: "Processor: {S_CPU}" };
@@ -361,6 +363,7 @@ var UpdateTestText:   element.label  = { ...SettingsText, text: if(UPDATE_TEST, 
 var UpdateTestBtn:    element.button = { ...SettingsButton, visible: S_ADMIN, label: if(UPDATE_TEST, "Turn off", "Turn on"), on_click: settings_update_test };
 var UpdateBackBtn:    element.button = { ...SettingsButton, visible: S_ADMIN and UPDATE_BACK != "", label: "Go back to {UPDATE_BACK}", on_click: settings_update_back };
 // Get one, or a newer version (sys/browser).
+var PowerBtn:         element.button = { ...SettingsButton, label: "Next", on_click: { power_mode_next(); } };
 var BrowserBtn:       element.button = { ...SettingsButton, label: "Browser...", on_click: { browser_dialog(); } };
 // For this one start (sys/recovery): nothing on the disk changes.
 var SafeModeBtn:      element.button = { ...SettingsButton, label: "Restart in safe mode...", on_click: { restart("safe"); } };
@@ -914,6 +917,9 @@ function settings_build_panel(parent) {
     var md: element_ref = add element.row(SettingsRow, parent: sys);
     add element.label(ModeText, parent: md);
     add element.button(ModeBtn, parent: md);
+    var pw: element_ref = add element.row(SettingsRow, parent: sys);
+    add element.label(PowerText, parent: pw);
+    add element.button(PowerBtn, parent: pw);
     add element.label(SettingsTitle, parent: sys, text: "About");
     add element.label(VersionText, parent: sys);
     add element.label(CpuText, parent: sys);

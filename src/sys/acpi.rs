@@ -73,6 +73,15 @@ static LOW_BATTERY: AtomicU8 = AtomicU8::new(0);
 static BRIGHTNESS_KEYS: AtomicI32 = AtomicI32::new(0);
 
 pub fn status() -> Status {
+    // The power test's laptop: unplugged after a minute and a half.
+    #[cfg(feature = "power-test")]
+    return Status {
+        ac: Some(crate::arch::time::now_ms() < 90_000),
+        has_battery: true,
+        battery: Some(Battery { percent: 64, minutes: Some(190), ..Default::default() }),
+        ..Default::default()
+    };
+    #[cfg(not(feature = "power-test"))]
     without_interrupts(|| STATUS.lock().clone()).unwrap_or_default()
 }
 
@@ -160,6 +169,11 @@ static ALONE: AtomicUsize = AtomicUsize::new(usize::MAX);
 fn sleep_ms(ms: u64) {
     if ALONE.load(Ordering::Acquire) == crate::arch::smp::cpu_index() {
         crate::arch::time::delay_ms(ms);
+        return;
+    }
+    // Blocked, so that its CPU can stop its tick and sleep deeply meanwhile.
+    if crate::sched::kthread::current_id() != 0 {
+        crate::sched::kthread::sleep_for(ms);
         return;
     }
     let end = crate::arch::time::now_ms() + ms;
