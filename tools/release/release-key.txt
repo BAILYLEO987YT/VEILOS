@@ -1,0 +1,4 @@
+# The release key CI signs with, approved by the root key (public).
+key=49914c35bab4abf555d946147b74fe4ccf31214eb71df0b4f71a9d1542124f06
+until=1830163502
+root=3d4771b06283c066632bdc3f81b895328306d42b319250eab2bec62b95328f48b1ff5a04d233786cd4ea5bcab98fd54f3f4b178b3f6e3ed6a953b03d57745505

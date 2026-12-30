@@ -15,6 +15,9 @@
     release_key.py verify VEILOS-update.txt
         Check VEILOS-update.sig against the root key in the source, as VEILOS does.
 
+    release_key.py check
+        Check that the root key in the source approved the release key there.
+
 --approval FILE and --root-key FILE name other places for the two public files.
 Needs OpenSSL 3 (`openssl`; on Windows, Git's own is found by itself).
 """
@@ -117,13 +120,13 @@ def root_keys(path):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("what", choices=["root", "release", "sign", "verify"])
-    ap.add_argument("files", nargs="+")
+    ap.add_argument("what", choices=["root", "release", "sign", "verify", "check"])
+    ap.add_argument("files", nargs="*")
     ap.add_argument("--days", type=int, default=365)
     ap.add_argument("--approval", default=os.path.join(REPO, "tools/release/release-key.txt"))
     ap.add_argument("--root-key", default=os.path.join(REPO, "src/sys/update/root_key.txt"))
     a = ap.parse_args()
-    if len(a.files) != (2 if a.what == "release" else 1):
+    if len(a.files) != {"release": 2, "check": 0}.get(a.what, 1):
         ap.error("wrong number of files")
 
     if a.what == "root":
@@ -146,6 +149,13 @@ def main():
         with open(a.approval, "w", newline="\n") as f:
             f.write("# The release key CI signs with, approved by the root key (public).\nkey=%s\nuntil=%d\nroot=%s\n" % (pub, until, sign(root, grant(pub, until))))
         print("%s written: commit it. %s goes into the secret VEILOS_RELEASE_KEY; then delete it." % (a.approval, key))
+    elif a.what == "check":
+        g, roots = fields(a.approval), root_keys(a.root_key)
+        if not roots or not good(roots[0], grant(g["key"], g["until"]), g["root"]):
+            sys.exit("%s isn't approved by the root key in %s" % (a.approval, a.root_key))
+        if int(g["until"]) < time.time():
+            sys.exit("the release key has expired")
+        print("the release key is approved until %s" % time.strftime("%Y-%m-%d", time.gmtime(int(g["until"]))))
     else:
         with open(a.files[0], "rb") as f:
             manifest = f.read()

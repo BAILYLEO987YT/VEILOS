@@ -3,3 +3,4 @@
 # and VEILOS relies on HTTPS and the published hash alone.
 # With one, VEILOS takes no online update that isn't signed.
 # How to make it: tools/release_key.py puts it here; UPDATE_DESIGN.md "Signing".
+d03c6c55769f170e2e64684967b28d38a0ed9cb3372a5a91b6502b0eab02aaba

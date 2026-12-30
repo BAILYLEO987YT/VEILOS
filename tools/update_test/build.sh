@@ -22,6 +22,7 @@ if [ ! -f "$keys/root.txt" ]; then
   mkdir -p "$keys"
   python3 "$repo/tools/release_key.py" root "$keys/root.pem" --root-key "$keys/root.txt" >/dev/null
 fi
+export VEILOS_TEST_ROOT_KEY=none # from before signing, whatever key the source has
 build panics ccccccc:1800000000:2027-01-15 --features update-test-panic
 build stalls ddddddd:1800000000:2027-01-15 --features update-test-stall
 build new bbbbbbb:1800000000:2027-01-15

@@ -96,17 +96,17 @@ what it kept; if that update is a test build as well, it keeps the one it replac
 
 ## What it guarantees
 
-Without signing, an update is as safe as the GitHub account, its Actions and the
+Without signing (a VEILOS from before it, and test builds), an update is as safe as the GitHub account, its Actions and the
 web's certificate authorities. The SHA-256 comes from the same place as the
 package, so it catches damage, not someone who can change the release.
 
 ### Signing
 
-Off until the owner makes the keys; no key exists yet. An offline Ed25519 root key
+On since 2026-12-30, with a release key good until 2027-12-30. An offline Ed25519 root key
 approves a release key for a limited time; CI signs with the release key. Losing
 the CI secret then costs one release key, which expires, not the root.
 
-**Making the keys** (once; Windows, macOS or Linux, with Python 3 and Git or
+**Making the keys** (done once; Windows, macOS or Linux, with Python 3 and Git or
 OpenSSL 3). Private keys are refused inside the repository.
 
 1. On GitHub: Settings, Environments, `release` (the first published release makes
