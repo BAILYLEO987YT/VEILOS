@@ -2889,6 +2889,11 @@ impl Shell {
         None
     }
 
+    /// Is `id` on the screen, and does a click on it do something?
+    pub fn can_click(&self, id: u32) -> bool {
+        self.focusable(id) && self.elems.get(&id).is_some_and(|e| e.on_click.is_some())
+    }
+
     /// Can the keyboard stop on `id`: shown, laid out, and it takes a click
     /// or is a field.
     fn focusable(&self, id: u32) -> bool {

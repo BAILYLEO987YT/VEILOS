@@ -459,10 +459,24 @@ fn show_online(eng: &mut crate::vsh::vscript::VScriptEngine) -> Vec<String> {
     for (k, v) in [("name", q.name), ("path", q.path), ("place", q.place)] {
         p.insert(String::from(k), VValue::String(v));
     }
-    let has = eng.has_event("ask_online");
-    let errs = if has { eng.trigger_event_with("ask_online", None, &p) } else { Vec::new() };
-    ONLINE_PLAIN.store(!has || !errs.is_empty(), Ordering::Release);
-    errs
+    // It says with online_shown() where the answers are; `online_missing`
+    // sees whether they are.
+    ONLINE_BUTTONS.lock().clear();
+    ONLINE_PLAIN.store(false, Ordering::Release);
+    eng.trigger_event_with("ask_online", None, &p)
+}
+
+/// The elements the user answers the question with, as the script has it.
+static ONLINE_BUTTONS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// After a layout: is there a question that the shell doesn't show, so that
+/// nobody could answer? (Its script has none, or failed before it had made it.)
+fn online_missing(sh: &Shell) -> bool {
+    if ONLINE_PLAIN.load(Ordering::Acquire) || crate::net::online::current().is_none() {
+        return false;
+    }
+    let buttons = ONLINE_BUTTONS.lock();
+    buttons.is_empty() || !buttons.iter().all(|&b| sh.can_click(b))
 }
 
 /// App names `launch()` understands.
@@ -656,6 +670,14 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             Ok(other) => Err(format!("destroy(ref): expected an element_ref, got {}", other.type_name())),
             Err(e) => Err(e),
         },
+        "online_shown" => {
+            let refs: Vec<u32> = args.iter().filter_map(|a| match a.value { VValue::Ref(id) => Some(id), _ => None }).collect();
+            if refs.len() < 2 || refs.len() != args.len() {
+                return Some(Err(String::from("online_shown(block, allow): expected the elements the question is answered with")));
+            }
+            *ONLINE_BUTTONS.lock() = refs;
+            Ok(VValue::None)
+        }
         "launch" => match one("launch") {
             Ok(VValue::String(app)) => {
                 let a = app.to_ascii_lowercase();
@@ -1331,6 +1353,13 @@ pub fn pump(ms: u64) -> bool {
         errs.extend(sh.take_errors());
         bars = sh.reserved();
         wanted = sh.pictures_wanted();
+        let missing = online_missing(&sh);
+        drop(sh);
+        if missing {
+            crate::serial_println!("[SHELL] it doesn't show the question about going online: the plain one does");
+            ONLINE_PLAIN.store(true, Ordering::Release);
+            errs.extend(eng.trigger_event_with("ask_online_over", None, &BTreeMap::new()));
+        }
     }
     keep_off(bars);
     changed |= find_pictures(wanted, ms);

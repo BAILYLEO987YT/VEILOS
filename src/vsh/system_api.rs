@@ -18,6 +18,8 @@
 //!   default_app_reset(ext)     forget one: what opens it otherwise does again
 //!   default_app_text(ext)      what opens .ext without a choice
 //!   online_answer(id, allow)   what the user says to on_event ask_online
+//!   online_shown(block, allow) the elements that question is answered with:
+//!                              they must be on the screen, or a plain one is
 //!   online_programs()          [{ name, path, state }] who may go online:
 //!                              "allowed", "blocked" or "waiting"
 //!   online_set(path, what)     "allow", "block" or "forget" one
