@@ -53,6 +53,10 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   something shown must say so there. After changing that, build with
   `sh tools/build.sh --features damage-check`, use what you changed in QEMU, and
   look in the serial log for `[DAMAGE] STALE` (a part that wasn't redrawn).
+- After changing the question about programs going online (`src/net/online.rs`,
+  its card in `SHELL.VSH`) or how sockets wait for it:
+  `python3 tools/test_rig.py online chrome-sandbox-online`. Other targets
+  aren't asked.
 - Building boot images (`sh tools/build.sh`) also needs `nightly-2026-11-01`
   for `tools/mkimage`. See README.md.
 - `sh win32/build.sh` builds the DLLs into `storage/system/`, where the

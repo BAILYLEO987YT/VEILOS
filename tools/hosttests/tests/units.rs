@@ -1030,6 +1030,7 @@ fn icons_of_files_and_programs() {
     use hosttests::gfx::icon::*;
     let program = images::icon_program();
     let program = hosttests::targets::Bin(&program);
+    assert_eq!(description(&program).as_deref(), Some("Rig Browser"));
     // The size closest to what's wanted, not smaller if there's a choice.
     for (want, side) in [(1, 4), (4, 4), (5, 8), (64, 8)] {
         for icon in [from_ico(&images::ico(), want), from_program(&program, 0, want), from_program(&program, -7, want)] {

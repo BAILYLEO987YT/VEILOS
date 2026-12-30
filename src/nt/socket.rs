@@ -34,6 +34,7 @@ use spin::Mutex;
 use crate::arch::interrupts::syscall_stack_arg as stack;
 use crate::arch::usercopy;
 use crate::net::network::{NetworkStack, NETWORK};
+use crate::net::online::Question;
 use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::objects::KernelObjectRef;
 use crate::security::capability::Capability;
@@ -42,7 +43,7 @@ use crate::sched::process::Process;
 // -----| errors |-----
 
 /// Only for a thread that is ending (nt::process::STOPPED).
-const WSAEINTR: u32 = 10004;
+pub(crate) const WSAEINTR: u32 = 10004;
 pub(crate) const WSAEACCES: u32 = 10013;
 pub(crate) const WSAEFAULT: u32 = 10014;
 pub(crate) const WSAEINVAL: u32 = 10022;
@@ -99,14 +100,15 @@ pub(crate) fn now() -> u64 {
 
 // -----| ports |-----
 
-static NEXT_PORT: AtomicU16 = AtomicU16::new(49152);
+/// (0: none given yet.)
+static NEXT_PORT: AtomicU16 = AtomicU16::new(0);
 
 /// A port from the dynamic range (49152-65535), not one a loopback listener has.
 fn ephemeral_port() -> u16 {
     loop {
         let p = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
         if p < 49152 {
-            NEXT_PORT.store(49152, Ordering::Relaxed);
+            NEXT_PORT.store(crate::net::network::some_ephemeral_port(), Ordering::Relaxed);
             continue;
         }
         if !LOOP_LISTENERS.lock().iter().any(|l| l.port == p) {
@@ -185,6 +187,12 @@ pub(super) struct State {
     /// Where a connected (or UDP default) peer is.
     pub(super) peer: Option<([u8; 4], u16)>,
     connecting: bool,
+    /// `connecting` waits for the user to say whether the program may go
+    /// online: nothing has gone out, and `conn` is still Fresh (`settle`).
+    ask: Option<Arc<Question>>,
+    /// Its peer was given to it (UDP) before the user was asked: they are at
+    /// the first datagram.
+    unasked: bool,
     /// When the attempt `connecting` is about started (ticks, ms): it is
     /// given up CONNECT_MS after.
     pub(super) connect_started: u64,
@@ -226,7 +234,7 @@ impl SocketObj {
             container,
             me: me.clone(),
             waits: Default::default(),
-            state: Mutex::new(State { conn, local: None, peer: None, connecting: false, connect_started: 0, shut_read: false, shut_write: false, error: 0 }),
+            state: Mutex::new(State { conn, local: None, peer: None, connecting: false, ask: None, unasked: false, connect_started: 0, shut_read: false, shut_write: false, error: 0 }),
             nonblocking: AtomicBool::new(false),
             recv_timeout: AtomicU32::new(0),
             send_timeout: AtomicU32::new(0),
@@ -424,32 +432,90 @@ fn net_cap(proc: &Process, cap: Capability, what: &str) -> Res<()> {
 /// The program's network rules for an operation that reaches past this
 /// machine (native/net.rs): its declared endpoints (sec.endpoints,
 /// perf.flows) if it has a manifest, and the firewall (net/network.rs),
-/// checked in the program's own mode.
-fn reach(proc: &Process, s: &SocketObj, listen: bool, (ip, port): ([u8; 4], u16)) -> Res<()> {
-    use crate::native::net::Reach;
+/// checked in the program's own mode; and its user, who may be being asked
+/// (net/online.rs): the question it waits for, then.
+fn reach(proc: &Process, s: &SocketObj, listen: bool, (ip, port): ([u8; 4], u16), sending: bool) -> Res<Option<Arc<Question>>> {
+    use crate::native::net::{check, Passed, Reach};
     let how = if listen { Reach::Listen } else { Reach::Out };
-    crate::native::net::check(proc, Some(&s.flows), s.kind == KIND_UDP, how, ip, port).map(|_| ()).map_err(|_| WSAEACCES)
+    // Connecting a UDP socket sends nothing: programs do it to learn which
+    // way they'd go. They're asked about at the first datagram. (And sending on
+    // a TCP connection there is already.)
+    let ask = (s.kind == KIND_UDP) == sending;
+    let r = check(proc, Some(&s.flows), s.kind == KIND_UDP, how, ip, port, ask).map_err(|_| WSAEACCES)?;
+    if s.kind == KIND_UDP && !listen && !sending {
+        s.state.lock().unasked = matches!(r, Passed::Asked(_) | Passed::NotAsked);
+        return Ok(None);
+    }
+    Ok(match r {
+        Passed::Asked(q) => Some(q),
+        _ => None,
+    })
 }
 
-/// May `proc` reach `to` (connecting, or `sending` a datagram)?
-pub(super) fn may_reach(proc: &Process, s: &SocketObj, to: ([u8; 4], u16), sending: bool) -> Res<()> {
+/// May `proc` send the datagram to `to` (None: the socket's peer)? True: yes.
+/// While its user is asked, a call that waits (not `nonblocking`) waits for
+/// them; for another, false: the datagram is lost, as on a network.
+pub(super) fn may_send(proc: &Process, s: &SocketObj, to: Option<([u8; 4], u16)>, nonblocking: bool) -> Res<bool> {
+    if s.kind == KIND_TCP {
+        // There's a connection, or it fails.
+        if let Some(to) = to {
+            may_reach(proc, s, to, true)?;
+        }
+        return Ok(true);
+    }
+    let deadline = s.deadline(true);
+    loop {
+        let at = match to {
+            Some(to) => to,
+            None => {
+                let st = s.state.lock();
+                match st.peer {
+                    Some(peer) if st.unasked => peer,
+                    // Checked when it was connected.
+                    _ => return Ok(true),
+                }
+            }
+        };
+        match may_reach(proc, s, at, true)? {
+            None => {
+                if to.is_none() {
+                    s.state.lock().unasked = false;
+                }
+                return Ok(true);
+            }
+            Some(_) if nonblocking => {
+                ready_udp(s)?;
+                return Ok(false);
+            }
+            Some(q) => {
+                if q.wait(deadline).is_none() {
+                    return Err(if crate::sched::kthread::kill_pending() { WSAEINTR } else { WSAETIMEDOUT });
+                }
+            }
+        }
+    }
+}
+
+/// May `proc` reach `to` (connecting, or `sending` a datagram)? The question
+/// that waits for, if its user is being asked.
+pub(super) fn may_reach(proc: &Process, s: &SocketObj, to: ([u8; 4], u16), sending: bool) -> Res<Option<Arc<Question>>> {
     let (ip, _) = to;
     if !token::may_net(proc, token::Net::To(ip)) {
         return Err(WSAEACCES);
     }
     if is_loopback(ip) {
-        return Ok(()); // the rest is `connect`'s
+        return Ok(None); // the rest is `connect`'s
     }
     if s.container.is_some() && is_own(ip) {
         token::refused(proc, "this machine's own address");
         return Err(WSAEACCES);
     }
     net_cap(proc, Capability::NetConnect, if sending { "sending to the network" } else { "connecting to the network" })?;
-    reach(proc, s, false, to)?;
+    let ask = reach(proc, s, false, to, sending)?;
     if !sending {
         crate::security::mode::audit(proc.pid, &alloc::format!("connects to {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]));
     }
-    Ok(())
+    Ok(ask)
 }
 
 /// VEIL_SOCKET(op, a, b, c, [d, e]): see nt_abi.
@@ -468,19 +534,19 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
                     if !token::may_net(proc, token::Net::Serve) {
                         return Err(WSAEACCES);
                     }
-                    reach(proc, &s, true, (ip, port))?;
+                    reach(proc, &s, true, (ip, port), false)?;
                 }
             }
             bind(&s, (ip, port))
         }),
         2 => socket_of(proc, a).and_then(|s| {
             let to = read_sockaddr(b)?;
-            may_reach(proc, &s, to, false)?;
+            let ask = may_reach(proc, &s, to, false)?;
             // Winsock's never finishes a non-blocking connect in the call,
             // even one on this machine: Chrome takes that for a bug of its
             // own, and ends its network process.
             let nonblocking = s.nonblocking.load(Ordering::Relaxed);
-            let r = connect(&s, to, nonblocking, None, false);
+            let r = connect(&s, to, nonblocking, None, false, ask);
             if r == Err(WSAEACCES) {
                 token::refused(proc, "another program's port on this machine");
             }
@@ -491,17 +557,16 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
             let local = s.state.lock().local;
             if let Some(at) = local.filter(|&(ip, _)| !is_loopback(ip)) {
                 net_cap(proc, Capability::NetBind, "listening on the network")?;
-                reach(proc, &s, true, at)?;
+                reach(proc, &s, true, at, false)?;
             }
             listen(&s, b as usize)
         }),
         4 => socket_of(proc, a).and_then(|s| accept(proc, &s, b, c)),
-        5 => socket_of(proc, a).and_then(|s| send_user(&s, b, c as usize, None)).map(|n| write_out(d, n as u64)),
+        5 => socket_of(proc, a).and_then(|s| send_user(proc, &s, b, c as usize, None)).map(|n| write_out(d, n as u64)),
         6 => socket_of(proc, a).and_then(|s| recv_user(&s, b, c as usize, e as u32, None)).map(|n| write_out(d, n as u64)),
         7 => socket_of(proc, a).and_then(|s| {
             let to = read_sockaddr(e)?;
-            may_reach(proc, &s, to, true)?;
-            send_user(&s, b, c as usize, Some(to))
+            send_user(proc, &s, b, c as usize, Some(to))
         }).map(|n| write_out(d, n as u64)),
         8 => socket_of(proc, a).and_then(|s| recv_user(&s, b, c as usize, 0, Some(e))).map(|n| write_out(d, n as u64)),
         9 => socket_of(proc, a).and_then(|s| shutdown(&s, b as u32)),
@@ -568,18 +633,19 @@ fn new_tcp() -> tcp::Socket<'static> {
 /// attempt, and one connected to `to` is done; past `limit` with the
 /// attempt still going it answers WSAEWOULDBLOCK and the attempt goes on.
 /// A failed attempt (refused, or given up: WSAETIMEDOUT) leaves the socket
-/// as if never tried.
-pub(crate) fn connect(s: &SocketObj, to: ([u8; 4], u16), nonblocking: bool, limit: Option<u64>, native: bool) -> Res<()> {
+/// as if never tried. `ask`: the user is being asked whether the program may
+/// (net/online.rs), and the attempt starts once they allow it.
+pub(crate) fn connect(s: &SocketObj, to: ([u8; 4], u16), nonblocking: bool, limit: Option<u64>, native: bool, ask: Option<Arc<Question>>) -> Res<()> {
     if s.kind == KIND_UDP {
         s.state.lock().peer = Some(to);
         return Ok(());
     }
-    let started = 'start: {
+    'start: {
         let mut st = s.state.lock();
         match st.conn {
+            Conn::Fresh | Conn::Tcp(_) if st.connecting && native && st.peer == Some(to) => break 'start,
+            Conn::Fresh | Conn::Tcp(_) if st.connecting => return Err(WSAEALREADY),
             Conn::Fresh => {}
-            Conn::Tcp(_) if st.connecting && native && st.peer == Some(to) => break 'start st.connect_started,
-            Conn::Tcp(_) if st.connecting => return Err(WSAEALREADY),
             Conn::Tcp(_) | Conn::Loop { .. } if native && st.peer == Some(to) && st.error == 0 => return Ok(()),
             _ => return Err(WSAEISCONN),
         }
@@ -612,34 +678,35 @@ pub(crate) fn connect(s: &SocketObj, to: ([u8; 4], u16), nonblocking: bool, limi
             }
             return Ok(());
         }
-        let local_port = st.local.map(|l| l.1).unwrap_or_else(ephemeral_port);
-        let h = net(|n| {
-            let h = n.sockets.add(new_tcp());
-            let cx = n.iface.context();
-            match n.sockets.get_mut::<tcp::Socket>(h).connect(cx, endpoint(to), local_port) {
-                Ok(()) => Ok(h),
-                Err(_) => {
-                    n.sockets.remove(h);
-                    Err(WSAENETUNREACH)
-                }
-            }
-        })??;
-        st.conn = Conn::Tcp(h);
-        st.local = Some((own_ip(), local_port));
-        st.peer = Some(to);
-        st.connecting = true;
-        st.connect_started = now();
-        st.connect_started
-    };
+        if let Some(q) = ask {
+            let port = st.local.map(|l| l.1).unwrap_or_else(ephemeral_port);
+            st.local = Some((own_ip(), port));
+            st.peer = Some(to);
+            st.connecting = true;
+            st.error = 0;
+            st.ask = Some(q.clone());
+            drop(st);
+            q.tell(s.me.clone());
+            // (Answered before that.)
+            settle(s);
+        } else {
+            begin(&mut st, to)?;
+        }
+    }
     if nonblocking && !native {
         // How it went is for the program to ask, however soon that's known.
         let _ = net(|_| ());
         return Err(WSAEWOULDBLOCK);
     }
-    let given_up = started + CONNECT_MS;
-    let deadline = limit.map_or(given_up, |l| l.min(given_up));
-    let mut r = wait(nonblocking, Some(deadline), || connect_done(s));
-    if r == Err(WSAETIMEDOUT) && now() < given_up {
+    let ask = s.state.lock().ask.clone();
+    if let (Some(q), false) = (ask, nonblocking) {
+        q.wait(limit);
+    }
+    let mut r = wait(nonblocking, limit, || match connect_done(s) {
+        None if given_up(s) => Some(Err(WSAETIMEDOUT)),
+        r => r,
+    });
+    if r == Err(WSAETIMEDOUT) && !given_up(s) {
         // The caller's own limit, not the attempt's: it goes on.
         r = Err(WSAEWOULDBLOCK);
     }
@@ -647,6 +714,59 @@ pub(crate) fn connect(s: &SocketObj, to: ([u8; 4], u16), nonblocking: bool, limi
         undo_connect(s);
     }
     r
+}
+
+/// Start the attempt to connect to `to`.
+fn begin(st: &mut State, to: ([u8; 4], u16)) -> Res<()> {
+    let local_port = st.local.map(|l| l.1).unwrap_or_else(ephemeral_port);
+    let h = net(|n| {
+        let h = n.sockets.add(new_tcp());
+        let cx = n.iface.context();
+        match n.sockets.get_mut::<tcp::Socket>(h).connect(cx, endpoint(to), local_port) {
+            Ok(()) => Ok(h),
+            Err(_) => {
+                n.sockets.remove(h);
+                Err(WSAENETUNREACH)
+            }
+        }
+    })??;
+    st.conn = Conn::Tcp(h);
+    st.local = Some((own_ip(), local_port));
+    st.peer = Some(to);
+    st.connecting = true;
+    st.error = 0;
+    st.connect_started = now();
+    Ok(())
+}
+
+/// If the attempt waited for the user and they have answered: start it, or it
+/// has failed.
+pub(super) fn settle(s: &SocketObj) {
+    let mut st = s.state.lock();
+    let Some(allow) = st.ask.as_ref().and_then(|q| q.answer()) else { return };
+    st.ask = None;
+    let r = match st.peer {
+        Some(to) if allow => begin(&mut st, to),
+        _ => Err(WSAEACCES),
+    };
+    if let Err(e) = r {
+        st.connecting = false;
+        st.error = e;
+    }
+}
+
+/// Has the attempt under way had its time? (Waiting for the user isn't it.)
+pub(super) fn given_up(s: &SocketObj) -> bool {
+    let st = s.state.lock();
+    st.connecting && st.ask.is_none() && now() >= st.connect_started + CONNECT_MS
+}
+
+impl State {
+    /// Why an attempt that waited for the user never began, until the program
+    /// has asked (SO_ERROR).
+    fn never_began(&self) -> Option<u32> {
+        (matches!(self.conn, Conn::Fresh) && self.peer.is_some() && self.error != 0).then_some(self.error)
+    }
 }
 
 /// A connect that failed leaves the socket as if never tried.
@@ -659,12 +779,20 @@ pub(super) fn undo_connect(s: &SocketObj) {
         });
     }
     st.connecting = false;
+    st.ask = None;
     st.peer = None;
 }
 
 /// Has a TCP connection attempt finished? Some(Err) when it failed.
 pub(super) fn connect_done(s: &SocketObj) -> Option<Res<()>> {
+    settle(s);
     let mut st = s.state.lock();
+    if st.ask.is_some() {
+        return None;
+    }
+    if let Some(e) = st.never_began() {
+        return Some(Err(e));
+    }
     let Conn::Tcp(h) = st.conn else { return Some(Ok(())) };
     if !st.connecting {
         return Some(Ok(()));
@@ -693,7 +821,7 @@ pub(crate) fn listen(s: &SocketObj, backlog: usize) -> Res<()> {
     }
     let mut st = s.state.lock();
     match st.conn {
-        Conn::Fresh => {}
+        Conn::Fresh if !st.connecting => {}
         Conn::Listen { .. } => return Ok(()),
         _ => return Err(WSAEISCONN),
     }
@@ -792,9 +920,13 @@ fn user_bytes(buf: u64, len: usize) -> Res<Vec<u8>> {
     Ok(if len == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(buf as *const u8, len) }.to_vec() })
 }
 
-fn send_user(s: &SocketObj, buf: u64, len: usize, to: Option<([u8; 4], u16)>) -> Res<usize> {
+fn send_user(proc: &Process, s: &SocketObj, buf: u64, len: usize, to: Option<([u8; 4], u16)>) -> Res<usize> {
+    let nonblocking = s.nonblocking.load(Ordering::Relaxed);
     let data = user_bytes(buf, len)?;
-    send(s, &data, to, s.nonblocking.load(Ordering::Relaxed), s.deadline(true), false)
+    if !may_send(proc, s, to, nonblocking)? {
+        return Ok(len);
+    }
+    send(s, &data, to, nonblocking, s.deadline(true), false)
 }
 
 /// Sends `data` (UDP: one datagram, to `to` or the connected peer). TCP
@@ -858,12 +990,20 @@ pub(super) fn send_some(s: &SocketObj, data: &[u8]) -> Res<usize> {
 }
 
 pub(super) fn send_udp(s: &SocketObj, data: &[u8], to: Option<([u8; 4], u16)>) -> Res<usize> {
-    let mut st = s.state.lock();
-    let Some(to) = to.or(st.peer) else { return Err(WSAEDESTADDRREQ) };
+    let Some(to) = to.or(s.state.lock().peer) else { return Err(WSAEDESTADDRREQ) };
     if is_loopback(to.0) {
         return Err(WSAENETUNREACH);
     }
-    let h = match st.conn {
+    let h = ready_udp(s)?;
+    net(|n| n.sockets.get_mut::<udp::Socket>(h).send_slice(data, endpoint(to)).map_err(|_| WSAENOBUFS))??;
+    let _ = net(|_| ());
+    Ok(data.len())
+}
+
+/// A UDP socket that is sent from has a port, chosen now if it had none.
+pub(crate) fn ready_udp(s: &SocketObj) -> Res<SocketHandle> {
+    let mut st = s.state.lock();
+    Ok(match st.conn {
         Conn::Udp(h) => h,
         _ => {
             let port = ephemeral_port();
@@ -876,11 +1016,7 @@ pub(super) fn send_udp(s: &SocketObj, data: &[u8], to: Option<([u8; 4], u16)>) -
             st.local = Some(([0; 4], port));
             h
         }
-    };
-    drop(st);
-    net(|n| n.sockets.get_mut::<udp::Socket>(h).send_slice(data, endpoint(to)).map_err(|_| WSAENOBUFS))??;
-    let _ = net(|_| ());
-    Ok(data.len())
+    })
 }
 
 pub(super) const MSG_PEEK: u32 = 2;
@@ -1063,9 +1199,11 @@ pub(crate) const POLL_HUP: u32 = 8;
 
 /// What a socket is ready for now: POLL_* bits.
 pub(crate) fn readiness(s: &SocketObj) -> u32 {
+    settle(s);
     let mut st = s.state.lock();
     match &st.conn {
-        Conn::Fresh => if s.kind == KIND_UDP { POLL_WRITE } else { 0 },
+        Conn::Fresh if s.kind == KIND_UDP => POLL_WRITE,
+        Conn::Fresh => if st.never_began().is_some() { POLL_ERROR } else { 0 },
         Conn::Listen { waiting, pending, .. } => {
             if !pending.lock().is_empty() {
                 return POLL_READ;
@@ -1284,6 +1422,11 @@ fn resolve_user(proc: &Process, name: u64, out: u64, max: usize) -> Res<usize> {
         return Err(WSAEFAULT);
     }
     let named = crate::native::net::may_resolve(proc, text).map_err(|_| WSAEACCES)?;
+    crate::native::net::may_look_up(proc, text)?;
+    // (It can be a long wait: the memory may be gone or read-only by now.)
+    if max > 0 && !out_ok(out, max * 4) {
+        return Err(WSAEFAULT);
+    }
     let found = resolve(text)?;
     crate::native::net::resolved(proc, named, &found);
     let n = found.len().min(max);

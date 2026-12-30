@@ -1488,8 +1488,9 @@ switch protocol are native-only.
   - listen on the network and a UDP bind to a fixed port, as inbound to
     the local port;
   - loopback is never asked.
-  In Security Mode outbound is allowed and inbound denied unless a rule
-  says otherwise. In Performance Mode (the program's own) nothing is
+  In Security Mode a program's user is asked before it goes out the first
+  time (`net/online.rs`, since 2026-12-30: until then outbound was simply
+  allowed), and inbound is denied, unless a rule says otherwise. In Performance Mode (the program's own) nothing is
   checked. The user's rules name programs by file name, since pids change
   every run (`allow in tcp 8080 server.exe`). They live in
   `/etc/firewall.txt` and are managed with the terminal's `FIREWALL`
@@ -1925,6 +1926,13 @@ other mode's profile, or given up with `sec.drop`.
   refused before the firewall sees it (`VEIL_DENIED`, WSAEACCES through
   Winsock), logged to the security log and the app's activity log, and
   counted.
+- *The user's answer* (`net/online.rs`): what the manifest and the firewall's
+  rules leave open waits for the program's user to allow or block the
+  program, once, outside Performance Mode. A declared endpoint is asked about
+  too, whether `perf.flows` is in force or not: declaring it is the
+  program's word, not the user's. Calls that wait, wait for the answer. A
+  connection polled for stays under way until then, a UDP connect that isn't
+  to wait answers `VEIL_TIMEOUT`, and a datagram is lost.
 - *`perf.flows` in force*: a declared endpoint skips the firewall's rules
   (`fast`). Everything else the app does is checked by the rules with no
   Performance Mode bypass, as the user chose: an app that declares

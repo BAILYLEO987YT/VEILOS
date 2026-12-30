@@ -194,6 +194,8 @@ def disk(home, site, key=None, role="Admin"):
         return "%s=%s" % (os.path.join(home, name), to)
     adds = [put("browser.conf", "server=https://10.0.2.2:%d/releases/\nca=/etc/browser-ca.der\n%s" % (site.port, "key=/etc/browser-key.txt\n" if key else ""), "/etc/browser.conf"),
             put("users2.vdb", "# VEILOS users v2 - do not edit by hand\n@setup=done\nuser=rig\trole=%s\tuid=1000\thome=/home/rig\tflags=eak\tsteps=\n" % role, "/etc/users2.vdb"),
+            # (The browser isn't asked about: test_rig.py's -online targets are for that.)
+            put("online.txt", "unasked 1000\n", "/etc/online.txt"),
             "%s=/etc/browser-ca.der" % os.path.join(home, "ca.der")]
     if key:
         adds.append(put("browser-key.txt", key.line(), "/etc/browser-key.txt"))

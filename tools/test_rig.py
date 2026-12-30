@@ -124,6 +124,11 @@ class Target:
     # With a USB keyboard and a USB mouse (tools/rig/usb_mouse.py: its wheel
     # isn't in the boot protocol, as many real ones' isn't).
     usb: bool = False
+    # Its user is asked before it goes online, and `drive` answers.
+    asks: bool = False
+    # `drive` starts the PC again, which starts the program again, and says
+    # when it's over.
+    restarts: bool = False
     # Instead of a program: what's done on the desktop, as rig_getbrowser.py
     # has it (a function of its `Person`, the server, its key and the run's
     # folder), by an account of this role. It gets a disk of its own.
@@ -298,6 +303,9 @@ TARGETS = {
     "tsf1": Target(
         "the Text Services Framework, and keys typed through it (win32/tests/w61)",
         "/tests/tsf1.exe", "keys", drive=lambda hands: use_tsf1(hands), expect=(r"tsf1: ok",)),
+    "online": Target(
+        "a program going online for the first time: it waits until its user allows or blocks it, which is remembered, and Settings changes (win32/tests/w86)",
+        "/tests/online1.exe", args="{port}", drive=lambda hands: use_online(hands), asks=True, restarts=True, timeout=700),
     "keys1": Target(
         "each key's character comes with it, however late a program looks",
         "/tests/keys1.exe", drive=lambda hands: use_keys1(hands), expect=(r"keys1: ok",)),
@@ -357,6 +365,12 @@ TARGETS = {
         needs="chrome", stdout=True, expect=(r"RIG went to #there", r"RIG hidden"), timeout=400, drive=lambda hands: use_chrome(hands),
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"RIG ready"), ("typing", r"RIG entered"),
                ("clicking", r"RIG went to"), ("scrolling", r"RIG scrolled to 0"), ("minimizing", r"RIG hidden"))),
+    "chrome-sandbox-online": Target(
+        "Chromium in a window, with its sandbox, going online for the first time: its page over HTTPS waits until its user allows it",
+        "/rig/chrome/chrome.exe", SANDBOX_FLAGS + SITE + "/window.html",
+        **CONTAINED, needs="chrome", stdout=True, expect=(r"RIG went to #there", r"RIG hidden"), timeout=500, asks=True,
+        drive=lambda hands: (allow_online(hands), use_chrome(hands)),
+        steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("asking", r"asking the user"), ("the page loaded", r"RIG ready"))),
     "chrome-hold": Target(
         "Chromium with a USB keyboard and mouse: Backspace held in a text box, and the wheel",
         "/rig/chrome/chrome.exe", CHROME_FLAGS + " file:///C:/rig/hold.html", needs="chrome", stdout=True, usb=True,
@@ -1217,6 +1231,103 @@ def use_lock1(hands):
         raise Stuck("; ".join(wrong))
 
 
+def allow_online(hands):
+    """The question about a browser: nothing loads until it's allowed."""
+    hands.wait(r"asking the user", 200)
+    seen = hands.seen
+    time.sleep(20)
+    hands.picture("asked")
+    if "RIG ready" in hands.log():
+        raise Stuck("the page loaded before anyone allowed it")
+    hands.click(646, 259)
+    hands.seen = seen
+
+
+def use_online(hands):
+    BLOCK, ALLOW = (526, 259), (646, 259)  # in the question (SHELL.VSH: OnlineQuestion)
+    ASKING = r"\[ONLINE\] pid \d+ \(/tests/online1\.exe\): asking the user"
+
+    def says(what, number, seconds=30):
+        if (m := hands.wait(r"online1: %s (-?\d+)" % what, seconds))[1] != str(number):
+            raise Stuck("%s %s, not %d" % (what, m[1], number))
+
+    def went(first, udp, connect):
+        """How what waited for the answer went on."""
+        says("the thread's connection:", connect)
+        says("the one nobody waited for:", first)
+        says("its error:", connect)
+        says("ConnectEx's:", connect)
+        says("a datagram now:", udp)
+
+    def not_asked_again():
+        """Started again, after a restart of the PC."""
+        time.sleep(4)  # (it's saved)
+        before = len(re.findall(ASKING, hands.log()))
+        hands.reset()
+        hands.wait(r"gui_refresh_task started", 180)
+        hands.wait(r"online1: held: 0", 60)
+        if len(re.findall(ASKING, hands.log())) != before:
+            raise Stuck("it asked again after a restart")
+
+    def becomes(number):
+        hands.wait(r"online1: going online: %d\b" % number, 30)
+
+    def settings(large):
+        """Settings, Apps, as large as the screen. (`large`: it's remembered to be.)"""
+        hands.key("meta_l-s")
+        time.sleep(2)
+        hands.type("settings")
+        time.sleep(2)
+        hands.key("ret")
+        time.sleep(6)
+        if not large:
+            hands.click(980, 16)
+            time.sleep(3)
+        hands.click(60, 296)
+        time.sleep(3)
+
+    hands.wait(ASKING, 100)
+    says("held:", 1)
+    hands.picture("asked")
+    hands.click(*ALLOW)
+    went(1, 0, 0)
+    says("going online:", 0)
+    not_asked_again()
+    went(1, 0, 0)
+    # The program's row there: Block or Allow, then Ask again.
+    CHANGE, AGAIN, SWITCH = (848, 452), (935, 452), (960, 393)
+    settings(False)
+    hands.picture("settings-allowed")
+    hands.click(*CHANGE)
+    becomes(10013)
+    time.sleep(2)
+    hands.picture("settings-blocked")
+    hands.click(*CHANGE)
+    becomes(0)
+    # To be asked about again; and it waits to be, for as long as that takes.
+    hands.click(*AGAIN)
+    hands.wait(ASKING)
+    time.sleep(12)
+    hands.picture("asked-again")
+    hands.reset()
+    hands.wait(ASKING, 200)
+    says("held:", 1)
+    hands.click(*BLOCK)
+    went(2, 10013, 10013)
+    says("going online:", 10013)
+    not_asked_again()
+    says("going online:", 10013, 60)
+    # No longer asking: what waits goes on.
+    settings(True)
+    hands.click(*AGAIN)
+    hands.wait(ASKING)
+    time.sleep(2)
+    hands.click(*SWITCH)
+    becomes(0)
+    time.sleep(2)
+    hands.picture("settings-off")
+
+
 def use_desk1(hands):
     """desk1.exe: K is pressed while each of its three programs looks for it."""
     for _ in range(3):
@@ -1438,6 +1549,8 @@ def boot(name, target, disk, options):
         request.append("beside=%s %s" % (target.beside[0], fill(target.beside[1])))
     if target.stdout:
         request.append("stdout=log")
+    if target.asks:
+        request.append("online=ask")
     if options.trace:
         request.append("env=VEILOS_TRACE_SYSCALLS=1")
     if options.performance:
@@ -1458,7 +1571,7 @@ def boot(name, target, disk, options):
     mouse = usb_mouse.Mouse(os.path.relpath(os.path.join(home, "mouse"))) if target.usb else None
     qemu = subprocess.Popen(
         ["qemu-system-x86_64", "-cpu", "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+rdrand,+arat", "-smp", str(options.cpus), "-m", options.memory,
-         "-accel", "tcg,thread=multi", "-vga", "std", "-display", "none", *([] if target.desktop else ["-no-reboot"]),
+         "-accel", "tcg,thread=multi", "-vga", "std", "-display", "none", *([] if target.desktop or target.restarts else ["-no-reboot"]),
          # Snapshots: the images are shared, and every run starts from them.
          "-drive", "format=raw,snapshot=on,file=" + kernel_image(),
          "-drive", "id=disk,if=none,format=raw,snapshot=on,file=" + disk,
@@ -1494,7 +1607,7 @@ def boot(name, target, disk, options):
             time.sleep(1)
             with open(serial, encoding="utf-8", errors="replace") as f:
                 text = f.read()
-            if target.desktop:
+            if target.desktop or target.restarts:
                 if not driver.is_alive() or "KERNEL PANIC" in text:
                     break
             elif re.search(r"^\[AUTORUN\] (exit|failed|nothing)|KERNEL PANIC", text, re.M):
@@ -1604,7 +1717,7 @@ def judge(name, target, text, timed_out, stuck):
     met = [e for e in target.expect if re.search(e, said)]
     panicked = "KERNEL PANIC" in text
     ok = bool(target.expect) and len(met) == len(target.expect) and not panicked
-    if target.desktop:
+    if target.desktop or target.restarts:
         ok = not panicked and not timed_out
     elif not target.expect:
         ok = "[AUTORUN] exit 0x0" in text and not panicked

@@ -69,6 +69,10 @@ class Vm:
         with open(self.path("users2.vdb"), "w", newline="\n") as f:
             f.write(ACCOUNTS)
         adds = [self.path("users2.vdb") + "=/etc/users2.vdb"]
+        # Nobody is there to say whether its programs may go online.
+        with open(self.path("online.txt"), "w", newline="\n") as f:
+            f.write("unasked 1000\n")
+        adds.append(self.path("online.txt") + "=/etc/online.txt")
         # What `warm` reads to fill the block cache.
         os.mkdir(self.path("warm"))
         for n in range(48):

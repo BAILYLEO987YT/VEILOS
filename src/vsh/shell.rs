@@ -426,6 +426,45 @@ pub fn drain_session_events() {
     }
 }
 
+/// Running what an element does when it's clicked.
+static IN_HANDLER: AtomicBool = AtomicBool::new(false);
+
+/// May a script answer for the user what they alone may (whether a program
+/// goes online)? Only when they've clicked something, not as it loads.
+pub fn user_clicked() -> bool {
+    IN_HANDLER.load(Ordering::Acquire)
+}
+
+/// The question about going online the shell was last given (online::VIEWS).
+static ONLINE_SEEN: AtomicU64 = AtomicU64::new(0);
+/// It has no question of its own, or that failed: gui::online_dialog's shows.
+static ONLINE_PLAIN: AtomicBool = AtomicBool::new(false);
+
+/// Does the shell show the question about going online?
+pub fn asks_online() -> bool {
+    is_active() && !ONLINE_PLAIN.load(Ordering::Acquire)
+}
+
+fn show_online(eng: &mut crate::vsh::vscript::VScriptEngine) -> Vec<String> {
+    let views = crate::net::online::VIEWS.load(Ordering::Acquire) as u64;
+    if ONLINE_SEEN.swap(views, Ordering::AcqRel) == views {
+        return Vec::new();
+    }
+    let mut p = BTreeMap::new();
+    let Some(q) = crate::net::online::current() else {
+        return eng.trigger_event_with("ask_online_over", None, &p);
+    };
+    p.insert(String::from("id"), VValue::Integer(q.id as i64));
+    p.insert(String::from("more"), VValue::Integer(q.more as i64));
+    for (k, v) in [("name", q.name), ("path", q.path), ("place", q.place)] {
+        p.insert(String::from(k), VValue::String(v));
+    }
+    let has = eng.has_event("ask_online");
+    let errs = if has { eng.trigger_event_with("ask_online", None, &p) } else { Vec::new() };
+    ONLINE_PLAIN.store(!has || !errs.is_empty(), Ordering::Release);
+    errs
+}
+
 /// App names `launch()` understands.
 pub const APPS: &[&str] = &[
     "files", "terminal", "clipboard", "mesh", "launcher", "apps", "editor",
@@ -511,6 +550,8 @@ pub fn start(path: &str) -> Result<String, String> {
         }
         SHELL.lock().clear();
         KNOWN_WINDOWS.lock().clear();
+        // (No VIEWS is this: it's given the question again.)
+        ONLINE_SEEN.store(u64::MAX, Ordering::Release);
         let start_errs = eng.trigger_source(path, "start");
         let mut all = load_errs;
         all.extend(start_errs);
@@ -1132,11 +1173,15 @@ pub fn pump(ms: u64) -> bool {
     {
         let mut eng = crate::vsh::vscript::GLOBAL_ENGINE.lock();
         // 1. Element handlers queued by the pointer hook.
+        IN_HANDLER.store(true, Ordering::Release);
         for (h, me) in handlers {
             if let Err(e) = eng.run_handler(&h, alloc::vec![me]) {
                 errs.push(format!("handler: {}", e));
             }
         }
+        IN_HANDLER.store(false, Ordering::Release);
+        // A program that wants to go online (net::online): the shell asks.
+        errs.extend(show_online(&mut eng));
         // Pinned to Start, or unpinned, or someone else signed in: the
         // shell rebuilds its list.
         if crate::userland::start_pins::take_changed() {

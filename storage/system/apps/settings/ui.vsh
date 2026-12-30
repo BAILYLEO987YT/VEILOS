@@ -572,6 +572,33 @@ function page_apps() {
         button(p, "Forget it", "app_reset", a.ext);
     }
     note("Text files open in the Text Editor and pictures in Pictures, unless you choose something else.");
+
+    c = card("Going online");
+    var s = setting(c, "Ask before a program goes online", "The first time each one does. It waits for your answer.");
+    switch(s, "online_asks", "online_asks", "");
+    for o in lists.online {
+        var l = line(c);
+        var t: element_ref = add element.column(LineTextWide, parent: l, size: if(narrow, ("100%", "auto"), ("100% - 230", "auto")));
+        add element.label(Name, parent: t, title: o.name);
+        add element.label(Help, parent: t, help: online_state(o.state) + "  (" + o.path + ")");
+        var b: element_ref = add element.row(ControlsNarrow, parent: l, size: ("auto", "auto"));
+        if (o.state != "allowed") {
+            button(b, "Allow", "online_allow", o.path);
+        }
+        if (o.state != "blocked") {
+            button(b, "Block", "online_block", o.path);
+        }
+        if (o.state != "waiting") {
+            button(b, "Ask again", "online_forget", o.path);
+        }
+    }
+    note("What a blocked program was already connected to stays connected until it closes. Programs in Performance Mode aren't asked about or blocked, and an administrator's rules (FIREWALL in the Terminal) come first.");
+}
+
+function online_state(state) {
+    if (state == "allowed") { return "Allowed"; }
+    if (state == "blocked") { return "Blocked"; }
+    return "Waiting for your answer";
 }
 
 function page_storage() {

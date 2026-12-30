@@ -616,6 +616,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::sys::debugger::init();
     serial_println!("[BOOT] >> security::users::init ...");
     crate::security::users::init();
+    crate::net::online::init();
     // Installed sign-in methods, before the login screen needs them.
     crate::security::signin::load_installed();
     crate::sys::recovery::step("the desktop's parts");
@@ -1502,6 +1503,11 @@ async fn gui_refresh_task() {
         // newer version.
         crate::sys::browser::tick(ms);
         if crate::gui::browser_dialog::changed() {
+            ui_dirty = true;
+        }
+        // A program that wants to go online (net::online).
+        crate::net::online::tick(ms);
+        if crate::gui::online_dialog::changed() {
             ui_dirty = true;
         }
         // The follow-or-stay popup after a mode switch (gui::mode_dialog).

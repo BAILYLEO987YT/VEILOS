@@ -19,6 +19,8 @@
 //       declares perf.flows has no blanket Performance Mode bypass: what it
 //       does outside its endpoints is checked by the firewall as in
 //       Security Mode.
+//   What its user hasn't been asked about, or has blocked, waits or is
+//   refused all the same (net/online.rs).
 //   A program without perf.flows (or without a manifest) keeps the
 //   firewall as it was: checked in Security Mode, bypassed in Performance
 //   Mode.
@@ -41,6 +43,7 @@ use veil_abi::endpoint::{self, Endpoint, Host};
 use veil_abi::{ability, net, status, Handle, NetAddr, NetInfo, NetPoll, Status};
 
 use super::{get, log, put, Object, VeilSubsystem};
+use crate::net::online::{self, Question, Say};
 use crate::nt::socket::{self as sock, Res, SocketObj};
 use crate::sched::process::Process;
 
@@ -160,13 +163,28 @@ pub enum Reach {
     Listen,
 }
 
-/// How an operation was let through.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// How an operation was let through, or what it waits for.
 pub enum Passed {
     /// A declared endpoint, perf.flows in force: the firewall skipped.
     Fast,
-    /// The firewall's rules (or its Performance Mode bypass).
+    /// The firewall's rules (or its Performance Mode bypass), or the user
+    /// (net/online.rs).
     Checked,
+    /// The user is being asked: it may go once they allow it.
+    Asked(Arc<Question>),
+    /// The user is to be asked first, and the caller said not now.
+    NotAsked,
+}
+
+/// What `online::ask` says, as `check` does.
+fn asked(proc: &Process, ask: bool, ip: [u8; 4], yes: Passed) -> Result<Passed, ()> {
+    let place = || online::place_of(ip);
+    match online::ask(proc, if ask { Some(&place) } else { None }) {
+        Say::Yes => Ok(yes),
+        Say::No => Err(()),
+        Say::Asked(q) => Ok(Passed::Asked(q)),
+        Say::NotAsked => Ok(Passed::NotAsked),
+    }
 }
 
 /// A UDP socket's destinations approved as `Passed::Fast`, kept while the
@@ -193,22 +211,28 @@ fn mode_word(sub: &VeilSubsystem) -> u64 {
 }
 
 /// May `proc` do this (`udp`, else TCP) at `ip:port`? Its endpoints and
-/// grants (if it has a manifest), then the firewall. A refusal is logged
-/// (the firewall logs its own) and counted. `cache`: the socket's, for a
-/// datagram.
-pub fn check(proc: &Process, cache: Option<&FlowCache>, udp: bool, reach: Reach, ip: [u8; 4], port: u16) -> Result<Passed, ()> {
-    use crate::net::network::{Direction, SocketProto};
+/// grants (if it has a manifest), then the firewall, then its user, who is
+/// asked if they haven't said and `ask`. A refusal is logged (the firewall
+/// logs its own) and counted. `cache`: the socket's, for a datagram.
+pub fn check(proc: &Process, cache: Option<&FlowCache>, udp: bool, reach: Reach, ip: [u8; 4], port: u16, ask: bool) -> Result<Passed, ()> {
+    use crate::net::network::{ruling, Direction, Ruling, SocketProto};
     let proto = if udp { SocketProto::Udp } else { SocketProto::Tcp };
     let dir = if reach == Reach::Listen { Direction::Inbound } else { Direction::Outbound };
     let Some(sub) = proc.subsystem.veil() else {
         // No manifest: the firewall as it always was.
-        return if crate::net::network::program_allowed(proc.pid, &proc.name, dir, proto, port) { Ok(Passed::Checked) } else { Err(()) };
+        return match ruling(proc.pid, &proc.name, dir, proto, port, crate::security::policy::performance_of(proc.pid)) {
+            Ruling::Allow => Ok(Passed::Checked),
+            Ruling::Deny => Err(()),
+            Ruling::Open => asked(proc, ask, ip, Passed::Checked),
+        };
     };
+    // What its user says goes for its declared endpoints too.
+    let free = || crate::security::policy::performance_of(proc.pid) || online::known(proc);
     let app = &sub.app;
     let key = (app.abilities(), mode_word(sub));
     if let (Some(c), Reach::Out) = (cache, reach) {
         let c = c.0.lock();
-        if c.key == key && c.list.contains(&(ip, port)) {
+        if c.key == key && c.list.contains(&(ip, port)) && free() {
             sub.flows.fast.fetch_add(1, Ordering::Relaxed);
             return Ok(Passed::Fast);
         }
@@ -238,6 +262,16 @@ pub fn check(proc: &Process, cache: Option<&FlowCache>, udp: bool, reach: Reach,
         return Err(());
     }
     if declared && flows {
+        if reach == Reach::Out && !free() && ruling(proc.pid, &proc.name, dir, proto, port, false) != Ruling::Allow {
+            match asked(proc, ask, ip, Passed::Fast) {
+                Ok(Passed::Fast) => {}
+                Ok(waits) => return Ok(waits),
+                Err(()) => {
+                    sub.flows.refused.fetch_add(1, Ordering::Relaxed);
+                    return Err(());
+                }
+            }
+        }
         sub.flows.fast.fetch_add(1, Ordering::Relaxed);
         if let (Some(c), Reach::Out) = (cache, reach) {
             let mut c = c.0.lock();
@@ -252,11 +286,35 @@ pub fn check(proc: &Process, cache: Option<&FlowCache>, udp: bool, reach: Reach,
     // perf.flows declared: no blanket bypass (its endpoints are the bypass).
     let bypass = app.performance_grants & ability::PERF_FLOWS == 0 && crate::security::policy::performance_of(proc.pid);
     sub.flows.checked.fetch_add(1, Ordering::Relaxed);
-    if crate::net::network::program_allowed_by_rules(proc.pid, &proc.name, dir, proto, port, bypass) {
-        Ok(Passed::Checked)
-    } else {
+    let r = match ruling(proc.pid, &proc.name, dir, proto, port, bypass) {
+        Ruling::Allow => Ok(Passed::Checked),
+        Ruling::Deny => Err(()),
+        Ruling::Open => asked(proc, ask, ip, Passed::Checked),
+    };
+    if r.is_err() {
         sub.flows.refused.fetch_add(1, Ordering::Relaxed);
-        Err(())
+    }
+    r
+}
+
+/// May `proc` look names up (`name`)? Waits while its user is asked. A
+/// program some rule of the firewall lets out isn't asked about here, but
+/// where it goes.
+pub fn may_look_up(proc: &Process, name: &str) -> Res<()> {
+    if crate::security::policy::performance_of(proc.pid) || online::known(proc) || crate::net::network::may_go_out_somewhere(&proc.name) {
+        return Ok(());
+    }
+    loop {
+        // (A name can be 253 characters: a question isn't.)
+        match online::ask(proc, Some(&|| name.chars().filter(|c| c.is_ascii_graphic()).take(60).collect())) {
+            Say::Yes | Say::NotAsked => return Ok(()),
+            Say::No => return Err(sock::WSAEACCES),
+            Say::Asked(q) => match q.wait(None) {
+                Some(true) => {}
+                Some(false) => return Err(sock::WSAEACCES),
+                None => return Err(sock::WSAEINTR),
+            },
+        }
     }
 }
 
@@ -356,17 +414,39 @@ fn need_net(sub: &VeilSubsystem, proc: &Process, bit: u64, what: &str) -> Result
     r
 }
 
-/// Abilities, then the rules (`check`).
-fn allowed(sub: &VeilSubsystem, proc: &Process, s: &SocketObj, reach: Reach, (ip, port): ([u8; 4], u16)) -> Result<(), Status> {
+/// Abilities, then the rules (`check`). The question the operation waits
+/// for, if its user is being asked.
+fn allowed(sub: &VeilSubsystem, proc: &Process, s: &SocketObj, reach: Reach, (ip, port): ([u8; 4], u16)) -> Result<Option<Arc<Question>>, Status> {
     if sock::is_loopback(ip) {
-        return Ok(());
+        return Ok(None);
     }
     let (bit, what) = match reach {
         Reach::Out => (ability::NET_CONNECT, "the network"),
         Reach::Listen => (ability::NET_BIND, "listening on the network"),
     };
     need_net(sub, proc, bit, what)?;
-    check(proc, Some(&s.flows), s.kind == sock::KIND_UDP, reach, ip, port).map(|_| ()).map_err(|_| status::DENIED)
+    match check(proc, Some(&s.flows), s.kind == sock::KIND_UDP, reach, ip, port, true) {
+        Ok(Passed::Asked(q)) => Ok(Some(q)),
+        Ok(_) => Ok(None),
+        Err(()) => Err(status::DENIED),
+    }
+}
+
+/// A datagram to `to`: true if it may go now. While the user is asked the
+/// call waits for them, until `deadline`; `now`, it doesn't, and the
+/// datagram is lost, as on a network.
+fn may_send(sub: &VeilSubsystem, proc: &Process, s: &SocketObj, to: ([u8; 4], u16), now: bool, deadline: Option<u64>) -> Result<bool, Status> {
+    loop {
+        match allowed(sub, proc, s, Reach::Out, to)? {
+            None => return Ok(true),
+            Some(_) if now => return Ok(false),
+            Some(q) => match q.wait(deadline) {
+                Some(true) => {}
+                Some(false) => return Err(status::DENIED),
+                None => return Err(status::TIMEOUT),
+            },
+        }
+    }
 }
 
 pub(super) fn open(sub: &VeilSubsystem, proc: &Process, kind: u32, out: u64) -> Result<Status, Status> {
@@ -399,9 +479,17 @@ pub(super) fn connect(sub: &VeilSubsystem, proc: &Process, h: Handle, addr: u64,
     if to.0 == [0; 4] || to.1 == 0 {
         return Err(status::INVALID_ARGUMENT);
     }
-    allowed(sub, proc, &s, Reach::Out, to)?;
+    let ask = allowed(sub, proc, &s, Reach::Out, to)?;
     let (now, limit) = wait_for(timeout_ms);
-    sock::connect(&s, to, now, limit, true).map_err(|e| status_of(e, true))?;
+    if let (Some(q), sock::KIND_UDP) = (&ask, s.kind) {
+        // (A UDP socket has no attempt under way to come back to.)
+        match if now { q.answer() } else { q.wait(limit) } {
+            Some(true) => {}
+            Some(false) => return Err(status::DENIED),
+            None => return Err(status::TIMEOUT),
+        }
+    }
+    sock::connect(&s, to, now, limit, true, ask).map_err(|e| status_of(e, true))?;
     Ok(status::OK)
 }
 
@@ -482,8 +570,11 @@ pub(super) fn send_to(sub: &VeilSubsystem, proc: &Process, h: Handle, data: u64,
     if to.0 == [0; 4] || to.1 == 0 || len as usize > CHUNK {
         return Err(status::INVALID_ARGUMENT);
     }
-    allowed(sub, proc, &s, Reach::Out, to)?;
     let bytes = read_user(data, len as usize)?;
+    if !may_send(sub, proc, &s, to, true, None)? {
+        st(sock::ready_udp(&s))?;
+        return Ok(len as Status);
+    }
     st(sock::send(&s, &bytes, Some(to), true, None, true)).map(|n| n as Status)
 }
 
@@ -548,6 +639,7 @@ pub(super) fn resolve(sub: &VeilSubsystem, proc: &Process, name: u64, name_len: 
     }
     need_net(sub, proc, ability::NET_CONNECT, &alloc::format!("looking up {}", text))?;
     let named = may_resolve(proc, &text).map_err(|_| status::DENIED)?;
+    st(may_look_up(proc, &text))?;
     let found = st(sock::resolve(&text))?;
     resolved(proc, named, &found);
     let n = found.len().min(max);

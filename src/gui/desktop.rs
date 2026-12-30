@@ -3559,6 +3559,10 @@ pub fn poll_input() {
             if crate::gui::browser_dialog::handle_click(mx as i32, my as i32) {
                 return;
             }
+            // So does the plain question about a program going online.
+            if crate::gui::online_dialog::handle_click(mx as i32, my as i32) {
+                return;
+            }
             // So does the follow-or-stay popup after a mode switch.
             if crate::gui::mode_dialog::handle_click(mx as i32, my as i32) {
                 return;
@@ -4545,6 +4549,8 @@ pub fn paint_all(ms: u64) {
     crate::gui::install_dialog::paint();
     // "Get a browser" (gui::browser_dialog).
     crate::gui::browser_dialog::paint();
+    // A program that wants to go online, when the shell doesn't ask.
+    crate::gui::online_dialog::paint();
     // The follow-or-stay popup after a mode switch.
     crate::gui::mode_dialog::paint();
 

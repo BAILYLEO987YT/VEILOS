@@ -71,6 +71,7 @@ var S_CPU:         string = "";
 var S_RAM:         string = "";
 var S_UPTIME:      string = "";
 var S_APPS_NONE:   bool   = true;
+var S_ONLINE_ASKS: bool   = true;
 // NET_ADDRESS and NET_DNS: the kernel keeps them current.
 var NET_ADDRESS:   string = "";
 var NET_DNS:       string = "";
@@ -104,6 +105,8 @@ var settings_list_ref: element_ref;
 var settings_rows: list = [];
 // The Apps page's choices and the System page's volumes, rebuilt.
 var settings_apps_ref:    element_ref;
+var settings_online_ref:  element_ref;
+var settings_online_rows  = [];
 var settings_app_rows: list = [];
 var settings_storage_ref: element_ref;
 var settings_storage_rows: list = [];
@@ -243,6 +246,8 @@ var UpdateText3:  element.label = { ...SettingsText, visible: UPDATE_3 != "", te
 var BrowserText1: element.label = { ...SettingsText, text: "{BROWSER_1}" };
 var BrowserText2: element.label = { ...SettingsText, visible: BROWSER_2 != "", text: "{BROWSER_2}" };
 var UptimeText:   element.label = { ...SettingsText, text: "Up for: {S_UPTIME}" };
+var OnlineAskBtn: element.button = { ...SettingsButton, label: if(S_ONLINE_ASKS, "Ask first: on", "Ask first: off"), on_click: settings_online_ask };
+var OnlineSetBtn: element.button = { ...SettingsButton, on_click: settings_online_set };
 var AppsNoneText: element.label = { ...SettingsText, visible: S_APPS_NONE, text: "None yet: Open with..., then Always, makes one." };
 
 // A display's row (up to four), and the question after a change.
@@ -476,6 +481,38 @@ function settings_rebuild_apps() {
         add element.button(AppResetBtn, parent: row, ext: c.ext,
             label: "Reset (" + default_app_text(c.ext) + ")");
     }
+    settings_rebuild_online();
+}
+
+// Who may go online: the user's answers, each with what changes it.
+function settings_rebuild_online() {
+    for ref in settings_online_rows {
+        destroy(ref);
+    }
+    settings_online_rows = [];
+    S_ONLINE_ASKS = online_asks();
+    for p in online_programs() {
+        var row: element_ref = add element.row(SettingsRow, parent: settings_online_ref);
+        settings_online_rows.append(row);
+        add element.label(RowText, parent: row, size: (300, 24), row_text: p.name + ": " + p.state);
+        if (p.state != "allowed") {
+            add element.button(OnlineSetBtn, parent: row, program: p.path, what: "allow", label: "Allow");
+        }
+        if (p.state != "blocked") {
+            add element.button(OnlineSetBtn, parent: row, program: p.path, what: "block", label: "Block");
+        }
+        if (p.state != "waiting") {
+            add element.button(OnlineSetBtn, parent: row, program: p.path, what: "forget", label: "Ask again");
+        }
+    }
+}
+function settings_online_ask(btn) {
+    online_ask(not S_ONLINE_ASKS);
+    settings_rebuild_online();
+}
+function settings_online_set(btn) {
+    online_set(btn[program], btn[what]);
+    settings_rebuild_online();
 }
 
 // Storage: a line per volume.
@@ -895,6 +932,11 @@ function settings_build_panel(parent) {
         text: "in Pictures; anything else asks. Your choices:");
     add element.label(AppsNoneText, parent: app);
     settings_apps_ref = add element.column(ChoiceList, parent: app);
+    add element.label(SettingsTitle, parent: app, text: "Going online");
+    var onl: element_ref = add element.row(SettingsRow, parent: app);
+    add element.label(SettingsText, parent: onl, text: "Before a program goes online the first time:");
+    add element.button(OnlineAskBtn, parent: onl);
+    settings_online_ref = add element.column(ChoiceList, parent: app);
 
     // System: the displays, the mode, About, Storage.
     var sys: element_ref = add element.column(PageSystem, parent: settings_ref);

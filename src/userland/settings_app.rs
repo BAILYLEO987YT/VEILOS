@@ -12,8 +12,8 @@
 //! What the scripts read:
 //!   page       the page shown; `event show_page` when it changes
 //!   now        every value shown, as an object of texts and true/false
-//!   lists      { themes, accents, displays, volumes, apps, methods, accounts,
-//!              choices }; `event lists_changed` when one does, or
+//!   lists      { themes, accents, displays, volumes, apps, online, methods,
+//!              accounts, choices }; `event lists_changed` when one does, or
 //!              something else a page is laid out by (LAID_OUT_BY)
 //!   narrow     the window is too narrow for a name and its control side by
 //!              side; `event lists_changed` too
@@ -434,6 +434,14 @@ impl Settings {
             ])
         }).collect();
         self.list("apps", rows);
+        // Who may go online.
+        self.put("online_asks", VValue::Boolean(crate::net::online::asks()));
+        let rows = crate::net::online::programs().into_iter().map(|k| object(alloc::vec![
+            ("name", text(k.name)),
+            ("path", text(k.path)),
+            ("state", text(match k.allow { Some(true) => "allowed", Some(false) => "blocked", None => "waiting" })),
+        ])).collect();
+        self.list("online", rows);
     }
 
     fn read_storage(&mut self) {
@@ -748,6 +756,10 @@ impl Settings {
             // Apps, disks, the system.
             "browser" => { call("browser_dialog", &[]); }
             "app_reset" => { call("default_app_reset", &[value]); }
+            "online_asks" => crate::net::online::set_asks(!crate::net::online::asks()),
+            "online_allow" => crate::net::online::set(&name, Some(true)),
+            "online_block" => crate::net::online::set(&name, Some(false)),
+            "online_forget" => crate::net::online::set(&name, None),
             "install" => shell::open_app("installer"),
             "mode" => { call("mode_switch", &[]); }
             "safe_mode" => { call("restart", &[text("safe")]); }
