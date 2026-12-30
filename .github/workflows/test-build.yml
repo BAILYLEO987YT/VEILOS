@@ -1,0 +1,128 @@
+# The test build: the branch of the pull request labelled "test-build", for
+# PCs that were asked for test builds (Settings, System, Updates; UPDATE TEST
+# ON). UPDATE_DESIGN.md, Test builds.
+#
+# Published as the prerelease "test-build", again with every push to that
+# branch. It never touches "latest", which every other VEILOS updates from,
+# and has no part in signing: the release key is main's alone (release.yml).
+# If it doesn't build or boot, the test build before it stays up.
+#
+# GitHub runs this only while the pull request can be merged into main without
+# conflicts.
+name: Test build
+
+on:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: nightly-2026-05-11 # as release.yml
+  MKIMAGE_TOOLCHAIN: nightly-2026-11-01
+
+jobs:
+  build:
+    # Not a fork's: its code isn't the repository's to publish.
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'test-build') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'test-build') &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    concurrency:
+      group: test-build
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      # The branch itself, not its merge with main: that commit is on no
+      # branch, and VEILOS shows the commit it was built from.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: The branch knows test builds
+        run: |
+          if ! grep -q VEILOS_CHANNEL build.rs; then
+            echo "::error::This branch is from before test builds, so a PC couldn't go back from it: merge main into it first."
+            exit 1
+          fi
+
+      - name: No other companies' binaries
+        run: python3 tools/check_binaries.py
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rust-src,llvm-tools-preview
+          rustup toolchain install "$MKIMAGE_TOOLCHAIN" --profile minimal --component rust-src,llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            tools/mkimage
+            tools/bootselect
+
+      - name: Build
+        env:
+          VEILOS_CHANNEL: test
+        run: bash tools/package_release.sh
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q qemu-system-x86
+
+      - name: Boot test
+        run: |
+          cp -r dist/VEILOS "$RUNNER_TEMP/boot-test"
+          bash tools/boot_test.sh "$RUNNER_TEMP/boot-test" tcg && exit 0
+          echo "::error::The test build didn't reach the desktop, so it isn't published; the warning above has the serial log."
+          exit 1
+
+      - name: Keep it for the release
+        uses: actions/upload-artifact@v5
+        with:
+          name: test-build
+          path: dist/update/
+          retention-days: 1
+          compression-level: 0
+
+  # Apart from the build, so that nothing built there runs where a token can
+  # change releases.
+  publish:
+    needs: build
+    concurrency:
+      group: test-build-publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # to create the prerelease
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: test-build
+          path: update
+
+      - name: Publish the test build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          grep -qx 'channel=test' update/VEILOS-update.txt
+          {
+            echo "Built from pull request #$NUMBER: $TITLE"
+            echo
+            echo "**Less tested than the [latest release](https://github.com/$GH_REPO/releases/latest).** To get it on an installed VEILOS: Settings, System, Updates, turn on test builds, then look for updates. You can go back afterwards, also by pressing F8 while VEILOS starts."
+          } > "$RUNNER_TEMP/notes.md"
+          gh release delete test-build --yes --cleanup-tag 2>/dev/null || true
+          # The description last: VEILOS only looks for the rest after it.
+          gh release create test-build update/*.zip update/*.txt \
+            --title "VEILOS test build (${SHA:0:7})" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --target "$SHA" \
+            --prerelease \
+            --latest=false

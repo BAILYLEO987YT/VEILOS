@@ -46,6 +46,54 @@ always refused. When it can't be found out:
 - *The certificate names nobody to ask*: accepted. Only the authority that issued
   it can leave that out, as is done for certificates that last a few days.
 
+## Test builds
+
+An administrator can ask for test builds: Settings (System, Updates) or `UPDATE
+TEST ON`, which puts `channel=test` in `/etc/update.conf`. The steps are the same,
+and so is what is kept: users, home folders, settings, a browser that was got and
+its caches. `UPDATE TEST OFF` looks for releases again; the next one replaces the
+test build.
+
+**Making one.** Give one pull request the label `test-build`
+(`.github/workflows/test-build.yml`). Its branch is built, booted in QEMU and
+published as the prerelease `test-build`, again with every push. There is one test
+build at a time: the last one built. `releases/latest` never is a prerelease, so a
+VEILOS that wasn't asked for test builds doesn't see them; `channel=test` in the
+description and in the kernel (`VEILOS_CHANNEL`) keeps either from being taken for
+the other. The branch must have this code: the way back is the test build's work too.
+
+**Which is newer** doesn't matter to or from a test build: the one there now is
+offered, if it isn't this one. From release to release the rule above stands.
+
+**Signing.** Test builds aren't signed. A key for them would have to be readable by
+every branch's workflow, so it would say no more than that somebody could push to
+the repository, which GitHub's account says already; and the release key stays with
+`main`. So a test build is as safe as the GitHub account and HTTPS, for the PCs that
+chose them only, and the server's certificate is checked as strictly as before
+signing (*Revocation*, below). A VEILOS with a root key takes no unsigned *release*,
+a test build with one doesn't either.
+
+**Going back.** A release that has proved itself is there to stay. A test build may
+go wrong later, so the build before it is kept: its kernel, and the copies of the
+files that were replaced (`/var/update/previous.*`, about 60 MB). It is put back,
+by its own kernel as after a failed try,
+
+- when asked for: Settings, `UPDATE BACK`, or the recovery screen (F8 while VEILOS
+  starts), where it needs no sign-in;
+- by itself, when the test build fails to start three times in a row, wherever it
+  stops, even before it can count that itself; at once if its kernel can't be loaded.
+
+This needs nothing new of the boot selector, which online updates can't replace: in
+its record the old build stays the good one, and the test build stays on trial. Each
+good start, and each ending on purpose, gives it its three tries back.
+
+Home folders, `/etc` and what was installed aren't touched by going back. System
+files are as the old build shipped them, as after an update.
+
+One build is kept, never two. Installing the next update over a test build drops
+what it kept; if that update is a test build as well, it keeps the one it replaced.
+`INSTALL` from a test build copies the test build alone.
+
 ## What it guarantees
 
 Without signing, an update is as safe as the GitHub account, its Actions and the
@@ -177,10 +225,11 @@ record, and `/boot`; not `/var/update`. They are refused while a build is on tri
 
     sh tools/update_test/build.sh builds
     python3 tools/update_test/run.py builds good panics dead hangs stalls dropped early f8 copy disk cuts full settings signed
+    python3 tools/update_test/run.py builds tests back backcuts testcopy
     python3 tools/update_test/run.py builds github
     bash tools/update_test/signing.sh
 
 `signed` uses a key made for the test (`builds/keys`, `VEILOS_TEST_ROOT_KEY`).
 `github` updates from the real release, and needs the internet with no proxy that
-replaces certificates. `.github/workflows/update-test.yml` runs these last three
-when this code changes.
+replaces certificates. `.github/workflows/update-test.yml` runs these last three,
+`tests` and `back` when this code changes.

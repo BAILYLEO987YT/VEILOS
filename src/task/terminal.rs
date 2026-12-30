@@ -2030,6 +2030,12 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 Some("DOWNLOAD") => history.extend(wrap_lines(&begun(update::download(), "Downloading. Nothing is installed until UPDATE APPLY."))),
                 Some("APPLY") => history.extend(wrap_lines(&said(update::schedule()))),
                 Some("CANCEL") => history.extend(wrap_lines(&said(update::cancel()))),
+                Some("BACK") => history.extend(wrap_lines(&said(update::go_back()))),
+                Some("TEST") => history.extend(wrap_lines(&match parts.get(2).copied() {
+                    Some("ON") => said(update::set_test(true)),
+                    Some("OFF") => said(update::set_test(false)),
+                    _ => alloc::format!("Test builds are {}. UPDATE TEST ON or OFF changes that.", if update::wants_test() { "on" } else { "off" }),
+                })),
                 Some(disk) => match crate::sys::install::start_update(disk) {
                     Ok(()) => {
                         history.extend(wrap_lines(&alloc::format!(
@@ -2042,6 +2048,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 None => {
                     history.push(String::from("  Update this VEILOS from the internet: UPDATE CHECK, then DOWNLOAD, then"));
                     history.push(String::from("  APPLY (at the next start). UPDATE CANCEL throws a download away."));
+                    history.push(String::from("  UPDATE TEST ON gets test builds instead; UPDATE BACK leaves one again."));
                     history.push(String::from("  Or upgrade the VEILOS installed on another disk to this build."));
                     history.push(String::from("  Keeps its users, home folders, Wi-Fi networks and settings. Disks:"));
                     let t = crate::sys::install::update_targets();

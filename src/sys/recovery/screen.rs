@@ -223,7 +223,7 @@ pub fn run(why: Why, record: &Record) -> Option<u8> {
 }
 
 fn menu(s: &mut Screen, why: Why, record: &Record) -> u8 {
-    const ITEMS: [&str; 8] = [
+    let mut items: Vec<String> = [
         "Start VEILOS normally",
         "Start in safe mode",
         "Start in safe mode with networking",
@@ -232,8 +232,14 @@ fn menu(s: &mut Screen, why: Why, record: &Record) -> u8 {
         "Put default settings files back (administrators)",
         "Restart",
         "Shut down",
-    ];
-    let mut at = if matches!(why, Why::Key) { 0 } else { 1 };
+    ].map(String::from).into();
+    // This is a test build. No sign-in: whoever restarts the PC a few times
+    // while it starts goes back too (sys/update).
+    const BACK: usize = 8;
+    if let Some(p) = crate::sys::update::previous() {
+        items.push(format!("Go back to VEILOS {}, from before this test build", p));
+    }
+    let mut at = if matches!(why, Why::Key) { 0 } else if items.len() > BACK { BACK } else { 1 };
     loop {
         s.begin("VEILOS RECOVERY");
         match why {
@@ -247,7 +253,7 @@ fn menu(s: &mut Screen, why: Why, record: &Record) -> u8 {
             Why::SafeFailed => s.line("Safe mode didn't start last time.", WARN),
         }
         s.row += 1;
-        for (i, item) in ITEMS.iter().enumerate() {
+        for (i, item) in items.iter().enumerate() {
             s.item(&format!("{}  {}", i + 1, item), i == at);
         }
         s.row += 1;
@@ -257,14 +263,15 @@ fn menu(s: &mut Screen, why: Why, record: &Record) -> u8 {
             3 => "The last failed starts and the last crash.",
             4 => "A driver turned off isn't started until it is turned on again.",
             5 => "Your files are copied to a folder first.",
+            BACK => "Your files, programs and settings stay. The PC restarts.",
             _ => "",
         }, DIM);
-        s.foot("Up/Down or 1-8: choose   Enter: go");
+        s.foot(&format!("Up/Down or 1-{}: choose   Enter: go", items.len()));
         let go = match s.key() {
-            Some(Key::Up) => { at = (at + ITEMS.len() - 1) % ITEMS.len(); false }
-            Some(Key::Down | Key::Tab) => { at = (at + 1) % ITEMS.len(); false }
+            Some(Key::Up) => { at = (at + items.len() - 1) % items.len(); false }
+            Some(Key::Down | Key::Tab) => { at = (at + 1) % items.len(); false }
             Some(Key::Char(c)) => match c.to_digit(10) {
-                Some(d) if (1..=ITEMS.len()).contains(&(d as usize)) => { at = d as usize - 1; false }
+                Some(d) if (1..=items.len()).contains(&(d as usize)) => { at = d as usize - 1; false }
                 _ => false,
             },
             Some(Key::Enter) => true,
@@ -288,17 +295,23 @@ fn menu(s: &mut Screen, why: Why, record: &Record) -> u8 {
                     defaults(s, &admin);
                 }
             }
-            6 => {
-                crate::serial_println!("[RECOVERY] restart");
-                super::close_disks();
-                crate::sys::power::reset(crate::sys::power::Method::Any);
-            }
+            6 => restart(),
+            BACK => match crate::sys::update::go_back() {
+                Ok(_) => restart(),
+                Err(e) => s.message("GO BACK", &[(&e, WARN)]),
+            },
             _ => {
                 shut_down();
                 s.message("SHUT DOWN", &[("This PC can't be turned off from here. Hold its power button.", WARN)]);
             }
         }
     }
+}
+
+fn restart() -> ! {
+    crate::serial_println!("[RECOVERY] restart");
+    super::close_disks();
+    crate::sys::power::reset(crate::sys::power::Method::Any)
 }
 
 /// Power off; returns if the PC can't.

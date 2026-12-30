@@ -6,6 +6,7 @@
 # (veilos.img boots through the BIOS, for QEMU's SeaBIOS; veilos-uefi.img is
 # the same for UEFI machines), the launch scripts in tools/release/, and
 # VERSION.txt. GitHub Actions runs this on every push (.github/workflows/release.yml).
+# VEILOS_CHANNEL=test makes a test build (test-build.yml).
 # STORAGE_DIR defaults to storage/; pass a clean copy to leave out local files.
 set -euo pipefail
 
@@ -40,7 +41,7 @@ cp tools/release/README.txt tools/release/run-windows.bat tools/release/run.sh "
     --loader target/x86_64-unknown-none/debug/loader.efi \
     --commit "$(git rev-parse --short HEAD)" \
     --built "$(git log -1 --format=%ct)" \
-    --date "$(git log -1 --format=%cd --date=short)"
+    --date "$(git log -1 --format=%cd --date=short)" ${VEILOS_CHANNEL:+--$VEILOS_CHANNEL}
 
 "$python" - <<'EOF'
 import os, zipfile

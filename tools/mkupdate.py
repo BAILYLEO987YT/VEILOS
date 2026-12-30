@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mkupdate.py OUT_DIR --kernel ELF --loader EFI --commit ID --built UNIX --date DATE [--storage storage]
+"""mkupdate.py OUT_DIR --kernel ELF --loader EFI --commit ID --built UNIX --date DATE [--storage storage] [--test]
 
 The online update of a release (src/sys/update, UPDATE_DESIGN.md), in OUT_DIR:
 
@@ -7,6 +7,8 @@ The online update of a release (src/sys/update, UPDATE_DESIGN.md), in OUT_DIR:
                            boot/ (the kernel, the bootloader's UEFI file),
                            root/ (the VEILOS volume's files)
     VEILOS-update.txt      what it is, its size and SHA-256: what VEILOS asks for
+
+--test marks it as a test build: VEILOS_CHANNEL=test when the kernel was built.
 
 The kernel and the loader are tools/build.sh's VEIL-OS.boot and loader.efi.
 """
@@ -26,6 +28,7 @@ def main():
     ap.add_argument("--built", required=True, type=int)
     ap.add_argument("--date", required=True)
     ap.add_argument("--storage", default="storage")
+    ap.add_argument("--test", action="store_true")
     a = ap.parse_args()
 
     files = [("boot/kernel-x86_64", a.kernel), ("boot/loader.efi", a.loader)]
@@ -59,8 +62,8 @@ def main():
     with open(os.path.join(a.out, package), "rb") as f:
         whole = f.read()
     with open(os.path.join(a.out, "VEILOS-update.txt"), "w", newline="\n") as f:
-        f.write("VEILOS UPDATE 1\ncommit=%s\nbuilt=%d\ndate=%s\nfile=%s\nsize=%d\nunpacked=%d\nsha256=%s\n" % (
-            a.commit, a.built, a.date, package, len(whole), unpacked, hashlib.sha256(whole).hexdigest()))
+        f.write("VEILOS UPDATE 1\ncommit=%s\nbuilt=%d\ndate=%s\nfile=%s\nsize=%d\nunpacked=%d\nsha256=%s\n%s" % (
+            a.commit, a.built, a.date, package, len(whole), unpacked, hashlib.sha256(whole).hexdigest(), "channel=test\n" if a.test else ""))
     print("%s: %d files, %.1f MiB (%.1f unpacked)" % (package, len(files), len(whole) / 2**20, unpacked / 2**20))
 
 
