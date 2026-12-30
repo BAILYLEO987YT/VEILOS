@@ -926,8 +926,10 @@ pub fn execute_remote_command(cmd: &str, history: &mut Vec<String>) {
     crate::security::access::REMOTE.store(false, Ordering::Release);
 }
 
-/// Every command word execute_command knows, for Tab completion in the
-/// terminal (userland::apps). Keep it in step with the match below.
+/// Every command word execute_command knows. The Terminal goes by it
+/// (command_line::who_runs): a word that isn't here goes to Windows' command
+/// language, which doesn't know VEILOS's. A test keeps it in step with the
+/// match below (tools/hosttests, terminal_commands_are_listed).
 pub const COMMANDS: &[&str] = &[
     "HELP", "LS", "CAT", "HEAD", "PWD", "MKDIR", "RM", "PS", "KILL", "CAPS", "POLICY", "PKG",
     "TRACE", "PROFILE", "DBG", "SDK", "FUZZ", "AUDIT", "STRESS", "UPDATE", "BROWSER", "DOCS", "VSH",
@@ -938,6 +940,7 @@ pub const COMMANDS: &[&str] = &[
     "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "BATTERY", "TEMPS", "BRIGHTNESS", "CRASH", "SYSPROF",
     "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
     "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG", "APPUI", "MESH", "FIREWALL", "ZIP", "UNZIP", "VOLUME", "RECOVERY",
+    "CPU", "HW", "SLEEP", "SUSPEND", "BT", "BLUETOOTH",
 ];
 
 /// MESH: this node's identity, pairing, and the paired list
