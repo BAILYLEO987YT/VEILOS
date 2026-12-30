@@ -7,3 +7,5 @@ pub mod png_write;
 /// The shim gdi32 already compiles font.rs with.
 #[path = "../../../win32/gdi32/src/render2d.rs"]
 pub mod render2d;
+#[path = "../../../src/gfx/icon.rs"]
+pub mod icon;

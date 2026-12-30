@@ -226,6 +226,20 @@ impl Win {
         ok
     }
 
+    /// Scroll the element whose `id` is `name` by pages of it and by pixels.
+    pub fn scroll(&self, name: &str, pages: i32, px: i32) {
+        self.win.ui.lock().shell.scroll_named(name, pages, px);
+        self.redraw();
+    }
+
+    /// How wide its content is, at a text size of 100% (None: minimized).
+    pub fn width(&self) -> Option<i32> {
+        let wm = crate::gui::desktop::DESKTOP_WM.lock();
+        let w = wm.windows.iter().find(|w| w.id == self.id())?;
+        (w.state != crate::gui::desktop::WindowState::Minimized)
+            .then(|| w.content_rect().w as i32 * 100 / ui_runtime::scale().max(1) as i32)
+    }
+
     /// Give field `name` the keyboard; "" gives it back to the program.
     pub fn focus(&self, name: &str) {
         self.asked.lock().focus = Some((String::from(name), 30));
@@ -442,6 +456,10 @@ pub(super) fn run(ms: u64) {
         // Signing out closes every window.
         let there = crate::gui::desktop::DESKTOP_WM.lock().windows.iter().any(|w| w.id == id);
         let mut close = !there;
+        // Another text size: its elements are made again at it.
+        if there && win.win.ui.lock().scale != ui_runtime::scale() {
+            reload_window(&win.win);
+        }
         while let Some((ev, _)) = if close { None } else { win.win.pop() } {
             let held = match &ev {
                 Ev::Key(_, _, held) => *held,

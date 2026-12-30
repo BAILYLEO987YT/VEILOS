@@ -1,5 +1,10 @@
 // =============================================================
-//  /SETTINGS.VSH - the ready-made settings panel
+//  /SETTINGS.VSH - the plain settings panel, for when it's needed
+//
+//  Settings is a window of its own: /system/apps/settings/ui.vsh.
+//  This panel is what opens instead when that can't be used (its
+//  script is missing or broken, safe mode), so that settings can
+//  always be reached. handle_settings() decides, further down.
 //
 //  Imported by /SHELL.VSH and opened from its Settings menu item.
 //  It is an ordinary VSH script: copy it, change it, or write your
@@ -82,6 +87,8 @@ var UPDATE_1: string       = "";
 var UPDATE_2: string       = "";
 var UPDATE_3: string       = "";
 var UPDATE_NEXT: string    = "";
+var UPDATE_TEST: bool      = false;
+var UPDATE_BACK: string    = "";
 // And what there is of a browser.
 var BROWSER_1: string      = "";
 var BROWSER_2: string      = "";
@@ -89,6 +96,9 @@ var DISPLAY_SIZES:   string = "";
 var DISPLAY_SCALE:   string = "";
 var S_POLICY = {};
 
+// What it's added to, and whether it has been.
+var settings_parent: element_ref;
+var settings_built:  bool = false;
 var settings_ref:      element_ref;
 var settings_list_ref: element_ref;
 var settings_rows: list = [];
@@ -346,6 +356,10 @@ var UpdateBtn:        element.button = { ...SettingsButton, visible: S_ADMIN and
     label: if(UPDATE_NEXT == "download", "Download", if(UPDATE_NEXT == "install", "Install at next start", if(UPDATE_NEXT == "restart", "Restart now...", if(UPDATE_NEXT == "stop", "Stop", "Look for updates")))),
     on_click: settings_update_step };
 var UpdateCancelBtn:  element.button = { ...SettingsButton, label: "Cancel", visible: S_ADMIN and (UPDATE_NEXT == "install" or UPDATE_NEXT == "restart"), on_click: settings_update_cancel };
+// Test builds, and the way back from one.
+var UpdateTestText:   element.label  = { ...SettingsText, text: if(UPDATE_TEST, "Test builds: on", "Test builds: off") };
+var UpdateTestBtn:    element.button = { ...SettingsButton, visible: S_ADMIN, label: if(UPDATE_TEST, "Turn off", "Turn on"), on_click: settings_update_test };
+var UpdateBackBtn:    element.button = { ...SettingsButton, visible: S_ADMIN and UPDATE_BACK != "", label: "Go back to {UPDATE_BACK}", on_click: settings_update_back };
 // Get one, or a newer version (sys/browser).
 var BrowserBtn:       element.button = { ...SettingsButton, label: "Browser...", on_click: { browser_dialog(); } };
 // For this one start (sys/recovery): nothing on the disk changes.
@@ -438,6 +452,12 @@ function settings_update_step(btn) {
 function settings_update_cancel(btn) {
     update_step("cancel");
 }
+function settings_update_test(btn) {
+    update_step(if(UPDATE_TEST, "test-off", "test-on"));
+}
+function settings_update_back(btn) {
+    update_step("back");
+}
 
 // Default apps: the user's choices (Open with..., Always), each with
 // Reset (what opens the kind otherwise does again).
@@ -522,17 +542,38 @@ function settings_rebuild_accounts() {
 // -- Changing ---------------------------------------------------
 
 function handle_settings() {
+    handle_settings_page("");
+}
+
+// Opened at a page (SHELL.VSH's open_settings; "" keeps the last): the
+// Settings window, or this panel if there can't be one.
+function handle_settings_page(page) {
     MENU_OPEN = false;
+    if (settings_window(page)) {
+        return;
+    }
+    // The window has more pages than this.
+    if (page == "accessibility") {
+        page = "personalise";
+    }
+    if (page == "network" or page == "display" or page == "sound" or page == "storage") {
+        page = "system";
+    }
+    if (page != "") {
+        SETTINGS_PAGE = page;
+    }
+    // Made when it's first needed.
+    if (not settings_built) {
+        settings_built = true;
+        settings_build_panel(settings_parent);
+    }
     settings_refresh();
     SETTINGS_OPEN = true;
 }
 
-// Opened at a page (SHELL.VSH's open_settings; "" keeps the last).
-function handle_settings_page(page) {
-    if (page != "") {
-        SETTINGS_PAGE = page;
-    }
-    handle_settings();
+// The theme or accent was changed in the Settings window.
+on_event look_changed {
+    apply_personal();
 }
 
 function settings_close() {
@@ -752,6 +793,18 @@ function settings_delete_account(self) {
 // -- Building (called once by SHELL.VSH's start) ----------------
 
 function settings_build(parent) {
+    settings_parent = parent;
+    settings_built = false;
+
+    // After a display change, from Settings or DISPLAYS in a terminal.
+    var dc: element_ref = add element.panel(DisplayConfirm, parent: parent);
+    add element.label(DisplayConfirmText, parent: dc);
+    var dcb: element_ref = add element.row(SettingsRow, parent: dc);
+    add element.button(DispKeepBtn, parent: dcb);
+    add element.button(DispUndoBtn, parent: dcb);
+}
+
+function settings_build_panel(parent) {
     settings_ref = add element.panel(SettingsPanel, parent: parent);
     var top: element_ref = add element.row(SettingsRow, parent: settings_ref);
     add element.label(SettingsTitle, parent: top, size: (460, 24), text: "Settings");
@@ -876,6 +929,10 @@ function settings_build(parent) {
     add element.label(UpdateText1, parent: sys);
     add element.label(UpdateText2, parent: sys);
     add element.label(UpdateText3, parent: sys);
+    var tb: element_ref = add element.row(SettingsRow, parent: sys);
+    add element.label(UpdateTestText, parent: tb);
+    add element.button(UpdateTestBtn, parent: tb);
+    add element.button(UpdateBackBtn, parent: tb);
     var br: element_ref = add element.row(SettingsRow, parent: sys);
     add element.label(BrowserText1, parent: br);
     add element.button(BrowserBtn, parent: br);
@@ -932,13 +989,6 @@ function settings_build(parent) {
     add element.label(SettingsTitle, parent: ah, size: (300, 24), text: "Accounts");
     add element.button(NewAccountBtn, parent: ah);
     settings_list_ref = add element.column(AccountList, parent: adm);
-
-    // After a display change, from here or DISPLAYS in a terminal.
-    var dc: element_ref = add element.panel(DisplayConfirm, parent: parent);
-    add element.label(DisplayConfirmText, parent: dc);
-    var dcb: element_ref = add element.row(SettingsRow, parent: dc);
-    add element.button(DispKeepBtn, parent: dcb);
-    add element.button(DispUndoBtn, parent: dcb);
 }
 
 // Display n's row: what it shows, then its buttons.

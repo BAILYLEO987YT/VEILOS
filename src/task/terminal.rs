@@ -1522,37 +1522,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
     match parts[0] {
         // -----| help |-----
         "HELP" => {
-            history.push(String::from("VEILOS shell commands (type them in any case):"));
-            history.push(String::from(" Files:   LS [path]  CAT [file]  HEAD [file]  MKDIR [dir]  CP [from] [to]  RM [file]  PWD"));
-            history.push(String::from("          ZIP <archive> <file or folder>...  UNZIP [-L|-T|-O] <archive> [folder]"));
-            history.push(String::from(" Disks:   VOLUME  VOLUME <path> WRITE ON|OFF  (exFAT sticks; administrators)"));
-            history.push(String::from(" Procs:   PS  KILL [pid]  CAPS [pid]"));
-            history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [volume|TEST|OUTPUT]  BT [SCAN|PAIR|PLAY|STOP]  CPU  RUN"));
-            history.push(String::from(" Apps:    PKG [LIST]  PKG INFO|INSTALL <file.vpk>  PKG REMOVE <app id> [ALL]  PKG FORGET <app id>"));
-            history.push(String::from(" Browser: BROWSER [CHECK|GET|CANCEL|REMOVE|OPEN]  (Brave, from its maker)"));
-            history.push(String::from(" Debug:   TRACE [n]  PROFILE [START|STOP|REPORT]  DBG [ATTACH|BP] [pid/addr]"));
-            history.push(String::from(" Policy:  POLICY  POLICY SET [profile] [pid]  MODE [SECURITY|PERFORMANCE|APP pid SECURITY|PERFORMANCE|FOLLOW|DONE]"));
-            history.push(String::from(" Firewall: FIREWALL  FIREWALL ALLOW|DENY IN|OUT|BOTH TCP|UDP|ANY port|ANY [program.exe]  FIREWALL REMOVE n"));
-            history.push(String::from(" SDK:     SDK INFO  SDK CALLS  APPLOG [app]  APPUI [RELOAD app]  HW [APPS|SIMULATE cpus|OFF]  (native apps' log, windows, CPUs)"));
-            history.push(String::from(" Tests:   FUZZ [KERNEL|SYSCALL]  AUDIT  STRESS DRIVERS"));
-            history.push(String::from(" Dist:    UPDATE [disk|STATUS]  DOCS [LIST|READ path]"));
-            history.push(String::from(" Users:   WHOAMI  USERS  USERADD  USERDEL  USERMOD  PASSWD  UNLOCK  GUEST ON|OFF  ELEVATE  SIGNIN  LOGOUT"));
-            history.push(String::from(" Owners:  OWNER <path>  CHOWN <path> <user|SHARED|SYSTEM>  GRANT <path> <user> <R|RW|NONE>"));
-            history.push(String::from(" Keys:    KEYS STATUS  KEYS RECOVERY ON|OFF  KEYS ADMINSLOT ON|OFF  KEYS RECOVER  KEYS RELINK"));
-            history.push(String::from(" Vaults:  VAULT  VAULT BIND <app id> <exe>  VAULT DELETE <app id> CONFIRM"));
-            history.push(String::from(" Util:    ECHO  DATE [SET]  TZ [LIST|SET|RTC]  KEYBOARD [LIST|SET|NEXT|SIGNIN]  UPTIME  CPU  FREE  COUNTERS  NET [STATUS|SET|DNS]  PEERS  DMESG [text]"));
-            history.push(String::from(" Wi-Fi:   WIFI [STATUS|UP|SCAN]"));
-            history.push(String::from(" Power:   REBOOT  REBOOT [ACPI|CF9|KBD|TRIPLE]  (one reset method, to check a machine)"));
-            history.push(String::from("          SLEEP  SLEEP STATUS  SLEEP INPUT [ON|KEYBOARD|OFF]  SLEEP TEST  BATTERY  TEMPS [SAVE]  BRIGHTNESS [5-100]"));
-            history.push(String::from("          RECOVERY  RECOVERY SAFE  (restart in safe mode)  RECOVERY DRIVERS  RECOVERY DRIVER <name> ON|OFF"));
-            history.push(String::from(" Mesh:    PING [ip]  EXEC [id/alias] [cmd] [args]  DFSGET [id/alias] [path] [local]  DFSPUT [local] [id/alias] [path]  (see PEERS for aliases like peer1)"));
-            history.push(String::from("          MESH [STATUS]  MESH PAIR [peerN|ip]  MESH PAIR CONFIRM|CANCEL  MESH PAIRED  MESH UNPAIR [fingerprint]  MESH RESET  MESH SYNC [ON|OFF]"));
-            history.push(String::from("          MESH ROLE [role] [node]  MESH LINK [hub|CONTROLLER] [node]  MESH SHARE [ASK|ALL|OFF]  MESH GAIN [ANY|percent]  MESH ALLOW [app id] [ONCE]  MESH DENY <app id>"));
-            history.push(String::from(" Offload: THREADS  BROKER STATUS  CHECKPOINT LIST"));
-            history.push(String::from("          OFFLOAD <peer> <cmd>  CAPSULE TEST"));
-            history.push(String::from("          MESH_OFFLOAD_APPROVE <job_hex>  MESH_OFFLOAD_DENY <job_hex>"));
-            history.push(String::from(" UI:      OPEN [TERMINAL|EXPLORER|LAUNCHER]  CLEAR"));
-            history.push(String::from(" Editing: Up/Down earlier commands  Tab completes  Left/Right, Home/End, Ctrl+arrows  Esc clears"));
+            history.extend(crate::task::command_line::help(crate::task::command_line::HELP_COLS));
         }
 
         // -----| filesystem |-----
@@ -2030,6 +2000,12 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 Some("DOWNLOAD") => history.extend(wrap_lines(&begun(update::download(), "Downloading. Nothing is installed until UPDATE APPLY."))),
                 Some("APPLY") => history.extend(wrap_lines(&said(update::schedule()))),
                 Some("CANCEL") => history.extend(wrap_lines(&said(update::cancel()))),
+                Some("BACK") => history.extend(wrap_lines(&said(update::go_back()))),
+                Some("TEST") => history.extend(wrap_lines(&match parts.get(2).copied() {
+                    Some("ON") => said(update::set_test(true)),
+                    Some("OFF") => said(update::set_test(false)),
+                    _ => alloc::format!("Test builds are {}. UPDATE TEST ON or OFF changes that.", if update::wants_test() { "on" } else { "off" }),
+                })),
                 Some(disk) => match crate::sys::install::start_update(disk) {
                     Ok(()) => {
                         history.extend(wrap_lines(&alloc::format!(
@@ -2042,6 +2018,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 None => {
                     history.push(String::from("  Update this VEILOS from the internet: UPDATE CHECK, then DOWNLOAD, then"));
                     history.push(String::from("  APPLY (at the next start). UPDATE CANCEL throws a download away."));
+                    history.push(String::from("  UPDATE TEST ON gets test builds instead; UPDATE BACK leaves one again."));
                     history.push(String::from("  Or upgrade the VEILOS installed on another disk to this build."));
                     history.push(String::from("  Keeps its users, home folders, Wi-Fi networks and settings. Disks:"));
                     let t = crate::sys::install::update_targets();
@@ -2545,7 +2522,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 _ => (None, 1),
             };
             let Some(arg) = parts.get(at) else {
-                history.push(String::from("Usage: RUN [SECURITY|PERFORMANCE] [path]  e.g. RUN /tests/w1test.exe"));
+                history.push(String::from("Usage: RUN [SECURITY|PERFORMANCE] [path]  e.g. RUN /home/you/setup.exe"));
                 return;
             };
             let path = arg.to_ascii_lowercase();

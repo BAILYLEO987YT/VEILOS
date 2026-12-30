@@ -117,6 +117,7 @@ pub fn label_of(path: &str) -> String {
         Some(n) if !n.is_empty() => n,
         _ => "/",
     };
+    let name = crate::gui::shortcuts::shown_name(name, false);
     let lower = name.to_ascii_lowercase();
     if (lower.ends_with(".exe") || lower.ends_with(".com")) && name.len() > 4 {
         return String::from(&name[..name.len() - 4]);

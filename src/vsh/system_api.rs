@@ -11,7 +11,8 @@
 //!   storage()                  [{ text }] a line per volume
 //!   browser_open()             open the browser, or offer to get one (sys/browser)
 //!   browser_dialog()           "Get a browser": what there is, and a newer version
-//!   update_step(what)          online updates: "check", "download", "install", "cancel"
+//!   update_step(what)          online updates: "check", "download", "install", "cancel",
+//!                              "test-on", "test-off" (test builds), "back" (to the build before one)
 //!   default_apps()             [{ ext, app }] the user's choices
 //!   default_app_reset(ext)     forget one: what opens it otherwise does again
 //!   default_app_text(ext)      what opens .ext without a choice
@@ -27,7 +28,9 @@
 //! text) and
 //! DISPLAY_CONFIRM (seconds until an unkept change is undone; 0: none) are
 //! kept current by the kernel (`display_globals`), as are UPDATE_1 to
-//! UPDATE_3 (what online updates have to say, in lines) and UPDATE_NEXT (what the button does next).
+//! UPDATE_3 (what online updates have to say, in lines) and UPDATE_NEXT (what the button does next),
+//! UPDATE_TEST (test builds are on) and UPDATE_BACK (the build that can be gone
+//! back to, or "").
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -87,7 +90,7 @@ fn cpu_name() -> String {
 
 fn about() -> VValue {
     let mut o = BTreeMap::new();
-    o.insert(String::from("version"), VValue::String(format!("VEILOS {} ({})", env!("VEILOS_COMMIT"), env!("VEILOS_DATE"))));
+    o.insert(String::from("version"), VValue::String(format!("VEILOS {}", crate::sys::update::version())));
     let cpus = crate::arch::smp::CPU_ONLINE.load(core::sync::atomic::Ordering::Acquire).count_ones();
     o.insert(String::from("processor"), VValue::String(format!("{} ({} CPU{})", cpu_name(), cpus, if cpus == 1 { "" } else { "s" })));
     let ram = crate::mm::memory::total_frame_count() as u64 * 4096;
@@ -314,6 +317,10 @@ pub fn display_globals(eng: &mut crate::vsh::vscript::VScriptEngine, now_ms: u64
         eng.set_global(name, VValue::String(lines.next().unwrap_or_default()));
     }
     eng.set_global("UPDATE_NEXT", s(next));
+    eng.set_global("UPDATE_TEST", VValue::Boolean(crate::sys::update::wants_test()));
+    // Asked for already: the button is Restart now.
+    let back = if next == "restart" { None } else { crate::sys::update::previous() };
+    eng.set_global("UPDATE_BACK", VValue::String(back.unwrap_or_default()));
     eng.set_global("BROWSER_LABEL", s(crate::sys::browser::label()));
     let mut lines = lines_of(&crate::sys::browser::summary(), 62).into_iter();
     for name in ["BROWSER_1", "BROWSER_2"] {

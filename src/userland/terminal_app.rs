@@ -1097,6 +1097,11 @@ impl Program for TerminalApp {
                     let (a, below) = (place.area, if self.wrap { 0 } else { BAR as u32 });
                     term.text_at = (n == self.active)
                         .then(|| Rect::new(a.x, a.y, a.w.saturating_sub(BAR as u32), a.h.saturating_sub(below)));
+                    if core::mem::take(&mut term.blinked) {
+                        if let Some(at) = term.text_at {
+                            crate::gui::damage::window_part(win.id(), crate::gui::damage::irect(at));
+                        }
+                    }
                 }
             }
             // A selection dragged past the top or bottom scrolls on.

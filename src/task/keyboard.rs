@@ -29,6 +29,7 @@ pub(crate) fn add_scancode(scancode: u8) {
         } else {
             // Wake up the Keyboard Task! (This removes the CPU from the `hlt` state!)
             WAKER.wake();
+            crate::gui::pace::stir();
         }
     } else {
         crate::serial_println!("WARNING: Keyboard Scancode_Queue uninitialized");

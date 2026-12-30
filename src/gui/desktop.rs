@@ -1104,7 +1104,7 @@ impl DesktopWindowManager {
 
     pub fn on_mouse_down(&mut self, x: i32, y: i32) -> PendingClick {
         // Hit-test in reverse Z order (topmost first).
-        // windows is kept sorted by repaint_all(), so we just reverse-iterate.
+        // windows is kept sorted by restack(), so we just reverse-iterate.
         let n = self.windows.len();
         for rev_i in 0..n {
             let i = n - 1 - rev_i; // highest Z first
@@ -1455,20 +1455,13 @@ impl DesktopWindowManager {
         }
     }
 
-    /// Repaint all visible windows, sorted by Z-order.
-    ///
-    /// Sort is skipped unless z_order_dirty is set, which only happens on
-    /// open/close/focus. In typical steady-state rendering (no focus change)
-    /// this saves an O(N log N) sort on every 60 Hz frame.
-    pub fn repaint_all(&mut self) {
-        if self.z_order_dirty {
+    /// Keep `windows` in Z-order, back to front: what finds the window under
+    /// the pointer goes by the list's order. Done each frame before the
+    /// desktop looks at what changed (damage.rs), so a click goes to the
+    /// window drawn on top.
+    pub fn restack(&mut self) {
+        if core::mem::replace(&mut self.z_order_dirty, false) {
             self.windows.sort_by_key(|w| w.z_order);
-            self.z_order_dirty = false;
-        }
-        for win in &self.windows {
-            if win.state != WindowState::Minimized {
-                win.paint(&self.renderer);
-            }
         }
     }
 
@@ -1494,6 +1487,51 @@ pub enum WallpaperPosition {
     WindowCenter,
 }
 
+impl WallpaperPosition {
+    /// Where a picture of `img` pixels goes on a display of `(sw, sh)`: `f`
+    /// is given each place (x, y, width, height) it's drawn at.
+    fn places(self, img: (i32, i32), (sw, sh): (i32, i32), f: &mut dyn FnMut(i32, i32, i32, i32)) {
+        let (img_w, img_h) = img;
+        // The display's width, and the height that goes with it; or, if
+        // that's `wrong`, the display's height.
+        let scaled = |wrong: fn(i32, i32) -> bool| {
+            let th = (sw as i64 * img_h as i64 / img_w as i64) as i32;
+            if wrong(th, sh) { ((sh as i64 * img_w as i64 / img_h as i64) as i32, sh) } else { (sw, th) }
+        };
+        match self {
+            Self::Stretch => f(0, 0, sw, sh),
+            Self::Center | Self::WindowCenter => f((sw - img_w) / 2, (sh - img_h) / 2, img_w, img_h),
+            Self::Basic => f(0, 0, img_w, img_h),
+            Self::Tile => {
+                for x in (0..sw).step_by(img_w as usize) {
+                    for y in (0..sh).step_by(img_h as usize) {
+                        f(x, y, img_w, img_h);
+                    }
+                }
+            }
+            Self::WindowFit | Self::Crop => {
+                let (tw, th) = scaled(if self == Self::Crop { |th, sh| th < sh } else { |th, sh| th > sh });
+                f((sw - tw) / 2, (sh - th) / 2, tw, th);
+            }
+        }
+    }
+}
+
+/// A decoded picture: width, height, channels, pixels.
+type Picture = (i32, i32, usize, Vec<u8>);
+
+/// What the picture's name says it is, decoded (not a GIF).
+fn decode_wallpaper(path: &str, data: &[u8]) -> Option<Picture> {
+    let upper = path.to_uppercase();
+    if upper.ends_with(".PNG") {
+        crate::gui::ui::decode_png(data)
+    } else if upper.ends_with(".JPG") || upper.ends_with(".JPEG") {
+        crate::gui::ui::decode_jpeg(data)
+    } else {
+        None
+    }
+}
+
 pub struct DesktopBackground {
     pub desktop_dir: Option<String>,
     pub entries: Vec<crate::userland::apps::FileEntry>,
@@ -1502,7 +1540,13 @@ pub struct DesktopBackground {
     // Wallpaper state
     pub wallpaper_path: Option<String>,
     pub gif_frames: Option<Vec<crate::gfx::gif_decoder::GifFrame>>,
-    pub static_pixels: Option<(i32, i32, usize, Vec<u8>)>,
+    /// The picture itself: only from when it's read until it's fitted to
+    /// each display, or while there's one it isn't fitted to (`fit`).
+    pub static_pixels: Option<Picture>,
+    /// The picture as each size of display shows it, and what it was fitted
+    /// for (None for an animated one).
+    fitted: Vec<crate::gui::ui::Fitted>,
+    fitted_for: Option<(WallpaperPosition, Vec<(u32, u32)>)>,
     pub current_frame: u32,
     pub frame_count: u32,
     pub frame_delay_ms: u16,
@@ -1536,6 +1580,8 @@ impl DesktopBackground {
             wallpaper_path: None,
             gif_frames: None,
             static_pixels: None,
+            fitted: Vec::new(),
+            fitted_for: None,
             current_frame: 0,
             frame_count: 0,
             frame_delay_ms: 100,
@@ -1586,6 +1632,7 @@ impl DesktopBackground {
         self.fallback_wallpaper_path = None;
         self.gif_frames = None;
         self.static_pixels = None;
+        self.unfit();
         self.is_animated = false;
         self.frame_count = 0;
         self.current_frame = 0;
@@ -1601,6 +1648,57 @@ impl DesktopBackground {
             "WINDOW_CENTER" => WallpaperPosition::WindowCenter,
             _ => WallpaperPosition::Stretch,
         };
+    }
+
+    fn unfit(&mut self) {
+        self.fitted = Vec::new();
+        self.fitted_for = None;
+    }
+
+    /// The sizes of display there are, each once.
+    fn sizes() -> Vec<(u32, u32)> {
+        let mut sizes: Vec<(u32, u32)> = displays().iter().map(|d| (d.1, d.2)).collect();
+        sizes.sort_unstable();
+        sizes.dedup();
+        sizes
+    }
+
+    /// The picture must be fitted (again): it's new, or its position or the
+    /// displays changed.
+    fn to_fit(&self) -> bool {
+        self.wallpaper_path.is_some() && self.gif_frames.is_none()
+            && self.fitted_for.as_ref().is_none_or(|(p, s)| *p != self.wallpaper_position || *s != Self::sizes())
+    }
+
+    /// Fit the picture to each size of display, and let go of the picture: it
+    /// is read from its file again if it's needed again. (It was kept, 14.5 MB
+    /// of it, beside a scaled copy, and only the copy was ever drawn.)
+    fn fit(&mut self) {
+        let sizes = Self::sizes();
+        let mut position = self.wallpaper_position;
+        let picture = self.static_pixels.take().or_else(|| {
+            let path = self.wallpaper_path.as_ref()?;
+            let data = crate::fs::vfs::VFS.read_file(path).ok()?;
+            decode_wallpaper(path, &data)
+        }).or_else(|| {
+            // Its file is gone, or on a stick that is: what there is of it,
+            // stretched.
+            position = WallpaperPosition::Stretch;
+            self.fitted.iter().max_by_key(|f| f.w * f.h).map(|f| (f.w as i32, f.h as i32, 4, f.to_rgba()))
+        });
+        self.fitted = Vec::new();
+        self.fitted_for = Some((self.wallpaper_position, sizes.clone()));
+        let Some((w, h, channels, pixels)) = picture else { return };
+        if w > 0 && h > 0 {
+            for &(dw, dh) in &sizes {
+                self.fitted.extend(crate::gui::ui::Fitted::new(&pixels, w, h, channels, dw, dh,
+                    |f| position.places((w, h), (dw as i32, dh as i32), f)));
+            }
+        }
+        // One too large to keep fitted is drawn from the picture.
+        if self.fitted.len() < sizes.len() {
+            self.static_pixels = Some((w, h, channels, pixels));
+        }
     }
 
     pub fn refresh(&mut self, ms: u64) {
@@ -1626,6 +1724,7 @@ impl DesktopBackground {
                             };
                             self.gif_frames = Some(decoded.frames);
                             self.static_pixels = None;
+                            self.unfit();
                             self.current_frame = 0;
                             self.last_tick_ms = ms;
                             crate::serial_println!("[DESKTOP] Loaded GIF wallpaper ({} frames).", self.frame_count);
@@ -1633,8 +1732,9 @@ impl DesktopBackground {
                             crate::serial_println!("[DESKTOP] Failed to decode GIF wallpaper.");
                         }
                     } else if upper.ends_with(".JPG") || upper.ends_with(".JPEG") {
-                        self.static_pixels = crate::gui::ui::decode_jpeg(&data);
-                        if self.static_pixels.is_some() {
+                        if let Some(picture) = decode_wallpaper(&path, &data) {
+                            self.static_pixels = Some(picture);
+                            self.unfit();
                             self.wallpaper_path = Some(path.clone());
                             self.gif_frames = None;
                             self.is_animated = false;
@@ -1643,8 +1743,9 @@ impl DesktopBackground {
                             crate::serial_println!("[DESKTOP] Failed to decode JPEG wallpaper.");
                         }
                     } else if upper.ends_with(".PNG") {
-                        self.static_pixels = crate::gui::ui::decode_png(&data);
-                        if self.static_pixels.is_some() {
+                        if let Some(picture) = decode_wallpaper(&path, &data) {
+                            self.static_pixels = Some(picture);
+                            self.unfit();
                             self.wallpaper_path = Some(path.clone());
                             self.gif_frames = None;
                             self.is_animated = false;
@@ -1673,6 +1774,10 @@ impl DesktopBackground {
                     self.pending_wallpaper_path = self.fallback_wallpaper_path.take();
                 }
             }
+        }
+
+        if self.to_fit() {
+            self.fit();
         }
 
         // Animation tick for wallpaper (Low priority: we only advance if enough time has passed)
@@ -1773,7 +1878,7 @@ impl DesktopBackground {
                 (0, 0)
             };
 
-            if img_w > 0 && img_h > 0 {
+            if !self.fitted.is_empty() || (img_w > 0 && img_h > 0) {
                 let draw = |x: i32, y: i32, tw: i32, th: i32| {
                     if let Some(ref frames) = self.gif_frames {
                         let idx = self.current_frame as usize;
@@ -1798,45 +1903,10 @@ impl DesktopBackground {
                         continue;
                     }
                     crate::gui::ui::clip_set(l, saved[1], (r2 - l) as u32, (b - saved[1]) as u32);
-                    match self.wallpaper_position {
-                        WallpaperPosition::Stretch => {
-                            draw(dx, 0, sw, sh);
-                        }
-                        WallpaperPosition::Center | WallpaperPosition::WindowCenter => {
-                            draw(dx + (sw - img_w) / 2, (sh - img_h) / 2, img_w, img_h);
-                        }
-                        WallpaperPosition::Basic => {
-                            draw(dx, 0, img_w, img_h);
-                        }
-                        WallpaperPosition::Tile => {
-                            let mut x = 0;
-                            while x < sw {
-                                let mut y = 0;
-                                while y < sh {
-                                    draw(dx + x, y, img_w, img_h);
-                                    y += img_h;
-                                }
-                                x += img_w;
-                            }
-                        }
-                        WallpaperPosition::WindowFit => {
-                            let mut tw = sw;
-                            let mut th = (sw as i64 * img_h as i64 / img_w as i64) as i32;
-                            if th > sh {
-                                th = sh;
-                                tw = (sh as i64 * img_w as i64 / img_h as i64) as i32;
-                            }
-                            draw(dx + (sw - tw) / 2, (sh - th) / 2, tw, th);
-                        }
-                        WallpaperPosition::Crop => {
-                            let mut tw = sw;
-                            let mut th = (sw as i64 * img_h as i64 / img_w as i64) as i32;
-                            if th < sh {
-                                th = sh;
-                                tw = (sh as i64 * img_w as i64 / img_h as i64) as i32;
-                            }
-                            draw(dx + (sw - tw) / 2, (sh - th) / 2, tw, th);
-                        }
+                    match self.fitted.iter().find(|f| (f.w, f.h) == (dw, dh)) {
+                        Some(f) if self.gif_frames.is_none() => f.draw(dx, 0),
+                        _ if img_w <= 0 || img_h <= 0 => {}
+                        _ => self.wallpaper_position.places((img_w, img_h), (sw, sh), &mut |x, y, w, h| draw(dx + x, y, w, h)),
                     }
                 }
                 crate::gui::ui::clip_set(saved[0], saved[1], (saved[2] - saved[0]).max(0) as u32, (saved[3] - saved[1]).max(0) as u32);
@@ -1864,7 +1934,7 @@ impl DesktopBackground {
             // The name in up to two lines (measured, the second ending
             // with an ellipsis if it's still too long), centred under the
             // icon.
-            let (one, two) = crate::userland::apps::label_lines(&r, &entry.name, spacing_x - 4);
+            let (one, two) = crate::userland::apps::label_lines(&r, crate::gui::shortcuts::shown_name(&entry.name, entry.is_dir), spacing_x - 4);
             let ly = y + icon_size as i32 + 4;
             r.draw_text(&one, x + (spacing_x - r.text_width(&one)) / 2, ly, p.text_primary);
             if let Some(two) = two {
@@ -2333,6 +2403,13 @@ pub fn notify(cat: NotifCategory, title: &str, body: &str) -> u64 {
     NOTIF_SYS.lock().push(cat, title, body, now)
 }
 
+/// Show a notification without keeping it: for what the user just did and
+/// can see happen, which is no news in the notification centre.
+pub fn notify_passing(cat: NotifCategory, title: &str, body: &str) -> u64 {
+    let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+    NOTIF_SYS.lock().push_with(cat, title, body, now, false)
+}
+
 // =====================================================================
 // -----| Context Menu |-----
 // =====================================================================
@@ -2385,6 +2462,15 @@ pub enum ContextAction {
     /// Open a file, folder or program by its path, as a double-click does
     /// (a Start pin's menu).
     OpenPath(alloc::string::String),
+    /// Shortcuts (gui::shortcuts): one to this path, or to this app of
+    /// VEILOS's, on the desktop; the folder what this one is to is in; the
+    /// desktop's panel of apps.
+    AddToDesktop(alloc::string::String),
+    AddAppToDesktop(&'static str),
+    OpenLocation(alloc::string::String),
+    AddApps,
+    /// Open an app of VEILOS's (its Start menu entry's menu).
+    OpenApp(&'static str),
 }
 
 pub struct ContextMenuItem {
@@ -2759,8 +2845,19 @@ impl PendingRoleDialog {
         crate::println!("[MESH] Role request dialog shown for {:?}", proposed);
     }
 
+    /// Whether it's on the screen. On the sign-in and lock screens nobody who
+    /// may answer is there: the question waits for the desktop (or runs out).
+    fn shown(&self) -> bool {
+        self.visible && DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire)) == DesktopPhase::Desktop
+    }
+
     pub fn confirm(&mut self) {
-        if !self.visible { return; }
+        if !self.shown() { return; }
+        // As for changing a role here (MESH ROLE, the mesh manager).
+        if let Err(e) = crate::net::mesh_pair::may_manage() {
+            crate::gui::desktop::notify(NotifCategory::Warning, "Mesh", &alloc::format!("Can't accept that: {}.", e));
+            return;
+        }
         self.visible = false;
 
         if self.proposed_type == crate::net::distributed::NodeType::Controller {
@@ -2783,7 +2880,7 @@ impl PendingRoleDialog {
     }
 
     pub fn deny(&mut self) {
-        if !self.visible { return; }
+        if !self.shown() { return; }
         self.visible = false;
         // Send denial to the requester
         crate::net::distributed::NODE_MESH.lock().send_cluster_role_response(
@@ -2820,7 +2917,7 @@ impl PendingRoleDialog {
     }
 
     pub fn paint(&self) {
-        if !self.visible { return; }
+        if !self.shown() { return; }
         
         use crate::gui::ui::{draw_rect_atomic, commit_dirty_rect};
         let sw = crate::gui::ui::screen_w();
@@ -2887,7 +2984,7 @@ impl PendingRoleDialog {
     }
 
     pub fn handle_click(&mut self, mx: i32, my: i32) -> bool {
-        if !self.visible { return false; }
+        if !self.shown() { return false; }
         let dlg_w: i32 = 300;
         let dlg_h: i32 = 120;
         let (dx0, dw, dh) = main_display();
@@ -3245,6 +3342,10 @@ fn run_context_action(action: ContextAction, source: Option<u32>) {
             let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
             return crate::userland::apps::open_file_absolute(path, name);
         }
+        ContextAction::AddToDesktop(path) => return crate::gui::shortcuts::add_path(path),
+        ContextAction::AddAppToDesktop(name) => return crate::gui::shortcuts::add_app(name),
+        ContextAction::OpenLocation(path) => return crate::gui::shortcuts::open_location(path),
+        ContextAction::OpenApp(name) => return crate::gui::shortcuts::open_app(name),
         _ => {}
     }
     // The desktop's own menus.
@@ -3739,8 +3840,8 @@ fn drop_at(sources: &[alloc::string::String], x: i32, y: i32) -> DropAt {
 }
 
 /// Dropped files move, as in Explorer, when they stay on the same disk and
-/// copy to another; Ctrl copies, Shift moves. A file the user may not
-/// delete (or a folder holding a disk) is copied.
+/// copy to another; Ctrl copies, Shift moves (both: drop_links). A file the
+/// user may not delete (or a folder holding a disk) is copied.
 fn drop_moves(sources: &[alloc::string::String], dest: &str) -> bool {
     use crate::security::access::{user_may_quiet, Op};
     use crate::fs::vfs::VFS;
@@ -3752,6 +3853,11 @@ fn drop_moves(sources: &[alloc::string::String], dest: &str) -> bool {
         return may_move;
     }
     may_move && sources.iter().all(|s| VFS.same_volume(s, dest))
+}
+
+/// Ctrl and Shift together make shortcuts to what's dropped, as in Explorer.
+fn drop_links() -> bool {
+    crate::CTRL_HELD.load(Ordering::Relaxed) && crate::SHIFT_HELD.load(Ordering::Relaxed)
 }
 
 /// One of `sources` that VEILOS needs where it is, if letting go would have
@@ -3785,7 +3891,7 @@ fn drop_hint(sources: &[alloc::string::String], x: i32, y: i32) -> Option<alloc:
     if drop_refused(&todo, Some(&dest)).is_some() {
         return Some(alloc::string::String::from("Can't move"));
     }
-    let verb = if drop_moves(&todo, &dest) { "Move" } else { "Copy" };
+    let verb = if drop_links() { "Shortcut" } else if drop_moves(&todo, &dest) { "Move" } else { "Copy" };
     let desktop = DESKTOP_BG.try_lock().map(|bg| bg.get_desktop_dir()).unwrap_or_default();
     let home = crate::userland::recycle::home().unwrap_or_default();
     let place = if dest.trim_end_matches('/').eq_ignore_ascii_case(desktop.trim_end_matches('/')) {
@@ -3842,6 +3948,10 @@ pub fn handle_drop(sources: alloc::vec::Vec<alloc::string::String>, x: i32, y: i
             }
             if let Some(p) = drop_refused(&todo, Some(&dest)) {
                 notify(NotifCategory::Warning, "Move", &alloc::format!("{}. Hold Ctrl to copy it.", crate::security::access::needed_text(p)));
+                return;
+            }
+            if drop_links() {
+                crate::gui::shortcuts::make_in(&todo, &dest);
                 return;
             }
             let is_cut = drop_moves(&todo, &dest);
@@ -4205,12 +4315,15 @@ fn tick_background(ms: u64) {
     let Some(mut bg) = DESKTOP_BG.try_lock() else { return };
     let load = bg.pending_wallpaper_path.is_some();
     let step = bg.is_animated && bg.frame_count > 0 && ms.wrapping_sub(bg.last_tick_ms) >= bg.frame_delay_ms as u64;
-    if load || step || ms.saturating_sub(bg.last_refresh) >= DESKTOP_REFRESH_MS {
+    let fit = !load && bg.to_fit();
+    if load || step || fit || ms.saturating_sub(bg.last_refresh) >= DESKTOP_REFRESH_MS {
         bg.refresh(ms);
     }
-    if load || step {
+    drop(bg);
+    if load || step || fit {
         crate::gui::damage::background();
     }
+    crate::gui::ui::scale_cache_tick(ms);
 }
 
 /// Each pass of the desktop's loop in the Desktop phase, before it draws:
@@ -4244,9 +4357,7 @@ pub fn paint_login(ms: u64) {
     // A display added or taken away (maximize and the tiles go by them).
     refresh_displays();
     crate::gui::login::paint(ms);
-    // Still show pending role dialog here (on top)
     PENDING_ROLE_DIALOG.lock().check_timeout();
-    PENDING_ROLE_DIALOG.lock().paint();
 }
 
 /// The desktop, from its background up, inside `ui::limit`: all of the screen
@@ -4452,7 +4563,7 @@ pub fn paint_all(ms: u64) {
                 drop(state_mouse);
                 let r = crate::gui::gui_toolkit::Renderer::new(0);
                 let what = match state.sources.as_slice() {
-                    [one] => alloc::string::String::from(one.rsplit('/').next().unwrap_or(one)),
+                    [one] => alloc::string::String::from(crate::gui::shortcuts::shown_name(one.rsplit('/').next().unwrap_or(one), false)),
                     many => alloc::format!("{} items", many.len()),
                 };
                 // With what letting go here would do.

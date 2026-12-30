@@ -33,7 +33,7 @@
 // number of processes can share a CPU.
 //
 // Moving. A thread stays on the CPU it started on, except that one of a
-// Windows program (`movable`) that waits for its turn is taken by a CPU with
+// Windows program, or a device's (`spawn_prompt`), both `movable`, that waits for its turn is taken by a CPU with
 // nothing to do, or, if it's urgent, by one running something less so
 // (`take_waiting`): a system call can't be interrupted, so a thread that
 // plays sound could else wait 50 ms behind one that reads a file. It's taken
@@ -970,6 +970,27 @@ pub fn spawn_on(cpu: usize, name: &'static str, f: impl FnOnce() + Send + 'stati
     id
 }
 
+/// A kernel thread for a device that somebody waits for each moment (a
+/// touchpad): short turns, between which it sleeps in `block` holding no lock
+/// and remembering no CPU. It begins on `cpu`, but if that's busy when its
+/// time comes, a CPU with nothing to do takes it over: other kernel work
+/// gives its CPU back only where it chooses to, which can take as long as a
+/// disk does.
+pub fn spawn_prompt(cpu: usize, name: &'static str, f: impl FnOnce() + Send + 'static) -> u64 {
+    // (Nobody takes it over before it's marked: `take_waiting` needs PLACING.)
+    let _placing = crate::arch::smp::PLACING.lock();
+    let cpu = crate::arch::smp::unreserved_or(cpu, 0);
+    let id = spawn_for(cpu, name, 0, 0, STACK_SIZE, f);
+    without_interrupts(|| {
+        if let Some(t) = CPUS[cpu].lock().threads.iter_mut().find(|t| t.id == id) {
+            t.movable = true;
+            t.level = TOP_LEVEL;
+        }
+    });
+    crate::arch::smp::wake_aps();
+    id
+}
+
 /// A kernel thread on the page tables at `cr3` (a process's) that will
 /// keep a CPU busy: a ring's poller (native/ring.rs). It goes on the least
 /// busy AP nothing has reserved, never CPU 0 (the desktop's); None, and
@@ -1472,6 +1493,7 @@ pub fn take_waiting(above: u8) -> bool {
         // (It may have had its turn since.)
         let Some(i) = there.threads.iter().position(|t| t.id == id && t.can_be_taken(now)) else { return false };
         let mut t = there.threads.remove(i);
+        let program = t.user.pid != 0;
         if i < there.current {
             there.current -= 1;
         }
@@ -1485,8 +1507,11 @@ pub fn take_waiting(above: u8) -> bool {
         here.ensure_boot_thread();
         here.threads.push(t);
         MOVES.fetch_add(1, AtomicOrdering::AcqRel);
-        smp::USER_THREADS[from].fetch_sub(1, AtomicOrdering::AcqRel);
-        smp::USER_THREADS[me].fetch_add(1, AtomicOrdering::AcqRel);
+        // Kernel threads aren't among them (nt/process.rs counts).
+        if program {
+            smp::USER_THREADS[from].fetch_sub(1, AtomicOrdering::AcqRel);
+            smp::USER_THREADS[me].fetch_add(1, AtomicOrdering::AcqRel);
+        }
         true
     })
 }

@@ -45,6 +45,10 @@ const RAW_STOP: u32 = 1 << 9;
 const STATUS_BUSY: u32 = 1 << 5;
 /// How long a transfer may take (a report descriptor of 1 KiB: 25 ms).
 const TIMEOUT_MS: u64 = 100;
+/// So much of it one pause counts for at most: a pause that took longer went
+/// to somebody else's work on this CPU, and says nothing about the
+/// controller.
+const PAUSE_MS: u64 = 4;
 
 /// SCL's high and low times and how long SDA is held, in the controller's
 /// clocks: 400 kHz.
@@ -71,6 +75,30 @@ pub fn clock_mhz(vendor: u16, device: u16) -> Option<u32> {
         (0x8086, 0x9D60..=0x9D65) => Some(120),
         (0x8086, 0x9DE8..=0x9DEB | 0x9DC5 | 0x9DC6 | 0x02E8..=0x02EB | 0x02C5 | 0x02C6) => Some(216),
         _ => None,
+    }
+}
+
+/// Waiting for the controller.
+struct Patience {
+    last: u64,
+    spent: u64,
+}
+
+impl Patience {
+    fn new(p: &mut impl Port) -> Self {
+        Patience { last: p.now_ms(), spent: 0 }
+    }
+
+    /// Pause, or `Err(why)` if that was often enough.
+    fn wait(&mut self, p: &mut impl Port, why: &'static str) -> Result<(), &'static str> {
+        if self.spent > TIMEOUT_MS {
+            return Err(why);
+        }
+        p.pause();
+        let now = p.now_ms();
+        self.spent += now.saturating_sub(self.last).clamp(1, PAUSE_MS);
+        self.last = now;
+        Ok(())
     }
 }
 
@@ -113,23 +141,17 @@ impl<P: Port> Master<P> {
 
     fn enable(&mut self, on: bool) -> Result<(), &'static str> {
         self.port.write(ENABLE, on as u32);
-        let end = self.port.now_ms() + TIMEOUT_MS;
+        let mut patience = Patience::new(&mut self.port);
         while self.port.read(ENABLE_STATUS) & 1 != on as u32 {
-            if self.port.now_ms() > end {
-                return Err("the I2C controller doesn't turn on or off");
-            }
-            self.port.pause();
+            patience.wait(&mut self.port, "the I2C controller doesn't turn on or off")?;
         }
         Ok(())
     }
 
     fn run(&mut self, send: &[u8], receive: &mut [u8]) -> Result<(), &'static str> {
-        let end = self.port.now_ms() + TIMEOUT_MS;
+        let mut patience = Patience::new(&mut self.port);
         while self.port.read(STATUS) & STATUS_BUSY != 0 {
-            if self.port.now_ms() > end {
-                return Err("the I2C bus stays busy");
-            }
-            self.port.pause();
+            patience.wait(&mut self.port, "the I2C bus stays busy")?;
         }
         self.port.read(CLR_INTR);
         let total = send.len() + receive.len();
@@ -170,10 +192,7 @@ impl<P: Port> Master<P> {
             if asked == total && got == receive.len() && raw & RAW_STOP != 0 {
                 return Ok(());
             }
-            if self.port.now_ms() > end {
-                return Err("the I2C transfer doesn't end");
-            }
-            self.port.pause();
+            patience.wait(&mut self.port, "the I2C transfer doesn't end")?;
         }
     }
 }

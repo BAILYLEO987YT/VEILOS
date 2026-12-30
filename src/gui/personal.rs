@@ -427,6 +427,61 @@ fn step(i: usize, n: usize, d: i64) -> usize {
     (i as i64 + d).rem_euclid(n as i64) as usize
 }
 
+/// The wallpapers to choose from: the system's, the pictures there are,
+/// then none.
+fn walls() -> Vec<Wall> {
+    let sys = SYSTEM.lock().0.clone();
+    let mut choices: Vec<Wall> = alloc::vec![Wall::System];
+    choices.extend(pictures().into_iter().filter(|p| Some(p) != sys.as_ref()).map(Wall::Picture));
+    choices.push(Wall::Plain);
+    choices
+}
+
+/// What there is to choose for one of `step_setting`'s settings, and which
+/// is chosen: in the order it steps through them.
+pub fn choices(what: &str) -> (Vec<String>, usize) {
+    let p = current().unwrap_or_else(Personal::default);
+    match what {
+        "theme" => {
+            let list = themes();
+            let now = if p.theme.is_empty() { DEFAULT_THEME } else { p.theme.as_str() };
+            let at = list.iter().position(|t| t == now).unwrap_or(0);
+            (list.iter().map(|t| title_of(t)).collect(), at)
+        }
+        "accent" => (ACCENTS.iter().map(|a| String::from(a.0)).collect(), p.accent),
+        "wallpaper" => {
+            let list = walls();
+            let at = list.iter().position(|c| *c == p.wallpaper).unwrap_or(0);
+            let names = list.iter().map(|w| match w {
+                Wall::System => String::from("The system's"),
+                Wall::Plain => String::from("None (a plain colour)"),
+                Wall::Picture(path) => String::from(path.rsplit('/').next().unwrap_or(path)),
+            });
+            (names.collect(), at)
+        }
+        "position" => {
+            let names = core::iter::once("The system's").chain(POSITIONS.iter().map(|x| x.1));
+            (names.map(String::from).collect(), p.position.map_or(0, |i| i + 1))
+        }
+        "text_size" => {
+            let max = max_text_size();
+            let list: Vec<u32> = TEXT_SIZES.iter().copied().filter(|t| *t <= max).collect();
+            let at = list.iter().position(|t| *t == p.text_size.min(max)).unwrap_or(0);
+            (list.iter().map(|t| format!("{}%", t)).collect(), at)
+        }
+        _ => (Vec::new(), 0),
+    }
+}
+
+/// A theme file's name as it's shown: "High contrast".
+fn title_of(theme: &str) -> String {
+    let mut title = String::new();
+    for (i, c) in theme.chars().enumerate() {
+        title.push(if i == 0 { c } else { c.to_ascii_lowercase() });
+    }
+    title.replace('_', " ")
+}
+
 /// Settings' < and >: the next or previous theme, accent, wallpaper or
 /// position.
 pub fn step_setting(what: &str, d: i64) -> Result<(), &'static str> {
@@ -444,12 +499,7 @@ pub fn step_setting(what: &str, d: i64) -> Result<(), &'static str> {
         }
         "accent" => change(|p| p.accent = step(p.accent, ACCENTS.len(), d)),
         "wallpaper" => {
-            // The system's, the pictures there are, then none.
-            let pics = pictures();
-            let sys = SYSTEM.lock().0.clone();
-            let mut choices: Vec<Wall> = alloc::vec![Wall::System];
-            choices.extend(pics.into_iter().filter(|p| Some(p) != sys.as_ref()).map(Wall::Picture));
-            choices.push(Wall::Plain);
+            let choices = walls();
             change(|p| {
                 let at = choices.iter().position(|c| *c == p.wallpaper).unwrap_or(0);
                 p.wallpaper = choices[step(at, choices.len(), d)].clone();
@@ -479,7 +529,7 @@ pub fn step_setting(what: &str, d: i64) -> Result<(), &'static str> {
                 let to = (at as i64 + d).clamp(0, TEXT_SIZES.len() as i64 - 1) as usize;
                 p.text_size = TEXT_SIZES[to].min(max);
             });
-            crate::vsh::shell::text_size_changed(text_size(), "personalise");
+            crate::vsh::shell::text_size_changed(text_size(), "accessibility");
             r
         }
         // The magnifier (gui::magnifier): for this session, not kept.
@@ -524,12 +574,8 @@ pub fn describe() -> BTreeMap<String, VValue> {
         None => format!("{} (the system's)", sys_pos.as_deref().map_or(String::from("Stretch"), pos_label)),
     };
     let theme = if p.theme.is_empty() { String::from(DEFAULT_THEME) } else { p.theme.clone() };
-    let mut title = String::new();
-    for (i, c) in theme.chars().enumerate() {
-        title.push(if i == 0 { c } else { c.to_ascii_lowercase() });
-    }
     let mut o = BTreeMap::new();
-    o.insert(String::from("theme"), VValue::String(title.replace('_', " ")));
+    o.insert(String::from("theme"), VValue::String(title_of(&theme)));
     // A high-contrast theme keeps its own (theme_for_user).
     let hc = matches!(theme_object(&theme).ok().and_then(|o| o.get("high_contrast").cloned()), Some(VValue::Boolean(true)));
     let accent = String::from(ACCENTS[p.accent.min(ACCENTS.len() - 1)].0);

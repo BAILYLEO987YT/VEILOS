@@ -835,10 +835,13 @@ async fn gui_refresh_task() {
     // The longest time between two passes of the loop (ms): a stall the
     // averages above would hide, such as the desktop waiting out another
     // thread's time slice on this CPU.
+    // Cycles spent in the passes themselves, drawing included.
+    let mut diag_passes: u64 = 0;
     let mut diag_last_ms: u64 = 0;
     let mut diag_max_gap: u64 = 0;
 
     loop {
+        let pass_t0 = unsafe { core::arch::x86_64::_rdtsc() };
         let ms = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
         // The power button: shut down, saving what power-off saves.
         if crate::sys::power::take_button_press() {
@@ -1372,19 +1375,11 @@ async fn gui_refresh_task() {
         // ----------------------------------------------------------------
         // LOGIN / LOCK phases — full-screen takeover.
         // Skip the WM entirely, paint directly to hardware, no cursor.
-        // Still handle pending role dialog clicks though.
         // ----------------------------------------------------------------
         if phase != crate::gui::desktop::DesktopPhase::Desktop {
-            // Handle dialog clicks during login/lock phases
-            use crate::gui::desktop::PENDING_ROLE_DIALOG;
             // Presses here are this screen's (not replayed on the desktop).
             let pressed = crate::gui::desktop::take_press(true) | (mb && !last_mb);
-            if mb && PENDING_ROLE_DIALOG.try_lock().map(|d| d.visible).unwrap_or(false) {
-                let mut d = PENDING_ROLE_DIALOG.lock();
-                if d.handle_click(mx as i32, my as i32) {
-                    ui_dirty = true; // Repaint to remove dialog
-                }
-            } else if crate::gui::login::pointer(mx as i32, my as i32, pressed) {
+            if crate::gui::login::pointer(mx as i32, my as i32, pressed) {
                 // The login and lock screens use the mouse (gui::login).
                 ui_dirty = true;
             }
@@ -1415,7 +1410,7 @@ async fn gui_refresh_task() {
             last_mb = mb;
             last_mx = mx;
             last_my = my;
-            crate::arch::interrupts::SleepFuture::new(16).await;
+            crate::gui::pace::next_pass((ui_dirty || key_typed) && !half, false).await;
             continue;
         }
 
@@ -1635,7 +1630,7 @@ async fn gui_refresh_task() {
             // In tenths of a whole screen.
             let screens = diag_pixels * 10 / (screen.w as u64 * screen.h as u64).max(1);
             serial_println!(
-                "[GUI] perf: {} loop iters, {} full frames, {} partial ({}.{} screens drawn in all; avg {}.{} Mcycles each: paint {}.{} flush {}.{}; display list {} flushes, {} ops, {}.{} rendering; shell {}.{}), {} cursor-only, longest gap {} ms; {} Mcycles elapsed over {} ticks",
+                "[GUI] perf: {} loop iters, {} full frames, {} partial ({}.{} screens drawn in all; avg {}.{} Mcycles each: paint {}.{} flush {}.{}; display list {} flushes, {} ops, {}.{} rendering; shell {}.{}), {} cursor-only, longest gap {} ms; {} of {} Mcycles in passes over {} ticks",
                 diag_iters, diag_full, diag_part, screens / 10, screens % 10,
                 per(diag_cycles) / 10, per(diag_cycles) % 10,
                 per(diag_stage[0]) / 10, per(diag_stage[0]) % 10,
@@ -1643,7 +1638,7 @@ async fn gui_refresh_task() {
                 dl_flushes / frames.max(1), dl_ops / frames.max(1),
                 per(dl_cycles) / 10, per(dl_cycles) % 10,
                 per(shell_cycles) / 10, per(shell_cycles) % 10,
-                diag_cursor, diag_max_gap,
+                diag_cursor, diag_max_gap, diag_passes / 1_000_000,
                 now_tsc.wrapping_sub(diag_tsc0) / 1_000_000,
                 ms.wrapping_sub(diag_ticks0));
             diag_stage = [0; 2];
@@ -1657,13 +1652,15 @@ async fn gui_refresh_task() {
             diag_cursor = 0;
             diag_cycles = 0;
             diag_max_gap = 0;
+            diag_passes = 0;
         }
 
         last_mb = mb;
         last_mx = mx;
         last_my = my;
 
-        crate::arch::interrupts::SleepFuture::new(16).await;
+        diag_passes += unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(pass_t0);
+        crate::gui::pace::next_pass(drawn && !half, true).await;
     }
 }
 

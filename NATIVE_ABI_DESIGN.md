@@ -906,6 +906,23 @@ stay out of reach.
   `sidebar`, `icons`. The first rule in `icons` that fits a file names its
   icon or picture and colour (`src/gui/icon_rules.rs`); "Change icon..."
   writes them. The desktop goes by the same rules.
+- *Settings* (`src/userland/settings_app.rs`,
+  `storage/system/apps/settings/`): every page is the script's. The program
+  gives it the settings (`now`) and lists, and changes one when a button
+  emits its name; `ui.vsh`'s header has the contract. The plain one it falls
+  back to, also in safe mode, is the shell's panel (`/SETTINGS.VSH`), which
+  the shell builds when `settings_window(page)` says the window can't be
+  had. A theme or accent chosen here reaches the shell as
+  `on_event look_changed`.
+- *Scrolling and wrapping* (apps' windows): a column with `scroll: true`
+  keeps its children's heights and scrolls when they don't fit, by wheel,
+  its bar, or the keyboard focus moving into it (`Win::scroll` for a
+  program's own keys). The bar is drawn in the column's right padding, so
+  leave at least 14 there. A label with `wrap: true` takes as many lines as
+  its text needs. Not done: a canvas view in a scrolling column isn't cut
+  off at its edge, and the shell has neither.
+- *`border_radius` is live* since 2026-12-29, as colours are: a theme
+  change rounds what is already there.
 - *Open and save windows*: the ones Windows programs ask `comdlg32` for are
   the File Manager's window too (WIN32_DESIGN.md, A8), so an override
   restyles both.

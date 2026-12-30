@@ -48,20 +48,21 @@ pub fn load_and_spawn_pe_with_args(
     args: &str,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
 ) -> Result<Arc<Process>, &'static str> {
-    load_and_spawn_pe_in(path, args, None, frame_allocator)
+    load_and_spawn_pe_in(path, args, None, None, frame_allocator)
 }
 
 /// The same, held in `mode` ("Open in Security Mode", RUN SECURITY), or
-/// (None) in the system's mode.
+/// (None) in the system's mode; starting in `folder`, or (None) its own.
 pub fn load_and_spawn_pe_in(
     path: &str,
     args: &str,
     mode: Option<crate::security::policy::PolicyMode>,
+    folder: Option<&str>,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
 ) -> Result<Arc<Process>, &'static str> {
     let dos_path = alloc::format!("C:{}", path.replace('/', "\\"));
     let command_line = if args.is_empty() { alloc::format!("\"{}\"", dos_path) } else { alloc::format!("\"{}\" {}", dos_path, args) };
-    let options = LaunchOptions { command_line: Some(command_line), mode, ..LaunchOptions::default() };
+    let options = LaunchOptions { command_line: Some(command_line), mode, current_dir: folder.map(|f| alloc::format!("C:{}", f.replace('/', "\\"))), ..LaunchOptions::default() };
     load_and_spawn_pe_with(path, options, frame_allocator)
 }
 

@@ -881,3 +881,90 @@ fn icon_rules_choose_and_keep() {
         assert_eq!(glob(p, n), yes, "{p} {n}");
     }
 }
+
+// -----| the Terminal's command line |-----
+
+#[test]
+fn a_program_by_its_path() {
+    use hosttests::userland::command_line::*;
+    assert_eq!(split_first("  /a/b.exe  -v  X "), ("/a/b.exe", "-v  X"));
+    assert_eq!(split_first("\"/a/My App.exe\" \"one two\""), ("/a/My App.exe", "\"one two\""));
+    assert_eq!(split_first("\"/a/My App.exe"), ("/a/My App.exe", ""));
+    assert_eq!(split_first(""), ("", ""));
+    assert!(is_path("/a.exe") && is_path("C:\\a.exe") && !is_path("HELP") && !is_path("a.exe"));
+    assert_eq!(without_drive("c:\\a\\b.exe"), Some("\\a\\b.exe"));
+    assert_eq!(without_drive("/a/b.exe"), Some("/a/b.exe"));
+    assert_eq!(without_drive("D:\\a"), None);
+}
+
+#[test]
+fn help_fits_its_window() {
+    use hosttests::userland::command_line::*;
+    let words = |s: &str| s.split(|c: char| c == ' ' || c == '|').filter(|w| !w.is_empty()).map(String::from).collect::<Vec<_>>();
+    let all: Vec<String> = HELP.iter().flat_map(|(g, c)| {
+        let mut w = vec![format!("{}:", g)];
+        w.extend(c.iter().flat_map(|c| words(c)));
+        w
+    }).collect();
+    for cols in [0, 31, 40, 56, 57, 80, 100, 200] {
+        let lines = help(cols);
+        assert!(lines.iter().all(|l| l.len() <= cols.max(31)), "{} columns", cols);
+        // Nothing lost, whatever the width.
+        let shown = words(&lines.join(" "));
+        assert!(shown.ends_with(&all), "{} columns", cols);
+    }
+}
+
+#[test]
+fn shortcuts_read_and_written() {
+    use hosttests::gui::lnk::*;
+    let s = parse(&images::lnk()).unwrap();
+    assert_eq!((s.target.as_str(), s.relative.as_str(), s.folder.as_str(), s.arguments.as_str(), s.show), ("C:\\test\\a.exe", ".\\a.exe", "C:\\test", "-v \"é\"", 3));
+    // What's written reads the same, whichever of its parts there are.
+    let full = Lnk {
+        target: "C:\\Program Files\\Ünïcode 語\\a b.exe".into(), relative: String::new(), arguments: "\"x y\" /z".into(), folder: "C:\\Program Files".into(),
+        description: "What it is".into(), icon: "%ProgramFiles%\\i.ico".into(), icon_index: -101, show: 7,
+    };
+    let app = Lnk { target: "shell:AppsFolder\\VEILOS.terminal".into(), show: 1, ..Lnk::default() };
+    for l in [full, app] {
+        assert_eq!(parse(&l.to_bytes(false)), Some(l));
+    }
+    // One with only a block for its target.
+    let mut b = images::lnk()[..0x4C].to_vec();
+    b[0x14..0x18].copy_from_slice(&0x280u32.to_le_bytes());
+    b.extend(0x314u32.to_le_bytes());
+    b.extend(0xA000_0001u32.to_le_bytes());
+    let mut names = vec![0u8; 260 + 520];
+    for (i, c) in "%windir%\\n.exe".bytes().enumerate() {
+        names[i] = c;
+        names[260 + i * 2] = c;
+    }
+    b.extend(names);
+    assert_eq!(parse(&b).unwrap().target, "%windir%\\n.exe");
+    assert_eq!(parse(b"MZ"), None);
+    assert_eq!((stem("A.b.LNK"), stem(".lnk"), stem("a.txt"), stem("語"), stem("a語k")), (Some("A.b"), None, None, None, None));
+}
+
+#[test]
+fn icons_of_files_and_programs() {
+    use hosttests::gfx::icon::*;
+    let program = images::icon_program();
+    let program = hosttests::targets::Bin(&program);
+    // The size closest to what's wanted, not smaller if there's a choice.
+    for (want, side) in [(1, 4), (4, 4), (5, 8), (64, 8)] {
+        for icon in [from_ico(&images::ico(), want), from_program(&program, 0, want), from_program(&program, -7, want)] {
+            let Some(Icon::Pixels(w, h, px)) = icon else { panic!("{want}: {icon:?}") };
+            assert_eq!((w, h), (side, side));
+            if side == 4 {
+                // Its left column clear by the mask, red at the top, black at the bottom.
+                assert_eq!(px[..8], [255, 0, 0, 0, 255, 0, 0, 255]);
+                assert_eq!(px[52..56], [0, 0, 0, 255]);
+            } else {
+                assert!(px.chunks(4).all(|p| p == [0, 0, 255, 128]));
+            }
+        }
+    }
+    assert_eq!(from_program(&program, 1, 32), None);
+    assert_eq!(from_program(&program, -8, 32), None);
+    assert_eq!(from_program(&hosttests::targets::Bin(&images::pe()), 0, 32), None);
+}

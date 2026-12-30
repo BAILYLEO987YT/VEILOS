@@ -3,10 +3,13 @@
 pub mod clipboard;
 pub mod compositor;
 pub mod damage;
+pub mod pace;
 pub mod desktop;
 pub mod desktop_files;
 pub mod file_icons;
 pub mod icon_rules;
+pub mod lnk;
+pub mod shortcuts;
 pub mod file_ops;
 pub mod archive_ops;
 pub mod thumbs;

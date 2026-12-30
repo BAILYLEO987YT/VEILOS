@@ -16,6 +16,11 @@
 //! to say (`proved`). If it ends any other way than by shutting down or
 //! restarting properly, the boot selector is already back on the old kernel,
 //! whose `at_boot` puts the old files back.
+//!
+//! Test builds (`set_test`) come from a place of their own, only for who asks
+//! for them, and can be taken back after they have proved themselves too: the
+//! build before stays the boot record's `good` one, with the test build on
+//! trial for ever, STARTS tries at a time (`rearm`). `PREVIOUS` below.
 
 pub mod bootslot;
 mod files;
@@ -27,13 +32,14 @@ mod record;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use sha2::Digest;
 use spin::Mutex;
 
 use crate::fs::vfs::VFS;
 use crate::net::https;
 use crate::{println, serial_println};
+use files::Area;
 use journal::{Phase, State};
 pub use journal::DIR;
 pub use manifest::hex;
@@ -42,6 +48,8 @@ use record::Name;
 
 pub const COMMIT: &str = env!("VEILOS_COMMIT");
 pub const DATE: &str = env!("VEILOS_DATE");
+/// Is this a test build?
+pub const TEST: bool = matches!(env!("VEILOS_CHANNEL").as_bytes(), b"test");
 
 /// When this build's commit was made (Unix time; 0: unknown).
 pub fn built() -> u64 {
@@ -49,7 +57,11 @@ pub fn built() -> u64 {
 }
 
 const SERVER: &str = "https://github.com/BAILYLEO987YT/VEILOS/releases/latest/download/";
-/// Another server, for testing or a private one: "server=https://.../" and
+/// Test builds (.github/workflows/test-build.yml): a prerelease, which
+/// "latest" never is.
+const TEST_SERVER: &str = "https://github.com/BAILYLEO987YT/VEILOS/releases/download/test-build/";
+/// "channel=test": test builds, please. And another server, for testing or a
+/// private one: "server=https://.../" (its test builds are in test/) and
 /// "ca=/path/to/ca.der". Only root can write in /etc.
 const CONFIG: &str = "/etc/update.conf";
 const DESCRIPTION: &str = "VEILOS-update.txt";
@@ -62,6 +74,10 @@ const START_MS: u64 = 5 * 60_000;
 const ATTEMPTS: u32 = 3;
 /// A dropped connection is tried again this often without anything new coming.
 const RETRIES: u32 = 5;
+/// A test build that proved itself, and then fails to start this often in a
+/// row, is taken back. One more than brings up the recovery screen, which
+/// offers that too.
+const STARTS: u32 = crate::sys::recovery::LIMIT + 1;
 
 // -----| what is known now |-----
 
@@ -77,6 +93,21 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
 /// The state's phase, for those who can't read the disk: the painter.
 static PHASE: AtomicU8 = AtomicU8::new(0);
+/// Test builds are wanted (CONFIG); for those who can't read the disk.
+static WANT_TEST: AtomicBool = AtomicBool::new(false);
+
+/// The update that brought this test build, if it can be taken back: `from`
+/// is what it goes back to.
+static PREVIOUS: Mutex<Option<State>> = Mutex::new(None);
+/// This is that test build, and is to go on being started: `rearm` may give
+/// it its tries back. Not set once going back was asked for.
+static ARMED: AtomicBool = AtomicBool::new(false);
+/// The tries the boot record had left when this start began.
+static LEFT: AtomicU32 = AtomicU32::new(0);
+/// Going back was asked for, and is done at the next start.
+static GOING_BACK: AtomicBool = AtomicBool::new(false);
+/// In the kept state's note: going back was asked for (else the build failed).
+const ASKED: &str = "asked";
 
 fn say(text: String) {
     serial_println!("[UPDATE] {}", text);
@@ -95,7 +126,7 @@ fn save(s: &mut State) -> Result<(), String> {
 
 /// This build, for people.
 pub fn version() -> String {
-    format!("{} ({})", COMMIT, DATE)
+    format!("{} ({}{})", COMMIT, DATE, if TEST { ", a test build" } else { "" })
 }
 
 fn stopped() -> bool {
@@ -108,49 +139,72 @@ struct Server {
     base: String,
     trust: https::Trust,
     own: bool,
+    /// Test builds were asked for.
+    test: bool,
+}
+
+/// Must an update be signed? Every release, once VEILOS has a key. Not test
+/// builds: any branch can make one, so whatever signs them can't be kept from
+/// a branch, and must not be a key that releases are taken by. They are as
+/// safe as GitHub's account and HTTPS, for who chose them; the way back to
+/// releases asks for the signature again.
+fn needs_signature(test: bool) -> Option<[u8; 32]> {
+    if test { None } else { manifest::root_key() }
+}
+
+fn config() -> String {
+    VFS.read_file(CONFIG).ok().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default()
+}
+
+fn setting<'a>(text: &'a str, k: &str) -> Option<&'a str> {
+    text.lines().map(str::trim).find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(str::trim)
 }
 
 /// What to do when it can't be found out whether the server's certificate was
 /// revoked. (One known to be revoked is always refused.)
 ///
-/// Until releases are signed, the certificate is all that says an update is
+/// Without a signature, the certificate is all that says an update is
 /// VEILOS's. Whoever has a revoked one and sits in the way can also keep the
 /// answer from coming, so no answer refuses: an update can wait, and nothing
-/// but the update waits for it. Once releases are signed, a server that isn't
-/// the right one can't make an update VEILOS takes, and it goes on.
+/// but the update waits for it. With one, a server that isn't the right one
+/// can't make an update VEILOS takes, and it goes on.
 ///
 /// A certificate that names nobody to ask passes either way. Only the
 /// authority that issued it can leave that out, as is done for ones that last
 /// a few days.
-fn revocation_policy() -> https::Policy {
-    https::Policy { ignore_no_source: true, ignore_offline: manifest::root_key().is_some() }
+fn revocation_policy(test: bool) -> https::Policy {
+    https::Policy { ignore_no_source: true, ignore_offline: needs_signature(test).is_some() }
 }
 
 fn server() -> Result<Server, String> {
-    let text = VFS.read_file(CONFIG).ok().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
-    let get = |k: &str| text.lines().map(str::trim).find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(|v| v.trim().to_string());
-    let base = get("server");
-    let ca = match get("ca") {
-        Some(p) => Some(VFS.read_file(&p).map_err(|e| format!("{} names a CA that can't be read, {} ({:?})", CONFIG, p, e))?),
+    let text = config();
+    let test = setting(&text, "channel") == Some("test");
+    let base = setting(&text, "server").map(String::from);
+    let ca = match setting(&text, "ca") {
+        Some(p) => Some(VFS.read_file(p).map_err(|e| format!("{} names a CA that can't be read, {} ({:?})", CONFIG, p, e))?),
         None => None,
     };
     let own = base.is_some() || ca.is_some();
-    let trust = https::Trust::new(ca.as_deref(), revocation_policy()).map_err(|e| e.to_string())?;
-    let mut base = base.unwrap_or_else(|| SERVER.into());
-    if !base.ends_with('/') {
-        base.push('/');
-    }
-    Ok(Server { base, trust, own })
+    let trust = https::Trust::new(ca.as_deref(), revocation_policy(test)).map_err(|e| e.to_string())?;
+    let base = match base {
+        None => String::from(if test { TEST_SERVER } else { SERVER }),
+        Some(b) => format!("{}/{}", b.trim_end_matches('/'), if test { "test/" } else { "" }),
+    };
+    Ok(Server { base, trust, own, test })
 }
 
-/// The release's description, its signature checked if VEILOS has a key.
+/// The release's (or test build's) description, its signature checked if it
+/// needs one.
 fn fetch() -> Result<Manifest, String> {
     let s = server()?;
     if s.own {
         serial_println!("[UPDATE] server from {}: {}", CONFIG, s.base);
     }
-    let text = https::get_small(&format!("{}{}", s.base, DESCRIPTION), 8192, &s.trust, &stopped).map_err(|e| e.to_string())?;
-    if let Some(root) = manifest::root_key() {
+    let text = https::get_small(&format!("{}{}", s.base, DESCRIPTION), 8192, &s.trust, &stopped).map_err(|e| match e {
+        https::Error::Http(e) if s.test => format!("there is no test build to get just now ({})", e),
+        e => e.to_string(),
+    })?;
+    if let Some(root) = needs_signature(s.test) {
         let sig = https::get_small(&format!("{}{}", s.base, SIGNATURE), 8192, &s.trust, &stopped)
             .map_err(|e| match e {
                 https::Error::Http(e) => format!("the release isn't signed, and this VEILOS only takes signed ones ({})", e),
@@ -158,7 +212,53 @@ fn fetch() -> Result<Manifest, String> {
             })?;
         manifest::check_signature(&root, &text, &sig, https::unix_now())?;
     }
-    Manifest::parse(&text)
+    let m = Manifest::parse(&text)?;
+    match (s.test, m.test) {
+        // Neither is ever passed off as the other.
+        (true, false) => Err("what is there isn't a test build".into()),
+        (false, true) => Err("what is there is a test build, not a release".into()),
+        _ => Ok(m),
+    }
+}
+
+/// Test builds from now on, or releases again. What was got from the other
+/// place is thrown away; what is installed stays until the next update.
+pub fn set_test(on: bool) -> Result<String, String> {
+    if BUSY.load(Ordering::Acquire) {
+        return Err("an update is still being worked on (UPDATE STATUS)".into());
+    }
+    if on {
+        // Say so now, not after the first download.
+        bootslot::read()?;
+    }
+    let mut text: String = config().lines().filter(|l| !l.trim().starts_with("channel=")).map(|l| format!("{}\n", l)).collect();
+    if on {
+        text.push_str("channel=test\n");
+    }
+    VFS.write_file(CONFIG, text.as_bytes()).map_err(|e| format!("{} can't be written ({:?})", CONFIG, e))?;
+    if !crate::fs::block::flush_all() {
+        return Err("the disk didn't confirm a write".into());
+    }
+    let changed = WANT_TEST.swap(on, Ordering::AcqRel) != on;
+    if changed {
+        LIVE.lock().offer = None;
+        if matches!(State::load().phase, Phase::Downloading | Phase::Ready | Phase::Scheduled) {
+            throw_away()?;
+        }
+    }
+    let said = if on {
+        "Test builds are on. They are newer and less tested; the VEILOS you have now stays on the disk, to go back to."
+    } else if TEST {
+        "Test builds are off. This one stays until you update to the latest release, or go back."
+    } else {
+        "Test builds are off."
+    };
+    say(said.into());
+    Ok(said.into())
+}
+
+pub fn wants_test() -> bool {
+    WANT_TEST.load(Ordering::Acquire)
 }
 
 // -----| the steps |-----
@@ -167,6 +267,9 @@ fn fetch() -> Result<Manifest, String> {
 fn job(f: impl FnOnce() -> Result<String, String> + Send + 'static) -> Result<(), String> {
     if ON_TRIAL.load(Ordering::Acquire) {
         return Err("this build is still being tried; wait until it has been up for a moment".into());
+    }
+    if GOING_BACK.load(Ordering::Acquire) {
+        return Err("VEILOS goes back to the build before at the next start (UPDATE CANCEL: it doesn't)".into());
     }
     if BUSY.swap(true, Ordering::AcqRel) {
         return Err("an update is already being worked on (UPDATE STATUS)".into());
@@ -194,10 +297,17 @@ pub fn check() -> Result<(), String> {
         if built() == 0 {
             return Err(format!("this build doesn't know its own age, so it can't tell whether {} is newer", m.commit));
         }
-        if m.built <= built() || m.commit == COMMIT {
-            return Ok(format!("VEILOS is up to date: {}. The latest release is {} ({}).", version(), m.commit, m.date));
+        let kind = if m.test { "test build" } else { "release" };
+        // From release to release only a newer one. To or from a test build,
+        // whichever is there now: it needn't be newer than this one.
+        if m.commit == COMMIT || (!m.test && !TEST && m.built <= built()) {
+            return Ok(format!("VEILOS is up to date: {}. The latest {} is {} ({}).", version(), kind, m.commit, m.date));
         }
-        let text = format!("VEILOS {} ({}) is available: {} to download. This is {}.", m.commit, m.date, crate::vsh::system_api::size_text(m.size), version());
+        if PREVIOUS.lock().as_ref().is_some_and(|p| p.from == m.commit) {
+            return Ok(format!("The latest {} is VEILOS {}, which this PC had before this test build: go back to it, nothing has to be downloaded (UPDATE BACK).", kind, m.commit));
+        }
+        let text = format!("VEILOS {} ({}{}) is available: {} to download. This is {}{}.", m.commit, m.date, if m.test { ", a test build" } else { "" },
+            crate::vsh::system_api::size_text(m.size), version(), if m.built <= built() { ", which is newer" } else { "" });
         LIVE.lock().offer = Some(m);
         Ok(text)
     })
@@ -207,7 +317,11 @@ pub fn check() -> Result<(), String> {
 pub fn download() -> Result<(), String> {
     let m = LIVE.lock().offer.clone().ok_or("look for an update first (UPDATE CHECK)")?;
     // Say why it couldn't be installed before fetching it.
-    bootslot::read()?;
+    let r = bootslot::read()?;
+    // Its folder would be emptied for the new kernel.
+    if [r.good.as_str(), r.trial.as_str(), &bootslot::running()].contains(&m.commit.as_str()) {
+        return Err(format!("VEILOS {} is on this PC already", m.commit));
+    }
     if VFS.root_mount().is_none_or(|r| !r.fs.fs_name().starts_with("FAT")) {
         return Err("VEILOS's volume isn't FAT32, which the PC's firmware needs to start an update".into());
     }
@@ -215,12 +329,14 @@ pub fn download() -> Result<(), String> {
         let mut s = State::load();
         if !(s.phase == Phase::Downloading && s.sha256 == m.sha256) {
             if !s.to.is_empty() {
-                files::clear();
+                files::clear(Area(s.area));
                 files::remove_tree(&bootslot::dir(&s.to));
             }
+            // Not over what takes this build back.
+            let area = PREVIOUS.lock().as_ref().is_some_and(|p| p.area == 0) as u8;
             s = State {
                 seq: s.seq, phase: Phase::Downloading, to: m.commit.clone(), to_date: m.date.clone(), to_built: m.built,
-                from: COMMIT.into(), from_built: built(), sha256: m.sha256, size: m.size, ..State::idle("")
+                from: COMMIT.into(), from_built: built(), sha256: m.sha256, size: m.size, area, keeps: true, ..State::idle("")
             };
             save(&mut s)?;
         }
@@ -236,13 +352,13 @@ pub fn download() -> Result<(), String> {
         }
         transfer(&m)?;
         say("Checking the update and getting it ready...".into());
-        let plan = files::prepare(PACKAGE, &m.commit, &stopped, &|done, all| {
+        let plan = files::prepare(Area(s.area), PACKAGE, &m.commit, &stopped, &|done, all| {
             LIVE.lock().text = format!("Getting the update ready: {}%", done * 100 / all.max(1));
         });
         match plan {
             Ok(p) => s.plan = p,
             Err(e) => {
-                files::clear();
+                files::clear(Area(s.area));
                 files::remove_tree(&bootslot::dir(&m.commit));
                 s = State { seq: s.seq, ..State::idle("") };
                 save(&mut s)?;
@@ -330,6 +446,9 @@ pub fn schedule() -> Result<String, String> {
     if BUSY.load(Ordering::Acquire) {
         return Err("an update is still being worked on (UPDATE STATUS)".into());
     }
+    if GOING_BACK.load(Ordering::Acquire) {
+        return Err("VEILOS goes back to the build before at the next start (UPDATE CANCEL: it doesn't)".into());
+    }
     let mut s = State::load();
     match s.phase {
         Phase::Ready => {}
@@ -354,18 +473,167 @@ pub fn cancel() -> Result<String, String> {
         STOP.store(true, Ordering::Release);
         return Ok("Stopping.".into());
     }
-    let mut s = State::load();
-    match s.phase {
-        Phase::Downloading | Phase::Ready | Phase::Scheduled => {
-            files::clear();
-            files::remove_tree(&bootslot::dir(&s.to));
-            s = State { seq: s.seq, ..State::idle("") };
-            save(&mut s)?;
-            say("The update was thrown away. Nothing was installed.".into());
-            Ok("The update was thrown away. Nothing was installed.".into())
+    if GOING_BACK.load(Ordering::Acquire) {
+        ARMED.store(true, Ordering::Release);
+        if let Err(e) = rearm(STARTS) {
+            ARMED.store(false, Ordering::Release);
+            return Err(e);
         }
+        GOING_BACK.store(false, Ordering::Release);
+        note_asked("");
+        let text = format!("VEILOS stays as it is: {}.", version());
+        say(text.clone());
+        return Ok(text);
+    }
+    match State::load().phase {
+        Phase::Downloading | Phase::Ready | Phase::Scheduled => throw_away(),
         _ => Err("there is no update to cancel".into()),
     }
+}
+
+/// Forget an update that isn't installed.
+fn throw_away() -> Result<String, String> {
+    let s = State::load();
+    files::clear(Area(s.area));
+    files::remove_tree(&bootslot::dir(&s.to));
+    save(&mut State { seq: s.seq, ..State::idle("") })?;
+    let text = "The update was thrown away. Nothing was installed.";
+    say(text.into());
+    Ok(text.into())
+}
+
+// -----| the build before a test build |-----
+
+/// The build this one can go back to, if there is one.
+pub fn previous() -> Option<String> {
+    PREVIOUS.lock().as_ref().map(|p| p.from.clone())
+}
+
+/// Go back to it at the next start: that is the old kernel's to do, as when
+/// an update fails.
+pub fn go_back() -> Result<String, String> {
+    if BUSY.load(Ordering::Acquire) {
+        return Err("an update is still being worked on (UPDATE STATUS)".into());
+    }
+    let p = previous().ok_or("there is no VEILOS from before to go back to: only a test build keeps one")?;
+    // First, so that nothing gives the tries back from here on.
+    let was = ARMED.swap(false, Ordering::AcqRel);
+    if let Err(e) = bootslot::change(|r| r.tries = 0) {
+        ARMED.store(was, Ordering::Release);
+        return Err(e);
+    }
+    GOING_BACK.store(true, Ordering::Release);
+    LIVE.lock().offer = None;
+    note_asked(ASKED);
+    let text = format!("VEILOS goes back to {} when it next starts. Your files, programs and settings stay.", p);
+    say(text.clone());
+    Ok(text)
+}
+
+/// For what the old kernel says. Unsaved, it only says something else.
+fn note_asked(note: &str) {
+    let Some(mut p) = PREVIOUS.lock().clone() else { return };
+    p.note = note.into();
+    if let Err(e) = p.save_previous() {
+        serial_println!("[UPDATE] {}", e);
+    }
+    *PREVIOUS.lock() = Some(p);
+}
+
+/// Let the test build running now be started `tries` more times before the
+/// boot selector goes back to the build before it.
+fn rearm(tries: u32) -> Result<(), String> {
+    if !ARMED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    if bootslot::read()?.tries != tries {
+        bootslot::change(|r| r.tries = tries)?;
+    }
+    // Asked to go back meanwhile, on another thread.
+    if !ARMED.load(Ordering::Acquire) {
+        bootslot::change(|r| r.tries = 0)?;
+    }
+    Ok(())
+}
+
+/// What at_boot does about a kept build. True: this is that build, and it
+/// has been put back (or couldn't be): nothing else is to be done.
+fn previous_at_boot(s: &State) -> bool {
+    let Some(p) = State::load_previous() else { return false };
+    let r = match bootslot::read() {
+        Ok(r) => r,
+        // Nothing is deleted for a disk that can't be read just now.
+        Err(e) => {
+            serial_println!("[UPDATE] {}", e);
+            return false;
+        }
+    };
+    let here = (COMMIT, built());
+    let holds = r.trial.as_str() == p.to && r.good.as_str() != p.to;
+    if holds && (p.to.as_str(), p.to_built) == here {
+        serial_println!("[UPDATE] this is a test build; VEILOS {} is kept, {} more tries before going back to it", p.from, r.tries);
+        LEFT.store(r.tries, Ordering::Release);
+        *PREVIOUS.lock() = Some(p);
+        ARMED.store(true, Ordering::Release);
+        return false;
+    }
+    if holds && (p.from.as_str(), p.from_built) == here {
+        take_back(p, s, r.result);
+        return true;
+    }
+    // Another update, an install or UPDATE <disk> has ended it.
+    serial_println!("[UPDATE] VEILOS {} isn't kept any longer", p.from);
+    forget(&p);
+    false
+}
+
+/// Drop what a kept build needs.
+fn forget(p: &State) {
+    State::forget_previous();
+    files::remove_area(Area(p.area));
+}
+
+/// The test build was given up, by who uses it or because it didn't start:
+/// its files go, and this build's come back. Can be stopped anywhere and run
+/// again: until the end the boot record has no try left for the test build.
+fn take_back(p: State, s: &State, result: u32) {
+    let asked = p.note == ASKED;
+    println!("\nGoing back from VEILOS {} to {}. Don't turn off the PC.", p.to, p.from);
+    WENT_BACK.store(true, Ordering::Release);
+    match files::roll_back(Area(p.area), &p.plan) {
+        Ok(n) => serial_println!("[UPDATE] {} files put back", n),
+        Err(e) => {
+            serial_println!("[UPDATE] {}", e);
+            tell(true, &format!("Going back from VEILOS {} isn't finished: {}. VEILOS tries again when it next starts.", p.to, e));
+            return;
+        }
+    }
+    files::restore_list(Area(p.area));
+    // An update the test build was getting ready was for its files.
+    if !s.to.is_empty() && s.to != COMMIT {
+        files::clear(Area(s.area));
+        files::remove_tree(&bootslot::dir(&s.to));
+    }
+    let text = if asked {
+        format!("VEILOS went back from {} to {}, as you asked.", p.to, version())
+    } else {
+        let why = if result == record::RESULT_NOT_LOADED { "the PC's firmware couldn't load it" } else { "it didn't get to a working desktop" };
+        format!("VEILOS went back from the test build {} to {}: {}.", p.to, version(), why)
+    };
+    let _ = save(&mut State { seq: s.seq, ..State::idle(&text) });
+    if let Err(e) = bootslot::change(|r| {
+        r.trial = Name::NONE;
+        r.tries = 0;
+        r.result = record::RESULT_NONE;
+    }) {
+        // Nothing starts it: it has no try left. The next start ends this.
+        serial_println!("[UPDATE] {}", e);
+        tell(!asked, &text);
+        return;
+    }
+    forget(&p);
+    files::remove_tree(&bootslot::dir(&p.to));
+    tell(!asked, &text);
 }
 
 /// UPDATE STATUS, for online updates.
@@ -391,6 +659,12 @@ pub fn status() -> Vec<String> {
             out.push(format!("Server ({}): {}", CONFIG, s.base));
         }
     }
+    if wants_test() {
+        out.push("Test builds are on (UPDATE TEST OFF: releases only). They aren't signed: one is as safe as GitHub's account and HTTPS.".into());
+    }
+    if let Some(p) = previous() {
+        out.push(format!("UPDATE BACK goes back to VEILOS {}, from before this test build.", p));
+    }
     out.push(match manifest::root_key() {
         Some(_) => "Releases must be signed.".into(),
         None => "Releases aren't signed yet: an update is as safe as GitHub's account and HTTPS.".into(),
@@ -405,6 +679,8 @@ pub fn summary() -> (String, &'static str) {
     let text = if l.text.is_empty() { "VEILOS looks for updates only when you ask.".into() } else { l.text.clone() };
     let next = if BUSY.load(Ordering::Acquire) {
         "stop"
+    } else if GOING_BACK.load(Ordering::Acquire) {
+        "restart"
     } else {
         match PHASE.load(Ordering::Acquire) {
             2 => "install",
@@ -425,6 +701,8 @@ pub fn step(what: &str) -> Result<(), String> {
         "download" => download(),
         "install" => schedule().map(|_| ()),
         "stop" | "cancel" => cancel().map(|_| ()),
+        "test-on" | "test-off" => set_test(what == "test-on").map(|_| ()),
+        "back" => go_back().map(|_| ()),
         _ => Err("nothing to do".into()),
     }
 }
@@ -445,10 +723,14 @@ fn restart() -> ! {
 /// Early in every start, the volume mounted and nothing read from it: go on
 /// with an update, or put the old system back.
 pub fn at_boot() {
+    WANT_TEST.store(setting(&config(), "channel") == Some("test"), Ordering::Release);
     if VFS.stat(DIR).is_none() {
         return;
     }
     let mut s = State::load();
+    if previous_at_boot(&s) {
+        return;
+    }
     note_phase(s.phase);
     if s.phase == Phase::Idle {
         if !s.note.is_empty() {
@@ -465,11 +747,14 @@ pub fn at_boot() {
         // UPDATE <disk> or an install replaced the system meanwhile: these
         // files are another build's.
         serial_println!("[UPDATE] left over from another system: thrown away");
-        files::clear();
-        let _ = bootslot::change(|r| {
-            r.trial = Name::NONE;
-            r.tries = 0;
-        });
+        files::clear(Area(s.area));
+        // A test build stays the one on trial.
+        if !ARMED.load(Ordering::Acquire) {
+            let _ = bootslot::change(|r| {
+                r.trial = Name::NONE;
+                r.tries = 0;
+            });
+        }
         let _ = save(&mut State { seq: s.seq, ..State::idle("") });
         return;
     }
@@ -484,12 +769,16 @@ pub fn at_boot() {
             if s.attempts > ATTEMPTS {
                 return back(s, "it couldn't be put in place");
             }
+            // One step back is kept, not two: from here it is this build.
+            if let Err(e) = settle() {
+                return failed(s, &e);
+            }
             println!("\nInstalling VEILOS {}. Don't turn off the PC.", s.to);
             s.phase = Phase::Applying;
             if let Err(e) = save(&mut s) {
                 return failed(s, &e);
             }
-            match files::apply(&s.plan) {
+            match files::apply(Area(s.area), &s.plan) {
                 Ok(n) => serial_println!("[UPDATE] {} files in place", n),
                 Err(e) => return back(s, &e),
             }
@@ -513,6 +802,10 @@ pub fn at_boot() {
                 // The power went between the two writes of `confirm`.
                 return confirmed(s);
             }
+            if ARMED.load(Ordering::Acquire) {
+                // The same, for one that can be taken back.
+                return confirmed(s);
+            }
             println!("\nVEILOS {} is starting for the first time.", s.to);
             ON_TRIAL.store(true, Ordering::Release);
             LIVE.lock().text = format!("VEILOS {} is being tried: it stays once the desktop has been up for a moment.", s.to);
@@ -533,6 +826,23 @@ pub fn at_boot() {
             };
         }
     }
+}
+
+/// The test build running now becomes the one that works, and the build
+/// before it goes: an update is about to be put on top.
+fn settle() -> Result<(), String> {
+    let Some(p) = PREVIOUS.lock().clone() else { return Ok(()) };
+    let name = Name::new(&p.to).ok_or("a build's name that can't be used")?;
+    bootslot::change(|r| {
+        r.good = name;
+        r.trial = Name::NONE;
+        r.tries = 0;
+        r.result = record::RESULT_NONE;
+    })?;
+    ARMED.store(false, Ordering::Release);
+    *PREVIOUS.lock() = None;
+    forget(&p);
+    Ok(())
 }
 
 /// The files are in place: the new kernel's one try, now.
@@ -573,7 +883,7 @@ fn back(mut s: State, why: &str) {
         serial_println!("[UPDATE] {}", e);
     }
     WENT_BACK.store(true, Ordering::Release);
-    match files::roll_back(&s.plan) {
+    match files::roll_back(Area(s.area), &s.plan) {
         Ok(n) => {
             serial_println!("[UPDATE] {} files put back", n);
             let why = s.note.clone();
@@ -590,7 +900,7 @@ fn back(mut s: State, why: &str) {
 fn failed(s: State, why: &str) {
     let text = format!("VEILOS {} wasn't installed: {}. This is VEILOS {}, as before.", s.to, why, version());
     let slot = bootslot::dir(&s.to);
-    files::clear();
+    files::clear(Area(s.area));
     files::remove_tree(&slot);
     let _ = save(&mut State { seq: s.seq, ..State::idle(&text) });
     tell(true, &text);
@@ -630,12 +940,46 @@ pub fn went_back() -> bool {
 pub fn proved() {
     if ON_TRIAL.swap(false, Ordering::AcqRel) {
         crate::sched::kthread::spawn("update", confirm);
+    } else if ARMED.load(Ordering::Acquire) {
+        crate::sched::kthread::spawn("update", || {
+            if let Err(e) = rearm(STARTS) {
+                serial_println!("[UPDATE] this good start couldn't be noted: {}", e);
+            }
+        });
     }
+}
+
+/// A test build has proved itself: from now on it may fail to start STARTS
+/// times in a row before the build before it is back.
+fn keep_previous(s: &State) -> Result<(), String> {
+    let name = Name::new(&s.to).ok_or("a build's name that can't be used")?;
+    files::save_list(Area(s.area))?;
+    let mut p = State { note: String::new(), ..s.clone() };
+    p.save_previous()?;
+    bootslot::change(|r| {
+        r.trial = name;
+        r.tries = STARTS;
+        r.result = record::RESULT_NONE;
+    })?;
+    LEFT.store(STARTS, Ordering::Release);
+    *PREVIOUS.lock() = Some(p);
+    ARMED.store(true, Ordering::Release);
+    Ok(())
 }
 
 /// The new build works. The boot record decides; the rest is tidying.
 fn confirm() {
     let s = State::load();
+    if TEST && s.keeps {
+        match keep_previous(&s) {
+            Ok(()) => return confirmed(s),
+            // As any other update, then: this build works.
+            Err(e) => {
+                serial_println!("[UPDATE] VEILOS {} can't be kept: {}", s.from, e);
+                State::forget_previous();
+            }
+        }
+    }
     let done = Name::new(&s.to).ok_or_else(|| String::from("a build's name that can't be used")).and_then(|name| {
         bootslot::change(|r| {
             r.good = name;
@@ -651,9 +995,14 @@ fn confirm() {
 }
 
 fn confirmed(s: State) {
-    let text = format!("VEILOS was updated from {} to {} ({}).", s.from, s.to, s.to_date);
-    files::keep_list();
-    files::clear();
+    let mut text = format!("VEILOS was updated from {} to {} ({}).", s.from, s.to, s.to_date);
+    files::keep_list(Area(s.area));
+    if previous().is_some() {
+        text.push_str(&format!(" It is a test build: you can go back to {} from Settings, System, or by pressing F8 while VEILOS starts.", s.from));
+        files::clear_new(Area(s.area));
+    } else {
+        files::clear(Area(s.area));
+    }
     let _ = save(&mut State { seq: s.seq, ..State::idle(&text) });
     tidy();
     tell(false, &text);
@@ -665,6 +1014,9 @@ fn confirmed(s: State) {
 /// on from that screen.
 pub fn keep_try(keep: bool) {
     if !on_trial() {
+        if let Err(e) = rearm(if keep { STARTS } else { LEFT.load(Ordering::Acquire) }) {
+            serial_println!("[UPDATE] {}", e);
+        }
         return;
     }
     let r = bootslot::change(|r| {

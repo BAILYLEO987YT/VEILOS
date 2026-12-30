@@ -45,6 +45,15 @@ pub fn open_soon(path: &str) {
     PENDING.lock().push(OsAction::Open(String::from(path)));
 }
 
+/// Open one of `APPS` at the next pump(), or now if no shell is running.
+pub fn launch_soon(app: &str) {
+    if is_active() {
+        PENDING.lock().push(OsAction::Launch(String::from(app)));
+    } else {
+        open_app(app);
+    }
+}
+
 /// The Windows key was pressed alone (or Ctrl+Esc): pump() opens or closes
 /// the Start menu.
 static START_KEY: AtomicBool = AtomicBool::new(false);
@@ -60,7 +69,15 @@ static TEXT_SIZE_REQUEST: Mutex<Option<(u32, String)>> = Mutex::new(None);
 /// Settings asked for from outside the shell (Search, the desktop's menu),
 /// with the page to show ("" for the one shown last): pump() fires
 /// `open_settings(page)`, which SHELL.VSH answers by opening its panel.
+///
+/// It opens as a window (userland::settings_app); `open_settings` is fired,
+/// and the shell shows its own panel, only when that can't be made.
 static SETTINGS_REQUEST: Mutex<Option<String>> = Mutex::new(None);
+/// The shell is being asked for its own panel: settings_window() says no.
+static SETTINGS_PANEL: AtomicBool = AtomicBool::new(false);
+/// The user's theme or accent changed in the Settings window: pump() fires
+/// `look_changed`.
+static LOOK_CHANGED: AtomicBool = AtomicBool::new(false);
 /// Windows the shell has been told about: (id, title).
 static KNOWN_WINDOWS: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
 static NOW: Mutex<DateTime> = Mutex::new(DateTime { year: 2000, month: 1, day: 1, hour: 0, minute: 0, second: 0 });
@@ -147,6 +164,8 @@ enum OsAction {
     Terminal(String, bool),
     /// pin_menu(path): a Start pin's right-click menu, where it was pressed.
     PinMenu(String),
+    /// app_menu(name): the same for one of the menu's own apps.
+    AppMenu(String),
 }
 
 /// Where the last right press the shell took was (pin_menu's menu opens
@@ -275,16 +294,34 @@ fn keyboard_to_windows() {
 
 /// Open one of `APPS` as the shell's `launch()` does (keyboard shortcuts:
 /// Win+E). GUI task only, with no lock held.
-/// Open the shell's Settings panel (its `open_settings` event).
+/// Open Settings.
 pub fn open_settings() {
     open_settings_page("");
 }
 
-/// Open Settings at a page ("personalise", "system", ...; SETTINGS.VSH's).
+/// Open Settings at a page ("personalise", "system", ...;
+/// userland::settings_app). Done by pump().
 pub fn open_settings_page(page: &str) {
     *SETTINGS_REQUEST.lock() = Some(String::from(page));
-    // As a window that opens gets the keyboard.
-    KB_ENGAGE.store(true, Ordering::Release);
+}
+
+/// The user's theme or accent changed: the shell puts it in its THEME, which
+/// everything else follows.
+pub fn look_changed() {
+    LOOK_CHANGED.store(true, Ordering::Release);
+}
+
+/// Open the Settings asked for. The page, if its window can't be made: the
+/// shell's own panel is wanted then.
+fn settings_wanted() -> Option<String> {
+    let page = SETTINGS_REQUEST.lock().take()?;
+    match crate::userland::settings_app::open(&page) {
+        Ok(()) => None,
+        Err(e) => {
+            crate::serial_println!("[SHELL] Settings as the shell's panel: {}", e);
+            Some(page)
+        }
+    }
 }
 
 /// Settings changed the text size (gui::personal): the shell is built
@@ -307,7 +344,6 @@ fn rebuild_at(pct: u32, reopen: Option<String>) {
     if !is_active() || path.is_empty() {
         return;
     }
-    let engaged = SHELL.lock().engaged();
     // What `start` asks of the desktop (SHELL.VSH opens a File Manager on
     // first boot) was done when the shell first started: building it again
     // at another size doesn't do it again.
@@ -320,10 +356,6 @@ fn rebuild_at(pct: u32, reopen: Option<String>) {
     }
     if let Some(page) = reopen {
         *SETTINGS_REQUEST.lock() = Some(page);
-        // The keyboard stays where it was (Settings, if it had it).
-        if engaged {
-            KB_ENGAGE.store(true, Ordering::Release);
-        }
     }
 }
 
@@ -596,6 +628,20 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             Ok(other) => Err(format!("launch(name): expected a string, got {}", other.type_name())),
             Err(e) => Err(e),
         },
+        // settings_window(page): open Settings as a window, at a page ("":
+        // the last one). False when the shell is asked for its own panel,
+        // because a window can't be made.
+        "settings_window" => match one(name) {
+            Ok(VValue::String(page)) => {
+                let window = !SETTINGS_PANEL.load(Ordering::Acquire);
+                if window {
+                    open_settings_page(page);
+                }
+                Ok(VValue::Boolean(window))
+            }
+            Ok(other) => Err(format!("settings_window(page): expected a string, got {}", other.type_name())),
+            Err(e) => Err(e),
+        },
         // open("/notepad.exe"): open a file, folder or program as a
         // double-click does (the Start menu's programs and pins).
         "open" => match one("open") {
@@ -615,6 +661,16 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
                 Ok(VValue::None)
             }
             Ok(other) => Err(format!("pin_menu(path): expected a path from /, got {}", other.to_display())),
+            Err(e) => Err(e),
+        },
+        // app_menu("files"): the same for one of launch()'s apps (Open, Add
+        // shortcut to desktop); "settings" and "browser" too.
+        "app_menu" => match one("app_menu") {
+            Ok(VValue::String(app)) => {
+                PENDING.lock().push(OsAction::AppMenu(app.clone()));
+                Ok(VValue::None)
+            }
+            Ok(other) => Err(format!("app_menu(app): expected an app's name (\"files\"), got {}", other.to_display())),
             Err(e) => Err(e),
         },
         // pins(): what the user pinned to Start, each { "title": label,
@@ -1001,7 +1057,13 @@ pub fn pump(ms: u64) -> bool {
             Err(e) => crate::serial_println!("[SHELL] could not start: {}", e),
         }
     }
+    let settings_panel = settings_wanted();
     if !is_active() {
+        // What the Settings window asked for (a terminal, a restart).
+        let asked = core::mem::take(&mut *PENDING.lock());
+        for a in asked {
+            run_action(a);
+        }
         return DIRTY.swap(false, Ordering::AcqRel);
     }
     wifi_hint();
@@ -1078,16 +1140,28 @@ pub fn pump(ms: u64) -> bool {
         if crate::userland::start_pins::take_changed() {
             errs.extend(eng.trigger_event_with("pins_changed", None, &BTreeMap::new()));
         }
-        // Settings, asked for by Search.
-        let settings_page = SETTINGS_REQUEST.lock().take();
-        if let Some(page) = settings_page {
+        // The theme or accent chosen in Settings.
+        if LOOK_CHANGED.swap(false, Ordering::AcqRel) {
+            if eng.has_event("look_changed") {
+                errs.extend(eng.trigger_event_with("look_changed", None, &BTreeMap::new()));
+            } else if let Some(Ok(theme)) = crate::gui::personal::theme_for_user() {
+                errs.extend(crate::vsh::vscript::apply_theme_object(&theme).err());
+                crate::vsh::vscript::theme_changed();
+            }
+        }
+        // Settings, when it can't be a window.
+        if let Some(page) = settings_panel {
             if eng.has_event("open_settings") {
                 let mut p = BTreeMap::new();
                 p.insert(String::from("page"), VValue::String(page));
+                SETTINGS_PANEL.store(true, Ordering::Release);
                 errs.extend(eng.trigger_event_with("open_settings", None, &p));
+                SETTINGS_PANEL.store(false, Ordering::Release);
+                // As a window that opens gets the keyboard.
+                KB_ENGAGE.store(true, Ordering::Release);
             } else {
                 crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Settings",
-                    "This shell has no Settings panel (no open_settings event)");
+                    "Its window can't be made, and this shell has no panel for it (no open_settings event)");
             }
         }
         // The Windows key: the Start menu.
@@ -1209,7 +1283,7 @@ pub fn pump(ms: u64) -> bool {
             "volume" | "network_settings" | "battery" | "keyboard" | "search" | "calendar" | "notifications"),
         OsAction::Open(_) | OsAction::Focus(_) | OsAction::Toggle(_) | OsAction::Terminal(..)
             | OsAction::Lock => true,
-        OsAction::Shutdown | OsAction::Restart | OsAction::Sleep | OsAction::PinMenu(_) => false,
+        OsAction::Shutdown | OsAction::Restart | OsAction::Sleep | OsAction::PinMenu(_) | OsAction::AppMenu(_) => false,
     });
     if to_window {
         keyboard_to_windows();
@@ -1349,8 +1423,16 @@ fn run_action(a: OsAction) {
             let (x, y) = ((at >> 32) as u32 as i32, at as u32 as i32);
             let mut items = alloc::vec![ContextMenuItem { label: String::from("Open"), action: A::OpenPath(path.clone()), enabled: true }];
             items.extend(crate::gui::open_with::mode_item(&path));
+            items.extend(crate::gui::shortcuts::menu_items(&path));
             items.extend(crate::userland::start_pins::menu_item(path));
             crate::gui::desktop::CONTEXT_MENU.lock().open(items, x, y, None);
+        }
+        OsAction::AppMenu(app) => {
+            let at = RIGHT_AT.load(Ordering::Relaxed);
+            let items = crate::gui::shortcuts::app_menu(&app);
+            if !items.is_empty() {
+                crate::gui::desktop::CONTEXT_MENU.lock().open(items, (at >> 32) as u32 as i32, at as u32 as i32, None);
+            }
         }
         OsAction::Lock => crate::gui::desktop::lock_desktop(),
         OsAction::Terminal(line, run) => crate::userland::apps::open_terminal_with(&line, run),

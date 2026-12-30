@@ -492,7 +492,7 @@ pub fn theme_object_from_palette() -> BTreeMap<String, VValue> {
 /// Validate the whole THEME object first, then apply it. A theme replaces the
 /// palette (unspecified colors come from the Veil palette, as before), so a
 /// bad object changes nothing.
-fn apply_theme_object(obj: &BTreeMap<String, VValue>) -> Result<(), String> {
+pub fn apply_theme_object(obj: &BTreeMap<String, VValue>) -> Result<(), String> {
     let mut p = ColorPalette::veil();
     let mut radius: u32 = 4;
     let mut unknown: Vec<String> = Vec::new();
