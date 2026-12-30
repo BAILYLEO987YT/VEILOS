@@ -721,6 +721,47 @@ function page_admin() {
     policy(c, "Longest wait", "It starts short and grows", "wait", "LOGIN_BACKOFF_MAX", 30, 1);
 }
 
+// What an unused PC does. `on`: "battery" or "mains", each with its own.
+function page_power_unused(title, on) {
+    var c = card(title);
+    var s = setting(c, "Turn the screen off after", "");
+    steps(s, "screen_" + on, "idle", { on: on, what: "screen", by: -1 }, { on: on, what: "screen", by: 1 });
+    var z = setting(c, "Sleep after", "");
+    steps(z, "sleep_" + on, "idle", { on: on, what: "sleep", by: -1 }, { on: on, what: "sleep", by: 1 });
+    if (now[lid]) {
+        var l = valued(c, "When the lid closes", "lid_" + on);
+        button(l, "Change...", "pick", "lid_" + on);
+    }
+}
+
+function page_power() {
+    if (now[laptop]) {
+        page_power_battery();
+    }
+    var c = card("Power mode");
+    part(c);
+    var w: element_ref = add element.column(Pad, parent: c);
+    var modes: element_ref = add element.row(Row, parent: w);
+    for m in ["Efficient", "Balanced", "Performance"] {
+        add element.button(Chip, parent: modes, label: m, chosen: now[power] == m, act: "power", arg: m);
+    }
+    add element.label(HelpOf, parent: w, key: "power_help");
+
+    if (now[laptop]) {
+        page_power_unused("When you're away, on battery", "battery");
+        page_power_unused("When you're away, plugged in", "mains");
+    } else {
+        page_power_unused("When you're away", "mains");
+    }
+    add element.label(HelpOf, parent: body, key: "sleep_note", padding: (0, 2));
+    note("Video, sound, copying and other work keep the PC awake. When it wakes, it asks for your password.");
+}
+
+function page_power_battery() {
+    var c = card("");
+    fact(c, "Battery", "battery");
+}
+
 function page_system() {
     var c = card("Updates");
     part(c);
@@ -745,15 +786,6 @@ function page_system() {
             button(b, "Go back to " + now[update_back], "update_back", "");
         }
     }
-
-    c = card("Power");
-    part(c);
-    var w: element_ref = add element.column(Pad, parent: c);
-    var modes: element_ref = add element.row(Row, parent: w);
-    for m in ["Efficient", "Balanced", "Performance"] {
-        add element.button(Chip, parent: modes, label: m, chosen: now[power] == m, act: "power", arg: m);
-    }
-    add element.label(HelpOf, parent: w, key: "power_help");
 
     c = card("How it runs");
     var m = setting(c, "Performance Mode", "Faster, with fewer checks between programs. Off is Security Mode.");
@@ -791,7 +823,7 @@ function page_pick() {
 var titles = {
     network: "Network", bluetooth: "Bluetooth", display: "Display", sound: "Sound", personalise: "Personalise",
     accessibility: "Accessibility", account: "My account", time: "Time and keyboard",
-    apps: "Apps", storage: "Storage", admin: "Accounts", system: "System",
+    apps: "Apps", storage: "Storage", admin: "Accounts", power: "Power", system: "System",
 };
 
 // The page's content, in place of what's there.
@@ -813,6 +845,7 @@ function fill() {
     if (page == "apps")          { page_apps(); }
     if (page == "storage")       { page_storage(); }
     if (page == "admin")         { page_admin(); }
+    if (page == "power")         { page_power(); }
     if (page == "system")        { page_system(); }
     if (page == "pick")          { page_pick(); }
 }
@@ -854,6 +887,7 @@ function show_all() {
     entry("Apps", "apps");
     entry("Storage", "storage");
     add element.button(EntryAdmin, parent: sidebar, label: "Accounts", act: "page", arg: "admin");
+    entry("Power", "power");
     entry("System", "system");
     show_page();
 }

@@ -542,6 +542,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // The time zone kept (local time, and what Windows programs are told).
     crate::sys::timezone::load();
     crate::arch::powermode::load();
+    crate::sys::idle::load();
     // The volume, mute and output kept (audio.rs).
     crate::drivers::audio::load_settings();
     // The network's settings kept: DHCP or an address given, DNS.
@@ -870,10 +871,6 @@ async fn gui_refresh_task() {
         }
         // A power mode chosen in the battery's flyout.
         crate::gui::flyout::work();
-        // The lid closed: locked, with the light off (acpi.rs).
-        if crate::sys::acpi::take_lid_closed() {
-            crate::gui::desktop::lock_desktop();
-        }
         if let Some(pct) = crate::sys::acpi::take_low_battery() {
             crate::gui::desktop::notify(
                 crate::gui::desktop::NotifCategory::Warning,
@@ -941,6 +938,11 @@ async fn gui_refresh_task() {
                 // Every key event (PS/2 and USB, presses, releases and
                 // modifiers alone) is activity for the idle lock.
                 crate::security::users::note_input();
+                // With the screen off it only brings that back.
+                if crate::sys::idle::swallows() {
+                    EXTENDED_PREFIX.store(false, core::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
                 // Detect extended prefix (0xE0) for Super/arrow keys. The
                 // decoder needs it too, or End, the arrows and the other
                 // grey keys decode as their numeric-keypad twins.
@@ -1332,6 +1334,10 @@ async fn gui_refresh_task() {
             }
         }
 
+        // The screen off, sleep, and the lid: before anything is drawn.
+        crate::sys::idle::tick();
+        let dark = crate::sys::idle::screen_off();
+
         // Tick always-on subsystems.
         // Drive the smoltcp network stack — processes incoming Ethernet
         // frames, runs DHCP/DNS, and delivers UDP/TCP data to sockets.
@@ -1418,6 +1424,9 @@ async fn gui_refresh_task() {
             // The caret's blink, a sign-in countdown, the clock.
             if crate::gui::login::needs_repaint(ms) {
                 ui_dirty = true;
+            }
+            if dark {
+                (ui_dirty, key_typed) = (false, false);
             }
             // The arrow here (gui::pointer).
             let cursor_moved = (mx != last_mx || my != last_my) | crate::gui::pointer::update(mx as i32, my as i32);
@@ -1561,6 +1570,7 @@ async fn gui_refresh_task() {
         // What to draw: everything, or the parts that changed.
         let screen = crate::gui::damage::screen();
         let parts = match crate::gui::damage::take() {
+            _ if dark => alloc::vec::Vec::new(),
             crate::gui::damage::Frame::Nothing => alloc::vec::Vec::new(),
             crate::gui::damage::Frame::All => alloc::vec![screen],
             crate::gui::damage::Frame::Parts(p) => p,

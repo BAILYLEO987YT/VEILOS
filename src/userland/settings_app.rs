@@ -38,6 +38,7 @@ use crate::gui::personal;
 use crate::native::ui::builtin::{self, Def, Event, Program, Win};
 use crate::net::netconfig;
 use crate::security::users;
+use crate::sys::idle::{self, Source};
 use crate::vsh::vsh_lang::{CallArg, Rgba, VValue};
 use crate::vsh::{accounts_api, shell, system_api};
 
@@ -66,15 +67,18 @@ const PAGES: &[(&str, &[&str])] = &[
     ("apps", &[]),
     ("storage", &[]),
     ("admin", &["accounts"]),
+    ("power", &["sleep", "battery"]),
     ("system", &["about", "updates"]),
 ];
+/// What the PC runs on, and its name in the values and the scripts.
+const SOURCES: [(Source, &str); 2] = [(Source::Battery, "battery"), (Source::Mains, "mains")];
 /// Narrower than this, a control goes under its name.
 const NARROW: i32 = 620;
 /// What a page is laid out by, besides its lists: when one changes the page
 /// is made again. (Not what changes by itself while something is typed.)
 const LAID_OUT_BY: &[&str] = &[
     "admin", "confirmed", "wifi", "dhcp", "dns_auto", "many_displays", "scales", "sound", "text_sizes", "my_lock_own", "update_next",
-    "update_back", "power", "bt_present", "bt_ready", "bt_searching", "bt_busy", "bt_trouble", "bt_code",
+    "update_back", "laptop", "lid", "power", "bt_present", "bt_ready", "bt_searching", "bt_busy", "bt_trouble", "bt_code",
 ];
 const SECOND: u64 = 1000;
 const SLOW: u64 = 10 * SECOND;
@@ -203,6 +207,8 @@ enum Pick {
     Output,
     Scale,
     Mode(usize),
+    /// What closing the lid does.
+    Lid(Source),
 }
 
 struct Picking {
@@ -296,6 +302,7 @@ impl Settings {
             }
             "storage" if slow => self.read_storage(),
             "admin" if slow => self.read_accounts(),
+            "power" => self.read_power(),
             "system" => self.read_system(),
             _ => {}
         }
@@ -508,14 +515,37 @@ impl Settings {
         self.list("accounts", rows);
     }
 
+    fn read_power(&mut self) {
+        use crate::arch::powermode;
+        self.say("power", powermode::mode().name());
+        self.say("power_help", powermode::describe());
+        let laptop = idle::laptop();
+        self.put("laptop", VValue::Boolean(laptop));
+        self.put("lid", VValue::Boolean(idle::has_lid()));
+        for (source, on) in SOURCES {
+            let p = idle::plan(source);
+            self.say(&format!("screen_{}", on), idle::rules::words(p.screen));
+            self.say(&format!("sleep_{}", on), idle::rules::words(p.sleep));
+            self.say(&format!("lid_{}", on), p.lid.name());
+        }
+        if laptop {
+            let s = crate::sys::acpi::status();
+            self.say("battery", match s.battery {
+                Some(b) => {
+                    let time = b.minutes.map(|m| format!(", {}:{:02} to {}", m / 60, m % 60, if b.charging { "full" } else { "empty" }));
+                    format!("{}%, {}{}", b.percent, if s.ac == Some(false) { "on battery" } else if b.charging { "charging" } else { "plugged in" }, time.unwrap_or_default())
+                }
+                None => String::from("No battery is fitted"),
+            });
+        }
+        self.say("sleep_note", idle::in_the_way().unwrap_or_default());
+    }
+
     fn read_system(&mut self) {
         let a = call("about", &[]);
         for k in ["version", "processor", "memory", "uptime"] {
             self.put(k, field(&a, k));
         }
-        use crate::arch::powermode;
-        self.say("power", powermode::mode().name());
-        self.say("power_help", powermode::describe());
         self.put("performance", VValue::Boolean(string(&call("mode", &[])) == "Performance"));
         let (say, next) = crate::sys::update::summary();
         self.say("update", say);
@@ -626,6 +656,14 @@ impl Settings {
                 l.extend([100, 200, 300].iter().filter(|p| **p <= max).map(|p| format!("{}%", p)));
                 ("Scale", l, if auto { 0 } else { (pct / 100) as usize })
             }
+            Pick::Lid(source) => {
+                let now = idle::plan(*source).lid;
+                (
+                    if *source == Source::Battery { "When the lid closes, on battery" } else { "When the lid closes, plugged in" },
+                    idle::LIDS.iter().map(|l| String::from(l.name())).collect(),
+                    idle::LIDS.iter().position(|l| *l == now).unwrap_or(0),
+                )
+            }
             Pick::Mode(n) => {
                 let heads = graphics::heads_info();
                 let Some(h) = heads.get(n.wrapping_sub(1)) else { return };
@@ -673,6 +711,7 @@ impl Settings {
                 }
                 Pick::Output => crate::drivers::audio::set_output(n),
                 Pick::Scale => told("Display", graphics::set_scale(n.checked_sub(1).map(|i| [100, 200, 300][i.min(2)]))),
+                Pick::Lid(source) => told("Power", idle::set(source, |c| c.lid = Some(idle::LIDS[n]))),
                 Pick::Mode(d) => {
                     if let Some(&m) = graphics::heads_info().get(d - 1).and_then(|h| h.modes.get(n)) {
                         told("Display", graphics::set_mode_to(d, m));
@@ -713,6 +752,8 @@ impl Settings {
                     "keyboard_also" => Pick::KeyboardAlso,
                     "output" => Pick::Output,
                     "scale" => Pick::Scale,
+                    "lid_battery" => Pick::Lid(Source::Battery),
+                    "lid_mains" => Pick::Lid(Source::Mains),
                     _ => return,
                 };
                 return self.ask(win, what);
@@ -787,6 +828,13 @@ impl Settings {
             "power" => {
                 if let Some(m) = crate::arch::powermode::Mode::named(&name) {
                     told("Power", crate::arch::powermode::set(m));
+                }
+            }
+            // { on: "battery", what: "screen", by: 1 }
+            "idle" => {
+                let on = string(&field(&value, "on"));
+                if let Some((source, _)) = SOURCES.into_iter().find(|s| s.1 == on) {
+                    told("Power", idle::step(source, string(&field(&value, "what")) == "screen", int(&field(&value, "by"))));
                 }
             }
             "safe_mode" => { call("restart", &[text("safe")]); }

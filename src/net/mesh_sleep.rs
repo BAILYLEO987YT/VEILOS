@@ -347,6 +347,11 @@ pub fn setting_changed() {
     touch();
 }
 
+/// When something last went on here (TICKS), as `look` sees it.
+pub fn touched() -> u64 {
+    TOUCHED.load(Ordering::Relaxed)
+}
+
 fn paired_up() -> bool {
     let t = now();
     NODE_MESH.lock().peers.values().any(|p| p.paired && p.via.is_none() && p.is_alive(t))
@@ -375,8 +380,15 @@ fn blocked() -> Option<String> {
     None
 }
 
-/// Keep the idle time from running while something is going on.
-fn look() {
+/// Keep the idle time from running while something is going on. For this and
+/// sys/idle.rs: looks every 5 s, however often it's called.
+pub fn look() {
+    static LOOKED: AtomicU64 = AtomicU64::new(0);
+    let t = now();
+    if t.saturating_sub(LOOKED.load(Ordering::Relaxed)) < LOOK_MS {
+        return;
+    }
+    LOOKED.store(t, Ordering::Relaxed);
     static LAST: Mutex<(u64, u64)> = Mutex::new((0, 0));
     let (tsc, idle) = (crate::arch::time::rdtsc(), crate::sched::kthread::idle_time());
     let cpus = crate::arch::smp::CPU_ONLINE.load(Ordering::Acquire).count_ones() as u64;
@@ -387,7 +399,7 @@ fn look() {
     drop(l);
     let busy = (dt.saturating_mul(cpus).saturating_sub(di) / (dt / 100).max(1)) as u32;
     BUSY.store(busy, Ordering::Relaxed);
-    if first || busy > BUSY_MAX || crate::net::mesh_kernel::working() || crate::drivers::audio::playing() || crate::sys::install::busy() {
+    if first || busy > BUSY_MAX || crate::net::mesh_kernel::working() || crate::drivers::audio::playing() || crate::sys::install::busy() || crate::gui::file_ops::busy() {
         touch();
     }
 }

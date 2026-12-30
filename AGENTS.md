@@ -42,6 +42,9 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   build: `python3 tools/wifi_test/run.py KERNEL.img OUTDIR`. After changing the
   power modes or meter (`arch/powermode.rs`, `cpupower.rs`, `meter.rs`), on a
   `power-test` build: `python3 tools/power_test/run.py KERNEL.img OUTDIR`.
+  After changing when the screen goes off, sleep or the lid (`sys/idle`,
+  `sys/awake.rs`, `net/mesh_sleep.rs`): `python3 tools/idle_test/run.py --boot
+  KERNEL.img` (about 4 minutes).
   After changing Start, Search, the tray's panels or signing in:
   `python3 tools/desktop_test/run.py KERNEL.img OUTDIR` (about a minute).
   After changing Bluetooth (`drivers/usb/bt.rs`, `a2dp.rs`, its page or panel),

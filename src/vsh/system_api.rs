@@ -14,6 +14,7 @@
 //!   update_step(what)          online updates: "check", "download", "install", "cancel",
 //!                              "test-on", "test-off" (test builds), "back" (to the build before one)
 //!   power_mode_next()          the next power mode (Efficient, Balanced, Performance)
+//!   idle_next(what)            the next choice of "battery screen", "mains sleep", "battery lid"...
 //!   default_apps()             [{ ext, app }] the user's choices
 //!   default_app_reset(ext)     forget one: what opens it otherwise does again
 //!   default_app_text(ext)      what opens .ext without a choice
@@ -46,7 +47,7 @@
 //! DISPLAY_CONFIRM (seconds until an unkept change is undone; 0: none) are
 //! kept current by the kernel (`display_globals`), as are UPDATE_1 to
 //! UPDATE_3 (what online updates have to say, in lines) and UPDATE_NEXT (what the button does next),
-//! POWER_MODE (arch/powermode.rs), UPDATE_TEST (test builds are on) and UPDATE_BACK (the build that can be gone
+//! POWER_MODE (arch/powermode.rs), IDLE_... (sys/idle.rs), UPDATE_TEST (test builds are on) and UPDATE_BACK (the build that can be gone
 //! back to, or "").
 
 use alloc::collections::BTreeMap;
@@ -258,6 +259,18 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
                 Err(e) => warn("Power", e),
             })
         }
+        "idle_next" => one_str("idle_next").map(|what| {
+            use crate::sys::idle::{plan, rules, set, step, Source, LIDS};
+            let (on, what) = what.split_once(' ').unwrap_or(("mains", &what));
+            let source = if on == "battery" { Source::Battery } else { Source::Mains };
+            let now = plan(source);
+            let done = match what {
+                "lid" => set(source, |c| c.lid = Some(LIDS[(now.lid as usize + 1) % LIDS.len()])),
+                // Past never, round to the shortest.
+                _ => step(source, what == "screen", if (if what == "screen" { now.screen } else { now.sleep }) == 0 { -(rules::MINUTES.len() as i64) } else { 1 }),
+            };
+            done.map_or_else(|e| warn("Power", e), |()| VValue::Boolean(true))
+        }),
         "about" => Ok(about()),
         "storage" => Ok(storage()),
         "update_step" => one_str("update_step").map(|what| match crate::sys::update::step(&what) {
@@ -446,6 +459,16 @@ pub fn display_globals(eng: &mut crate::vsh::vscript::VScriptEngine, now_ms: u64
     let back = if next == "restart" { None } else { crate::sys::update::previous() };
     eng.set_global("UPDATE_BACK", VValue::String(back.unwrap_or_default()));
     eng.set_global("POWER_MODE", s(crate::arch::powermode::mode().name()));
+    {
+        use crate::sys::idle::{self, rules::words, Source};
+        eng.set_global("IDLE_LAPTOP", VValue::Boolean(idle::laptop()));
+        for (source, screen, sleep, lid) in [(Source::Battery, "IDLE_SCREEN_B", "IDLE_SLEEP_B", "IDLE_LID_B"), (Source::Mains, "IDLE_SCREEN", "IDLE_SLEEP", "IDLE_LID")] {
+            let p = idle::plan(source);
+            eng.set_global(screen, VValue::String(words(p.screen)));
+            eng.set_global(sleep, VValue::String(words(p.sleep)));
+            eng.set_global(lid, s(p.lid.name()));
+        }
+    }
     eng.set_global("BROWSER_LABEL", s(crate::sys::browser::label()));
     let mut lines = lines_of(&crate::sys::browser::summary(), 62).into_iter();
     for name in ["BROWSER_1", "BROWSER_2"] {
