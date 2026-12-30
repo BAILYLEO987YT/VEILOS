@@ -1843,12 +1843,23 @@ impl Ath {
             return Err(format!("the card is {}", self.state));
         }
         self.disconnect("joining another network");
-        let mut found = super::iwlwifi::best_bss(&self.scan_results, ssid);
-        if found.is_none() {
+        let mut ways = super::iwlwifi::ways_in(&self.scan_results, ssid, &self.old_only);
+        if ways.is_empty() {
             self.scan()?;
-            found = super::iwlwifi::best_bss(&self.scan_results, ssid);
+            ways = super::iwlwifi::ways_in(&self.scan_results, ssid, &self.old_only);
         }
-        let bss = found.ok_or_else(|| format!("no network '{}' found by the scan", String::from_utf8_lossy(ssid)))?;
+        let mut r = Err(format!("no network '{}' found by the scan", String::from_utf8_lossy(ssid)));
+        for bss in ways {
+            let faint = bss.clone();
+            r = self.connect_to(bss, pass, secured);
+            if !self.running || r.as_ref().err().is_none_or(|e| !super::iwlwifi::try_next(&faint, e)) {
+                break;
+            }
+        }
+        r
+    }
+
+    fn connect_to(&mut self, bss: super::iwlwifi::Bss, pass: Option<&[u8]>, secured: bool) -> Result<(), String> {
         let (wpa, pmk, rsn_ie) = super::iwlwifi::security_for(&bss, pass)?;
         if secured && !wpa {
             return Err(String::from("it had a password and doesn't now: not joined by itself"));
