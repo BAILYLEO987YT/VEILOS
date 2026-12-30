@@ -42,6 +42,9 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   build: `python3 tools/wifi_test/run.py KERNEL.img OUTDIR`.
   After changing Start, Search, the tray's panels or signing in:
   `python3 tools/desktop_test/run.py KERNEL.img OUTDIR` (about a minute).
+  After changing the list of installed programs or how they're removed
+  (`userland/programs.rs`): `python3 tools/programs_test/run.py KERNEL.img OUTDIR`
+  (about two minutes).
   `cargo test` doesn't apply to the kernel itself.
 - Runtime verification is a QEMU boot to the desktop:
   `bash tools/boot_test.sh DIR tcg` (CI does this after

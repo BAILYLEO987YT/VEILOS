@@ -757,6 +757,27 @@ pub fn kernel_delete(path: &str, name: Option<&str>) -> bool {
     ok
 }
 
+/// Delete a key and everything under it (not a hive).
+pub fn kernel_delete_tree(path: &str) -> bool {
+    let mut pieces = split(&w(path));
+    let ok = kernel_tree(|root| {
+        let Some(last) = pieces.pop().filter(|_| pieces.len() > 1) else { return false };
+        let Some(parent) = root.walk_mut(&pieces) else { return false };
+        let before = parent.subkeys.len();
+        parent.subkeys.retain(|k| !same(&k.name, &last));
+        parent.subkeys.len() != before
+    });
+    if ok {
+        changed();
+    }
+    ok
+}
+
+/// When anything in it was last changed.
+pub fn changed_at() -> u64 {
+    CHANGED_AT.load(Ordering::Relaxed)
+}
+
 /// A key's values, in order: (name, type, data).
 pub fn kernel_values(path: &str) -> Option<Vec<(String, u32, Vec<u8>)>> {
     let pieces = split(&w(path));

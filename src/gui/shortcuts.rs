@@ -78,7 +78,7 @@ pub struct Look {
 
 /// A path as a Windows program writes it, "%ProgramFiles%\..." too, as
 /// VEILOS's.
-fn vfs_path(dos: &str) -> Option<String> {
+pub fn vfs_path(dos: &str) -> Option<String> {
     let mut s = String::from(dos.trim().trim_matches('"'));
     if let Some((name, rest)) = s.strip_prefix('%').and_then(|r| r.split_once('%')) {
         let home = |sub: &str| recycle::home().map(|h| format!("C:{}{}", h.replace('/', "\\"), sub));
@@ -388,6 +388,7 @@ pub fn menu_items(path: &str) -> Vec<ContextMenuItem> {
     }
     let on_desktop = apps::parent_dir(path).trim_end_matches('/').eq_ignore_ascii_case(desktop_dir().trim_end_matches('/'));
     if !on_desktop { items.push(item("Add shortcut to desktop", ContextAction::AddToDesktop(String::from(path)))); }
+    if crate::userland::programs::is_listed(path) { items.push(item("Remove...", ContextAction::RemovePrograms)); }
     items
 }
 
@@ -551,11 +552,11 @@ const HEAD_H: i32 = 58;
 const FOOT_H: i32 = 48;
 
 /// The shortcuts installers made in the Start menu, everybody's and the
-/// user's (win32/shell32/src/places.rs), their uninstallers left out.
-fn start_menu_links() -> Vec<(String, Lnk, String)> {
-    const PROGRAMS: &str = "Microsoft/Windows/Start Menu/Programs";
-    let mut folders = alloc::vec![(format!("/ProgramData/{}", PROGRAMS), 0)];
-    if let Some(home) = recycle::home() { folders.push((format!("{}/AppData/Roaming/{}", home, PROGRAMS), 0)); }
+/// user's (win32/shell32/src/places.rs): title and path, those to
+/// uninstallers left out.
+pub fn start_menu_links() -> Vec<(String, String)> {
+    let Some(home) = recycle::home() else { return Vec::new() };
+    let mut folders: Vec<(String, usize)> = start_menu_folders(&home).into_iter().map(|d| (d, 0)).collect();
     let mut out = Vec::new();
     while let Some((dir, depth)) = folders.pop() {
         if !user_may_quiet(&dir, Op::Read) { continue; }
@@ -563,8 +564,8 @@ fn start_menu_links() -> Vec<(String, Lnk, String)> {
             if e.name.starts_with('.') || out.len() >= 200 { continue; }
             if e.file_type == crate::fs::vfs::FileType::Directory {
                 if depth < 3 { folders.push((apps::join_in(&dir, &e.name), depth + 1)); }
-            } else if let Some(title) = lnk::stem(&e.name).filter(|t| !t.to_ascii_lowercase().contains("uninstall")) {
-                if let Some(link) = read(&apps::join_in(&dir, &e.name)) { out.push((String::from(title), link, dir.clone())); }
+            } else if let Some(title) = lnk::stem(&e.name).filter(|t| !crate::userland::uninstall_line::is_uninstaller(t)) {
+                out.push((String::from(title), apps::join_in(&dir, &e.name)));
             }
         }
     }
@@ -592,7 +593,9 @@ impl AppPanel {
             let path = format!("{}/{}", crate::native::package::app_folder(&user, &r.id), r.entry);
             if let Some((_, link)) = for_path(&path) { add(r.name, link, "/"); }
         }
-        for (title, link, dir) in start_menu_links() { add(title, link, &dir); }
+        for (title, path) in start_menu_links() {
+            if let Some(link) = read(&path) { add(title, link, &apps::parent_dir(&path)); }
+        }
         list.sort_by(|a, b| apps::natural_cmp(&a.title, &b.title));
         AppPanel { apps: list, at: 0 }
     }

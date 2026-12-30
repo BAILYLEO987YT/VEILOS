@@ -154,6 +154,7 @@ What the usual kinds of installers need (2026-12-29). `tools/rig/installers` has
 - What was installed is recorded in the registry where Windows has it (`Installer\UserData`, `Uninstall`), with the package kept in `C:\ProgramData\Installer`, for `msiexec /x {code}` and the "Msi" functions programs ask.
 - A package's own actions run as in Windows if they're programs, properties or 64-bit DLLs, before, in or after the installation, or when it's undone. Those in 32-bit DLLs can't, and one of those makes the installation fail unless the package says it doesn't matter, or everything is already done by then. Scripts (VBScript, JScript) are refused too.
 - **Its windows aren't shown.** A package's own dialogs are replaced by a question before, how far it is, and a word at the end; what can be chosen in them has to be given on the command line (`INSTALLDIR=...`, `ADDLOCAL=...`).
+- **What's installed** is listed by `src/userland/programs.rs`: for Start and Search, the programs the shortcuts in the Start menu folders lead to (uninstallers, help and links left out); for Settings, Apps, the registry's `Uninstall` keys, whose `UninstallString` the Remove button runs (`uninstall_line.rs`; `/I{code}` becomes `/X{code}`, as on Windows). Test: `tools/programs_test/run.py`.
 - Not there: patches (`.msp`), transforms (`.mst`), advertising, services, ODBC, assemblies in .NET's cache, packages on several disks, and changing a database through `MsiDatabaseOpenView` (it answers SELECT only).
 
 ## 32-bit programs

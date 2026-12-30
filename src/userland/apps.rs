@@ -1731,6 +1731,7 @@ pub fn refresh_changed(button_down: bool) -> bool {
     LAST.store(now, Ordering::Relaxed);
     let mut stale = STALE.lock();
     let (new, more) = crate::fs::vfs::take_changed();
+    crate::userland::programs::folders_changed(&new, more);
     // (How files are listed changed: every window's are.)
     stale.1 |= more | crate::userland::file_prefs::take_changed();
     for d in new {
