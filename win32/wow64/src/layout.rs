@@ -103,6 +103,9 @@ pub fn sizes(l: &str) -> (usize, usize) {
 
 /// Make the 64-bit form of `src`.
 pub fn widen(name: &str, src: u32, dst: *mut u8) {
+    if name == VARIANT {
+        return variant(src as *const u8, dst, true);
+    }
     let l = layout(name);
     let (narrow, wide) = sizes(l);
     unsafe {
@@ -115,9 +118,35 @@ pub fn widen(name: &str, src: u32, dst: *mut u8) {
 
 /// Put what 64-bit code has made of it back in the 32-bit form.
 pub fn narrow(name: &str, src: *mut u8, dst: u32) {
+    if name == VARIANT {
+        return variant(src, dst as *mut u8, false);
+    }
     let l = layout(name);
     let limit = if l.starts_with('s') { unsafe { *(dst as *const u32) as usize } } else { usize::MAX };
     walk(l, dst as *mut u8, src, limit, Way::Out);
+}
+
+/// PROPVARIANT, of which the kind says what's in it: 16 bytes in 32-bit code
+/// and 24 in 64-bit.
+const VARIANT: &str = "PV";
+fn variant(src: *const u8, dst: *mut u8, wide: bool) {
+    unsafe {
+        core::ptr::write_bytes(dst, 0, if wide { 24 } else { 16 });
+        core::ptr::copy_nonoverlapping(src, dst, 8);
+        let (src, dst) = (src.add(8), dst.add(8));
+        match *(src.sub(8) as *const u16) {
+            // Numbers.
+            0..=7 | 10 | 11 | 14 | 16..=23 | 64 => core::ptr::copy_nonoverlapping(src, dst, 8),
+            // A size, and where it is: VT_BLOB, VT_CF, counted arrays.
+            65 | 71 | 0x1000..=0x1FFF => {
+                core::ptr::copy_nonoverlapping(src, dst, 4);
+                let (from, to) = if wide { (4, 8) } else { (8, 4) };
+                core::ptr::copy_nonoverlapping(src.add(from), dst.add(to), 4);
+            }
+            // Where it is.
+            _ => core::ptr::copy_nonoverlapping(src, dst, 4),
+        }
+    }
 }
 
 fn walk(l: &str, narrow: *mut u8, wide: *mut u8, limit: usize, way: Way) -> (usize, usize) {

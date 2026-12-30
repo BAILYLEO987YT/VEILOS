@@ -20,7 +20,7 @@ const fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> u128 {
 const COM: [u8; 8] = [0xC0, 0, 0, 0, 0, 0, 0, 0x46];
 
 const LINK: &[&str] = &["4", "1 >h", "1", "2", "1", "2", "1", "2", "1", "1", "1", "1", "1", "3", "2", "2", "2", "1"];
-static KNOWN: [Interface; 7] = [
+static KNOWN: [Interface; 8] = [
     Interface { iid: guid(0, 0, 0, COM), methods: &[] },
     // IShellLinkW, IShellLinkA
     Interface { iid: guid(0x000214F9, 0, 0, COM), methods: LINK },
@@ -31,6 +31,8 @@ static KNOWN: [Interface; 7] = [
     Interface { iid: guid(0x56FDF342, 0xFD6D, 0x11D0, [0x95, 0x8A, 0, 0x60, 0x97, 0xC9, 0xA0, 0x90]), methods: TASKBAR },
     Interface { iid: guid(0x602D4995, 0xB13A, 0x429B, [0xA6, 0x6E, 0x19, 0x35, 0xE4, 0x4F, 0x43, 0x17]), methods: TASKBAR },
     Interface { iid: guid(0xEA1AFB91, 0x9E28, 0x4B86, [0x90, 0xE9, 0x9E, 0x9F, 0x8A, 0x5E, 0xEF, 0xAF]), methods: TASKBAR },
+    // IPropertyStore (Inno Setup sets a shortcut's AppUserModel.ID with it)
+    Interface { iid: guid(0x886D8EEB, 0x8CF2, 0x4446, [0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99]), methods: &["1", "2", "1 >PV", "1 <PV", ""] },
 ];
 const TASKBAR: &[&str] = &["", "1", "1", "1", "1", "2", "1 q q", "2", "1", "1", "2", "3", "3", "3", "2", "3", "2", "2"];
 
@@ -43,7 +45,7 @@ struct Object {
     kind: usize,
 }
 
-static TABLES: Lock<[u32; 7]> = Lock::new([0; 7]);
+static TABLES: Lock<[u32; 8]> = Lock::new([0; 8]);
 
 fn table(kind: usize) -> u32 {
     let mut t = TABLES.lock();

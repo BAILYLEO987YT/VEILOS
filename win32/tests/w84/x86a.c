@@ -1,6 +1,9 @@
 /* W84: a 32-bit program (win32/wow64): calls with and without structures,
  * callbacks, a window, threads, thread-local storage, exceptions. */
+#define COBJMACROS
 #include <windows.h>
+#include <shlobj.h>
+#include <propsys.h>
 static HANDLE out;
 static int failed;
 static void say(const char *f, ...) {
@@ -35,6 +38,54 @@ static DWORD CALLBACK stream_in(DWORD_PTR cookie, BYTE *to, LONG n, LONG *done) 
     *done = 0;
     if (*left && n >= 6) { lstrcpynA((char *)to, "hello", 6); *done = 5; *left = 0; }
     return 0;
+}
+/* A shortcut with an AppUserModel.ID, as Inno Setup makes them: written, and
+ * read back by another object. */
+static const GUID link_class = {0x00021401, 0, 0, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}}, link_w = {0x000214F9, 0, 0, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}},
+    persist_file = {0x0000010B, 0, 0, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}},
+    property_store = {0x886D8EEB, 0x8CF2, 0x4446, {0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99}};
+static const PROPERTYKEY app_id = {{0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}}, 5},
+    no_pin = {{0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}}, 9};
+static void shortcut(void) {
+    static WCHAR name[300];
+    int round;
+    GetTempPathW(260, name);
+    lstrcatW(name, L"x86a.lnk");
+    CoInitialize(0);
+    for (round = 0; round < 2; round++) {
+        IShellLinkW *l = 0;
+        IPersistFile *f = 0;
+        IPropertyStore *s = 0;
+        PROPVARIANT v = {0};
+        WCHAR path[260] = {0};
+        DWORD n = 0;
+        check(CoCreateInstance(&link_class, 0, CLSCTX_INPROC_SERVER, &link_w, (void **)&l) == S_OK && l, "shell link");
+        check(IShellLinkW_QueryInterface(l, &persist_file, (void **)&f) == S_OK && f, "IPersistFile");
+        check(IShellLinkW_QueryInterface(l, &property_store, (void **)&s) == S_OK && s, "IPropertyStore");
+        if (!l || !f || !s) return;
+        if (!round) {
+            IShellLinkW_SetPath(l, L"C:\\tests\\x86a.exe");
+            v.vt = VT_BSTR;
+            v.bstrVal = SysAllocString(L"Veilos.Test.App");
+            check(IPropertyStore_SetValue(s, &app_id, &v) == S_OK, "SetValue, text");
+            PropVariantClear(&v);
+            v.vt = VT_BOOL;
+            v.boolVal = VARIANT_TRUE;
+            check(IPropertyStore_SetValue(s, &no_pin, &v) == S_OK && IPropertyStore_Commit(s) == S_OK, "SetValue, BOOL");
+            check(IPersistFile_Save(f, name, TRUE) == S_OK, "Save");
+        } else {
+            check(IPersistFile_Load(f, name, 0) == S_OK, "Load");
+            check(IShellLinkW_GetPath(l, path, 260, 0, 0) == S_OK && !lstrcmpiW(path, L"C:\\tests\\x86a.exe"), "GetPath");
+            check(IPropertyStore_GetCount(s, &n) == S_OK && n == 2, "GetCount");
+            check(IPropertyStore_GetValue(s, &app_id, &v) == S_OK && v.vt == VT_LPWSTR && !lstrcmpW(v.pwszVal, L"Veilos.Test.App"), "GetValue, text");
+            PropVariantClear(&v);
+            check(IPropertyStore_GetValue(s, &no_pin, &v) == S_OK && v.vt == VT_BOOL && v.boolVal == VARIANT_TRUE, "GetValue, BOOL");
+        }
+        IPropertyStore_Release(s);
+        IPersistFile_Release(f);
+        check(IShellLinkW_Release(l) == 0, "Release");
+    }
+    DeleteFileW(name);
 }
 /* An SEH frame by hand: fs:[0]. */
 struct frame { struct frame *next; void *handler; void *esp, *ebp, *eip; };
@@ -121,6 +172,7 @@ void start(void) {
         SendMessageW(e, WM_USER + 73, 1, (LPARAM)&in); /* EM_STREAMIN, SF_TEXT */
         check(GetWindowTextW(e, w, 100) == 5 && !lstrcmpW(w, L"hello"), "EM_STREAMIN");
     }
+    shortcut();
     DestroyWindow(h);
     check(CreateProcessA(0, "C:\\tests\\w1test.exe", 0, 0, 0, 0, 0, 0, &si, &pi) && WaitForSingleObject(pi.hProcess, 20000) == 0 && GetExitCodeProcess(pi.hProcess, &code), "CreateProcess");
     say(failed ? "x86a: %d wrong" : "x86a: all passed", failed);
