@@ -151,6 +151,26 @@ pub extern "system" fn OleUninitialize() {
     CoUninitialize();
 }
 
+/// Keep the multithreaded apartment there with no thread in it. Rust's
+/// `windows` crate does before its first WinRT call.
+#[no_mangle]
+pub unsafe extern "system" fn CoIncrementMTAUsage(cookie: *mut usize) -> HResult {
+    if cookie.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { *cookie = IN_MTA.fetch_add(1, Ordering::Relaxed) as usize + 1 };
+    S_OK
+}
+
+#[no_mangle]
+pub extern "system" fn CoDecrementMTAUsage(cookie: usize) -> HResult {
+    if cookie == 0 {
+        return E_INVALIDARG;
+    }
+    IN_MTA.fetch_sub(1, Ordering::Relaxed);
+    S_OK
+}
+
 /// APTTYPE_STA (0), MTA (1) or MAINSTA (3); a thread with none is in the
 /// multithreaded one if there is one (qualifier 1).
 #[no_mangle]

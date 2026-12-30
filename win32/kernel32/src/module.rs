@@ -64,6 +64,16 @@ fn api_set_host(name: &[u16]) -> Option<&'static str> {
     }
 }
 
+/// Whether an API set is there ("api-ms-win-core-file-l1-1-0", in ASCII).
+#[no_mangle]
+pub unsafe extern "system" fn IsApiSetImplemented(name: *const u8) -> Bool {
+    if name.is_null() {
+        return 0;
+    }
+    let w = unsafe { widen(name) };
+    api_set_host(unsafe { wstr(w.as_ptr()) }).is_some() as Bool
+}
+
 fn find(name: &[u16]) -> Option<u64> {
     let file = match name.iter().rposition(|&u| u == b'\\' as u16 || u == b'/' as u16) {
         Some(i) => &name[i + 1..],

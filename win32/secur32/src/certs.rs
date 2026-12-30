@@ -286,6 +286,14 @@ pub unsafe extern "system" fn CertCloseStore(store: *mut CertStore, _flags: u32)
     1
 }
 
+#[no_mangle]
+pub unsafe extern "system" fn CertDuplicateStore(store: *mut CertStore) -> *mut CertStore {
+    if !store.is_null() {
+        unsafe { (*store).refs.fetch_add(1, Ordering::Relaxed) };
+    }
+    store
+}
+
 const CERT_STORE_PROV_MEMORY: usize = 2;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const CRYPT_E_EXISTS: u32 = 0x8009_2005;
