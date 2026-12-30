@@ -16,7 +16,8 @@
 // CPU demotes it itself when the firmware has capped C-states. ECX bit 0
 // lets an interrupt wake it with interrupts masked, so the caller's
 // cli-check-sleep stays race free: the interrupt is taken after the sti.
-// HLT (C1) otherwise.
+// HLT (C1) otherwise. A write to the line MONITOR watches ends the sleep too,
+// so nothing else may be in it (`Watched`).
 //
 // Temperature. IA32_THERM_STATUS (per core) and IA32_PACKAGE_THERM_STATUS
 // read degrees below TjMax (MSR_TEMPERATURE_TARGET); each CPU records its
@@ -44,6 +45,17 @@ const IA32_HWP_REQUEST: u32 = 0x774;
 const CRITICAL: u64 = 1 << 4;
 
 const MAX_CPUS: usize = 64;
+
+/// What the CPUs that sleep watch (MONITOR), which nothing ever writes to: a
+/// write anywhere in its cache line wakes them all. It fills whole lines of
+/// its own, or the linker puts other variables beside it. (`WAKES` was, which
+/// a CPU counts in as it goes to sleep: the CPUs woke each other 300 000 times
+/// a second, and an idle PC ran at 70 degrees.)
+#[repr(C, align(128))]
+struct Watched([u8; WATCHED]);
+const WATCHED: usize = 128;
+const _: () = assert!(core::mem::size_of::<Watched>() == core::mem::align_of::<Watched>());
+static LINE: Watched = Watched([0; WATCHED]);
 
 /// What the BSP found (the same on every CPU).
 static HWP: AtomicBool = AtomicBool::new(false);
@@ -111,7 +123,8 @@ pub fn init_cpu(bsp: bool) {
         BASE_MHZ.store(ratio * 100, Ordering::Relaxed);
         // Idle: the deepest core C-state up to C6 that leaf 5 lists.
         let arat = pm & (1 << 2) != 0;
-        if ecx1 & (1 << 3) != 0 && arat && max >= 5 {
+        // (And if the line it watches, EBX bytes at most, is no longer than ours.)
+        if ecx1 & (1 << 3) != 0 && arat && max >= 5 && (cpuid(5).ebx & 0xFFFF) as usize <= WATCHED {
             let substates = cpuid(5).edx;
             // Nibble n: sub-states of C(n); hint (n - 1) << 4.
             let deepest = (1..=3).rev().find(|&n| (substates >> (4 * n)) & 0xF != 0);
@@ -195,9 +208,8 @@ pub fn idle(soonest: Option<u64>) {
         crate::sched::kthread::woke();
         return;
     }
-    static LINE: AtomicU64 = AtomicU64::new(0);
     unsafe {
-        core::arch::asm!("monitor", in("rax") LINE.as_ptr(), in("ecx") 0u32, in("edx") 0u32, options(nostack));
+        core::arch::asm!("monitor", in("rax") LINE.0.as_ptr(), in("ecx") 0u32, in("edx") 0u32, options(nostack));
         core::arch::asm!("mwait", in("eax") hint, in("ecx") 1u32, options(nostack));
     }
     if resting {

@@ -48,6 +48,8 @@
 use super::ampdu::{self, Reorder};
 use super::ht;
 use super::rates::{self, Kind, Rate, Rates};
+use super::wifi_saved::Band;
+use super::signal::Level;
 use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
 use spin::Mutex;
 
@@ -1998,8 +2000,11 @@ impl Iwl {
         if len < 24 {
             return;
         }
+        let signal = self.signal();
+        if let Some(l) = self.link.as_mut().filter(|l| frame[10..16] == l.bss.bssid) {
+            l.signal.hear(signal as i32);
+        }
         if ty == 0 && (sub == 8 || sub == 5) && len >= 36 {
-            let signal = self.signal();
             let phy_ch = if self.last_phy.len() >= 24 { le16(&self.last_phy, 22) as u8 } else { 0 };
             self.add_bss(frame, signal, phy_ch);
         } else if ty == 0 && frame[4..10] == self.mac && matches!(sub, 1 | 3 | 10 | 11 | 12 | 13) {
@@ -2083,6 +2088,8 @@ pub struct Link {
     sent: u64,
     heard: u64,
     open_ms: u64,
+    /// How strong its frames come in.
+    signal: Level,
     pmk: [u8; 32],
     ptk: Option<crate::drivers::net::wpa::Ptk>,
     anonce: [u8; 32],
@@ -2493,12 +2500,24 @@ impl Iwl {
         if self.link.is_some() {
             self.disconnect("joining another network");
         }
-        let mut found = best_bss(&self.scan_results, ssid);
-        if found.is_none() {
+        let band = super::wifi::band_of(ssid);
+        let mut ways = ways_in(&self.scan_results, ssid, band, &self.old_only);
+        if ways.is_empty() {
             self.scan()?;
-            found = best_bss(&self.scan_results, ssid);
+            ways = ways_in(&self.scan_results, ssid, band, &self.old_only);
         }
-        let bss = found.ok_or_else(|| format!("no network '{}' found by the scan", String::from_utf8_lossy(ssid)))?;
+        let mut r = Err(format!("no network '{}' found by the scan", String::from_utf8_lossy(ssid)));
+        for bss in ways {
+            let faint = bss.clone();
+            r = self.connect_to(bss, pass);
+            if !self.running || r.as_ref().err().is_none_or(|e| !try_next(&faint, e)) {
+                break;
+            }
+        }
+        r
+    }
+
+    fn connect_to(&mut self, bss: Bss, pass: Option<&[u8]>) -> Result<(), String> {
         let (wpa, pmk, rsn_ie) = security_for(&bss, pass)?;
         let wanted = ht::plan(&bss.newer, bss.channel, &self.ours());
         let mut plan = wanted.filter(|_| !self.old_only.contains(&bss.bssid));
@@ -2513,6 +2532,7 @@ impl Iwl {
                 rates: Self::data_rates(&bss, None, now), plan, short_gi: false,
                 data_seq: 0, key_seq: 0, tx_blocks: Blocks::Off(u64::MAX), token: 0, tx_window: 64, gave_up: None,
                 rx_blocks: Default::default(), moved_ms: now, sent: 0, heard: 0, open_ms: now,
+                signal: Level::new(bss.signal),
                 bss: bss.clone(), aid: 0, associated: false, authorized: false, wpa,
                 pmk, ptk: None, anonce: [0; 32], snonce,
                 replay: None, rsn_ie: rsn_ie.clone(), tx_pn: 1, gtk_id: 0, last_rx_seq: [0xFFFF; 9], since_ms: now,
@@ -3424,16 +3444,39 @@ pub fn security_for(bss: &Bss, pass: Option<&[u8]>) -> Result<(bool, [u8; 32], V
     Ok((wpa, pmk, rsn_ie))
 }
 
-/// The best network called `ssid` among scan results: the loudest, but one on
-/// 5 GHz that is loud enough before any on 2.4 GHz. A router with both sounds
-/// louder on 2.4, where a channel is a quarter as wide and shared with more.
-pub fn best_bss(results: &[Bss], ssid: &[u8]) -> Option<Bss> {
+/// The best access point called `ssid` among scan results: one on the band
+/// chosen, if any is heard there, then the likely fastest (ht::speed), then
+/// the loudest.
+pub fn best_bss(results: &[Bss], ssid: &[u8], band: Band) -> Option<Bss> {
     // The exact name first; else one that differs only in case (the
     // terminal shows everything in capitals).
-    let good = |b: &&Bss| (b.channel > 14 && b.signal >= -70, b.signal);
+    let good = |b: &&Bss| (Band::of(b.channel) == band, ht::speed(&b.newer, b.channel, b.signal), b.signal);
     results.iter().filter(|b| b.ssid == ssid).max_by_key(good)
         .or_else(|| results.iter().filter(|b| b.ssid.eq_ignore_ascii_case(ssid)).max_by_key(good))
         .cloned()
+}
+
+/// Those to try for `ssid`, one after the other: the best, then up to two
+/// more of the same name and security, should it be too far off after all.
+/// One in `old_only` counts for what it does in the old mode.
+pub fn ways_in(results: &[Bss], ssid: &[u8], band: Band, old_only: &[[u8; 6]]) -> Vec<Bss> {
+    let Some(best) = best_bss(results, ssid, band) else { return Vec::new() };
+    let mut ways: Vec<Bss> = results.iter()
+        .filter(|b| b.ssid == best.ssid && b.security() == best.security()).cloned().collect();
+    ways.sort_by_key(|b| {
+        let old = old_only.contains(&b.bssid);
+        let speed = if old { ht::speed(&Default::default(), b.channel, b.signal) } else { ht::speed(&b.newer, b.channel, b.signal) };
+        core::cmp::Reverse((Band::of(b.channel) == band, speed, b.signal))
+    });
+    ways.truncate(3);
+    ways
+}
+
+/// After `e` from the access point `bss`: is another one worth trying? Not
+/// for a wrong password, unless it was so faint that the keys may have been
+/// lost on the way.
+pub fn try_next(bss: &Bss, e: &str) -> bool {
+    !e.contains("password") || bss.signal < -70
 }
 
 /// The body of an association request, but for 802.11n and ac (ht::request).
@@ -3611,6 +3654,13 @@ impl super::wifi::Card for Iwl {
     }
     fn on(&self) -> Option<Vec<u8>> {
         self.link.as_ref().filter(|l| l.authorized && self.running).map(|l| l.bss.ssid.clone())
+    }
+    fn channel(&self) -> Option<u8> {
+        self.link.as_ref().map(|l| l.bss.channel)
+    }
+
+    fn signal(&self) -> Option<i8> {
+        self.link.as_ref().filter(|l| l.authorized && self.running).map(|l| l.signal.dbm())
     }
     fn connect(&mut self, ssid: &[u8], pass: Option<&[u8]>) -> Result<(), String> {
         Iwl::connect(self, ssid, pass)

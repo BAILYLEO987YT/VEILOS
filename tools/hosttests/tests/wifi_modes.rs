@@ -191,3 +191,33 @@ fn finds_the_rate() {
     let (part, _) = send(&mut r, &ac, reach, 50_000..70_000);
     assert!(part > 0.85, "back: {part:.2}");
 }
+
+/// Which access point of one name to join: what the test PC heard, among others.
+#[test]
+fn likely_speed() {
+    let wide = |signal| ht::speed(&router(100, 1, Some([1, 106, 0])), 100, signal);
+    let narrow = |signal| ht::speed(&router(6, 0, None), 6, signal);
+    let old = |ch, signal| ht::speed(&Elements::default(), ch, signal);
+    // Under a desk: 5 GHz at -72 dBm, 2.4 GHz at -46.
+    assert_eq!((wide(-72), narrow(-46)), (234_000, 130_000));
+    assert!(wide(-77) > narrow(-46) && wide(-82) < narrow(-46));
+    // At the end of the garden 2.4 GHz is all there is.
+    assert!(wide(-86) < narrow(-80));
+    assert_eq!((wide(-40), old(36, -40), old(36, -127)), (780_000, 54_000, 0));
+    // Louder is never slower.
+    for s in -127..0 {
+        assert!(wide(s) <= wide(s + 1) && narrow(s) <= narrow(s + 1) && old(1, s) <= old(1, s + 1));
+    }
+}
+
+#[test]
+fn bands_kept() {
+    use hosttests::drivers::net::wifi_saved::{bands_text, parse, parse_bands, text, Band, Saved};
+    let nets = [Saved { ssid: b"Home".to_vec(), key: Some([7; 32]) }, Saved { ssid: b"Cafe".to_vec(), key: None }];
+    let bands = [(b"Home".to_vec(), Band::High), (b"Cafe".to_vec(), Band::Any), (vec![0xFF, 0], Band::Low)];
+    let file = text(&nets) + &bands_text(&bands);
+    // Neither list minds the other's lines: an older VEILOS still reads its own.
+    assert_eq!(parse(file.as_bytes()), nets);
+    assert_eq!(parse_bands(file.as_bytes()), [bands[0].clone(), bands[2].clone()]);
+    assert!(parse_bands(b"VWIFI1\nband=41 6\nband=4 5\nband=41\n").is_empty() && parse_bands(b"band=41 5\n").is_empty());
+}

@@ -98,6 +98,23 @@ fn wpa_published_vectors() {
 }
 
 #[test]
+fn wifi_signal() {
+    use hosttests::drivers::net::signal::*;
+    assert_eq!([-30, -55, -56, -67, -68, -78, -79, -128].map(bars), [4, 4, 3, 3, 2, 2, 1, 1]);
+    // Near a step it stays as it was, past it it follows.
+    assert_eq!((bars_after(4, -56), bars_after(3, -54), bars_after(4, -58), bars_after(3, -52)), (4, 3, 3, 4));
+    assert_eq!((bars_after(0, -40), bars_after(4, -90)), (4, 1));
+    let mut l = Level::new(-50);
+    l.hear(-90);
+    assert_eq!(l.dbm(), -55); // one odd frame
+    for _ in 0..60 { l.hear(-80); }
+    assert!((-80..=-79).contains(&l.dbm()), "{l:?}");
+    // Not measured.
+    for d in [0, 5, -100, -128] { l.hear(d); }
+    assert!((-80..=-79).contains(&l.dbm()), "{l:?}");
+}
+
+#[test]
 fn wifi_networks_kept() {
     use hosttests::drivers::net::wifi_saved::*;
     let all = vec![

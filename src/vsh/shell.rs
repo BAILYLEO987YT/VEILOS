@@ -1241,7 +1241,12 @@ pub fn pump(ms: u64) -> bool {
             eng.set_global("NET_DNS", VValue::String(dns));
             // How it's connected, and whether it could be by Wi-Fi.
             let nets = crate::net::network::local_nets();
-            eng.set_global("NET_WIRED", VValue::Boolean(nets.first().is_some_and(|n| n.wired)));
+            let bars = crate::drivers::net::wifi::bars();
+            // The made-up card (tools/wifi_test) carries no traffic: a wired
+            // one does.
+            let wired = nets.first().is_some_and(|n| n.wired) && !(cfg!(feature = "wifi-test") && bars > 0);
+            eng.set_global("NET_WIRED", VValue::Boolean(wired));
+            eng.set_global("WIFI_SIGNAL", VValue::Integer(bars as i64));
             eng.set_global("WIFI_PRESENT", VValue::Boolean(crate::drivers::net::wifi::present()));
         }
         // Security or Performance Mode, for the tray (kept as it was if the
