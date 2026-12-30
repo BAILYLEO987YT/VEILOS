@@ -1,5 +1,6 @@
 #!/bin/sh
-# Make the test installers beside this: hello-nsis.exe, and hello-1.msi,
+# Make the test installers beside this: hello-nsis.exe, hello-nsis-32.exe (a
+# 32-bit installer), and hello-1.msi,
 # hello-2.msi (which replaces 1) and hello-3.msi (which fails near its end, so
 # that everything it did has to be undone). They're committed, so that the rig
 # doesn't need this. Needs clang, lld-link, llvm-dlltool, makensis (nsis) and
@@ -12,6 +13,7 @@ llvm-dlltool -m i386:x86-64 -d build/kernel32.def -l build/kernel32.lib
 clang --target=x86_64-pc-windows-msvc -O2 -Wall -ffreestanding -c hello.c -o build/hello.obj
 lld-link /nologo /Brepro /subsystem:console /entry:start /out:build/hello.exe build/hello.obj build/kernel32.lib
 makensis -V2 -NOCD hello.nsi
+makensis -V2 -NOCD -DX86 hello.nsi
 for n in 1 2 3; do
     v=$n.0.0
     echo "version $v" > "build/v$v.txt"

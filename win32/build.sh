@@ -44,6 +44,9 @@ done
 clangcl /nologo /c /O1 /GS- msi/msiexec.c /Fotarget/msiexec.obj
 lld /nologo /Brepro /SUBSYSTEM:WINDOWS /ENTRY:start /NODEFAULTLIB /MACHINE:X64 target/msiexec.obj "$OUT/msi.dll.lib" "$OUT/kernel32.dll.lib" /OUT:"$SYSTEM/msiexec.exe"
 
+# wow64.exe, which runs 32-bit programs.
+cp "$OUT/wow64.exe" "$SYSTEM/wow64.exe"
+
 # msftedit.dll (and the older riched32.dll): the same rich edit DLL.
 cp "$OUT/riched20.dll" "$SYSTEM/msftedit.dll"
 cp "$OUT/riched20.dll" "$SYSTEM/riched32.dll"

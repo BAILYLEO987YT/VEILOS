@@ -216,12 +216,16 @@ pub struct Linker {
     vouched: Option<Arc<SharedFile>>,
     refused: Option<nt_abi::NtStatus>,
     dll_next: u64,
+    /// For a 32-bit program (nt_abi::wow): everything goes below 2 GiB.
+    low: bool,
     /// Ranges the process already uses besides modules (its VAD, for loads
     /// at run time): a DLL's preferred base must be clear of them too.
     pub taken: Vec<(u64, u64)>,
     init: Bump,
     unresolved_slots: Bump,
     data: Bump,
+    /// Where that starts.
+    data_start: u64,
     unresolved_by_name: BTreeMap<String, u64>,
     /// "dll!name" for each unresolved stub, by index.
     pub unresolved: Vec<String>,
@@ -371,10 +375,12 @@ impl Linker {
             vouched: None,
             refused: None,
             dll_next: DLL_REGION,
+            low: false,
             taken: Vec::new(),
             init: Bump::new(INIT_ENTRY, INIT_ENTRY + INIT_REGION_SIZE),
             unresolved_slots: Bump::new(UNRESOLVED_REGION, LOADER_DATA_REGION),
             data: Bump::new(LOADER_DATA_REGION, LOADER_DATA_REGION + 0x1000_0000),
+            data_start: LOADER_DATA_REGION,
             unresolved_by_name: BTreeMap::new(),
             unresolved: Vec::new(),
             tls_count: 0,
@@ -389,6 +395,15 @@ impl Linker {
     /// The linker for a native app at `exe_path`.
     pub fn new_native(exe_path: &str) -> Self {
         Linker { native: true, ..Self::new(exe_path) }
+    }
+
+    /// The linker for the 64-bit side of the 32-bit program at `exe_path`
+    /// (nt_abi::wow). What `taken` says is used already.
+    pub fn new_wow(exe_path: &str, taken: Vec<(u64, u64)>) -> Self {
+        // Thread-local data is in its memory, and pointers to it go to the
+        // program (the C runtime's errno).
+        const DATA: u64 = nt_abi::wow::DLLS - 0x100_0000;
+        Linker { low: true, dll_next: nt_abi::wow::DLLS, taken, data: Bump::new(DATA, nt_abi::wow::DLLS), data_start: DATA, ..Self::new(exe_path) }
     }
 
     /// Start at a mesh kernel or a cell (an export of the EXE) instead of
@@ -413,7 +428,7 @@ impl Linker {
     /// shared low 4 GiB.
     pub fn load_exe(&mut self, path: &str, file: &Arc<SharedFile>, headers: &[u8], mut pe: PeFile) -> Result<u64, &'static str> {
         let mut base = pe.image_base;
-        if base < 0x1_0000_0000 {
+        if base < 0x1_0000_0000 && !self.low {
             base |= 0x1_0000_0000;
             crate::trace_println!("[MODULES] low image base {:#x} moved to {:#x}", pe.image_base, base);
         }
@@ -424,7 +439,7 @@ impl Linker {
             let pe_off = u32::from_le_bytes(headers[0x3C..0x40].try_into().map_err(|_| "truncated PE header")?) as usize;
             u32::from_le_bytes(headers[pe_off + 24 + 56..pe_off + 24 + 60].try_into().map_err(|_| "truncated PE header")?) as u64
         };
-        if !crate::mm::aslr::relocs_stripped(headers) {
+        if !crate::mm::aslr::relocs_stripped(headers) && !self.low {
             if let Some(moved) = (0..crate::mm::aslr::TRIES)
                 .filter_map(|t| base.checked_add(crate::mm::aslr::exe_shift(&name, t)))
                 .find(|&b| self.base_free(b, size_of_image))
@@ -438,7 +453,7 @@ impl Linker {
             return Err("the program's image base can't be used");
         }
         let size = Self::map_image(file, headers, &mut pe, base)?;
-        if !self.native {
+        if !self.native && !self.low {
             self.private = self.private_dlls(path, &Mapped { base, size });
         }
         let entry = if pe.entry_point != 0 { base + pe.entry_point } else { 0 };
@@ -448,7 +463,7 @@ impl Linker {
 
     /// What the manifest of the program mapped at `image` says of DLLs in
     /// folders of their own: the one inside it, else the one beside it.
-    fn private_dlls(&mut self, path: &str, image: &Mapped) -> Vec<(String, String)> {
+    pub fn private_dlls(&mut self, path: &str, image: &Mapped) -> Vec<(String, String)> {
         let file = |path: &str| {
             let there = VFS.stat(path).is_some_and(|s| !s.is_dir && s.size <= sxs::MAX_MANIFEST as u64);
             there.then(|| VFS.read_file(path).ok()).flatten()
@@ -591,6 +606,10 @@ impl Linker {
             let chars = u16::from_le_bytes(data[pe_off + 22..pe_off + 24].try_into().map_err(|_| "truncated PE header")?);
             (size, chars & 0x0001 != 0)
         };
+        if crate::exec::executable::is_x86(&data) {
+            self.refused = Some(nt_abi::status::INVALID_IMAGE_FORMAT);
+            return Ok(None);
+        }
         let vouched = self.vouched.as_ref().is_some_and(|v| Arc::ptr_eq(v, &file));
         if let Err(s) = crate::security::mitigation::image_allowed(&path, stripped, vouched) {
             self.refused = Some(s);
@@ -607,7 +626,7 @@ impl Linker {
                 return Ok(None);
             }
             lo
-        } else if let Some(b) = (0..crate::mm::aslr::TRIES)
+        } else if let Some(b) = (0..if self.low { 0 } else { crate::mm::aslr::TRIES })
             .filter_map(|t| pe.image_base.checked_add(crate::mm::aslr::dll_shift(t)))
             .find(|&b| self.base_free(b, size))
         {
@@ -617,12 +636,15 @@ impl Linker {
             // parent to child, holds pointers into it) and elsewhere after a
             // reboot.
             b
-        } else if self.base_free(pe.image_base, size) {
+        } else if !self.low && self.base_free(pe.image_base, size) {
             pe.image_base
         } else {
             let mut b = (self.dll_next + 0xFFFF) & !0xFFFF;
             while !self.base_free(b, size) {
                 b = (b + 0x1_0000) & !0xFFFF;
+                if self.low && b > nt_abi::wow::END {
+                    return Err("no room below 2 GiB");
+                }
             }
             self.dll_next = b + size;
             b
@@ -691,6 +713,12 @@ impl Linker {
             None => return false,
         };
         let overlaps = |lo: u64, hi: u64| base < hi && lo < end;
+        let taken = self.modules.iter().any(|m| overlaps(m.base, m.base + m.size)) || self.taken.iter().any(|&(lo, hi)| overlaps(lo, hi));
+        if self.low {
+            return base >= 0x1_0000 && base & 0xFFFF == 0 && end <= nt_abi::wow::END && !taken
+                && !overlaps(self.data_start, nt_abi::wow::DLLS)
+                && crate::mm::address_space::past_kernel_piece(base, size).is_none();
+        }
         if base < 0x1_0000_0000 || base & 0xFFFF != 0 || end > 0x7F00_0000_0000 {
             return false;
         }
@@ -698,7 +726,7 @@ impl Linker {
         if overlaps(INIT_ENTRY, LOADER_DATA_REGION + 0x1_0000_0000) {
             return false;
         }
-        if self.modules.iter().any(|m| overlaps(m.base, m.base + m.size)) || self.taken.iter().any(|&(lo, hi)| overlaps(lo, hi)) {
+        if taken {
             return false;
         }
         let mut p = base & !0x3FFF_FFFF;
@@ -1112,7 +1140,7 @@ impl Linker {
         for p in 0..(len as u64 / 4096) {
             mem.protect(start + p * 4096, rx);
         }
-        let (start, len) = self.data.used(LOADER_DATA_REGION);
+        let (start, len) = self.data.used(self.data_start);
         for p in 0..(len as u64 / 4096) {
             mem.protect(start + p * 4096, RW | PageTableFlags::NO_EXECUTE);
         }
@@ -1262,7 +1290,7 @@ impl Linker {
     /// never hands them out).
     pub fn regions(&self) -> Vec<(u64, usize)> {
         let mut r: Vec<(u64, usize)> = self.modules.iter().map(|m| (m.base, m.size as usize)).collect();
-        for (start, b) in [(INIT_ENTRY, &self.init), (UNRESOLVED_REGION, &self.unresolved_slots), (LOADER_DATA_REGION, &self.data)] {
+        for (start, b) in [(INIT_ENTRY, &self.init), (UNRESOLVED_REGION, &self.unresolved_slots), (self.data_start, &self.data)] {
             let (s, len) = b.used(start);
             if len > 0 {
                 r.push((s, len));

@@ -968,3 +968,17 @@ fn icons_of_files_and_programs() {
     assert_eq!(from_program(&program, -8, 32), None);
     assert_eq!(from_program(&hosttests::targets::Bin(&images::pe()), 0, 32), None);
 }
+
+/// Rich edit controls: an RTF document's text.
+#[test]
+fn rtf_text() {
+    let decode = |cp: u32, b: &[u8]| {
+        assert_eq!(cp, 1252);
+        b.iter().map(|&b| b as u16).collect()
+    };
+    let read = |b: &[u8]| String::from_utf16(&hosttests::rtf::text(b, &decode)).unwrap();
+    assert_eq!(read(hosttests::targets::RTF), "LICENCE\r\n\u{b7}\tcaf\u{e9} \u{201c}a\u{201d}\u{a0}{b}\r\n\u{f0b7}x\u{2014}y");
+    assert_eq!(read(b"{\\rtf1 a{\\header no}b\\"), "ab");
+    assert_eq!(read(b"}"), "");
+    assert!(hosttests::rtf::is_rtf(b"{\\rtf1}") && !hosttests::rtf::is_rtf(b"plain"));
+}

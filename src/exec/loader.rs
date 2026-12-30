@@ -189,6 +189,35 @@ pub fn load_and_spawn_pe_with(
     result
 }
 
+/// What runs 32-bit programs (win32/wow64).
+const WOW_HOST: &str = "/SYSTEM/wow64.exe";
+
+/// SizeOfImage, from headers PeFile::parse has taken.
+fn image_size(headers: &[u8]) -> u64 {
+    let at = u32::from_le_bytes(headers[0x3C..0x40].try_into().unwrap()) as usize + 24 + 56;
+    headers.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()) as u64).next_multiple_of(4096)
+}
+
+/// Map a 32-bit program's image in the active address space, at the address
+/// it's made for if there's room: where it is.
+fn map_guest(vad: &mut crate::nt::memory::VadSpace, file: &Arc<crate::nt::file::SharedFile>, headers: &[u8], pe: &PeFile) -> Result<u64, &'static str> {
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    let size = image_size(headers);
+    let hold = crate::nt::file::ImageHold::new(file.clone());
+    let section = Arc::new(crate::nt::objects::SectionObject::of_image(size, PAGE_EXECUTE_READ, hold, false));
+    let fits = size != 0 && pe.image_base & 0xFFFF == 0 && vad.may_map(pe.image_base, size as usize) && vad.is_free(pe.image_base, size as usize);
+    if !fits && crate::mm::aslr::relocs_stripped(headers) {
+        crate::serial_println!("[LOADER] 32-bit program made for {:#x}, where something else is, and it can't move", pe.image_base);
+        return Err("the program's image base can't be used");
+    }
+    let want = if fits { pe.image_base } else { 0 };
+    let base = vad.record_view(want, size as usize, PAGE_EXECUTE_READ, section, 0, None, false).map_err(|_| "no room for the program's image")?;
+    let image = crate::exec::modules::ready_image(file, headers, pe, base)?;
+    crate::nt::demand::add_ready_image(crate::nt::demand::ImageUse::View, base, image);
+    crate::serial_println!("[LOADER] 32-bit program at {:#x} ({} KiB)", base, size / 1024);
+    Ok(base)
+}
+
 /// The environment of a program that isn't handed one: what the system says,
 /// and what's set for the PC and for the user (installers add their folders to
 /// Path there). An administrator's program doesn't get those: any program may
@@ -359,7 +388,11 @@ fn load_and_spawn_pe_inner(
     };
     // A native VEILOS app (veilpack, NATIVE_ABI_DESIGN.md): its manifest
     // says what it may do, fixed now for the mode it starts in.
+    let x86 = crate::exec::executable::is_x86(&data);
     let native = if subsystem == Some(veil_abi::SUBSYSTEM_VEIL) {
+        if x86 {
+            return Err("a native app must be a 64-bit (PE32+) image");
+        }
         // Its calls go by its manifest, not by a token: a sandbox that could
         // start one would have the network, windows and more by it.
         if crate::security::token::starts_confined(options.token.as_deref(), options.parent_pid) {
@@ -393,7 +426,7 @@ fn load_and_spawn_pe_inner(
     // A Windows program packed with `veilpack pack --windows`: its manifest
     // says which native calls it may make, through the bridge
     // (NATIVE_ABI_DESIGN.md §8). Without one it makes none.
-    let bridged = if native.is_none() && matches!(subsystem, Some(2) | Some(3)) {
+    let bridged = if native.is_none() && !x86 && matches!(subsystem, Some(2) | Some(3)) {
         windows_app(path, &file, &pe, subsystem == Some(3), performance)?
     } else {
         None
@@ -416,8 +449,29 @@ fn load_and_spawn_pe_inner(
 
     // 3. Map the EXE (headers + sections, relocated). Its DLLs are loaded and
     //    every import bound once the NT environment exists (3c below).
+    let mut stack = crate::nt::memory::VadSpace::new();
+    // A 32-bit program (nt_abi::wow): its image goes where it's made for, and
+    // what starts is the 64-bit program that runs it.
+    let (file, data, pe, guest) = if x86 {
+        if !crate::mm::address_space::open_low(crate::mm::address_space::active()) {
+            return Err("Out of memory for page tables");
+        }
+        stack = crate::nt::memory::VadSpace::new_low();
+        let base = map_guest(&mut stack, &file, &data, &pe)?;
+        let host = crate::nt::file::open_mapped(WOW_HOST).map_err(|_| "32-bit programs can't run: wow64.exe is missing")?;
+        let headers = crate::exec::modules::read_headers(&host)?;
+        let host_pe = PeFile::parse(&headers)?;
+        (host, headers, host_pe, Some((base, crate::exec::image::Mapped { base, size: image_size(&data) })))
+    } else {
+        (file, data, pe, None)
+    };
+    let _host_sealed = guest.is_some().then(|| crate::nt::file::ImageHold::new(file.clone()));
     let exe_entry_rva = pe.entry_point;
-    let mut linker = if native.is_some() {
+    let mut linker = if let Some((_, image)) = &guest {
+        let mut linker = crate::exec::modules::Linker::new_wow(path, stack.ranges());
+        linker.private_dlls(path, image);
+        linker
+    } else if native.is_some() {
         crate::exec::modules::Linker::new_native(path)
     } else {
         crate::exec::modules::Linker::new(path)
@@ -458,9 +512,13 @@ fn load_and_spawn_pe_inner(
         }
     }
     // Security Mode: a random place in the slot (aslr.rs).
-    let stack_base = 0x7000_0000_0000 + (proc_idx * 0x1000_0000) + crate::mm::aslr::stack_offset(0x1000_0000, stack_size, performance);
+    let stack_base = if guest.is_some() {
+        // (With a gap above, below whatever comes next.)
+        stack.reserve_view((stack_size + 0x1_0000) as usize).ok_or("No memory for stack")?
+    } else {
+        0x7000_0000_0000 + (proc_idx * 0x1000_0000) + crate::mm::aslr::stack_offset(0x1000_0000, stack_size, performance)
+    };
     // The process itself comes later, and takes the range into its VAD then.
-    let mut stack = crate::nt::memory::VadSpace::new();
     if !stack.record_stack(stack_base, stack_size as usize) {
         return Err("No memory for stack");
     }
@@ -607,7 +665,10 @@ fn load_and_spawn_pe_inner(
         let parent = (options.parent_pid != 0)
             .then(|| PROCESSOR.lock().find(options.parent_pid))
             .flatten()
-            .map(|p| p.vad.lock().bottom_up_offset());
+            .and_then(|p| {
+                let vad = p.vad.lock();
+                (!vad.is_low()).then(|| vad.bottom_up_offset())
+            });
         let offset = crate::mm::aslr::bottom_up_offset(parent, crate::mm::aslr::high_entropy(&data), performance && !options.mitigations.random_places());
         let mut vad = process_inner.vad.lock();
         *vad = stack;
@@ -740,7 +801,10 @@ fn load_and_spawn_pe_inner(
         (p.add(0xB8) as *mut u32).write_unaligned(crate::arch::smp::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed)); // NumberOfProcessors
         // ImageSubsystem and its version, from the optional header: cmd.exe
         // reads a child's to decide whether to wait for it (not for GUI ones).
-        let img = mapped_image_base;
+        let img = guest.as_ref().map_or(mapped_image_base, |g| g.0);
+        if guest.is_some() {
+            (p.add(nt_abi::wow::PEB_IMAGE) as *mut u64).write_unaligned(img);
+        }
         if crate::mm::memory::user_ptr_ok(img, 0x40) {
             let nt = img + ((img + 0x3C) as *const u32).read_unaligned() as u64;
             let opt = nt + 0x18;

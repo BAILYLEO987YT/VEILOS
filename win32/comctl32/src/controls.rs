@@ -109,7 +109,7 @@ unsafe extern "system" fn progress_proc(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) 
                 sunken(hdc, c);
                 let r = get(hwnd);
                 let span = (r.max - r.min).max(1) as i64;
-                let done = (r.pos - r.min).clamp(0, r.max - r.min) as i64;
+                let done = (r.pos - r.min).clamp(0, (r.max - r.min).max(0)) as i64;
                 // Chunks of the highlight color.
                 if style(hwnd) & PBS_VERTICAL != 0 {
                     let h = ((c[3] - 4) as i64 * done / span) as i32;
@@ -133,7 +133,8 @@ unsafe extern "system" fn progress_proc(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) 
         // PBM_SETRANGE: the old range.
         0x0401 => {
             let old = get(hwnd);
-            let (lo, hi) = lohi(lp);
+            // (Both ends are 0 to 65535, not signed.)
+            let (lo, hi) = (lp as u16 as i32, (lp >> 16) as u16 as i32);
             set(hwnd, |r| {
                 r.min = lo;
                 r.max = hi;
@@ -290,7 +291,7 @@ unsafe extern "system" fn trackbar_proc(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) 
                 let vert = style(hwnd) & TBS_VERT != 0;
                 let (_, a, b) = track_geometry(hwnd);
                 let r = get(hwnd);
-                let at = (if vert { y } else { x }).clamp(a, b);
+                let at = (if vert { y } else { x }).clamp(a, b.max(a));
                 let span = (b - a).max(1) as i64;
                 let to = r.min + (((at - a) as i64 * (r.max - r.min) as i64 + span / 2) / span) as i32;
                 if to != r.pos {

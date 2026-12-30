@@ -162,6 +162,8 @@ pub struct VadSpace {
     next_alloc: u64,
     /// Where it began (USER_SPACE_START, or above it in Security Mode).
     start: u64,
+    /// Everything in it goes below 2 GiB (nt_abi::wow): a 32-bit program's.
+    low: bool,
     /// Ranges [start, end) the program sealed (veil_mem_seal, sec.seal):
     /// their protection can't change and they can't be freed or unmapped
     /// until it ends, in either mode.
@@ -195,16 +197,41 @@ fn user_range(base: u64, size: usize) -> Option<(u64, usize)> {
     (base + size as u64 <= USER_SPACE_END).then_some((base, size))
 }
 
-/// True if a program may have [base, base + size) mapped, going by the
-/// address alone: in the user address space, and in no slot shared with the
-/// kernel.
-pub fn user_may_map(base: u64, size: usize) -> bool {
-    user_range(base, size).is_some_and(|(b, s)| past_kernel_slot(b, s as u64).is_none())
-}
-
 impl VadSpace {
     pub fn new() -> Self {
-        Self { entries: BTreeMap::new(), next_alloc: USER_SPACE_START, start: USER_SPACE_START, sealed: Vec::new(), secret: Vec::new() }
+        Self { entries: BTreeMap::new(), next_alloc: USER_SPACE_START, start: USER_SPACE_START, low: false, sealed: Vec::new(), secret: Vec::new() }
+    }
+
+    /// The address book of a 32-bit program's address space
+    /// (address_space::open_low).
+    pub fn new_low() -> Self {
+        Self { next_alloc: GRANULARITY, start: GRANULARITY, low: true, ..Self::new() }
+    }
+
+    /// Is it a 32-bit program's?
+    pub fn is_low(&self) -> bool {
+        self.low
+    }
+
+    /// The lowest address a program may have, and where they end.
+    fn lowest(&self) -> u64 {
+        if self.low { GRANULARITY } else { USER_SPACE_START }
+    }
+
+    fn highest(&self) -> u64 {
+        if self.low { nt_abi::wow::END } else { USER_SPACE_END }
+    }
+
+    /// If any of `base..base + size` is the kernel's, where to look next.
+    fn past_kernel(&self, base: u64, size: u64) -> Option<u64> {
+        if self.low && base < nt_abi::wow::END { crate::mm::address_space::past_kernel_piece(base, size) } else { past_kernel_slot(base, size) }
+    }
+
+    /// True if a program may have [base, base + size) mapped, going by the
+    /// address alone: in the user address space, and where the kernel has
+    /// nothing.
+    pub fn may_map(&self, base: u64, size: usize) -> bool {
+        user_range(base, size).is_some_and(|(b, s)| (!self.low || b >= self.lowest() && b + s as u64 <= self.highest()) && self.past_kernel(b, s as u64).is_none())
     }
 
     // ----- Sealed and secret memory (NATIVE_ABI_DESIGN.md §10) -----
@@ -300,13 +327,16 @@ impl VadSpace {
     /// begin: the lowest user address plus `offset` (aslr.rs). Set once,
     /// when the process is built.
     pub fn set_bottom_up(&mut self, offset: u64) {
+        if self.low {
+            return;
+        }
         self.start = USER_SPACE_START + align_up_u64(offset, GRANULARITY);
         self.next_alloc = self.next_alloc.max(self.start);
     }
 
     /// That offset, for a child to take (aslr.rs).
     pub fn bottom_up_offset(&self) -> u64 {
-        self.start - USER_SPACE_START
+        self.start.saturating_sub(USER_SPACE_START)
     }
 
     // ----- Lookup -----
@@ -392,10 +422,10 @@ impl VadSpace {
         let size = align_up(size, 0x1000) as u64;
         let mut at = align_up_u64(self.next_alloc, GRANULARITY);
         loop {
-            if at + size > USER_SPACE_END { return None; }
+            if at + size > self.highest() { return None; }
             if let Some(blocker) = self.last_in(at, at + size) {
                 at = align_up_u64(blocker.end(), GRANULARITY);
-            } else if let Some(next) = past_kernel_slot(at, size) {
+            } else if let Some(next) = self.past_kernel(at, size) {
                 at = next;
             } else {
                 self.next_alloc = at + size;
@@ -418,9 +448,9 @@ impl VadSpace {
         if !align.is_power_of_two() {
             return None;
         }
-        let lowest = if low == 0 { ABOVE_LOADER } else { low.max(USER_SPACE_START) };
+        let lowest = if low == 0 && !self.low { ABOVE_LOADER } else { low.max(self.lowest()) };
         // HighestEndingAddress is inclusive.
-        let limit = if high == 0 { USER_SPACE_END } else { high.saturating_add(1).min(USER_SPACE_END) };
+        let limit = if high == 0 { self.highest() } else { high.saturating_add(1).min(self.highest()) };
         if limit < size || lowest > limit - size {
             return None;
         }
@@ -429,7 +459,7 @@ impl VadSpace {
             if at < lowest || at + size > limit {
                 return None;
             }
-            if self.is_free(at, size as usize) && past_kernel_slot(at, size).is_none() {
+            if self.is_free(at, size as usize) && self.past_kernel(at, size).is_none() {
                 return Some(at);
             }
             if top_down {
@@ -491,7 +521,7 @@ impl VadSpace {
                 // There or nowhere, from the 64 KiB boundary before it.
                 let base = align_down(addr, GRANULARITY);
                 let (base, size) = user_range(base, size.saturating_add((addr - base) as usize)).ok_or(STATUS_INVALID_PARAMETER)?;
-                if base < USER_SPACE_START || past_kernel_slot(base, size as u64).is_some() || !self.is_free(base, size) {
+                if base < self.lowest() || !self.may_map(base, size) || !self.is_free(base, size) {
                     return Err(STATUS_CONFLICTING_ADDRESSES);
                 }
                 (base, size)
@@ -788,11 +818,12 @@ impl VadSpace {
             // The kernel's slots aren't for programs, which look for free
             // room this way and then ask for it.
             let next = self.entries.range(page..).next().map_or(USER_SPACE_END, |(&b, _)| b);
-            let slot = |p: u64| p < USER_SPACE_START || past_kernel_slot(p, 1).is_some();
+            let slot = |p: u64| p < self.lowest() || self.low && p >= self.highest() || self.past_kernel(p, 1).is_some();
+            let step: u64 = if self.low && page < self.highest() { GRANULARITY } else { 0x4000_0000 };
             let taken = slot(page);
             let mut end = page;
             while end < next && slot(end) == taken {
-                end = (end & !0x3FFF_FFFF) + 0x4000_0000;
+                end = (end & !(step - 1)) + step;
             }
             let end = end.min(next);
             return Some(if taken {
@@ -840,7 +871,7 @@ impl VadSpace {
             self.placeholder(base, size)?;
             base
         } else if base != 0 {
-            if base & 0xFFF != 0 || !user_may_map(base, size) || !self.is_free(base, size) { return Err(STATUS_CONFLICTING_ADDRESSES); }
+            if base & 0xFFF != 0 || !self.may_map(base, size) || !self.is_free(base, size) { return Err(STATUS_CONFLICTING_ADDRESSES); }
             base
         } else if let Some((low, high, align)) = within {
             self.find_free_within(low, high, align, size, false).ok_or(STATUS_NO_MEMORY)?

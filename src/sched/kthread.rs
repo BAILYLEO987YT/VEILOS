@@ -201,6 +201,8 @@ pub struct UserCtx {
     pub dying: usize,
     /// Its Windows thread id.
     pub tid: u32,
+    /// Where FS starts for its 32-bit code (its 32-bit TEB; 0: it has none).
+    pub fs_base: u64,
     /// Address of its thread's `nt::suspend::Stop` (0: none).
     pub stop: usize,
     /// A kernel thread doing a program's work for it (closing a finished
@@ -226,7 +228,8 @@ pub struct UserCtx {
 
 impl UserCtx {
     const fn new(pid: u32) -> Self {
-        UserCtx { jump: [0; 8], jump_valid: false, kernel_rsp: 0, pid, kill: false, dying: 0, tid: 0, stop: 0, acting_for: 0, write_policy: WRITE_BY_MODE, syscall_proc: None, taking_turns: false }
+        UserCtx { jump: [0; 8], jump_valid: false, kernel_rsp: 0, pid, kill: false, dying: 0, tid: 0,
+            fs_base: 0, stop: 0, acting_for: 0, write_policy: WRITE_BY_MODE, syscall_proc: None, taking_turns: false }
     }
 }
 
@@ -893,6 +896,9 @@ unsafe fn reschedule_until(cpu: usize, becomes: State, idle: bool, wake_at: u64)
             ct.threads[cur].kernel_gs_base = kgs.read();
             gs.write(ct.threads[next].gs_base);
             kgs.write(ct.threads[next].kernel_gs_base);
+            if ct.threads[next].user.fs_base != 0 {
+                load_wow_segments(ct.threads[next].user.fs_base);
+            }
         }
         // Windows drivers' KeGetCurrentThread: this thread's own record.
         crate::arch::smp::set_current_thread(cpu, ct.threads[next].nt_address());
@@ -1569,6 +1575,23 @@ pub fn current_user() -> *mut UserCtx {
         let cur = ct.current;
         &mut ct.threads[cur].user as *mut UserCtx
     })
+}
+
+/// What 32-bit code needs in its segment registers: 64-bit code has them in
+/// no use, and another CPU's may hold anything.
+fn load_wow_segments(fs_base: u64) {
+    unsafe {
+        core::arch::asm!("mov ds, {0:e}", "mov es, {0:e}", "mov fs, {0:e}", in(reg) nt_abi::wow::DATA as u32, options(nostack, preserves_flags));
+        x86_64::registers::model_specific::Msr::new(0xC000_0100).write(fs_base);
+    }
+}
+
+/// The running thread's 32-bit code has its TEB at `fs_base`.
+pub fn set_fs_base(fs_base: u64) {
+    without_interrupts(|| {
+        unsafe { (*current_user()).fs_base = fs_base };
+        load_wow_segments(fs_base);
+    });
 }
 
 /// The running thread's id (a boot thread's is its CPU << 48).

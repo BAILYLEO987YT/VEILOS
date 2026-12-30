@@ -1,7 +1,46 @@
 use lazy_static::lazy_static;
-use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable, SegmentSelector};
+use x86_64::structures::gdt::{Descriptor, DescriptorFlags, SegmentSelector};
 use x86_64::structures::tss::TaskStateSegment;
 use x86_64::VirtAddr;
+
+/// A GDT with room for what's needed here (the x86_64 crate's holds eight
+/// entries).
+struct GlobalDescriptorTable {
+    table: [u64; 9],
+    len: usize,
+}
+
+impl GlobalDescriptorTable {
+    const fn new() -> Self {
+        GlobalDescriptorTable { table: [0; 9], len: 1 }
+    }
+
+    /// Add it; its selector asks for the ring it's for.
+    fn add_entry(&mut self, d: Descriptor) -> SegmentSelector {
+        let index = self.len;
+        let (low, high) = match d {
+            Descriptor::UserSegment(v) => (v, None),
+            Descriptor::SystemSegment(low, high) => (low, Some(high)),
+        };
+        for v in core::iter::once(low).chain(high) {
+            self.table[self.len] = v;
+            self.len += 1;
+        }
+        let user = low >> 45 & 3 == 3;
+        SegmentSelector::new(index as u16, if user { x86_64::PrivilegeLevel::Ring3 } else { x86_64::PrivilegeLevel::Ring0 })
+    }
+
+    /// SAFETY: this stays where it is for as long as the CPU uses it.
+    unsafe fn load(&self) {
+        let p = x86_64::structures::DescriptorTablePointer { limit: (self.len * 8 - 1) as u16, base: VirtAddr::from_ptr(self.table.as_ptr()) };
+        unsafe { x86_64::instructions::tables::lgdt(&p) };
+    }
+}
+
+/// 32-bit programs' code (nt_abi::wow).
+fn code32() -> Descriptor {
+    Descriptor::UserSegment(DescriptorFlags::USER_CODE32.bits())
+}
 
 pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
 pub const PAGE_FAULT_IST_INDEX:   u16 = 1;
@@ -116,6 +155,8 @@ lazy_static! {
         let user_code_selector   = gdt.add_entry(Descriptor::user_code_segment());
         let tss_selector         = gdt.add_entry(Descriptor::tss_segment(&TSS));
         assert!(gdt.add_entry(cpu_segment(0)).0 == nt_abi::CPU_SEGMENT);
+        assert!(gdt.add_entry(code32()).0 == nt_abi::wow::CODE32);
+        assert!(user_code_selector.0 == nt_abi::wow::CODE64 && user_data_selector.0 == nt_abi::wow::DATA);
         (
             gdt,
             Selectors {
@@ -129,7 +170,7 @@ lazy_static! {
     };
 }
 
-/// The last entry of each CPU's GDT: a segment nothing loads, whose limit is
+/// An entry of each CPU's GDT: a segment nothing loads, whose limit is
 /// this plus the CPU's index. So a CPU can ask which one it is with one
 /// instruction (`loaded_cpu`), without its local APIC; and so can a program
 /// (kernel32's GetCurrentProcessorNumber), which is why it's a ring 3 one.
@@ -189,8 +230,8 @@ pub fn init() {
     use x86_64::instructions::segmentation::{Segment, CS, DS, ES, SS};
 
     let selectors = get_selectors();
-    GDT.0.load();
     unsafe {
+        GDT.0.load();
         CS::set_reg(selectors.kernel_code_selector);
         DS::set_reg(selectors.kernel_data_selector);
         ES::set_reg(selectors.kernel_data_selector);
@@ -233,6 +274,7 @@ pub fn init_ap(cpu_index: usize) {
     let user_cs   = guard.gdt.add_entry(Descriptor::user_code_segment());
     let tss_sel   = guard.gdt.add_entry(Descriptor::tss_segment(tss_ref));
     assert!(guard.gdt.add_entry(cpu_segment(cpu_index)).0 == nt_abi::CPU_SEGMENT);
+    assert!(guard.gdt.add_entry(code32()).0 == nt_abi::wow::CODE32);
 
     guard.selectors = Some(Selectors {
         kernel_code_selector: kernel_cs,
@@ -245,7 +287,7 @@ pub fn init_ap(cpu_index: usize) {
     // Load — this executes on the AP.
     // SAFETY: The GDT and TSS are in static storage with 'static lifetime.
     unsafe {
-        guard.gdt.load_unsafe();
+        guard.gdt.load();
         CS::set_reg(kernel_cs);
         DS::set_reg(kernel_ds);
         ES::set_reg(kernel_ds);
