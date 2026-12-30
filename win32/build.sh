@@ -47,13 +47,6 @@ lld /nologo /Brepro /SUBSYSTEM:WINDOWS /ENTRY:start /NODEFAULTLIB /MACHINE:X64 t
 # wow64.exe, which runs 32-bit programs.
 cp "$OUT/wow64.exe" "$SYSTEM/wow64.exe"
 
-# cmd.exe, VEILOS's own command prompt.
-cp "$OUT/cmd.exe" "$SYSTEM/cmd.exe"
-# And where Windows has PowerShell: VS Code opens its terminal with that when
-# nothing else is chosen (cmd/src/main.rs).
-mkdir -p "$SYSTEM/WindowsPowerShell/v1.0"
-cp "$OUT/cmd.exe" "$SYSTEM/WindowsPowerShell/v1.0/powershell.exe"
-
 # msftedit.dll (and the older riched32.dll): the same rich edit DLL.
 cp "$OUT/riched20.dll" "$SYSTEM/msftedit.dll"
 cp "$OUT/riched20.dll" "$SYSTEM/riched32.dll"
@@ -423,11 +416,3 @@ printf 'LIBRARY psapi.dll\nEXPORTS\n' > target/forwarders/psapi.dll.def
 for f in EmptyWorkingSet EnumProcessModules EnumProcessModulesEx EnumProcesses GetMappedFileNameW GetModuleBaseNameW GetModuleFileNameExA GetModuleFileNameExW \
     GetModuleInformation GetPerformanceInfo GetProcessImageFileNameA GetProcessImageFileNameW GetProcessMemoryInfo QueryWorkingSetEx; do printf '    %s=kernel32.K32%s\n' "$f" "$f" >> target/forwarders/psapi.dll.def; done
 fwd_link psapi.dll
-# conpty.dll: programs bring Windows Terminal's (VS Code), which talks to
-# Windows' console driver. The loader takes this one in its place: the pseudo-
-# consoles are kernel32's.
-printf 'LIBRARY conpty.dll\nEXPORTS\n' > target/forwarders/conpty.dll.def
-for f in Create Resize Close; do printf '    %sPseudoConsole=kernel32.%sPseudoConsole\n    Conpty%sPseudoConsole=kernel32.%sPseudoConsole\n' $f $f $f $f >> target/forwarders/conpty.dll.def; done
-printf '    ReleasePseudoConsole=kernel32.VeilNothingToFree\n    ConptyReleasePseudoConsole=kernel32.VeilNothingToFree\n' >> target/forwarders/conpty.dll.def
-unsup VeilHresultNotImpl ClearPseudoConsole ConptyClearPseudoConsole ConptyShowHidePseudoConsole ConptyReparentPseudoConsole ConptyCreatePseudoConsoleAsUser ConptyPackPseudoConsole >> target/forwarders/conpty.dll.def
-fwd_link conpty.dll

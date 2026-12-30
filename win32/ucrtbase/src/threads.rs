@@ -181,14 +181,14 @@ pub extern "C" fn _endthread() -> ! {
 
 // -----| other programs |-----
 
-/// The command processor: %ComSpec%, else VEILOS's own.
+/// The command processor: %ComSpec%, else C:\cmd.exe.
 fn comspec(out: &mut [u16; 260]) -> usize {
     let name: [u16; 8] = [b'C' as u16, b'o' as u16, b'm' as u16, b'S' as u16, b'p' as u16, b'e' as u16, b'c' as u16, 0];
     let n = unsafe { GetEnvironmentVariableW(name.as_ptr(), out.as_mut_ptr(), out.len() as u32) } as usize;
     if n > 0 && n < out.len() {
         return n;
     }
-    let fallback = "C:\\SYSTEM\\cmd.exe";
+    let fallback = "C:\\cmd.exe";
     for (i, u) in fallback.encode_utf16().enumerate() {
         out[i] = u;
     }
@@ -196,7 +196,7 @@ fn comspec(out: &mut [u16; 260]) -> usize {
     fallback.len()
 }
 
-/// system(NULL): is there a command processor?
+/// system(NULL): is there a command processor? (VEILOS ships none.)
 fn has_comspec() -> i32 {
     let mut shell = [0u16; 260];
     comspec(&mut shell);

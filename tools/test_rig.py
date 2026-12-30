@@ -203,9 +203,6 @@ TARGETS = {
             "-" + MENU + r"\Hello NSIS.lnk",
             "!" + NSIS_KEY),
         expect=(r"inst2: all passed",), admin=True),
-    "cmd1": Target(
-        "VEILOS's command prompt, running a batch file (storage/tests/cmd1.bat)",
-        "/SYSTEM/cmd.exe", args=r"/d /c C:\tests\cmd1.bat", expect=(r"cmd1: all passed",)),
     "x86a": Target(
         "a 32-bit program: calls, threads, files, exceptions, windows (win32/tests/w84)",
         "/tests/x86a.exe", expect=(r"x86a: all passed",)),
