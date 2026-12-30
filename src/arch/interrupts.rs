@@ -117,6 +117,7 @@ lazy_static! {
         let addr = |f: unsafe extern "C" fn()| x86_64::VirtAddr::new(f as usize as u64);
         unsafe {
             idt.divide_error.set_handler_addr(addr(nx::divide_error));
+            idt.debug.set_handler_addr(addr(nx::debug));
             idt.breakpoint.set_handler_addr(addr(nx::breakpoint)).set_privilege_level(x86_64::PrivilegeLevel::Ring3);
             idt.overflow.set_handler_addr(addr(nx::overflow)).set_privilege_level(x86_64::PrivilegeLevel::Ring3);
             idt.invalid_opcode.set_handler_addr(addr(nx::invalid_opcode));
@@ -710,6 +711,13 @@ pub(crate) extern "x86-interrupt" fn simd_fp_handler(frame: InterruptStackFrame)
     panic!("#XM with no active process! RIP={:#X}", frame.instruction_pointer.as_u64());
 }
 
+/// Single-stepping in the kernel, which nothing asks for (SYSCALL and the
+/// gates clear the flag): off, and on.
+pub(crate) extern "x86-interrupt" fn debug_handler(mut stack_frame: InterruptStackFrame) {
+    crate::serial_println!("[EXCEPTION] #DB in the kernel at {:#x}", stack_frame.instruction_pointer.as_u64());
+    unsafe { stack_frame.as_mut().update(|f| f.cpu_flags &= !0x100) };
+}
+
 pub(crate) extern "x86-interrupt" fn breakpoint_handler(
     stack_frame: InterruptStackFrame)
 {
@@ -809,6 +817,13 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
     if !error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION)
         && faulting_addr < 0x0000_8000_0000_0000
         && crate::nt::demand::fault_in(faulting_addr)
+    {
+        return;
+    }
+    // Or writing to one that a thread of the program has begun to run since it
+    // was checked, and that may be either (nt/demand.rs).
+    if error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION | PageFaultErrorCode::CAUSED_BY_WRITE)
+        && crate::nt::demand::swap(faulting_addr, false, stack_frame.instruction_pointer.as_u64())
     {
         return;
     }

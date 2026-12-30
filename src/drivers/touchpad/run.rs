@@ -13,12 +13,14 @@ use crate::hal::pci::{BarKind, PciDevice, PowerState};
 use crate::sched::kthread;
 
 const NAME: &str = "touchpad";
+/// Given up, it's tried again after so long, then twice as long each time.
+const REST_MS: (u64, u64) = (2_000, 60_000);
 /// How often it's asked: while touched and a while after, and otherwise.
 const TOUCHED_MS: u64 = 10;
 const IDLE_MS: u64 = 40;
 const AFTER_MS: u64 = 1000;
 /// So many errors in a row, and it's set up again; so many times that
-/// without a report since, and it's given up.
+/// without a report since, and it's a PS/2 mouse for a while.
 const ERRORS: u32 = 10;
 const TRIES: u32 = 3;
 /// Never heard over I2C, but so many reports from the PS/2 mouse: it is
@@ -48,7 +50,8 @@ pub fn start(found: Vec<Found>) {
     PRESENT.store(true, Ordering::Relaxed);
     let online = crate::arch::smp::CPU_ONLINE.load(Ordering::Acquire);
     let cpu = if online & !1 != 0 { 63 - (online & !1).leading_zeros() as usize } else { 0 };
-    kthread::spawn_on(cpu, NAME, move || {
+    // Not to wait for what else runs on this CPU (an update's copying).
+    kthread::spawn_prompt(cpu, NAME, move || {
         // Recovery's choices are on the disk.
         for _ in 0..200 {
             if crate::fs::block::root_mounted() {
@@ -190,12 +193,13 @@ fn open_claimed(f: &Found, dev: &PciDevice, mhz: u32) -> Result<Device<Master<Re
     Ok(d)
 }
 
-/// Until it fails for good. Returns why.
+/// Until it's plainly a PS/2 mouse. Returns why.
 fn run(mut d: Device<Master<Registers>>) -> String {
     let mut g = Gestures::new(d.size());
     let mut to = Pointer::default();
     let (mut errors, mut tries, mut last_touch) = (0, 0, 0);
     let (mut heard, mut again) = (false, false);
+    let mut rest = REST_MS.0;
     let (mut ps2, mut told) = (crate::task::mouse::packets(), 0);
     loop {
         let now = ticks();
@@ -214,7 +218,7 @@ fn run(mut d: Device<Master<Registers>>) -> String {
                         heard = true;
                         crate::serial_println!("[TOUCHPAD] first report: {:?}", f);
                     }
-                    (errors, tries) = (0, 0);
+                    (errors, tries, rest) = (0, 0, REST_MS.0);
                     to.say(g.frame(&f));
                 }
                 Ok(Some(Said::Mouse(m))) => {
@@ -249,14 +253,32 @@ fn run(mut d: Device<Master<Registers>>) -> String {
             tries += 1;
             ps2 = crate::task::mouse::packets();
             crate::serial_println!("[TOUCHPAD] {}: setting it up again ({})", why, tries);
-            let r = d.bus().set_up().map_err(String::from).and_then(|()| d.wake());
+            let mut r = d.bus().set_up().map_err(String::from).and_then(|()| d.wake());
+            // It says so each time, and then fails all the same.
+            if r.is_ok() && tries > TRIES {
+                r = Err(String::from(why));
+            }
             match r {
-                // It says so each time, and then fails all the same.
-                Ok(()) if tries > TRIES => return String::from(why),
                 Ok(()) => crate::serial_println!("[TOUCHPAD] ready again"),
                 Err(e) if tries >= TRIES => {
                     to.say(gestures::Said::default());
-                    return e;
+                    g = Gestures::new(d.size());
+                    crate::serial_println!("[TOUCHPAD] {}: a PS/2 mouse again, if it can be; next try in {} s", e, rest / 1000);
+                    if rest == REST_MS.0 {
+                        crate::task::mouse::start_again();
+                        wait_for_ps2();
+                    }
+                    ps2 = crate::task::mouse::packets();
+                    let until = ticks() + rest;
+                    while ticks() < until && !WOKEN.load(Ordering::Acquire) {
+                        sleep(100);
+                    }
+                    if crate::task::mouse::packets().wrapping_sub(ps2) >= STILL_PS2 {
+                        return e;
+                    }
+                    rest = (rest * 2).min(REST_MS.1);
+                    // One try: if that works, it's listened to again.
+                    (again, tries) = (true, TRIES - 1);
                 }
                 Err(e) => {
                     crate::serial_println!("[TOUCHPAD] {}", e);

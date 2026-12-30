@@ -114,7 +114,7 @@ pub unsafe extern "system" fn GetTokenInformation(token: Handle, class: u32, out
 /// The account this program runs as, and its home folder ("C:\\home\\ann").
 /// `out` gets the folder (up to MAX_PATH units with its NUL); the name's
 /// length, with that in `name`.
-fn account(name: &mut [u16; 257], home: &mut [u16; 260]) -> (usize, usize) {
+pub fn account(name: &mut [u16; 257], home: &mut [u16; 260]) -> (usize, usize) {
     let mut text = [0u16; 512];
     unsafe { crate::VeilSysInfo(6, text.as_mut_ptr() as u64, 1024) };
     let mut parts = text.split(|&u| u == 0);

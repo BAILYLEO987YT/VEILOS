@@ -1195,15 +1195,17 @@ impl TextEditorState {
         r.fill_rect(Rect::new(cx, cy, cw, HEADER_H as u32), p.surface);
         r.stroke_rect(Rect::new(cx, cy, cw, HEADER_H as u32), p.border);
         let save = Self::save_rect(rect);
+        // draw_text centres capitals 4 below its y.
+        let text_y = save.y + save.h as i32 / 2 - 4;
         let room = save.x - 8 - (cx + 4);
         match &self.path_edit {
             // Typing a path: Enter saves there, Esc cancels.
-            Some(edit) => r.draw_text(&r.fit_text(&alloc::format!("  Save as: {}_", edit), room), cx + 4, cy + 8, p.text_primary),
-            None if self.path.is_empty() => r.draw_text(&r.fit_text("  Path: (not saved yet: click here or Save)", room), cx + 4, cy + 8, p.text_secondary),
-            None => r.draw_text(&r.fit_text(&alloc::format!("  Path: {}", self.path), room), cx + 4, cy + 8, p.text_secondary),
+            Some(edit) => r.draw_text(&r.fit_text(&alloc::format!("  Save as: {}_", edit), room), cx + 4, text_y, p.text_primary),
+            None if self.path.is_empty() => r.draw_text(&r.fit_text("  Path: (not saved yet: click here or Save)", room), cx + 4, text_y, p.text_secondary),
+            None => r.draw_text(&r.fit_text(&alloc::format!("  Path: {}", self.path), room), cx + 4, text_y, p.text_secondary),
         }
         r.fill_rect(save, p.accent);
-        r.draw_text("Save", save.x + (save.w as i32 - r.text_width("Save")) / 2, cy + 6, p.text_primary);
+        r.draw_text("Save", save.x + (save.w as i32 - r.text_width("Save")) / 2, text_y, p.text_primary);
 
         // The find bar.
         let count = if self.find.is_some() { self.find_count() } else { None };

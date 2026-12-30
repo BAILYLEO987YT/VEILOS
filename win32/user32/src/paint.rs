@@ -1341,6 +1341,36 @@ pub extern "system" fn SetThreadDpiAwarenessContext(_ctx: i64) -> i64 {
     -1
 }
 
+/// Every program and window counts as knowing the one 96 dpi there is
+/// (DPI_AWARENESS_CONTEXT_SYSTEM_AWARE).
+const SYSTEM_AWARE: i64 = -2;
+
+#[no_mangle]
+pub extern "system" fn GetThreadDpiAwarenessContext() -> i64 {
+    SYSTEM_AWARE
+}
+
+#[no_mangle]
+pub extern "system" fn GetWindowDpiAwarenessContext(hwnd: Hwnd) -> i64 {
+    if crate::window::IsWindow(hwnd) != 0 { SYSTEM_AWARE } else { 0 }
+}
+
+#[no_mangle]
+pub extern "system" fn AreDpiAwarenessContextsEqual(a: i64, b: i64) -> Bool {
+    (a == b) as Bool
+}
+
+/// DPI_AWARENESS: unaware 0, system 1, per monitor 2; -1 for no context.
+#[no_mangle]
+pub extern "system" fn GetAwarenessFromDpiAwarenessContext(ctx: i64) -> i32 {
+    match ctx {
+        -1 | -5 => 0,
+        -2 => 1,
+        -3 | -4 => 2,
+        _ => -1,
+    }
+}
+
 // -----| the pointer, message boxes (dialogs: G3) |-----
 
 #[no_mangle]

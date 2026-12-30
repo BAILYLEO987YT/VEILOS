@@ -33,6 +33,11 @@ ALLOWED = {
     "storage/FONTS/FALLBACK/NotoColorEmoji.ttf": "SIL Open Font License (storage/FONTS/LICENSES.txt)",
     "storage/FONTS/LIBERATION/": "SIL Open Font License (storage/FONTS/LICENSES.txt)",
     "storage/FONTS/PDF/": "SIL Open Font License (storage/FONTS/LICENSES.txt)",
+    # Our own test packages, one by one: a new .msi has to be looked at first.
+    "tools/hosttests/src/small.msi": "ours: one made-up text file (tools/hosttests/src/msi.rs)",
+    "tools/rig/installers/hello-1.msi": "ours: hello.c and a text file, packed by build.sh beside it",
+    "tools/rig/installers/hello-2.msi": "ours: hello.c and a text file, packed by build.sh beside it",
+    "tools/rig/installers/hello-3.msi": "ours: hello.c and a text file, packed by build.sh beside it",
 }
 
 PICTURES = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF8")

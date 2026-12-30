@@ -24,6 +24,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 use crate::gfx::font::{fit_with_ellipsis_with, measure_with, draw_text_with, FontLibrary, GlyphCache, TextStyle};
 use crate::gfx::render2d::*;
@@ -44,14 +45,14 @@ pub const APP_KINDS: &[&str] = &["panel", "row", "column", "menu", "button", "la
 /// Baked at `add`.
 pub const SNAPSHOT_KEYS: &[&str] = &[
     "size", "min_width", "max_width", "min_height", "max_height", "position", "anchor", "padding",
-    "border_radius", "border_thickness", "shadow", "flow", "rotation", "text_align", "align",
-    "cursor", "font_features", "z", "drag_window", "secure", "max_length", "private",
+    "border_thickness", "shadow", "flow", "rotation", "text_align", "align",
+    "cursor", "font_features", "z", "drag_window", "secure", "max_length", "private", "scroll", "wrap",
 ];
 
 /// Re-evaluated when a variable they read is written.
 pub const LIVE_KEYS: &[&str] = &[
     "text", "label", "background", "color", "border", "visible", "opacity", "font_size",
-    "font_weight", "font_family",
+    "font_weight", "font_family", "border_radius",
 ];
 
 /// Packaged live style overrides for interaction states.
@@ -496,7 +497,6 @@ pub struct Snap {
     pub z: i32,
     pub anchor: (HAnchor, VAnchor),
     pub padding: [i32; 4],
-    pub radius: u16,
     pub border_thickness: [i32; 4],
     pub shadow: Option<Shadow>,
     pub flow: Option<Flow>,
@@ -516,6 +516,13 @@ pub struct Snap {
     /// In an app window with sec.input in force: left out of screenshots
     /// (a secure field always is).
     pub private: bool,
+    /// In an app window: a column whose children keep their heights when
+    /// there are more than fit, and scroll (the wheel, its bar, the focus
+    /// moving). Its right padding is where the bar goes. Not for a built-in
+    /// app's canvases, which are drawn past its edges.
+    pub scroll: bool,
+    /// A label's text goes on in more lines when it's wider than the label.
+    pub wrap: bool,
 }
 
 /// The text size (accessibility), in percent: the shell is laid out and
@@ -568,7 +575,6 @@ impl Snap {
         self.max = (big(self.max.0), big(self.max.1));
         self.position = self.position.map(|(x, y)| (sc_dim(x), sc_dim(y)));
         self.padding = self.padding.map(sc);
-        self.radius = sc(self.radius as i32).max(0) as u16;
         self.border_thickness = self.border_thickness.map(sc);
         if let Some(sh) = self.shadow.as_mut() {
             sh.dx = sc(sh.dx);
@@ -597,7 +603,6 @@ impl Snap {
             anchor: (HAnchor::Left, VAnchor::Top),
             // A field's text sits in from its edge.
             padding: if kind == Kind::Field { [4, 6, 4, 6] } else { [0; 4] },
-            radius: 0,
             border_thickness: [0; 4],
             shadow: None,
             flow,
@@ -608,6 +613,8 @@ impl Snap {
             secure: false,
             max_length: FIELD_DEFAULT_LENGTH,
             private: false,
+            scroll: false,
+            wrap: false,
         }
     }
 
@@ -639,6 +646,8 @@ impl Snap {
             "secure" => self.secure = val_bool(v)?,
             "max_length" => self.max_length = val_px(v, 1, FIELD_MAX_LENGTH as i64)? as u16,
             "private" => self.private = val_bool(v)?,
+            "scroll" => self.scroll = val_bool(v)?,
+            "wrap" => self.wrap = val_bool(v)?,
             "anchor" => {
                 // (horizontal, vertical); a single "center" centres both ways.
                 let l = list_of(v);
@@ -665,7 +674,6 @@ impl Snap {
                 self.anchor = (h, vv);
             }
             "padding" => self.padding = val_sides(v, 4096)?,
-            "border_radius" => self.radius = val_px(v, 0, 512)? as u16,
             "border_thickness" => self.border_thickness = val_sides(v, 256)?,
             "shadow" => {
                 self.shadow = match v {
@@ -719,11 +727,18 @@ pub struct Live {
     pub font_size: u32,
     pub font_weight: u16,
     pub font_family: String,
+    /// In pixels at 100%, as font_size is.
+    pub radius: u16,
     /// White wash drawn over the body (default hover / press feedback).
     pub wash: u8,
 }
 
 impl Live {
+    /// `border_radius` at the text size.
+    fn corner(&self) -> u16 {
+        sc(self.radius as i32).max(0) as u16
+    }
+
     fn defaults() -> Live {
         Live {
             background: Fill::None,
@@ -735,6 +750,7 @@ impl Live {
             font_size: 14,
             font_weight: 400,
             font_family: String::from("default"),
+            radius: 0,
             wash: 0,
         }
     }
@@ -767,6 +783,7 @@ impl Live {
             }
             "font_weight" => self.font_weight = val_px(v, 1, 1000)? as u16,
             "font_family" => self.font_family = val_str(v)?,
+            "border_radius" => self.radius = val_px(v, 0, 512)? as u16,
             "wash" => self.wash = val_px(v, 0, 255)? as u8,
             _ => {}
         }
@@ -826,6 +843,12 @@ pub struct Elem {
     on_dismiss: Option<Handler>,
     on_right_click: Option<Handler>,
     pub rect: IRect,
+    /// What of the screen it shows in: its scrolling ancestors' boxes.
+    clip: IRect,
+    /// A scrolling element: how far it is scrolled, and the furthest it can
+    /// be (both worked out by the layout, which has the tree borrowed).
+    scrolled: Cell<i32>,
+    scroll_max: Cell<i32>,
     pub hovered: bool,
     pub pressed: bool,
     layer: CachedLayer,
@@ -856,6 +879,15 @@ pub enum PointerAction {
 }
 
 const MAX_POINTER_EVENTS: usize = 32;
+
+/// No clip.
+const EVERYWHERE: IRect = IRect { x: -(1 << 20), y: -(1 << 20), w: 1 << 21, h: 1 << 21 };
+/// A scroll bar's width, its distance from the right edge (more than the 6 px
+/// there that resize a window: gui/desktop.rs) and from the top and bottom,
+/// and its least height.
+const SCROLL_BAR: (i32, i32, i32, i32) = (6, 7, 3, 28);
+/// What a wheel step and an arrow key scroll.
+pub const SCROLL_STEP: i32 = 48;
 
 /// The most characters a field takes (`max_length`): its text, 4 bytes a
 /// character at most, fits a UiEvent's text (veil_abi ui::TEXT_MAX).
@@ -1140,6 +1172,11 @@ pub struct Shell {
     in_window: bool,
     /// The canvas a press landed on, which gets the drags and the release.
     canvas_capture: Option<u32>,
+    /// The scroll bar being dragged: its element, and where in the thumb it
+    /// was taken.
+    bar_held: Option<(u32, i32)>,
+    /// The keyboard moved the focus: the next layout scrolls it into sight.
+    pub reveal: bool,
     /// (canvas, action, x, y in the canvas), not yet taken.
     pointer_events: [(u32, PointerAction, i32, i32); MAX_POINTER_EVENTS],
     n_pointer_events: usize,
@@ -1192,6 +1229,8 @@ impl Shell {
             focus_ring: (Color32::rgb(255, 255, 255), Color32::rgb(0, 0, 0)),
             in_window: false,
             canvas_capture: None,
+            bar_held: None,
+            reveal: false,
             pointer_events: [(0, PointerAction::Press, 0, 0); MAX_POINTER_EVENTS],
             n_pointer_events: 0,
             last_xy: (i32::MIN, i32::MIN),
@@ -1264,6 +1303,7 @@ impl Shell {
         self.want_pick = false;
         self.shown_groups.clear();
         self.canvas_capture = None;
+        self.bar_held = None;
         self.n_pointer_events = 0;
     }
 
@@ -1405,6 +1445,9 @@ impl Shell {
             on_dismiss: handlers[3].take(),
             on_right_click: handlers[4].take(),
             rect: IRect::EMPTY,
+            clip: EVERYWHERE,
+            scrolled: Cell::new(0),
+            scroll_max: Cell::new(0),
             hovered: false,
             pressed: false,
             layer: CachedLayer::new(),
@@ -1461,6 +1504,9 @@ impl Shell {
             }
             if self.canvas_capture == Some(*d) {
                 self.canvas_capture = None;
+            }
+            if self.bar_held.is_some_and(|b| b.0 == *d) {
+                self.bar_held = None;
             }
         }
         let mut w = 0;
@@ -1636,6 +1682,67 @@ impl Shell {
         }
     }
 
+    /// `text` in lines no wider than `width`, broken between words (inside one
+    /// only if it's wider than a line by itself).
+    fn wrap_lines(text: &str, width: i32, w_of: &dyn Fn(&str) -> i32) -> Vec<String> {
+        let mut out = Vec::new();
+        let space = w_of(" ");
+        for para in text.split('\n') {
+            let mut line = String::new();
+            let mut at = 0;
+            for word in para.split(' ').filter(|w| !w.is_empty()) {
+                let w = w_of(word);
+                if !line.is_empty() && at + space + w <= width {
+                    line.push(' ');
+                    line.push_str(word);
+                    at += space + w;
+                    continue;
+                }
+                if !line.is_empty() {
+                    out.push(core::mem::take(&mut line));
+                }
+                at = w;
+                if w <= width {
+                    line.push_str(word);
+                    continue;
+                }
+                at = 0;
+                for ch in word.chars() {
+                    let cw = w_of(ch.encode_utf8(&mut [0; 4]));
+                    if !line.is_empty() && at + cw > width {
+                        out.push(core::mem::take(&mut line));
+                        at = 0;
+                    }
+                    line.push(ch);
+                    at += cw;
+                }
+            }
+            out.push(line);
+        }
+        out
+    }
+
+    /// A wrapping label's lines in `width` pixels, how wide they are, and
+    /// each one's height.
+    fn wrapped(e: &Elem, live: &Live, width: i32, fonts: Option<&FontLibrary>) -> (Vec<String>, i32, i32) {
+        let Some(f) = fonts.and_then(|l| l.pick(&live.font_family, live.font_weight, false)) else {
+            let w_of = |t: &str| t.chars().count() as i32 * 9;
+            let lines = Self::wrap_lines(&live.text, width, &w_of);
+            let w = lines.iter().map(|l| w_of(l)).max().unwrap_or(0);
+            return (lines, w, 10);
+        };
+        let mut st = TextStyle::px(sc_font(live.font_size));
+        if e.snap.tabular {
+            st = st.tabular();
+        }
+        let fb = fonts.map(|l| l.fallbacks()).unwrap_or_default();
+        // In 64ths of a pixel, so that a line's words add up to its width.
+        let w_of = |t: &str| measure_with(f, &fb, t, &st);
+        let lines = Self::wrap_lines(&live.text, width.saturating_mul(64), &w_of);
+        let w = lines.iter().map(|l| w_of(l)).max().unwrap_or(0);
+        (lines, (w + 63) / 64, Self::line_height(live, fonts))
+    }
+
     /// A line of text's height in `live`'s font (a field's, whatever it holds).
     fn line_height(live: &Live, fonts: Option<&FontLibrary>) -> i32 {
         match fonts.and_then(|l| l.pick(&live.font_family, live.font_weight, false)) {
@@ -1689,6 +1796,11 @@ impl Shell {
     fn intrinsic(&self, e: &Elem, avail: (i32, i32), fonts: Option<&FontLibrary>, depth: u32) -> (i32, i32) {
         let pad = Self::content_pad(e);
         let (px, py) = (pad[1] + pad[3], pad[0] + pad[2]);
+        if e.snap.wrap && e.kind == Kind::Label && e.children.is_empty() && !e.live.text.is_empty() {
+            let room = avail.0.min(e.snap.max.0) - px;
+            let (lines, tw, lh) = Self::wrapped(e, &e.live, room.max(1), fonts);
+            return (tw + px, lines.len() as i32 * lh + py);
+        }
         if e.kind.has_text() && e.children.is_empty() {
             let (tw, th) = Self::text_size(e, &e.live, fonts);
             return (tw + px, th + py);
@@ -1781,17 +1893,24 @@ impl Shell {
         IRect::new(x, y, size.0, size.1)
     }
 
-    fn arrange(&self, id: u32, rect: IRect, fonts: Option<&FontLibrary>, out: &mut Vec<(u32, IRect)>, depth: u32) {
+    fn scrolls(&self, e: &Elem) -> bool {
+        self.in_window && e.snap.scroll && e.snap.flow.as_ref().is_some_and(|f| !f.horizontal)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn arrange(&self, id: u32, rect: IRect, clip: IRect, fonts: Option<&FontLibrary>, out: &mut Vec<(u32, IRect, IRect)>, depth: u32) {
         let e = match self.elems.get(&id) {
             Some(e) => e,
             None => return,
         };
-        out.push((id, rect));
+        out.push((id, rect, clip));
         if depth > 64 {
             return;
         }
+        let scrolls = self.scrolls(e);
+        let clip = if scrolls { clip.intersect(&rect) } else { clip };
         let pad = Self::content_pad(e);
-        let content = IRect::new(rect.x + pad[3], rect.y + pad[0], (rect.w - pad[1] - pad[3]).max(0), (rect.h - pad[0] - pad[2]).max(0));
+        let mut content = IRect::new(rect.x + pad[3], rect.y + pad[0], (rect.w - pad[1] - pad[3]).max(0), (rect.h - pad[0] - pad[2]).max(0));
         // Positioned children: relative to this element's box.
         let mut flow_kids: Vec<(u32, (i32, i32))> = Vec::new();
         for c in &e.children {
@@ -1804,12 +1923,13 @@ impl Shell {
             }
             if !Self::in_flow(ce) {
                 let size = self.measure(*c, (rect.w, rect.h), fonts, depth + 1);
-                self.arrange(*c, Self::place_abs(ce, rect, size), fonts, out, depth + 1);
+                self.arrange(*c, Self::place_abs(ce, rect, size), clip, fonts, out, depth + 1);
             } else {
                 flow_kids.push((*c, self.measure(*c, (content.w, content.h), fonts, depth + 1)));
             }
         }
         if flow_kids.is_empty() {
+            e.scroll_max.set(0);
             return;
         }
         let flow = match &e.snap.flow {
@@ -1817,7 +1937,7 @@ impl Shell {
             None => {
                 // No flow: every child sits at the content origin.
                 for (c, s) in flow_kids {
-                    self.arrange(c, IRect::new(content.x, content.y, s.0, s.1), fonts, out, depth + 1);
+                    self.arrange(c, IRect::new(content.x, content.y, s.0, s.1), clip, fonts, out, depth + 1);
                 }
                 return;
             }
@@ -1825,10 +1945,17 @@ impl Shell {
         let n = flow_kids.len() as i32;
         let (main_len, cross_len) = if flow.horizontal { (content.w, content.h) } else { (content.h, content.w) };
         let mut total: i32 = flow_kids.iter().map(|(_, s)| if flow.horizontal { s.0 } else { s.1 }).sum::<i32>() + flow.gap * (n - 1);
+        if scrolls {
+            let max = (total - main_len).max(0);
+            let at = e.scrolled.get().clamp(0, max);
+            e.scroll_max.set(max);
+            e.scrolled.set(at);
+            content.y -= at;
+        }
         // Too long for the row: children shrink toward their minimums, each in
         // proportion to how far above it they are (a taskbar full of window
         // buttons used to push the tray and clock off the screen).
-        if total > main_len {
+        if total > main_len && !scrolls {
             let mins: Vec<i32> = flow_kids
                 .iter()
                 .map(|(c, _)| self.min_main(*c, flow.horizontal, (content.w, content.h), fonts, depth + 1))
@@ -1875,7 +2002,7 @@ impl Shell {
             }
             // Whatever still doesn't fit is cut at the row's end rather than
             // drawn over what lies past it.
-            let room = (main_len - cursor).max(0);
+            let room = if scrolls { i32::MAX } else { (main_len - cursor).max(0) };
             if flow.horizontal { cw = cw.min(room) } else { ch = ch.min(room) }
             let (m_size, c_size) = if flow.horizontal { (cw, ch) } else { (ch, cw) };
             let cross_off = match flow.align {
@@ -1888,7 +2015,7 @@ impl Shell {
             } else {
                 IRect::new(content.x + cross_off, content.y + cursor, cw, ch)
             };
-            self.arrange(*c, r, fonts, out, depth + 1);
+            self.arrange(*c, r, clip, fonts, out, depth + 1);
             cursor += m_size + flow.gap;
             if i + 1 < flow_kids.len() {
                 cursor += extra;
@@ -1903,32 +2030,11 @@ impl Shell {
     pub fn layout(&mut self, area: (i32, i32, i32, i32), fonts: Option<&FontLibrary>) -> bool {
         let screen = (area.2, area.3);
         self.screen = screen;
-        let mut out: Vec<(u32, IRect)> = Vec::new();
         let screen_rect = IRect::new(area.0, area.1, area.2, area.3);
-        for r in self.roots.clone() {
-            let e = match self.elems.get(&r) {
-                Some(e) => e,
-                None => continue,
-            };
-            if !e.live.visible {
-                continue;
-            }
-            let size = self.measure(r, screen, fonts, 0);
-            let rect = Self::place_abs(e, screen_rect, size);
-            self.arrange(r, rect, fonts, &mut out, 0);
-        }
-        let mut moved = false;
-        let mut placed: BTreeMap<u32, IRect> = BTreeMap::new();
-        for (id, r) in out {
-            placed.insert(id, r);
-        }
-        for (id, e) in self.elems.iter_mut() {
-            // Elements not placed (hidden, or under a hidden parent) get an empty box.
-            let r = placed.get(id).copied().unwrap_or(IRect::EMPTY);
-            if r != e.rect {
-                moved = true;
-                e.rect = r;
-            }
+        let mut moved = self.place(screen_rect, fonts);
+        // The focus moved out of sight of what scrolls: scrolled to it.
+        if core::mem::replace(&mut self.reveal, false) && self.scroll_to_focus() {
+            moved |= self.place(screen_rect, fonts);
         }
         // Paint order: depth first; within siblings by (z, insertion order);
         // negative z draws before (behind) the parent.
@@ -1953,6 +2059,149 @@ impl Shell {
         self.desktop_order = desktop;
         self.settle_focus();
         moved
+    }
+
+    /// Work out every element's box. True if one moved or resized.
+    fn place(&mut self, screen_rect: IRect, fonts: Option<&FontLibrary>) -> bool {
+        let screen = (screen_rect.w, screen_rect.h);
+        let mut out: Vec<(u32, IRect, IRect)> = Vec::new();
+        for r in self.roots.clone() {
+            let e = match self.elems.get(&r) {
+                Some(e) => e,
+                None => continue,
+            };
+            if !e.live.visible {
+                continue;
+            }
+            let size = self.measure(r, screen, fonts, 0);
+            let rect = Self::place_abs(e, screen_rect, size);
+            self.arrange(r, rect, EVERYWHERE, fonts, &mut out, 0);
+        }
+        let mut moved = false;
+        let placed: BTreeMap<u32, (IRect, IRect)> = out.into_iter().map(|(id, r, c)| (id, (r, c))).collect();
+        for (id, e) in self.elems.iter_mut() {
+            // Elements not placed (hidden, or under a hidden parent) get an empty box.
+            let (r, c) = placed.get(id).copied().unwrap_or((IRect::EMPTY, EVERYWHERE));
+            if r != e.rect || c != e.clip {
+                moved = true;
+                e.rect = r;
+                e.clip = c;
+            }
+        }
+        moved
+    }
+
+    // ---------------- scrolling ----------------
+
+    /// The nearest scrolling element at or above `id` with more than fits.
+    fn scroller_of(&self, id: u32) -> Option<u32> {
+        let mut node = Some(id);
+        for _ in 0..65 {
+            let e = self.elems.get(&node?)?;
+            if self.scrolls(e) && e.scroll_max.get() > 0 {
+                return node;
+            }
+            node = e.parent;
+        }
+        None
+    }
+
+    /// True if it moved (the next layout moves what's in it).
+    fn scroll_elem(&mut self, id: u32, to: i32) -> bool {
+        let Some(e) = self.elems.get(&id) else { return false };
+        let to = to.clamp(0, e.scroll_max.get());
+        if e.scrolled.replace(to) == to {
+            return false;
+        }
+        self.state_changed = true;
+        true
+    }
+
+    /// The wheel at (x, y): `by` pixels down. True if something there scrolls.
+    pub fn scroll_at(&mut self, x: i32, y: i32, by: i32) -> bool {
+        let Some(s) = self.hit(x, y).and_then(|h| self.scroller_of(h)) else { return false };
+        let to = self.elems[&s].scrolled.get().saturating_add(by);
+        self.scroll_elem(s, to);
+        true
+    }
+
+    /// Scroll the element whose `id` is `name` by `pages` of it and `by`
+    /// pixels.
+    pub fn scroll_named(&mut self, name: &str, pages: i32, by: i32) {
+        let Some((id, to)) = self.find_by_id(name).map(|e| {
+            let page = (e.rect.h - sc(SCROLL_STEP)).max(1);
+            (e.id, e.scrolled.get().saturating_add(pages.saturating_mul(page)).saturating_add(by))
+        }) else { return };
+        self.scroll_elem(id, to);
+    }
+
+    /// Scroll so that the focused element shows. True if anything moved.
+    fn scroll_to_focus(&mut self) -> bool {
+        let Some(f) = self.focus else { return false };
+        let Some(s) = self.scroller_of(f) else { return false };
+        let (r, view) = (self.elems[&f].rect, self.elems[&s].rect);
+        // With room for the ring, and a little of what is next to it.
+        let near = sc(16);
+        let by = if r.y - near < view.y {
+            r.y - near - view.y
+        } else {
+            (r.bottom() + near - view.bottom()).max(0)
+        };
+        let to = self.elems[&s].scrolled.get() + by;
+        self.scroll_elem(s, to)
+    }
+
+    /// A scrolling element's bar: the column it moves in, and its thumb.
+    fn scroll_bar(&self, e: &Elem) -> Option<(IRect, IRect)> {
+        let max = e.scroll_max.get();
+        if !self.scrolls(e) || max <= 0 || e.rect.is_empty() {
+            return None;
+        }
+        let (w, right, gap) = (sc(SCROLL_BAR.0), sc(SCROLL_BAR.1), sc(SCROLL_BAR.2));
+        let r = e.rect;
+        let track = IRect::new(r.right() - w - right, r.y + gap, w, (r.h - 2 * gap).max(1));
+        // The thumb is to the track as what shows is to all of it.
+        let all = (r.h + max) as i64;
+        let h = ((track.h as i64 * r.h as i64 / all) as i32).max(sc(SCROLL_BAR.3)).min(track.h);
+        let y = track.y + ((track.h - h) as i64 * e.scrolled.get() as i64 / max as i64) as i32;
+        Some((track, IRect::new(track.x, y, w, h)))
+    }
+
+    /// The pointer on a scroll bar: pressed (beside the thumb, it comes
+    /// there), dragged, let go. True if it's the bar's. Allocation-free.
+    fn bar_pointer(&mut self, x: i32, y: i32, down_edge: bool, up_edge: bool) -> bool {
+        if down_edge {
+            let reach = sc(4);
+            // The innermost one there.
+            let at = self.elems.values().filter_map(|e| self.scroll_bar(e).map(|b| (e, b)))
+                .filter(|(e, (track, _))| x >= track.x - reach && x < e.rect.right() && y >= track.y && y < track.bottom()
+                    && x < e.clip.right() && y >= e.clip.y && y < e.clip.bottom())
+                .last()
+                .map(|(e, (_, thumb))| (e.id, if y >= thumb.y && y < thumb.bottom() { y - thumb.y } else { thumb.h / 2 }));
+            self.bar_held = at;
+        }
+        let Some((id, grip)) = self.bar_held else { return false };
+        if let Some((track, thumb, max)) = self.elems.get(&id).and_then(|e| self.scroll_bar(e).map(|b| (b.0, b.1, e.scroll_max.get()))) {
+            let room = (track.h - thumb.h).max(1);
+            let to = ((y - grip - track.y).clamp(0, room) as i64 * max as i64 / room as i64) as i32;
+            self.scroll_elem(id, to);
+        }
+        if up_edge {
+            self.bar_held = None;
+        }
+        true
+    }
+
+    fn paint_scroll_bars(&self, c: &mut Canvas, cache: &mut Cache) {
+        for e in self.elems.values() {
+            let Some((_, thumb)) = self.scroll_bar(e) else { continue };
+            let held = self.bar_held.is_some_and(|b| b.0 == e.id);
+            let prev = c.push_clip(e.clip);
+            let shape = Shape { rect: thumb, radii: Radii::uniform((thumb.w / 2) as u16), rotation: Angle::ZERO };
+            // The text's colour, faint: it shows on any background.
+            c.fill_shape(&shape, &Paint::Solid(self.focus_ring.0), if held { 170 } else { 90 }, cache);
+            c.pop_clip(prev);
+        }
     }
 
     fn sorted_children(&self, id: u32) -> Vec<u32> {
@@ -1995,7 +2244,7 @@ impl Shell {
         let roots: &[u32] = if self.in_window { &self.desktop_order } else { &[] };
         for id in self.overlay_order.iter().rev().chain(roots.iter().rev()) {
             if let Some(e) = self.elems.get(id) {
-                let r = e.rect;
+                let r = e.rect.intersect(&e.clip);
                 if x >= r.x && y >= r.y && x < r.right() && y < r.bottom() {
                     return Some(*id);
                 }
@@ -2070,6 +2319,9 @@ impl Shell {
     /// transitions. Returns true if the shell took the press (so it must not
     /// reach the windows underneath). Allocation-free.
     pub fn pointer(&mut self, x: i32, y: i32, down_edge: bool, up_edge: bool) -> bool {
+        if self.in_window && self.bar_pointer(x, y, down_edge, up_edge) {
+            return true;
+        }
         let hit = self.hit(x, y);
         if hit != self.hover_hit {
             // Leave: old chain minus new chain. Enter: new chain minus old chain.
@@ -2589,6 +2841,7 @@ impl Shell {
         if let Some(g) = self.focus_group {
             self.focus_index = self.stops(g).iter().position(|x| *x == id).unwrap_or(0);
         }
+        self.reveal = true;
         self.state_changed = true;
     }
 
@@ -2748,11 +3001,13 @@ impl Shell {
         if r.is_empty() {
             return;
         }
-        let rad = e.snap.radius;
+        let rad = e.live.corner();
+        let prev = c.push_clip(e.clip);
         let outer = Shape { rect: IRect::new(r.x - 3, r.y - 3, r.w + 6, r.h + 6), radii: Radii::uniform(rad + 3), rotation: Angle::ZERO };
         c.stroke_shape(&outer, &Borders { top: 2, right: 2, bottom: 2, left: 2 }, &Paint::Solid(self.focus_ring.0), 255, cache);
         let inner = Shape { rect: IRect::new(r.x - 1, r.y - 1, r.w + 2, r.h + 2), radii: Radii::uniform(rad + 1), rotation: Angle::ZERO };
         c.stroke_shape(&inner, &Borders { top: 1, right: 1, bottom: 1, left: 1 }, &Paint::Solid(self.focus_ring.1), 255, cache);
+        c.pop_clip(prev);
     }
 
     // ---------------- painting ----------------
@@ -2768,7 +3023,7 @@ impl Shell {
         let mut hsh = Fnv::new();
         hsh.u32(w as u32);
         hsh.u32(h as u32);
-        hsh.u32(e.snap.radius as u32);
+        hsh.u32(l.corner() as u32);
         for b in e.snap.border_thickness {
             hsh.u32(b as u32);
         }
@@ -2781,7 +3036,7 @@ impl Shell {
             Some(TextAlign::Right) => 3,
             None => 0,
         });
-        hsh.u32(e.snap.tabular as u32);
+        hsh.u32(e.snap.tabular as u32 | (e.snap.wrap as u32) << 1);
         if let Some(s) = &e.snap.shadow {
             hsh.u32(s.dx as u32);
             hsh.u32(s.dy as u32);
@@ -2827,7 +3082,7 @@ impl Shell {
     /// Draw one element's body + text with its box at `at` (canvas coordinates).
     #[allow(clippy::too_many_arguments)]
     fn render(e: &Elem, l: &Live, at: IRect, c: &mut Canvas, cache: &mut Cache, fonts: Option<&FontLibrary>, glyphs: &mut GlyphCache) {
-        let shape = Shape { rect: at, radii: Radii::uniform(e.snap.radius), rotation: Angle::ZERO };
+        let shape = Shape { rect: at, radii: Radii::uniform(l.corner()), rotation: Angle::ZERO };
         if let Some(s) = &e.snap.shadow {
             c.draw_shadow(&shape, s, 255, cache);
         }
@@ -2854,6 +3109,23 @@ impl Shell {
                     st = st.tabular();
                 }
                 let fb = fonts.map(|lib| lib.fallbacks()).unwrap_or_default();
+                if e.snap.wrap && e.kind == Kind::Label {
+                    let (lines, _, lh) = Self::wrapped(e, l, content.w.max(1), fonts);
+                    let top = content.y + (content.h - lines.len() as i32 * lh).max(0) / 2;
+                    let prev = c.push_clip(content);
+                    for (i, line) in lines.iter().enumerate() {
+                        let tw = (measure_with(f, &fb, line, &st) + 63) / 64;
+                        let x = match e.snap.text_align {
+                            Some(TextAlign::Center) => content.x + (content.w - tw) / 2,
+                            Some(TextAlign::Right) => content.right() - tw,
+                            _ => content.x,
+                        };
+                        let baseline = f.baseline_for_centre(top + i as i32 * lh + lh / 2, st.size_q6);
+                        draw_text_with(c, glyphs, f, &fb, line, x, baseline, l.color, 255, &st);
+                    }
+                    c.pop_clip(prev);
+                    return;
+                }
                 let shown = fit_with_ellipsis_with(f, &fb, &l.text, &st, content.w * 64);
                 let tw = (measure_with(f, &fb, &shown, &st) + 63) / 64;
                 let align = e.snap.text_align.unwrap_or(if e.kind == Kind::Button { TextAlign::Center } else { TextAlign::Left });
@@ -2871,6 +3143,13 @@ impl Shell {
     }
 
     fn paint_one(&mut self, id: u32, c: &mut Canvas, cache: &mut Cache, fonts: Option<&FontLibrary>, glyphs: &mut GlyphCache, fonts_ver: u64) {
+        let Some(clip) = self.elems.get(&id).map(|e| e.clip) else { return };
+        let prev = c.push_clip(clip);
+        self.paint_clipped(id, c, cache, fonts, glyphs, fonts_ver);
+        c.pop_clip(prev);
+    }
+
+    fn paint_clipped(&mut self, id: u32, c: &mut Canvas, cache: &mut Cache, fonts: Option<&FontLibrary>, glyphs: &mut GlyphCache, fonts_ver: u64) {
         let focused = self.focused_field() == Some(id);
         let e = match self.elems.get_mut(&id) {
             Some(e) => e,
@@ -3008,6 +3287,7 @@ impl Shell {
                 }
             }
         }
+        self.paint_scroll_bars(c, cache);
         self.paint_focus_ring(c, cache);
         None
     }
@@ -3069,7 +3349,7 @@ impl Shell {
         // The focus ring, as an element of its own (no id is 0).
         if let Some(e) = self.focus.filter(|_| self.kb_engaged && self.focus_visible).and_then(|f| self.elems.get(&f)) {
             let r = e.rect;
-            now.push((0, IRect::new(r.x - 3, r.y - 3, r.w + 6, r.h + 6), e.snap.radius as u64));
+            now.push((0, IRect::new(r.x - 3, r.y - 3, r.w + 6, r.h + 6), e.live.corner() as u64));
         }
         let was: BTreeMap<u32, (IRect, u64)> = self.drawn.iter().map(|d| (d.0, (d.1, d.2))).collect();
         let is: BTreeSet<u32> = now.iter().map(|d| d.0).collect();

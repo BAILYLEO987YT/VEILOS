@@ -36,8 +36,22 @@ pub fn z(s: &[u16]) -> Vec<u16> {
 pub fn attributes(path: &[u16]) -> u32 {
     unsafe { GetFileAttributesW(z(path).as_ptr()) }
 }
+/// The whole path a name stands for, without a separator at its end.
+pub fn full(name: &[u16]) -> Vec<u16> {
+    let name = z(name);
+    let mut full = alloc::vec![0u16; unsafe { GetFullPathNameW(name.as_ptr(), 0, null_mut(), null_mut()) } as usize + 1];
+    let n = unsafe { GetFullPathNameW(name.as_ptr(), full.len() as u32, full.as_mut_ptr(), null_mut()) } as usize;
+    if n == 0 || n >= full.len() {
+        return name[..name.len() - 1].to_vec();
+    }
+    full.truncate(n);
+    if n > 3 && full[n - 1] == b'\\' as u16 {
+        full.pop();
+    }
+    full
+}
 /// A copy of the text for CoTaskMemFree.
-unsafe fn text_out(s: &[u16], out: *mut *mut u16) -> HResult {
+pub unsafe fn text_out(s: &[u16], out: *mut *mut u16) -> HResult {
     unsafe {
         let p = crate::CoTaskMemAlloc((s.len() + 1) * 2) as *mut u16;
         if p.is_null() {
@@ -127,7 +141,7 @@ fn url(p: &[u16]) -> Vec<u16> {
 
 /// The SFGAO_* of a path: part of the file system, and a folder (which may
 /// hold others) or a stream.
-fn shell_attributes(p: &[u16]) -> u32 {
+pub fn shell_attributes(p: &[u16]) -> u32 {
     const FILESYSTEM: u32 = 0x4000_0000;
     const IS_FOLDER: u32 = 0x2000_0000 | 0x1000_0000 | 0x8;
     const STREAM: u32 = 0x40_0000;

@@ -93,6 +93,12 @@ pub unsafe extern "system" fn OemToCharA(from: *const u8, to: *mut u8) -> i32 {
     unsafe { OemToCharBuffA(from, to, n as u32 + 1) }
 }
 
+/// The same bytes: nothing here has a code page of its own for consoles.
+#[no_mangle]
+pub unsafe extern "system" fn CharToOemBuffA(from: *const u8, to: *mut u8, n: u32) -> i32 {
+    unsafe { OemToCharBuffA(from, to, n) }
+}
+
 /// To the OEM code page, a character at a time, which is UTF-8 (GetOEMCP):
 /// what takes more than a byte there becomes "?".
 #[no_mangle]
@@ -289,7 +295,7 @@ fn format(fmt: &[u16], args: &mut Args, wide: bool) -> Vec<u16> {
             }
             prec = Some(p);
         }
-        // Size: l (long, or wide for s/c), h (narrow for s/c), I64.
+        // Size: l (long, or wide for s/c), h (narrow for s/c), I64, I32, I.
         let (mut long, mut short, mut wide64) = (false, false, false);
         loop {
             match fmt.get(i) {
@@ -299,6 +305,9 @@ fn format(fmt: &[u16], args: &mut Args, wide: bool) -> Vec<u16> {
                     wide64 = true;
                     i += 2;
                 }
+                Some(0x49) if fmt.get(i + 1) == Some(&0x33) && fmt.get(i + 2) == Some(&0x32) => i += 2,
+                // As long as a pointer: "%Id".
+                Some(0x49) => wide64 = cfg!(target_pointer_width = "64"),
                 _ => break,
             }
             i += 1;
@@ -345,6 +354,11 @@ fn format(fmt: &[u16], args: &mut Args, wide: bool) -> Vec<u16> {
                 tmp.reverse();
                 field = tmp;
                 let _ = long;
+            }
+            b'p' => {
+                let digits = 2 * size_of::<usize>();
+                let v = args.next() as usize;
+                field = (0..digits).rev().map(|n| b"0123456789ABCDEF"[v >> (4 * n) & 15] as u16).collect();
             }
             b'c' | b'C' => {
                 numeric = false;

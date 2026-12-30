@@ -476,6 +476,29 @@ pub fn group_of(hwnd: Hwnd) -> Vec<Hwnd> {
     sib[start..end].iter().map(|e| e.0).collect()
 }
 
+/// The parts of `r`, in `hwnd`'s client area, that no visible sibling is on.
+fn clear_of_siblings(hwnd: Hwnd, r: [i32; 4]) -> Vec<[i32; 4]> {
+    let s = state();
+    let Some((parent, x, y)) = s.get(hwnd).map(|w| (w.parent, w.x + w.margins[0], w.y + w.margins[1])) else { return Vec::new() };
+    let mut parts = alloc::vec![r];
+    for w in s.windows.iter().filter(|w| w.parent == parent && w.hwnd != hwnd && !w.destroying && w.style & 0x1000_0000 != 0) {
+        let hole = [w.x - x, w.y - y, w.x - x + w.w, w.y - y + w.h];
+        parts = parts
+            .into_iter()
+            .flat_map(|p| {
+                let o = crate::intersect(p, hole);
+                if o[0] >= o[2] || o[1] >= o[3] {
+                    return [p, [0; 4], [0; 4], [0; 4]];
+                }
+                // Above it, below it, and what's beside it.
+                [[p[0], p[1], p[2], o[1]], [p[0], o[3], p[2], p[3]], [p[0], o[1], o[0], o[3]], [o[2], o[1], p[2], o[3]]]
+            })
+            .filter(|p| p[0] < p[2] && p[1] < p[3])
+            .collect();
+    }
+    parts
+}
+
 fn paint_button(hwnd: Hwnd, hdc: u64) {
     let (style, enabled) = state().get(hwnd).map_or((0, true), |w| (w.style, w.enabled));
     let kind = style & BS_TYPEMASK;
@@ -502,8 +525,12 @@ fn paint_button(hwnd: Hwnd, hdc: u64) {
             send(parent, 0x002B, id, dis.as_mut_ptr() as i64); // WM_DRAWITEM
         }
         BS_GROUPBOX => {
+            // Not over the controls in it, which may have painted before it
+            // (NSIS's folder page: its group box comes last).
             let brush = ctl_color(hwnd, hdc, WM_CTLCOLORSTATIC);
-            crate::paint::FillRect(hdc, &r, brush);
+            for part in clear_of_siblings(hwnd, r) {
+                crate::paint::FillRect(hdc, &part, brush);
+            }
             let mut sz = [0i32; 2];
             unsafe { crate::GetTextExtentPoint32W(hdc, [b'X' as u16].as_ptr(), 1, &mut sz) };
             let top = sz[1] / 2;

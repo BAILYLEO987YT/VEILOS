@@ -185,6 +185,8 @@ struct Chip {
     at: u8,
     pad: Pad,
     transfers: u32,
+    /// How long a pause takes: longer when others keep the CPU.
+    pause: u64,
 }
 
 #[derive(Clone)]
@@ -195,7 +197,7 @@ impl Chip {
         let pad = Pad { hand, asleep: true, ..Default::default() };
         Regs(Rc::new(RefCell::new(Chip {
             now: 0, reset: true, regs: [0; 64], enabled: false, tx: VecDeque::new(), rx: VecDeque::new(), abort: 0, raw: 0, open: None, at: 0x2C, pad,
-            transfers: 0,
+            transfers: 0, pause: 1,
         })))
     }
 
@@ -299,8 +301,10 @@ impl Port for Regs {
     }
     fn pause(&mut self) {
         let mut c = self.0.borrow_mut();
-        c.now += 1;
-        c.run();
+        c.now += c.pause;
+        for _ in 0..c.pause {
+            c.run();
+        }
     }
     fn now_ms(&mut self) -> u64 {
         self.0.borrow().now
@@ -392,6 +396,22 @@ fn after_a_sleep_and_errors() {
     let e = Device::new(Master::new(chip.clone(), 0x2C, Timing::at(216)).unwrap(), HID).err().unwrap();
     assert_eq!(e, "the touchpad doesn't answer");
     assert!(chip.0.borrow().now < 2000);
+}
+
+#[test]
+fn a_cpu_that_others_keep_busy() {
+    // An update copies files on the same CPU, and each pause takes as long as
+    // writing a piece of them: the touchpad is slow, not broken. (Its report
+    // descriptor takes several pauses to read.)
+    for pause in [20, 150, 700] {
+        let chip = Chip::new(5);
+        chip.0.borrow_mut().pause = pause;
+        let bus = Master::new(chip.clone(), 0x2C, Timing::at(216)).unwrap();
+        let mut d = Device::new(bus, HID).unwrap_or_else(|e| panic!("a pause of {pause} ms: {e}"));
+        chip.0.borrow_mut().pad.touch(&[(true, 0, 100, 1)], 1, false);
+        assert!(fingers(&mut d).is_some());
+        assert_eq!(chip.0.borrow().pad.odd, [""; 0]);
+    }
 }
 
 #[test]

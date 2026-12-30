@@ -71,10 +71,18 @@ fn add(item: Item) {
     }
     items.list[n] = item;
     items.n = n + 1;
+    drop(items);
+    crate::gui::pace::wake();
 }
 
 pub fn all() {
     ALL.store(true, Ordering::Release);
+    crate::gui::pace::wake();
+}
+
+/// Something is to be drawn (true if that can't be told now).
+pub fn waiting() -> bool {
+    ALL.load(Ordering::Acquire) || ITEMS.try_lock().is_none_or(|i| i.n > 0)
 }
 
 pub fn window(id: u32) {
@@ -338,7 +346,8 @@ fn window_look(w: &DesktopWindow) -> u64 {
 /// where they are now.
 fn watch_windows() {
     // Busy on another CPU: the next pass.
-    let Some(wm) = DESKTOP_WM.try_lock() else { return };
+    let Some(mut wm) = DESKTOP_WM.try_lock() else { return };
+    wm.restack();
     let mut shown: Vec<&DesktopWindow> = wm.windows.iter().filter(|w| w.state != WindowState::Minimized).collect();
     shown.sort_by_key(|w| w.z_order);
     let now: Vec<Seen> = shown.iter().map(|w| Seen { id: w.id, bounds: bounds(w), look: window_look(w) }).collect();
@@ -516,6 +525,7 @@ pub fn check(ms: u64) {
     let mut queued = false;
     if count > 0 {
         let wrong = IRect::new(x0, y0, x1 - x0, y1 - y0);
+        crate::userland::apps::tick_animations(ms, false);
         watch(ms, false);
         match take() {
             Frame::Nothing => {}

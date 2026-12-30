@@ -330,22 +330,20 @@ fn find_program(name: &[u16], out: &mut WBuf) -> bool {
     false
 }
 
-/// The program name at the start of a command line: quoted, or up to the
-/// first space.
-fn first_token(line: &[u16]) -> &[u16] {
-    let mut i = 0;
-    while i < line.len() && (line[i] == b' ' as u16 || line[i] == b'\t' as u16) {
-        i += 1;
-    }
-    let rest = &line[i..];
-    if rest.first() == Some(&(b'"' as u16)) {
+/// Find the program a command line starts with. Quoted, it's what is between
+/// the quotes. Otherwise it ends at a space, and as its name may have spaces
+/// too, each longer one is tried until there is such a file:
+/// `C:\Program Files\App\remove.exe /S` tries `C:\Program` first.
+fn find_in_line(line: &[u16], out: &mut WBuf) -> bool {
+    let blank = |c: &u16| *c == b' ' as u16 || *c == b'\t' as u16;
+    let Some(start) = line.iter().position(|c| !blank(c)) else { return false };
+    let rest = &line[start..];
+    if rest[0] == b'"' as u16 {
         let body = &rest[1..];
         let end = body.iter().position(|&c| c == b'"' as u16).unwrap_or(body.len());
-        &body[..end]
-    } else {
-        let end = rest.iter().position(|&c| c == b' ' as u16 || c == b'\t' as u16).unwrap_or(rest.len());
-        &rest[..end]
+        return find_program(&body[..end], out);
     }
+    (1..=rest.len()).any(|end| (end == rest.len() || blank(&rest[end])) && !blank(&rest[end - 1]) && find_program(&rest[..end], out))
 }
 
 const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400;
@@ -383,6 +381,15 @@ pub unsafe extern "system" fn CreateProcessW(
     unsafe { create(0, application, command_line, inherit, flags, environment, current_dir, startup, info) }
 }
 
+/// For shell32's "runas": CreateProcessW of a program that has its own
+/// console, if any, and an administrator's token. If the user isn't one,
+/// ERROR_ELEVATION_REQUIRED.
+#[no_mangle]
+pub unsafe extern "system" fn VeilCreateProcessAsAdministrator(command_line: *mut u16, current_dir: *const u16, startup: *const u8, info: *mut u8) -> Bool {
+    let flags = CREATE_NEW_CONSOLE as u64 | nt_abi::AS_ADMINISTRATOR;
+    unsafe { create_with(0, core::ptr::null(), command_line, 0, flags, core::ptr::null(), current_dir, startup, info) }
+}
+
 /// Start a program with `token` (0: like the caller's).
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn create(
@@ -396,6 +403,23 @@ pub(crate) unsafe fn create(
     startup: *const u8,
     info: *mut u8,
 ) -> Bool {
+    unsafe { create_with(token, application, command_line, inherit, flags as u64, environment, current_dir, startup, info) }
+}
+
+/// `all_flags`: CreateProcess's, and VEILOS's own above them.
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_with(
+    token: Handle,
+    application: *const u16,
+    command_line: *mut u16,
+    inherit: Bool,
+    all_flags: u64,
+    environment: *const u8,
+    current_dir: *const u16,
+    startup: *const u8,
+    info: *mut u8,
+) -> Bool {
+    let flags = all_flags as u32;
     // The program.
     let mut image = WBuf::new();
     let found = if !application.is_null() {
@@ -403,7 +427,7 @@ pub(crate) unsafe fn create(
         try_in(&[], name, &mut image)
     } else if !command_line.is_null() {
         let line = unsafe { wstr(command_line) };
-        find_program(first_token(line), &mut image)
+        find_in_line(line, &mut image)
     } else {
         false
     };
@@ -508,7 +532,7 @@ pub(crate) unsafe fn create(
         command_line: if command_line.is_null() { line.as_ptr() as u64 } else { command_line as u64 },
         current_directory: if cwd.len > 0 { cwd.as_ptr() as u64 } else { 0 },
         environment: env,
-        flags: flags as u64,
+        flags: all_flags,
         std_handles: std_handles.map(|h| if h == crate::INVALID_HANDLE_VALUE { 0 } else { h }),
         use_std_handles: use_std,
         inherit_handles: (inherit != 0) as u64,

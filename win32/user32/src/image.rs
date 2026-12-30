@@ -505,13 +505,28 @@ pub unsafe extern "system" fn LoadBitmapA(module: u64, name: *const u8) -> u64 {
     LoadBitmapW(module, w)
 }
 
+/// A bitmap as large as LoadImage was asked for (0: as it is).
+fn sized(hbm: u64, cx: i32, cy: i32) -> u64 {
+    let mut bm = [0u8; 32];
+    if hbm == 0 || unsafe { GetObjectW(hbm, 32, bm.as_mut_ptr()) } == 0 {
+        return hbm;
+    }
+    let (w, h) = (u32_at(&bm, 4) as i32, u32_at(&bm, 8) as i32);
+    if (cx == 0 || cx == w) && (cy == 0 || cy == h) {
+        return hbm;
+    }
+    let new = CopyImage(hbm, IMAGE_BITMAP, cx, cy, 0);
+    unsafe { crate::DeleteObject(hbm) };
+    new
+}
+
 #[no_mangle]
 pub extern "system" fn LoadImageW(module: u64, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32) -> u64 {
     let (cx, cy) = if (cx == 0 || cy == 0) && flags & LR_DEFAULTSIZE != 0 && kind != IMAGE_BITMAP { (32, 32) } else { (cx, cy) };
     if flags & LR_LOADFROMFILE != 0 {
         let Some(d) = read_file(name) else { return 0 };
         return match kind {
-            IMAGE_BITMAP if d.starts_with(b"BM") => bitmap_from_dib(&d[14..], flags & LR_CREATEDIBSECTION != 0),
+            IMAGE_BITMAP if d.starts_with(b"BM") => sized(bitmap_from_dib(&d[14..], flags & LR_CREATEDIBSECTION != 0), cx, cy),
             IMAGE_ICON | IMAGE_CURSOR => load_file_icon(&d, kind == IMAGE_CURSOR, cx, cy).map_or(0, add),
             _ => 0,
         };
@@ -521,7 +536,7 @@ pub extern "system" fn LoadImageW(module: u64, name: *const u16, kind: u32, cx: 
             if module == 0 {
                 return 0;
             }
-            res_bytes(module, name, RT_BITMAP).map_or(0, |d| bitmap_from_dib(d, flags & LR_CREATEDIBSECTION != 0))
+            sized(res_bytes(module, name, RT_BITMAP).map_or(0, |d| bitmap_from_dib(d, flags & LR_CREATEDIBSECTION != 0)), cx, cy)
         }
         IMAGE_ICON | IMAGE_CURSOR => load_icon(module, name, kind == IMAGE_CURSOR, cx, cy),
         _ => 0,
@@ -868,3 +883,35 @@ pub extern "system" fn ShowCursor(show: Bool) -> i32 {
     count
 }
 
+
+/// CreateIcon: the AND mask's bits and the picture's, `bpp` deep, both from
+/// the top.
+#[no_mangle]
+pub unsafe extern "system" fn CreateIcon(_module: u64, w: i32, h: i32, planes: u8, bpp: u8, and: *const u8, xor: *const u8) -> u64 {
+    if w <= 0 || h <= 0 || and.is_null() || xor.is_null() {
+        return 0;
+    }
+    let mono = planes as u32 * bpp as u32 == 1;
+    let (mask, color) = unsafe {
+        if mono {
+            let row = (w as usize).div_ceil(16) * 2 * h as usize;
+            let mut both = core::slice::from_raw_parts(and, row).to_vec();
+            both.extend_from_slice(core::slice::from_raw_parts(xor, row));
+            (CreateBitmap(w, 2 * h, 1, 1, both.as_ptr()), 0)
+        } else {
+            (CreateBitmap(w, h, 1, 1, and), CreateBitmap(w, h, planes as u32, bpp as u32, xor))
+        }
+    };
+    let mut info = [0u8; 32];
+    info[0..4].copy_from_slice(&1u32.to_le_bytes());
+    info[16..24].copy_from_slice(&mask.to_le_bytes());
+    info[24..32].copy_from_slice(&color.to_le_bytes());
+    let icon = unsafe { CreateIconIndirect(info.as_ptr()) };
+    unsafe {
+        DeleteObject(mask);
+        if color != 0 {
+            DeleteObject(color);
+        }
+    }
+    icon
+}

@@ -508,6 +508,10 @@ pub extern "system" fn EndDialog(dlg: Hwnd, result: i64) -> Bool {
     let found = with_dlg(dlg, |d| d.ended = Some(result)).is_some();
     if found {
         crate::window::ShowWindow(dlg, 0);
+        // The dialog's loop may be in GetMessage, and this called from a
+        // message another thread sent: only a posted one brings it back
+        // (NSIS's last page, which its installing thread's message starts).
+        crate::message::PostMessageW(dlg, 0, 0, 0);
     }
     found as Bool
 }
@@ -1070,4 +1074,29 @@ pub unsafe extern "system" fn MessageBoxExW(owner: Hwnd, text: *const u16, capti
 #[no_mangle]
 pub unsafe extern "system" fn MessageBoxExA(owner: Hwnd, text: *const u8, caption: *const u8, kind: u32, _lang: u16) -> i32 {
     unsafe { MessageBoxA(owner, text, caption, kind) }
+}
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn LoadStringW(module: u64, id: u32, out: *mut u16, cap: i32) -> i32;
+}
+
+/// MSGBOXPARAMSW: the text and caption may be the numbers of strings in the
+/// program; its own icon isn't shown.
+#[no_mangle]
+pub unsafe extern "system" fn MessageBoxIndirectW(params: *const u8) -> i32 {
+    if params.is_null() {
+        return 0;
+    }
+    let at = |o: usize| unsafe { (params.add(o) as *const u64).read_unaligned() };
+    let module = at(16);
+    let text = |p: u64| -> Vec<u16> {
+        if p >> 16 != 0 {
+            return unsafe { crate::wstr(p as *const u16) };
+        }
+        let mut s: *const u16 = core::ptr::null();
+        let n = if p == 0 { 0 } else { unsafe { LoadStringW(module, p as u32, &mut s as *mut _ as *mut u16, 0) } };
+        if n > 0 { unsafe { core::slice::from_raw_parts(s, n as usize) }.to_vec() } else { Vec::new() }
+    };
+    message_box(at(8), &text(at(24)), &text(at(32)), at(40) as u32)
 }

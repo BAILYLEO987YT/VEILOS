@@ -1065,7 +1065,7 @@ class Test:
         self.fails(pc, 0, "the disk is too full")
         print("  full when it was to be installed: the old system goes on")
 
-    def settings(self, update=(325, 470), test=(427, 530), back=(540, 586)):
+    def settings(self, update=(284, 194), test=(960, 242), back=(900, 306)):
         """Test builds turned on, one got, and the way back asked for, all with
         Settings' buttons (at these places)."""
         self.key("right")
@@ -1077,7 +1077,7 @@ class Test:
             pc.desktop()
             pc.key("meta_l-s")
             time.sleep(2)
-            pc.line("storage")
+            pc.line("updates")
             time.sleep(4)
             pc.picture("settings" + name)
             at = [512, 384]  # the pointer starts in the middle
@@ -1087,9 +1087,14 @@ class Test:
                 pc.move(to[0] - at[0], to[1] - at[1])
                 at[:] = to
                 pc.press()
-                pc.wait(says, 200, after)
+                if says:
+                    pc.wait(says, 200, after)
                 time.sleep(3)
                 pc.picture(picture)
+            # Maximized (and the next time by itself): what the page says
+            # takes a line or two there.
+            if name == "1":
+                click((980, 16), None, "maximized")
             return pc, click
         pc, click = opened("1")
         click(test, "Test builds are on", "on")

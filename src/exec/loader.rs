@@ -48,20 +48,21 @@ pub fn load_and_spawn_pe_with_args(
     args: &str,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
 ) -> Result<Arc<Process>, &'static str> {
-    load_and_spawn_pe_in(path, args, None, frame_allocator)
+    load_and_spawn_pe_in(path, args, None, None, frame_allocator)
 }
 
 /// The same, held in `mode` ("Open in Security Mode", RUN SECURITY), or
-/// (None) in the system's mode.
+/// (None) in the system's mode; starting in `folder`, or (None) its own.
 pub fn load_and_spawn_pe_in(
     path: &str,
     args: &str,
     mode: Option<crate::security::policy::PolicyMode>,
+    folder: Option<&str>,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
 ) -> Result<Arc<Process>, &'static str> {
     let dos_path = alloc::format!("C:{}", path.replace('/', "\\"));
     let command_line = if args.is_empty() { alloc::format!("\"{}\"", dos_path) } else { alloc::format!("\"{}\" {}", dos_path, args) };
-    let options = LaunchOptions { command_line: Some(command_line), mode, ..LaunchOptions::default() };
+    let options = LaunchOptions { command_line: Some(command_line), mode, current_dir: folder.map(|f| alloc::format!("C:{}", f.replace('/', "\\"))), ..LaunchOptions::default() };
     load_and_spawn_pe_with(path, options, frame_allocator)
 }
 
@@ -100,6 +101,8 @@ pub struct LaunchOptions {
     /// Its priority class (nt_abi::priority; 0: normal).
     pub priority_class: u8,
     pub parent_pid: u32,
+    /// Its token says its user is an administrator, if they are one.
+    pub as_admin: bool,
     /// The caller's handles, copied to the same values (bInheritHandles).
     pub inherited: Option<crate::nt::objects::HandleTable>,
     /// STARTUPINFO's dwFlags and lpReserved2 bytes, for GetStartupInfo.
@@ -184,6 +187,106 @@ pub fn load_and_spawn_pe_with(
         crate::mm::address_space::destroy(cr3);
     }
     result
+}
+
+/// The environment of a program that isn't handed one: what the system says,
+/// and what's set for the PC and for the user (installers add their folders to
+/// Path there). An administrator's program doesn't get those: any program may
+/// change them, and Path says which programs and DLLs are found.
+fn first_environment(process: &Process, extra: &[String]) -> Vec<u16> {
+    let (user, home) = crate::nt::ipc::profile_of(process.uid.load(core::sync::atomic::Ordering::Relaxed));
+    let cpus = crate::arch::smp::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed);
+    let mut vars = alloc::vec![
+        String::from("ALLUSERSPROFILE=C:\\ProgramData"),
+        alloc::format!("APPDATA={}\\AppData\\Roaming", home),
+        String::from("CommonProgramFiles=C:\\Program Files\\Common Files"),
+        String::from("CommonProgramW6432=C:\\Program Files\\Common Files"),
+        String::from("COMPUTERNAME=VEILOS"),
+        String::from("ComSpec=C:\\cmd.exe"),
+        String::from("HOMEDRIVE=C:"),
+        alloc::format!("HOMEPATH={}", &home[2..]),
+        alloc::format!("LOCALAPPDATA={}\\AppData\\Local", home),
+        alloc::format!("NUMBER_OF_PROCESSORS={}", cpus),
+        String::from("OS=Windows_NT"),
+        String::from("Path=C:\\SYSTEM;C:\\"),
+        String::from("PATHEXT=.COM;.EXE;.BAT;.CMD"),
+        String::from("PROCESSOR_ARCHITECTURE=AMD64"),
+        String::from("ProgramData=C:\\ProgramData"),
+        String::from("ProgramFiles=C:\\Program Files"),
+        String::from("ProgramW6432=C:\\Program Files"),
+        String::from("PROMPT=$P$G"),
+        String::from("PUBLIC=C:\\ProgramData\\Public"),
+        String::from("SystemDrive=C:"),
+        String::from("SystemRoot=C:\\"),
+        String::from("TEMP=C:\\tmp"),
+        String::from("TMP=C:\\tmp"),
+        alloc::format!("USERNAME={}", user),
+        alloc::format!("USERPROFILE={}", home),
+        String::from("windir=C:\\"),
+    ];
+    if !process.token.lock().raised() {
+        for key in [r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment", r"HKU\.DEFAULT\Environment"] {
+            for (name, kind, data) in crate::nt::registry::kernel_values(key).unwrap_or_default() {
+                add_variable(&mut vars, &name, kind, &data);
+            }
+        }
+    }
+    let mut block: Vec<u16> = Vec::new();
+    for v in vars.iter().chain(extra) {
+        block.extend(v.encode_utf16());
+        block.push(0);
+    }
+    block
+}
+
+/// A variable's value among "NAME=value"s.
+fn variable<'a>(vars: &'a [String], name: &str) -> Option<&'a str> {
+    vars.iter().filter_map(|v| v.split_once('=')).find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v)
+}
+
+/// One the registry has: Path goes after what's there, folder by folder; the
+/// folders for temporary files may be others; what else the system says stays.
+fn add_variable(vars: &mut Vec<String>, name: &str, kind: u32, data: &[u8]) {
+    const SZ: u32 = 1;
+    const EXPAND_SZ: u32 = 2;
+    if name.is_empty() || name.contains(['=', '\0']) || !matches!(kind, SZ | EXPAND_SZ) {
+        return;
+    }
+    let units: Vec<u16> = data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).take(32_000).collect();
+    let text = String::from_utf16_lossy(&units);
+    // %NAME% is that variable, if there is one.
+    let mut value = String::new();
+    let mut rest = &text[..];
+    while let Some((before, after)) = rest.split_once('%').filter(|_| kind == EXPAND_SZ) {
+        value += before;
+        match after.split_once('%').and_then(|(n, more)| variable(vars, n).map(|v| (v, more))) {
+            Some((v, more)) => {
+                value += v;
+                rest = more;
+            }
+            None => {
+                value.push('%');
+                rest = after;
+            }
+        }
+    }
+    value += rest;
+    let at = vars.iter().position(|v| v.split_once('=').is_some_and(|(n, _)| n.eq_ignore_ascii_case(name)));
+    match at {
+        Some(i) if name.eq_ignore_ascii_case("Path") => {
+            for folder in value.split(';').filter(|f| !f.is_empty()) {
+                let had = vars[i][5..].split(';').any(|f| f.trim_end_matches('\\').eq_ignore_ascii_case(folder.trim_end_matches('\\')));
+                if !had && vars[i].len() + folder.len() < 32_000 {
+                    vars[i].push(';');
+                    vars[i] += folder;
+                }
+            }
+        }
+        Some(i) if name.eq_ignore_ascii_case("TEMP") || name.eq_ignore_ascii_case("TMP") => vars[i] = alloc::format!("{name}={value}"),
+        Some(_) => {}
+        None if vars.len() < 512 => vars.push(alloc::format!("{name}={value}")),
+        None => {}
+    }
 }
 
 /// Zeroed pages for the program, `bytes` of them, owned like the rest.
@@ -487,6 +590,9 @@ fn load_and_spawn_pe_inner(
     {
         let parent = (options.parent_pid != 0).then(|| PROCESSOR.lock().find(options.parent_pid)).flatten();
         crate::security::token::start(&process_inner, options.token.clone(), parent.as_deref());
+        if options.as_admin || linker.wants_admin {
+            crate::security::token::raise(&process_inner);
+        }
         options.mitigations.apply(&process_inner);
     }
     if options.kernel.is_some() {
@@ -674,8 +780,23 @@ fn load_and_spawn_pe_inner(
     // allows 32767 characters of each, and rustc's linker lines use them.
     let line_units: Vec<u16> = command_line.encode_utf16().take(32_766).collect();
     let line_base = extra_pages((line_units.len() + 1) * 2, mapper, frame_allocator, mapped_pages)?;
-    let env_base = match &options.environment {
-        Some(block) if block.len() > 0x1000 - 2 => extra_pages((block.len() + 2) * 2, mapper, frame_allocator, mapped_pages)?,
+    let made;
+    let environment: &[u16] = match &options.environment {
+        Some(block) => block,
+        None => {
+            // TEMP and USERPROFILE name folders: they have to be there
+            // (Cygwin mounts /tmp on TEMP). Already there is fine.
+            for dir in ["/tmp", "/home"] {
+                if crate::fs::vfs::VFS.list_dir(dir).is_err() {
+                    let _ = crate::fs::vfs::VFS.create_dir(dir);
+                }
+            }
+            made = first_environment(&process, &options.extra_env);
+            &made
+        }
+    };
+    let env_base = match environment.len() {
+        n if n > 0x1000 - 2 => extra_pages((n + 2) * 2, mapper, frame_allocator, mapped_pages)?,
         _ => env_base,
     };
     unsafe {
@@ -703,58 +824,12 @@ fn load_and_spawn_pe_inner(
         (pp.add(PARAMS_COMMAND_LINE + 8) as *mut u64).write_unaligned(line_base);
 
         // Environment: "NAME=value\0" ... "\0".
-        let (user, home) = crate::nt::ipc::profile_of(process.uid.load(core::sync::atomic::Ordering::Relaxed));
-        let cpus = crate::arch::smp::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed);
-        let vars = [
-            String::from("ALLUSERSPROFILE=C:\\ProgramData"),
-            alloc::format!("APPDATA={}\\AppData\\Roaming", home),
-            String::from("COMPUTERNAME=VEILOS"),
-            String::from("ComSpec=C:\\cmd.exe"),
-            String::from("HOMEDRIVE=C:"),
-            alloc::format!("HOMEPATH={}", &home[2..]),
-            alloc::format!("LOCALAPPDATA={}\\AppData\\Local", home),
-            alloc::format!("NUMBER_OF_PROCESSORS={}", cpus),
-            String::from("OS=Windows_NT"),
-            String::from("Path=C:\\SYSTEM;C:\\"),
-            String::from("PATHEXT=.COM;.EXE;.BAT;.CMD"),
-            String::from("PROCESSOR_ARCHITECTURE=AMD64"),
-            String::from("PROMPT=$P$G"),
-            String::from("SystemDrive=C:"),
-            String::from("SystemRoot=C:\\"),
-            String::from("TEMP=C:\\tmp"),
-            String::from("TMP=C:\\tmp"),
-            alloc::format!("USERNAME={}", user),
-            alloc::format!("USERPROFILE={}", home),
-            String::from("windir=C:\\"),
-        ];
-        let mut at = env_base as *mut u16;
-        if let Some(block) = &options.environment {
-            let n = block.len();
-            core::ptr::copy_nonoverlapping(block.as_ptr(), at, n);
-            at = at.add(n);
-            at.write_unaligned(0);
-            at.add(1).write_unaligned(0);
-        } else {
-            // TEMP and USERPROFILE name folders: they have to be there
-            // (Cygwin mounts /tmp on TEMP). Already there is fine.
-            for dir in ["/tmp", "/home"] {
-                if crate::fs::vfs::VFS.list_dir(dir).is_err() {
-                    let _ = crate::fs::vfs::VFS.create_dir(dir);
-                }
-            }
-            for v in vars.iter().chain(&options.extra_env) {
-                for u in v.encode_utf16() {
-                    at.write_unaligned(u);
-                    at = at.add(1);
-                }
-                at.write_unaligned(0);
-                at = at.add(1);
-            }
-            at.write_unaligned(0);
-            at = at.add(1);
-        }
+        let at = env_base as *mut u16;
+        core::ptr::copy_nonoverlapping(environment.as_ptr(), at, environment.len());
+        at.add(environment.len()).write_unaligned(0);
+        at.add(environment.len() + 1).write_unaligned(0);
         (pp.add(PARAMS_ENVIRONMENT) as *mut u64).write_unaligned(env_base);
-        (pp.add(PARAMS_ENVIRONMENT_SIZE) as *mut u64).write_unaligned(at as u64 - env_base);
+        (pp.add(PARAMS_ENVIRONMENT_SIZE) as *mut u64).write_unaligned((environment.len() as u64 + 1) * 2);
     }
 
     // Inherited handles first, so they keep their values.

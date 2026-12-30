@@ -2,3 +2,5 @@
 pub mod text_buffer;
 #[path = "../../../src/userland/text_encoding.rs"]
 pub mod text_encoding;
+#[path = "../../../src/task/command_line.rs"]
+pub mod command_line;

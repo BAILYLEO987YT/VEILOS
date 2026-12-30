@@ -368,6 +368,17 @@ pub unsafe extern "system" fn IsWow64Process2(_p: Handle, process_machine: *mut 
     1
 }
 
+/// Whether 32-bit programs run here. Installers ask before they start.
+const RUNS_X86: bool = false;
+
+/// Whether programs for `machine` run, besides this machine's own.
+#[no_mangle]
+pub unsafe extern "system" fn IsWow64GuestMachineSupported(machine: u16, supported: *mut Bool) -> i32 {
+    const IMAGE_FILE_MACHINE_I386: u16 = 0x14C;
+    unsafe { *supported = (RUNS_X86 && machine == IMAGE_FILE_MACHINE_I386) as Bool };
+    0
+}
+
 #[no_mangle]
 pub extern "system" fn ContinueDebugEvent(_pid: u32, _tid: u32, _status: u32) -> Bool { unsupported() }
 #[no_mangle]

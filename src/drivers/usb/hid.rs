@@ -87,6 +87,11 @@ fn key(code: u16, release: bool) {
     });
 }
 
+/// A key that repeats is held.
+pub fn key_held() -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| REPEAT.lock().is_some())
+}
+
 /// Press the held key again if it's time, once however late this is: a busy
 /// desktop repeats more slowly and doesn't go on after the key is let go.
 /// Called by the desktop just before it reads the keys.

@@ -289,10 +289,15 @@ pub fn user_may_change(path: &str, deleting: bool) -> bool {
 
 // -----| W^X (Security Mode) |-----
 //
-// No memory may be writable and executable at once: allocating, protecting
-// or mapping with PAGE_EXECUTE_READWRITE or PAGE_EXECUTE_WRITECOPY answers
-// STATUS_DYNAMIC_CODE_BLOCKED, as Windows' Arbitrary Code Guard does. Writing
-// code and then making it executable (RW, then RX) stays allowed. Programs
+// No memory is writable and executable at once. A program that allocates some
+// so, or asks for it later (PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY),
+// gets pages that are one or the other, on every CPU: writable first, and
+// turned by the fault when they're used the other way (nt/demand.rs, `swap`).
+// Every program made with Delphi has such memory, for its windows' procedures,
+// Inno Setup's installers among them. It gives a program nothing new: writing
+// code and then making it executable (RW, then RX) is allowed. An instruction
+// that writes to the page it's on is let do that alone. Mapping a section so
+// answers STATUS_DYNAMIC_CODE_BLOCKED, as Windows' Arbitrary Code Guard does. Programs
 // that generate code at run time (JavaScript, Java and .NET runtimes,
 // browsers) are exempt: a built-in list, and /etc/wx-exempt.txt (one program
 // name per line; /etc changes only by root's programs). So is every program
@@ -321,21 +326,30 @@ fn wx_exempt(name: &str) -> bool {
     list.iter().any(|n| n == name)
 }
 
-/// Ok unless `protect` is writable and executable, in Security Mode, for a
-/// program that isn't exempt.
-pub fn wx_check(proc: &Process, protect: u32) -> Result<(), NtStatus> {
+/// Is `protect` writable and executable, in Security Mode, for a program that
+/// isn't exempt?
+pub fn wx_kept_apart(proc: &Process, protect: u32) -> bool {
     const PAGE_EXECUTE_READWRITE: u32 = 0x40;
     const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
     if !matches!(protect & 0xFF, PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY) || crate::security::policy::performance_of(proc.pid) {
-        return Ok(());
+        return false;
     }
     let (name, cygwin) = match proc.linker.lock().as_ref() {
         Some(l) => (l.exe_name().unwrap_or_default(), l.has_module("msys-2.0.dll") || l.has_module("cygwin1.dll")),
         None => (alloc::string::String::new(), false),
     };
     if cygwin || wx_exempt(&name) {
+        return false;
+    }
+    true
+}
+
+/// For mapping a section: refused if it would be both.
+pub fn wx_check(proc: &Process, protect: u32) -> Result<(), NtStatus> {
+    if !wx_kept_apart(proc, protect) {
         return Ok(());
     }
+    let name = proc.linker.lock().as_ref().and_then(|l| l.exe_name()).unwrap_or_default();
     let first = {
         let mut d = DENIED.lock();
         d.insert((proc.pid, u64::MAX))

@@ -261,7 +261,7 @@ impl App {
                 '\n' | '\r' => {
                     // A folder is gone into; a file, or the folder shown if
                     // nothing is selected, is the answer.
-                    let folder = fm.selected.and_then(|i| fm.entries.get(i)).is_some_and(|e| e.is_dir) && fm.multi_selected.len() < 2;
+                    let folder = fm.selected.and_then(|i| fm.entries.get(i)).is_some_and(|e| e.is_dir || crate::gui::shortcuts::folder_of(&apps::join_in(&fm.cwd, &e.name)).is_some()) && fm.multi_selected.len() < 2;
                     if !folder { return Some(Did::Ok); }
                     fm.on_key(ch);
                 }

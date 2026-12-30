@@ -736,6 +736,95 @@ fn private_assemblies() {
     assert_eq!(embedded(0, &read).unwrap(), b"<abc>");
 }
 
+// -----| Windows Installer |-----
+
+#[test]
+fn an_msi_package() {
+    use hosttests::msi::*;
+    let db = table::Database::open(Memory(SMALL), ascii).ok().unwrap();
+    assert_eq!(db.find("Property", "Property", "ProductVersion").unwrap().text("Value"), "1.2.3");
+    let f = db.rows("File").next().unwrap();
+    assert!(f.text("FileName").ends_with("a small file.txt"));
+    assert_eq!(f.int("FileSize"), 1000);
+    assert_eq!(db.rows("File").count(), 1);
+    let about = db.stream("\u{5}SummaryInformation").unwrap();
+    assert_eq!(table::summary(&about, 7, ascii).unwrap(), "x64;1033");
+    let media = db.rows("Media").next().unwrap().text("Cabinet");
+    let mut got = Files::default();
+    cab::unpack(&db.open_stream(media.trim_start_matches('#')).unwrap(), &mut got).unwrap();
+    assert_eq!(got.done.values().next().unwrap()[..], b"A small file to install. ".repeat(40)[..]);
+}
+
+#[test]
+fn an_lzx_cabinet() {
+    use hosttests::msi::*;
+    let (cabinet, text) = lzx_cabinet();
+    let mut got = Files::default();
+    cab::unpack(&Memory(&cabinet), &mut got).unwrap();
+    assert_eq!(got.done["lzx.txt"], text);
+    // Cut short anywhere, it's said to be damaged.
+    for n in 0..cabinet.len() - 2 {
+        assert!(cab::unpack(&Memory(&cabinet[..n]), &mut Files::default()).is_err(), "{n}");
+    }
+}
+
+#[test]
+fn msi_conditions() {
+    use hosttests::msi::{expr::*, Some5};
+    for (condition, want) in [
+        ("", Some(true)),
+        ("A", Some(true)),
+        ("Q", Some(false)),
+        ("NOT Q", Some(true)),
+        ("A=5", Some(true)),
+        ("A = \"5\"", Some(true)),
+        ("A>10", Some(false)),
+        ("B=\"ABC\"", Some(false)),
+        ("B~=\"ABC\"", Some(true)),
+        ("Q=5", Some(false)),
+        ("Q<>5", Some(true)),
+        ("(A=5) AND (NOT Q OR B)", Some(true)),
+        ("1 OR 0 AND 0", Some(true)),
+        ("VersionNT > 400 OR (VersionNT = 400 AND ServicePackLevel > 3)", Some(true)),
+        ("Installed OR (VersionNT >= 603) OR (VersionNT >= 602 AND MsiNTProductType <> 1)", Some(true)),
+        ("&F=3", Some(true)),
+        ("!F=2 and $C=-1", Some(true)),
+        ("$Z=2", Some(false)),
+        ("$Z<>2", Some(true)),
+        ("B >< \"b\"", Some(true)),
+        ("B<<\"ab\"", Some(true)),
+        ("B>>\"ab\"", Some(false)),
+        ("%X=\"envX\"", Some(true)),
+        ("A AND", None),
+        ("A B", None),
+        ("NOT A=5", Some(false)),
+        ("0 IMP 1", Some(true)),
+        ("NOT WIX_DOWNGRADE_DETECTED", Some(true)),
+        ("REMOVE~=\"ALL\"", Some(false)),
+    ] {
+        assert_eq!(holds(condition, &Some5), want, "{condition}");
+    }
+    for (text, want) in [
+        ("[DIR]a.exe", "C:\\x\\a.exe"),
+        ("x[Q]y", "xy"),
+        ("{a[Q]b}c", "c"),
+        ("{a[A]b}c", "a5bc"),
+        ("{ab}", "{ab}"),
+        ("[[N]]", "abc"),
+        ("[\\[]Q[\\]]", "[Q]"),
+        ("a[~]b", "a\0b"),
+        ("[#k] [$C] [%P]", "C:\\k C:\\c\\ envP"),
+        ("[1] x", "[1] x"),
+        ("un[closed", "un[closed"),
+        ("[[Q]]", ""),
+    ] {
+        assert_eq!(format(text, &Some5), want, "{text}");
+    }
+    let code = "{8D7F1234-ABCD-EF01-2345-6789ABCDEF01}";
+    assert_eq!(packed(code).unwrap(), "4321F7D8DCBA10FE32547698BADCFE10");
+    assert_eq!(unpacked("4321F7D8DCBA10FE32547698BADCFE10").unwrap(), code);
+}
+
 /// The icons users choose for files (gui/icon_rules.rs): rules read from a
 /// script's options, which of them a file goes by, and written back.
 #[test]
@@ -791,4 +880,91 @@ fn icon_rules_choose_and_keep() {
     for (p, n, yes) in [("*", "", true), ("*.txt", "a.TXT", true), ("*.txt", "a.txt.b", false), ("a*b*c", "aXbYbZc", true), ("?", "\u{e9}", true), ("?", "", false), ("*a", "b", false)] {
         assert_eq!(glob(p, n), yes, "{p} {n}");
     }
+}
+
+// -----| the Terminal's command line |-----
+
+#[test]
+fn a_program_by_its_path() {
+    use hosttests::userland::command_line::*;
+    assert_eq!(split_first("  /a/b.exe  -v  X "), ("/a/b.exe", "-v  X"));
+    assert_eq!(split_first("\"/a/My App.exe\" \"one two\""), ("/a/My App.exe", "\"one two\""));
+    assert_eq!(split_first("\"/a/My App.exe"), ("/a/My App.exe", ""));
+    assert_eq!(split_first(""), ("", ""));
+    assert!(is_path("/a.exe") && is_path("C:\\a.exe") && !is_path("HELP") && !is_path("a.exe"));
+    assert_eq!(without_drive("c:\\a\\b.exe"), Some("\\a\\b.exe"));
+    assert_eq!(without_drive("/a/b.exe"), Some("/a/b.exe"));
+    assert_eq!(without_drive("D:\\a"), None);
+}
+
+#[test]
+fn help_fits_its_window() {
+    use hosttests::userland::command_line::*;
+    let words = |s: &str| s.split(|c: char| c == ' ' || c == '|').filter(|w| !w.is_empty()).map(String::from).collect::<Vec<_>>();
+    let all: Vec<String> = HELP.iter().flat_map(|(g, c)| {
+        let mut w = vec![format!("{}:", g)];
+        w.extend(c.iter().flat_map(|c| words(c)));
+        w
+    }).collect();
+    for cols in [0, 31, 40, 56, 57, 80, 100, 200] {
+        let lines = help(cols);
+        assert!(lines.iter().all(|l| l.len() <= cols.max(31)), "{} columns", cols);
+        // Nothing lost, whatever the width.
+        let shown = words(&lines.join(" "));
+        assert!(shown.ends_with(&all), "{} columns", cols);
+    }
+}
+
+#[test]
+fn shortcuts_read_and_written() {
+    use hosttests::gui::lnk::*;
+    let s = parse(&images::lnk()).unwrap();
+    assert_eq!((s.target.as_str(), s.relative.as_str(), s.folder.as_str(), s.arguments.as_str(), s.show), ("C:\\test\\a.exe", ".\\a.exe", "C:\\test", "-v \"é\"", 3));
+    // What's written reads the same, whichever of its parts there are.
+    let full = Lnk {
+        target: "C:\\Program Files\\Ünïcode 語\\a b.exe".into(), relative: String::new(), arguments: "\"x y\" /z".into(), folder: "C:\\Program Files".into(),
+        description: "What it is".into(), icon: "%ProgramFiles%\\i.ico".into(), icon_index: -101, show: 7,
+    };
+    let app = Lnk { target: "shell:AppsFolder\\VEILOS.terminal".into(), show: 1, ..Lnk::default() };
+    for l in [full, app] {
+        assert_eq!(parse(&l.to_bytes(false)), Some(l));
+    }
+    // One with only a block for its target.
+    let mut b = images::lnk()[..0x4C].to_vec();
+    b[0x14..0x18].copy_from_slice(&0x280u32.to_le_bytes());
+    b.extend(0x314u32.to_le_bytes());
+    b.extend(0xA000_0001u32.to_le_bytes());
+    let mut names = vec![0u8; 260 + 520];
+    for (i, c) in "%windir%\\n.exe".bytes().enumerate() {
+        names[i] = c;
+        names[260 + i * 2] = c;
+    }
+    b.extend(names);
+    assert_eq!(parse(&b).unwrap().target, "%windir%\\n.exe");
+    assert_eq!(parse(b"MZ"), None);
+    assert_eq!((stem("A.b.LNK"), stem(".lnk"), stem("a.txt"), stem("語"), stem("a語k")), (Some("A.b"), None, None, None, None));
+}
+
+#[test]
+fn icons_of_files_and_programs() {
+    use hosttests::gfx::icon::*;
+    let program = images::icon_program();
+    let program = hosttests::targets::Bin(&program);
+    // The size closest to what's wanted, not smaller if there's a choice.
+    for (want, side) in [(1, 4), (4, 4), (5, 8), (64, 8)] {
+        for icon in [from_ico(&images::ico(), want), from_program(&program, 0, want), from_program(&program, -7, want)] {
+            let Some(Icon::Pixels(w, h, px)) = icon else { panic!("{want}: {icon:?}") };
+            assert_eq!((w, h), (side, side));
+            if side == 4 {
+                // Its left column clear by the mask, red at the top, black at the bottom.
+                assert_eq!(px[..8], [255, 0, 0, 0, 255, 0, 0, 255]);
+                assert_eq!(px[52..56], [0, 0, 0, 255]);
+            } else {
+                assert!(px.chunks(4).all(|p| p == [0, 0, 255, 128]));
+            }
+        }
+    }
+    assert_eq!(from_program(&program, 1, 32), None);
+    assert_eq!(from_program(&program, -8, 32), None);
+    assert_eq!(from_program(&hosttests::targets::Bin(&images::pe()), 0, 32), None);
 }
