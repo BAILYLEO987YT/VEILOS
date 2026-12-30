@@ -668,7 +668,26 @@ pub mod sys {
     /// VEIL_AT_RESTART(from: attributes*, to: attributes* or 0, replace): when
     /// the PC next starts, move the file (or delete it, or an empty folder).
     pub const VEIL_AT_RESTART: u32 = BASE + 160;
-    pub const END: u32 = BASE + 161;
+    /// VEIL_TERMINAL(op, a, b, c): /SYSTEM/cmd.exe and the Terminal
+    /// (`terminal`).
+    pub const VEIL_TERMINAL: u32 = BASE + 161;
+    pub const END: u32 = BASE + 162;
+}
+
+/// VEIL_TERMINAL: VEILOS's commands for cmd.exe, and what a line the Terminal
+/// had it run leaves behind.
+pub mod terminal {
+    /// a: the command (UTF-16, ends with a NUL); b: room for what it says
+    /// (UTF-8); c: u64*, the room's size, then how much was written.
+    /// OBJECT_NAME_NOT_FOUND: there's no such command; ACCESS_DENIED: it's
+    /// one only the user gives, in the Terminal's own window.
+    pub const RUN: u64 = 0;
+    /// a: u32*, the errorlevel the line before left. SUCCESS if the caller
+    /// runs one line of the Terminal's.
+    pub const LINE: u64 = 1;
+    /// That line is over. a: the folder it's in now (UTF-16, ends with a
+    /// NUL); b: the environment block, or 0 if it's as it was.
+    pub const LEFT: u64 = 2;
 }
 
 /// VEIL_FILE_PICKER: a comdlg32 dialog shown as a File Manager window, its

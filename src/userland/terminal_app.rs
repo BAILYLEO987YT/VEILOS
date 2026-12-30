@@ -784,10 +784,12 @@ impl TerminalApp {
                 }
                 let shown = chars(whole, from, to);
                 // A command as it was typed.
-                match shown.strip_prefix("> ").filter(|_| from == 0) {
-                    Some(cmd) => {
-                        text(">", 0, row, c.prompt);
-                        text(cmd, 2, row, c.input);
+                // (Its prompt is "> ", or a folder before that.)
+                let typed = shown.find("> ").filter(|&i| from == 0 && (i == 0 || shown.starts_with('/')));
+                match typed {
+                    Some(i) => {
+                        text(&shown[..=i], 0, row, c.prompt);
+                        text(&shown[i + 2..], crate::gui::text::cols(&shown[..i + 2]), row, c.input);
                     }
                     None => text(&shown, 0, row, c.text),
                 }
@@ -847,7 +849,7 @@ impl Prompt {
     fn of(term: &TerminalEmulator) -> Prompt {
         let (label, typed) = match &term.secret {
             Some(sp) => (alloc::format!("{}: ", sp.question()), "*".repeat(term.input_buf.chars().count())),
-            None => (String::from("> "), term.input_buf.clone()),
+            None => (term.prompt(), term.input_buf.clone()),
         };
         let n = label.chars().count();
         let cursor = n + term.cursor.min(typed.chars().count());
@@ -964,7 +966,12 @@ impl Program for TerminalApp {
             // Typing goes to the terminal by itself (desktop.rs dispatch_key).
             Event::Char(ch) => {
                 if let Some(s) = self.slot() {
-                    TERMINAL_POOL[s].lock().on_key(ch);
+                    let mut term = TERMINAL_POOL[s].lock();
+                    if matches!(ch, '\n' | '\r') && term.says_exit() {
+                        drop(term);
+                        return self.close_pane();
+                    }
+                    term.on_key(ch);
                 }
                 // What a command prints starts at the left.
                 if matches!(ch, '\n' | '\r') {

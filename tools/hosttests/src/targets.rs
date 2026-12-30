@@ -14,6 +14,7 @@ pub static TARGETS: &[Target] = &[
     Target { name: "png", files: &["src/gfx/png_write.rs"], run: png, seeds: || vec![vec![7; 300], (0..=255).collect()], words: &[], max_len: 1 << 14, fixed: false },
     Target { name: "icon", files: &["src/gfx/icon.rs"], run: icon, seeds: || vec![images::ico(), images::icon_program()], words: &[], max_len: 1 << 14, fixed: true },
     Target { name: "lnk", files: &["src/gui/lnk.rs"], run: lnk, seeds: || vec![images::lnk(), crate::gui::lnk::parse(&images::lnk()).unwrap().to_bytes(true)], words: &[], max_len: 1 << 12, fixed: false },
+    Target { name: "cmd", files: &["win32/cmd/src/lang.rs"], run: cmd, seeds: || CMD_SEEDS.iter().map(|s| s.as_bytes().to_vec()).collect(), words: &["if ", "for /f ", " in (", ") do ", " else ", "&&", "||", "2>&1", "%~dp1", "%a:~1,2%", "/i ", "^", "<<="], max_len: 1 << 11, fixed: false },
     Target { name: "props", files: &["win32/shell32/src/props.rs"], run: props, seeds: || vec![crate::props::to_block(&props_seed())], words: &["1SPS"], max_len: 1 << 11, fixed: false },
     Target { name: "pe", files: &["src/exec/executable.rs"], run: pe, seeds: || vec![images::pe(), images::elf()], words: &[], max_len: 1 << 14, fixed: true },
     Target { name: "image", files: &["src/exec/image.rs"], run: image, seeds: || vec![images::pe()], words: &[], max_len: 1 << 14, fixed: true },
@@ -229,6 +230,54 @@ pub fn props_seed() -> Vec<crate::props::Prop> {
         Prop { set, id: 9, value: Value::Plain(11, [0xFF, 0xFF, 0, 0, 0, 0, 0, 0]) },
         Prop { set, id: 26, value: Value::Guid([9; 16]) },
     ]
+}
+
+const CMD_SEEDS: [&str; 5] = [
+    "if /i not \"%1\"==\"a b\" (echo x>out.txt 2>&1) else (\ngoto :end\n)",
+    "for /f \"tokens=1,2* delims=,\" %a in ('dir /b') do @echo %~nxa & set b=%b:~0,-2%",
+    "@echo off & a || b && (c | d) >> \"x y\" ^& %PATH:;= % %%x %~dpnx0 %*",
+    "for /l %i in (1,1,10) do if exist %i del %i",
+    "a=(1+2)*3<<2, b|=~a^5&0x1f, !c%010, -d",
+];
+
+/// A command line, a file name's pattern or a sum: whatever it is, it's read.
+pub fn cmd(d: &[u8]) {
+    use crate::cmd_lang::*;
+    struct Some3(bool);
+    impl Names for Some3 {
+        fn get(&self, n: &str) -> Option<String> {
+            (n.len() < 3).then(|| "a \"é^& b".into())
+        }
+        fn argument(&self, n: usize) -> Option<String> {
+            self.0.then(|| n.to_string())
+        }
+        fn all(&self) -> String {
+            "1 2".into()
+        }
+        fn modified(&self, how: &str, value: &str) -> String {
+            format!("{how}{value}")
+        }
+        fn batch(&self) -> bool {
+            self.0
+        }
+    }
+    let s = String::from_utf8_lossy(d);
+    for batch in [false, true] {
+        let line = expand(&s, &Some3(batch));
+        if let Ok(n) = parse(&line) {
+            let same = put(&n, &[], &|_, v| v.into());
+            assert_eq!(n, same);
+            put(&n, &[('a', "é".into()), ('b', String::new())], &|h, v| format!("{h}{v}"));
+        }
+    }
+    words(&s);
+    split_command(&s);
+    sum(&s, &|n| n.len() as i32, &mut |_, _| ());
+    number(&s);
+    if let Some((a, b)) = s.split_once('\n') {
+        fits(a, b);
+    }
+    assert!(fits(&s, "*"));
 }
 
 /// What's read is written and read back the same.

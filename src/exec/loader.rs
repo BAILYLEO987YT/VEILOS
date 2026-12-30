@@ -231,7 +231,7 @@ fn first_environment(process: &Process, extra: &[String]) -> Vec<u16> {
         String::from("CommonProgramFiles=C:\\Program Files\\Common Files"),
         String::from("CommonProgramW6432=C:\\Program Files\\Common Files"),
         String::from("COMPUTERNAME=VEILOS"),
-        String::from("ComSpec=C:\\cmd.exe"),
+        String::from(if crate::gui::open_with::own_cmd() { "ComSpec=C:\\cmd.exe" } else { "ComSpec=C:\\SYSTEM\\cmd.exe" }),
         String::from("HOMEDRIVE=C:"),
         alloc::format!("HOMEPATH={}", &home[2..]),
         alloc::format!("LOCALAPPDATA={}\\AppData\\Local", home),

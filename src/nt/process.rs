@@ -1191,7 +1191,7 @@ pub(crate) fn read_wide(p: u64, max: usize) -> Option<String> {
 }
 
 /// A double-NUL-terminated UTF-16 environment block from the caller.
-fn read_environment(p: u64) -> Option<Vec<u16>> {
+pub(crate) fn read_environment(p: u64) -> Option<Vec<u16>> {
     if p == 0 {
         return None;
     }

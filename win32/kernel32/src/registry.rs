@@ -308,71 +308,149 @@ fn rrf_bit(kind: u32) -> u32 {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn RegGetValueW(key: Handle, sub: *const u16, name: *const u16, flags: u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> u32 {
+/// A text value as RegGetValue gives it: always terminated (a list twice),
+/// whatever was stored, and an expandable one expanded if `expand`.
+struct Text {
+    at: *mut u16,
+    /// With the terminators, as `stored_bytes`. `stored` is the text before
+    /// it's expanded, or the same one: Windows asks for room for the longer.
+    bytes: u32,
+    stored: *mut u16,
+    stored_bytes: u32,
+}
+
+impl Drop for Text {
+    fn drop(&mut self) {
+        if self.at != self.stored {
+            free(self.at as *mut u8);
+        }
+        free(self.stored as *mut u8);
+    }
+}
+
+unsafe fn text_value(key: Handle, name: *const u16, expand: bool) -> Result<Text, u32> {
+    use core::ptr::null_mut;
+    let mut room = 0u32;
+    let e = unsafe { RegQueryValueExW(key, name, 0, null_mut(), null_mut(), &mut room) };
+    if e != ERROR_SUCCESS {
+        return Err(e);
+    }
+    loop {
+        // With room for two terminators, and an odd byte.
+        let stored = alloc(room as usize + 6) as *mut u16;
+        if stored.is_null() {
+            return Err(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        let (mut kind, mut bytes) = (0u32, room);
+        let e = unsafe { RegQueryValueExW(key, name, 0, &mut kind, stored as *mut u8, &mut bytes) };
+        if e != ERROR_SUCCESS {
+            free(stored as *mut u8);
+            if e == ERROR_MORE_DATA && bytes > room {
+                room = bytes; // It grew since it was asked about.
+                continue;
+            }
+            return Err(e);
+        }
+        let mut n = bytes as usize / 2;
+        let ends = |n: usize| n > 0 && unsafe { *stored.add(n - 1) } == 0;
+        if !ends(n) {
+            unsafe { *stored.add(n) = 0 };
+            n += 1;
+        }
+        if kind == REG_MULTI_SZ && n > 1 && !ends(n - 1) {
+            unsafe { *stored.add(n) = 0 };
+            n += 1;
+        }
+        let mut t = Text { at: stored, bytes: n as u32 * 2, stored, stored_bytes: n as u32 * 2 };
+        if expand && kind == REG_EXPAND_SZ {
+            let units = unsafe { crate::env::ExpandEnvironmentStringsW(stored, null_mut(), 0) };
+            let at = alloc(units as usize * 2) as *mut u16;
+            if at.is_null() {
+                return Err(ERROR_NOT_ENOUGH_MEMORY);
+            }
+            t.at = at;
+            // Another thread may have changed the variable in between.
+            if unsafe { crate::env::ExpandEnvironmentStringsW(stored, at, units) } > units {
+                drop(t);
+                continue;
+            }
+            t.bytes = units * 2;
+        }
+        return Ok(t);
+    }
+}
+
+/// RegGetValue, in both its forms. What it says a value takes with no buffer
+/// is what it then needs: a program that makes a buffer of that size, and asks
+/// again for as long as it's too small, would never end otherwise.
+unsafe fn get_value(key: Handle, name: *const u16, flags: u32, kind: *mut u32, data: *mut u8, size: *mut u32, wide: bool) -> u32 {
     const RRF_NOEXPAND: u32 = 0x1000_0000;
     const RRF_ZEROONFAILURE: u32 = 0x2000_0000;
+    if !data.is_null() && size.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let cap = if size.is_null() { 0 } else { unsafe { *size } };
+    let expand = flags & RRF_NOEXPAND == 0;
+    let mut k = 0u32;
+    let mut need = 0u32;
+    let mut e = unsafe { RegQueryValueExW(key, name, 0, &mut k, core::ptr::null_mut(), &mut need) };
+    // An expandable string asked for as a plain one is expanded to one.
+    let given = if k == REG_EXPAND_SZ && expand { REG_SZ } else { k };
+    if e == ERROR_SUCCESS && flags & 0xFFFF & (rrf_bit(k) | rrf_bit(given)) == 0 {
+        e = ERROR_UNSUPPORTED_TYPE;
+    }
+    let known = e == ERROR_SUCCESS;
+    if known && is_text(k) {
+        match unsafe { text_value(key, name, expand) } {
+            Ok(t) if wide => {
+                need = t.bytes.max(t.stored_bytes);
+                if !data.is_null() && need <= cap {
+                    unsafe { core::ptr::copy_nonoverlapping(t.at as *const u8, data, t.bytes as usize) };
+                }
+            }
+            Ok(t) => unsafe {
+                let null = core::ptr::null_mut();
+                need = narrow_into(t.at, t.bytes, null, 0).max(narrow_into(t.stored, t.stored_bytes, null, 0));
+                if !data.is_null() && need <= cap {
+                    narrow_into(t.at, t.bytes, data, cap);
+                }
+            },
+            Err(why) => e = why,
+        }
+    } else if known && !data.is_null() {
+        need = cap;
+        e = unsafe { RegQueryValueExW(key, name, 0, core::ptr::null_mut(), data, &mut need) };
+    }
+    if e == ERROR_SUCCESS && !data.is_null() && need > cap {
+        e = ERROR_MORE_DATA;
+    }
+    if e == ERROR_SUCCESS || e == ERROR_MORE_DATA {
+        unsafe {
+            if !kind.is_null() {
+                *kind = given;
+            }
+            if !size.is_null() {
+                *size = need;
+            }
+        }
+    }
+    if e != ERROR_SUCCESS && flags & RRF_ZEROONFAILURE != 0 && !data.is_null() {
+        unsafe { core::ptr::write_bytes(data, 0, cap as usize) };
+    }
+    e
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn RegGetValueW(key: Handle, sub: *const u16, name: *const u16, flags: u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> u32 {
     let mut opened: Handle = 0;
-    let at = if !sub.is_null() && unsafe { *sub } != 0 {
+    if !sub.is_null() && unsafe { *sub } != 0 {
         let e = unsafe { RegOpenKeyExW(key, sub, 0, 0, &mut opened) };
         if e != ERROR_SUCCESS {
             return e;
         }
-        opened
-    } else {
-        key
-    };
-    let cap = if size.is_null() { 0 } else { unsafe { *size } };
-    let mut k = 0u32;
-    let mut len = cap;
-    let mut e = unsafe { RegQueryValueExW(at, name, 0, &mut k, data, &mut len) };
-    if (e == ERROR_SUCCESS || e == ERROR_MORE_DATA) && flags & 0xFFFF & rrf_bit(k) == 0 {
-        // An expandable string asked for as a plain one is expanded to one.
-        if !(k == REG_EXPAND_SZ && flags & 0x2 != 0 && flags & RRF_NOEXPAND == 0) {
-            e = ERROR_UNSUPPORTED_TYPE;
-        }
     }
-    if e == ERROR_SUCCESS || e == ERROR_MORE_DATA {
-        if k == REG_EXPAND_SZ && flags & RRF_NOEXPAND == 0 && e == ERROR_SUCCESS && !data.is_null() {
-            // Expand in place, by way of a copy.
-            let tmp = alloc(len.max(2) as usize) as *mut u16;
-            if !tmp.is_null() {
-                unsafe {
-                    core::ptr::copy_nonoverlapping(data, tmp as *mut u8, len as usize);
-                    let n = crate::env::ExpandEnvironmentStringsW(tmp, data as *mut u16, cap / 2);
-                    if n * 2 > cap {
-                        e = ERROR_MORE_DATA;
-                    }
-                    // The larger of the two forms, as Windows reports it.
-                    len = len.max(n * 2);
-                    k = REG_SZ;
-                }
-                free(tmp as *mut u8);
-            }
-        }
-        // Strings come back terminated, whatever was stored.
-        if is_text(k) && e == ERROR_SUCCESS && !data.is_null() && len >= 2 {
-            let last = unsafe { *(data as *const u16).add(len as usize / 2 - 1) };
-            if last != 0 {
-                if len + 2 > cap {
-                    e = ERROR_MORE_DATA;
-                } else {
-                    unsafe { *(data as *mut u16).add(len as usize / 2) = 0 };
-                }
-                len += 2;
-            }
-        }
-        unsafe {
-            if !kind.is_null() {
-                *kind = k;
-            }
-            if !size.is_null() {
-                *size = len;
-            }
-        }
-    } else if flags & RRF_ZEROONFAILURE != 0 && !data.is_null() {
-        unsafe { core::ptr::write_bytes(data, 0, cap as usize) };
-    }
+    let at = if opened != 0 { opened } else { key };
+    let e = unsafe { get_value(at, name, flags, kind, data, size, true) };
     if opened != 0 {
         RegCloseKey(opened);
     }
@@ -382,21 +460,15 @@ pub unsafe extern "system" fn RegGetValueW(key: Handle, sub: *const u16, name: *
 #[no_mangle]
 pub unsafe extern "system" fn RegGetValueA(key: Handle, sub: *const u8, name: *const u8, flags: u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> u32 {
     let mut opened: Handle = 0;
-    let at = if !sub.is_null() && unsafe { *sub } != 0 {
+    if !sub.is_null() && unsafe { *sub } != 0 {
         let e = unsafe { RegOpenKeyExA(key, sub, 0, 0, &mut opened) };
         if e != ERROR_SUCCESS {
             return e;
         }
-        opened
-    } else {
-        key
-    };
-    let mut k = 0u32;
-    let e = unsafe { RegQueryValueExA(at, name, 0, &mut k, data, size) };
-    let e = if (e == ERROR_SUCCESS || e == ERROR_MORE_DATA) && flags & 0xFFFF & rrf_bit(k) == 0 { ERROR_UNSUPPORTED_TYPE } else { e };
-    if !kind.is_null() && e != ERROR_UNSUPPORTED_TYPE {
-        unsafe { *kind = k };
     }
+    let at = if opened != 0 { opened } else { key };
+    let wname = unsafe { widen(name) };
+    let e = unsafe { get_value(at, if name.is_null() { core::ptr::null() } else { wname.as_ptr() }, flags, kind, data, size, false) };
     if opened != 0 {
         RegCloseKey(opened);
     }
@@ -600,15 +672,15 @@ pub unsafe extern "system" fn RegEnumValueW(key: Handle, i: u32, name: *mut u16,
     c.data_len = if dlen.is_null() { 0 } else { unsafe { *dlen } };
     let e = run(&mut c);
     if e == ERROR_SUCCESS || e == ERROR_MORE_DATA {
-        // Text comes back terminated, whatever was stored.
+        // Text comes back terminated, whatever was stored, if there's room.
         if e == ERROR_SUCCESS && is_text(c.kind) && !data.is_null() && c.data_len >= 2 {
             let room = if dlen.is_null() { 0 } else { unsafe { *dlen } };
             let at = c.data_len as usize / 2;
             if unsafe { *(data as *const u16).add(at - 1) } != 0 {
                 if c.data_len + 2 <= room {
                     unsafe { *(data as *mut u16).add(at) = 0 };
+                    c.data_len += 2;
                 }
-                c.data_len += 2;
             }
         }
         unsafe {

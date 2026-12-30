@@ -28,6 +28,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::nt::conbuf::ScreenBuffer;
+use crate::nt::file::out_ok;
 
 /// No terminal attached (yet).
 const NO_TERMINAL: usize = usize::MAX;
@@ -148,6 +149,85 @@ pub struct Console {
     pub title: Mutex<Vec<u16>>,
     /// A pseudo-console's pipes (pty.rs), if it is one.
     pty: Mutex<Option<Arc<crate::nt::pty::Pty>>>,
+    /// Its program is /SYSTEM/cmd.exe running one line typed in the Terminal
+    /// (TerminalEmulator::run_line).
+    line: Mutex<Option<Line>>,
+}
+
+/// One line of the Terminal's, and what it leaves for the next.
+struct Line {
+    /// The errorlevel of the line before.
+    level: i32,
+    /// The folder it's in at its end, and the environment if it changed.
+    left: Option<(String, Option<Vec<u16>>)>,
+}
+
+/// VEIL_TERMINAL (nt_abi::terminal).
+pub fn terminal_call(proc: &crate::sched::process::Process, op: u64, a: u64, b: u64, c: u64) -> nt_abi::NtStatus {
+    use crate::nt::process::{read_environment, read_wide};
+    use nt_abi::{status, terminal};
+    match op {
+        terminal::RUN => {
+            let Some(line) = read_wide(a, 1024) else { return status::ACCESS_VIOLATION };
+            if !out_ok(c, 8) {
+                return status::ACCESS_VIOLATION;
+            }
+            let room = (unsafe { core::ptr::read_unaligned(c as *const u64) }).min(1 << 20) as usize;
+            if !out_ok(b, room) {
+                return status::ACCESS_VIOLATION;
+            }
+            let mut words = line.split_whitespace();
+            let name = words.next().unwrap_or("").to_ascii_uppercase();
+            if !crate::task::terminal::COMMANDS.contains(&name.as_str()) {
+                return status::OBJECT_NAME_NOT_FOUND;
+            }
+            // A command acts as whoever is signed in: a program gets only
+            // those that say something, and only the signed-in user's.
+            let told = crate::task::command_line::TOLD.contains(&name.as_str()) && words.next().is_none();
+            if !told || proc.uid.load(Ordering::Relaxed) != crate::security::access::session_uid() {
+                return status::ACCESS_DENIED;
+            }
+            let mut lines = Vec::new();
+            crate::task::terminal::execute_command_pub(&name, &mut lines);
+            let mut text = String::new();
+            for l in &lines {
+                text.push_str(l);
+                text.push_str("\r\n");
+            }
+            let mut n = text.len().min(room);
+            while !text.is_char_boundary(n) {
+                n -= 1;
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(text.as_ptr(), b as *mut u8, n);
+                core::ptr::write_unaligned(c as *mut u64, n as u64);
+            }
+            status::SUCCESS
+        }
+        // (A program it starts shares its console, and isn't it.)
+        terminal::LINE | terminal::LEFT => {
+            let Some(console) = proc.console.as_ref().filter(|c| c.pid == proc.pid) else { return status::NOT_SUPPORTED };
+            if op == terminal::LINE {
+                let Some(level) = console.line.lock().as_ref().map(|l| l.level) else { return status::NOT_SUPPORTED };
+                if !out_ok(a, 4) {
+                    return status::ACCESS_VIOLATION;
+                }
+                unsafe { core::ptr::write_unaligned(a as *mut i32, level) };
+                return status::SUCCESS;
+            }
+            let Some(folder) = read_wide(a, 32_000).and_then(|f| crate::nt::file::vfs_path(&f)) else { return status::ACCESS_VIOLATION };
+            let environment = read_environment(b);
+            if b != 0 && environment.is_none() {
+                return status::ACCESS_VIOLATION;
+            }
+            match console.line.lock().as_mut() {
+                Some(l) => l.left = Some((folder, environment)),
+                None => return status::NOT_SUPPORTED,
+            }
+            status::SUCCESS
+        }
+        _ => status::INVALID_PARAMETER,
+    }
 }
 
 impl Console {
@@ -169,6 +249,7 @@ impl Console {
             ready: Mutex::new(VecDeque::new()),
             title: Mutex::new(Vec::new()),
             pty: Mutex::new(None),
+            line: Mutex::new(None),
         })
     }
 
@@ -227,6 +308,12 @@ impl Console {
         pty.render(self);
         pty.close();
         self.ctrl_event(2, 0);
+    }
+
+    /// Its program runs one line of the Terminal's, after one that left
+    /// `level`. (Said before the program first runs.)
+    pub fn one_line(&self, level: i32) {
+        *self.line.lock() = Some(Line { level, left: None });
     }
 
     pub fn pid(&self) -> u32 {
@@ -519,8 +606,14 @@ impl Console {
                 return;
             }
             term.history.extend(shown);
-            term.history.push(line);
-            term.history.push(String::new());
+            match self.line.lock().take() {
+                // The Terminal's own line: it goes on from where that left off.
+                Some(Line { left: Some((folder, environment)), .. }) => term.line_over(code.unwrap_or(0), folder, environment),
+                _ => {
+                    term.history.push(line);
+                    term.history.push(String::new());
+                }
+            }
             term.console = None;
             crate::userland::apps::TERMINAL_OUTPUT.store(true, Ordering::Release);
         }
