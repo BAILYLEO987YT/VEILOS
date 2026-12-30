@@ -22,6 +22,15 @@
 //     database back, antenna and PHY configuration, Bluetooth coexistence,
 //     DQA mode, the auxiliary station (for scanning), power (always awake)
 //     and the regulatory domain ("ZZ": the card decides).
+//   * data: a network is joined with 802.11n or ac where it has them (ht.rs),
+//     up to 80 MHz and two streams. Data to the access point goes through a
+//     queue the scheduler makes aggregates (A-MPDUs) from, once the access
+//     point agreed to them (ADDBA); it starts at the queue's index, and a
+//     frame's index is always its sequence number modulo 256. The rates to
+//     try are in a table the firmware has (LQ_CMD), chosen here (rates.rs)
+//     from what TX_CMD and BA_NOTIF answers say got through. What the access
+//     point sends in aggregates is put back in order here (ampdu.rs). Should
+//     this fail, the network is joined the old way (802.11a/g).
 //   * scanning: the "LMAC" scan offload (this firmware has no UMAC scan); the
 //     beacons and probe responses come back as received frames.
 //
@@ -36,6 +45,9 @@
 // QEMU emulates none of this: it is tested on real hardware, reading the
 // log with DMESG WIFI.
 
+use super::ampdu::{self, Reorder};
+use super::ht;
+use super::rates::{self, Kind, Rate, Rates};
 use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
 use spin::Mutex;
 
@@ -184,6 +196,9 @@ const MCC_UPDATE_CMD: u8 = 0xC8;
 const SCAN_ITERATION_COMPLETE: u8 = 0xE7;
 const ADD_STA_KEY: u8 = 0x17;
 const TX_CMD: u8 = 0x1C;
+const TXPATH_FLUSH: u8 = 0x1E;
+const LQ_CMD: u8 = 0x4E;
+const BA_NOTIF: u8 = 0xC5;
 const PHY_CONTEXT_CMD: u8 = 0x08;
 const TIME_EVENT_CMD: u8 = 0x29;
 const TIME_EVENT_NOTIFICATION: u8 = 0x2A;
@@ -199,6 +214,11 @@ const AUX_QUEUE: usize = 1; // IWL_MVM_DQA_AUX_QUEUE
 /// since this driver associates without QoS, all data too.
 const BSS_QUEUE: usize = 4;
 const BSS_QUEUE_SLOTS: usize = 64;
+/// Data on an 802.11n or ac network (DQA: the first of the data queues).
+const DATA_QUEUE: usize = 10;
+/// How many frames of it may be with the card (its ring has 256).
+const DATA_MOST: usize = 224;
+const TX_FIFO_BE: u8 = 1;
 const TX_FIFO_VO: u8 = 3;
 const AP_STA_ID: u8 = 1;
 const PHY_ID: u32 = 0;
@@ -383,6 +403,10 @@ impl Firmware {
         Ok(fw)
     }
 
+    fn has_api(&self, bit: usize) -> bool {
+        self.api.get(bit / 32).is_some_and(|w| w >> (bit % 32) & 1 != 0)
+    }
+
     fn capa(&self, bit: usize) -> bool {
         self.capa.get(bit / 32).is_some_and(|w| w >> (bit % 32) & 1 != 0)
     }
@@ -417,6 +441,8 @@ pub struct Bss {
     pub beacon_int: u16,
     pub capability: u16,
     pub rates: Vec<u8>,
+    /// 802.11n and ac, as it announces them.
+    pub newer: super::ht::Elements,
     pub last_seen: u64,
 }
 
@@ -429,7 +455,7 @@ impl Bss {
         let capability = le16(frame, 34);
         let mut bss = Bss {
             bssid, ssid: Vec::new(), channel: phy_ch, signal, privacy: capability & 0x10 != 0,
-            rsn: None, wpa: false, beacon_int, capability, rates: Vec::new(), last_seen: crate::arch::time::now_ms(),
+            rsn: None, wpa: false, beacon_int, capability, rates: Vec::new(), newer: Default::default(), last_seen: crate::arch::time::now_ms(),
         };
         let mut o = 36;
         while o + 2 <= frame.len() {
@@ -441,7 +467,7 @@ impl Bss {
                 3 if l >= 1 => bss.channel = v[0],
                 48 => bss.rsn = Some(v.to_vec()),
                 221 if v.starts_with(&[0x00, 0x50, 0xF2, 0x01]) => bss.wpa = true,
-                _ => {}
+                _ => bss.newer.note(id, v),
             }
             o += 2 + l;
         }
@@ -500,10 +526,15 @@ struct TxQueue {
     /// Per-slot buffers (commands: CMD_SLOTS of CMD_BUF; data: 256 of 4 KiB).
     bufs: Dma,
     buf_size: usize,
-    #[allow(dead_code)] // data queues (stage 3)
     slots: usize,
     write: usize,
     read: usize,
+}
+
+impl TxQueue {
+    fn used(&self) -> usize {
+        (self.write + TFD_QUEUE_SIZE - self.read) % TFD_QUEUE_SIZE
+    }
 }
 
 pub struct Iwl {
@@ -561,6 +592,10 @@ pub struct Iwl {
     pub tx_failed: u64,
     pub rx_data: u64,
     pub rx_dropped: u64,
+    /// The rate the last aggregate started with (its BA_NOTIF comes later).
+    agg_rate: u32,
+    /// Networks (BSSID) that only the old way of joining worked with.
+    old_only: Vec<[u8; 6]>,
 }
 
 // MMIO and DMA owned by the driver, used under WIFI's lock.
@@ -612,6 +647,8 @@ impl Iwl {
             tx_failed: 0,
             rx_data: 0,
             rx_dropped: 0,
+            agg_rate: 0,
+            old_only: Vec::new(),
         };
         iwl.hw_rev = iwl.r32(CSR_HW_REV);
         if iwl.hw_rev == 0xFFFF_FFFF {
@@ -873,6 +910,7 @@ impl Iwl {
                 let (slots, buf_size) = match q {
                     CMD_QUEUE => (CMD_SLOTS, CMD_BUF),
                     BSS_QUEUE => (BSS_QUEUE_SLOTS, 4096),
+                    DATA_QUEUE => (TFD_QUEUE_SIZE, 2048),
                     _ => (1, 4096),
                 };
                 self.txq[q] = Some(TxQueue {
@@ -938,13 +976,26 @@ impl Iwl {
     /// A data queue the firmware will schedule (DQA: the driver sets its
     /// pointers, SCD_QUEUE_CFG maps it to a station and FIFO).
     fn enable_txq(&mut self, q: usize, sta_id: u8, tid: u8, fifo: u8) -> Result<(), String> {
+        self.set_txq(q, sta_id, tid, fifo, false, 64, 0).map(|_| ())
+    }
+
+    /// The same, for aggregates of up to `window` frames too, from sequence
+    /// number `start`. The answer is where it really starts.
+    fn set_txq(&mut self, q: usize, sta_id: u8, tid: u8, fifo: u8, aggregate: bool, window: u8, mut start: u16) -> Result<u16, String> {
         let t = self.txq[q].as_mut().ok_or("queue not allocated")?;
-        t.read = 0;
-        t.write = 0;
-        self.w32(HBUS_TARG_WRPTR, (q as u32) << 8);
-        let cmd = [0, sta_id, tid, q as u8, 1, 0, fifo, 64, 0, 0, 0, 0];
+        // The scheduler gets stuck when its pointer moves by a multiple of 64
+        // (Linux: scd_bug).
+        let at = (start & 0xFF) as usize;
+        if at != t.write && at.abs_diff(t.write) % 64 == 0 {
+            start = (start + 1) & 0xFFF;
+        }
+        let at = (start & 0xFF) as usize;
+        (t.read, t.write) = (at, at);
+        self.w32(HBUS_TARG_WRPTR, (q as u32) << 8 | at as u32);
+        let ssn = start.to_le_bytes();
+        let cmd = [0, sta_id, tid, q as u8, 1, aggregate as u8, fifo, window, ssn[0], ssn[1], 0, 0];
         self.send_cmd(SCD_QUEUE_CFG, 0, &cmd)?;
-        Ok(())
+        Ok(start)
     }
 
     // ---- firmware load -----------------------------------------------------------
@@ -1199,14 +1250,9 @@ impl Iwl {
                 if let Some(t) = self.txq[BSS_QUEUE].as_mut() {
                     t.read = ((p.seq & 0xFF) as usize + 1) % TFD_QUEUE_SIZE;
                 }
-                let st = if p.data.len() >= 38 { le16(&p.data, 36) & 0xFF } else { 0 };
-                if st == 1 || st == 2 {
-                    self.tx_ok += 1;
-                    if let Some(l) = self.link.as_mut() { l.tx_fail_run = 0; }
-                } else {
-                    self.tx_failed += 1;
-                    if let Some(l) = self.link.as_mut() { l.tx_fail_run += 1; l.last_tx_status = st; }
-                }
+                self.sent_alone(&p.data);
+            } else if p.group <= 1 {
+                self.data_sent(p);
             }
         }
         // Replies free their command slot.
@@ -1264,6 +1310,7 @@ impl Iwl {
         match p.cmd {
             REPLY_RX_PHY_CMD => self.last_phy = p.data,
             REPLY_RX_MPDU_CMD => self.rx_mpdu(&p.data),
+            TX_CMD | BA_NOTIF => {} // rx_poll has seen to them
             CALIB_RES_NOTIF_PHY_DB if p.data.len() >= 4 => {
                 let ty = le16(&p.data, 0);
                 let len = le16(&p.data, 2) as usize;
@@ -1533,7 +1580,7 @@ impl Iwl {
             let ch = if has('H') { 36 } else { 1 };
             for id in 0..3 {
                 self.step("PHYCTX");
-                self.phy_context(id, 1, ch)?;
+                self.phy_context(id, 1, ch, None)?;
             }
             self.phy_added = true;
         }
@@ -1748,8 +1795,9 @@ impl Iwl {
         Ok(())
     }
 
-    /// PHY context `id` (a radio channel configuration) on `channel`, 20 MHz.
-    fn phy_context(&mut self, id: u32, action: u32, channel: u8) -> Result<(), String> {
+    /// PHY context `id` (a radio channel configuration) on `channel`: 20 MHz,
+    /// or as `plan` says.
+    fn phy_context(&mut self, id: u32, action: u32, channel: u8, plan: Option<&ht::Plan>) -> Result<(), String> {
         // 36 bytes (PHY_CONTEXT_CMD_API_VER_1): header, apply time, TX
         // param color, channel info v1, TX/RX chains, acquisition, DSP flags.
         let mut c = [0u8; 36];
@@ -1757,8 +1805,12 @@ impl Iwl {
         c[4..8].copy_from_slice(&action.to_le_bytes());
         c[16] = if channel <= 14 { 1 } else { 0 }; // band: 2.4 / 5 GHz
         c[17] = channel;
-        c[18] = 0; // 20 MHz
-        c[19] = 0;
+        if let Some(p) = plan.filter(|p| p.width > 20) {
+            c[18] = if p.width == 80 { 2 } else { 1 };
+            // Where our 20 MHz are from the middle: 10 or 30 MHz (0, 1), and
+            // below or above it (4).
+            c[19] = ((p.primary.abs_diff(p.center) - 10) / 20) as u8 | if p.primary > p.center { 4 } else { 0 };
+        }
         c[20..24].copy_from_slice(&(self.valid_tx_ant as u32).to_le_bytes());
         let rx = self.valid_rx_ant as u32;
         // Idle/active chain counts 2/2 (Linux's diversity); WIFI UP R: 1/1 as iwm.
@@ -1789,11 +1841,14 @@ impl Iwl {
         put(12, 0); // TSF id
         put(32, 0xF); // CCK basic rates 1, 2, 5.5, 11
         put(36, 0x15); // OFDM basic rates 6, 12, 24
-        put(40, 0); // protection
+        let link = self.link.as_ref().filter(|_| bssid.is_some());
+        let plan = link.and_then(|l| l.plan.as_ref());
+        let protect = link.zip(plan).is_some_and(|(l, p)| l.bss.newer.protect(p));
+        put(40, if protect { 1 << 23 | 1 << 24 } else { 0 }); // protection
         put(44, 1 << 5); // short preamble
         put(48, 1 << 4); // short slot
         put(52, 1 << 2 | if assoc { 0 } else { 1 << 6 }); // accept group; beacons until associated
-        put(56, 1); // QoS: update EDCA
+        put(56, 1 | if plan.is_some() { 2 } else { 0 }); // QoS: update EDCA; 802.11n
         // EDCA per firmware AC (BK, BE, VI, VO): cw_min, cw_max, aifsn, fifo, txop.
         let ac: [(u16, u16, u8, u8, u16); 4] = [(15, 1023, 7, 0, 0), (15, 1023, 3, 1, 0), (7, 15, 2, 2, 94), (3, 7, 2, 3, 47)];
         for (i, (cmin, cmax, aifs, fifo, txop)) in ac.iter().enumerate() {
@@ -1925,7 +1980,7 @@ impl Iwl {
             return;
         }
         let len = le16(d, 0) as usize;
-        if d.len() < 4 + len + 4 || len < 24 {
+        if d.len() < 4 + len + 4 || len < 20 {
             return;
         }
         let frame = &d[4..4 + len];
@@ -1936,11 +1991,18 @@ impl Iwl {
         self.rx_frames += 1;
         let fc = le16(frame, 0);
         let (ty, sub) = (fc >> 2 & 3, fc >> 4 & 0xF);
+        if ty == 1 && sub == 8 && frame[4..10] == self.mac {
+            // A block acknowledgement request: what comes before is given up on.
+            self.reorder((le16(frame, 16) >> 12 & 7) as usize, |r, now, out| r.skip_to(le16(frame, 18) >> 4, now, out));
+        }
+        if len < 24 {
+            return;
+        }
         if ty == 0 && (sub == 8 || sub == 5) && len >= 36 {
             let signal = self.signal();
             let phy_ch = if self.last_phy.len() >= 24 { le16(&self.last_phy, 22) as u8 } else { 0 };
             self.add_bss(frame, signal, phy_ch);
-        } else if ty == 0 && frame[4..10] == self.mac && matches!(sub, 1 | 3 | 10 | 11 | 12) {
+        } else if ty == 0 && frame[4..10] == self.mac && matches!(sub, 1 | 3 | 10 | 11 | 12 | 13) {
             if sub == 10 || sub == 12 {
                 self.lost_link(frame);
             } else if self.mgmt_rx.len() < 16 {
@@ -1980,7 +2042,7 @@ impl Iwl {
         if let Some(l) = &self.link {
             v.push(format!("  network '{}' {} ch {}, {}, {}", l.bss.ssid_text(), mac_text(&l.bss.bssid), l.bss.channel,
                 if l.wpa { "WPA2" } else { "open" }, if l.authorized { "link UP" } else if l.associated { "associated, keys pending" } else { "joining" }));
-            v.push(format!("  rate {} Mb/s; TX ok {} failed {}; RX {} dropped {}", l.rate_500k as f32 / 2.0,
+            v.push(format!("  {}, {}; TX ok {} failed {}; RX {} dropped {}", l.mode(), l.speed(),
                 self.tx_ok, self.tx_failed, self.rx_data, self.rx_dropped));
         }
         v
@@ -1997,11 +2059,30 @@ pub struct Link {
     /// Data may flow: open network associated, or WPA2 keys installed.
     pub authorized: bool,
     pub wpa: bool,
-    /// Data rate (rate_n_flags), from the AP's rates and the signal.
-    pub rate: u32,
-    rate_500k: u8,
-    pub tx_fail_run: u32,
-    pub last_tx_status: u16,
+    /// The data rates, and the one in use.
+    rates: Rates,
+    /// 802.11n or ac; None: joined the old way.
+    plan: Option<ht::Plan>,
+    /// With the short pause between symbols (802.11n and ac).
+    short_gi: bool,
+    /// The next sequence numbers of data, and of what goes ahead of it (keys).
+    data_seq: u16,
+    key_seq: u16,
+    tx_blocks: Blocks,
+    /// The number of the last request to aggregate.
+    token: u8,
+    /// The most frames the access point takes in one.
+    tx_window: u16,
+    /// A lost frame's number: the access point is told not to wait for it.
+    gave_up: Option<u16>,
+    /// What the access point sends in aggregates, by traffic class.
+    rx_blocks: [Option<Reorder<(Vec<u8>, u32)>>; 8],
+    /// When the card last took data from its queue, or the queue was empty.
+    moved_ms: u64,
+    /// Data sent and received since the keys were in, and when that was.
+    sent: u64,
+    heard: u64,
+    open_ms: u64,
     pmk: [u8; 32],
     ptk: Option<crate::drivers::net::wpa::Ptk>,
     anonce: [u8; 32],
@@ -2011,8 +2092,60 @@ pub struct Link {
     rsn_ie: Vec<u8>,
     tx_pn: u64,
     gtk_id: u8,
-    last_rx_seq: u16,
+    /// By traffic class; the last: frames without one.
+    last_rx_seq: [u16; 9],
     pub since_ms: u64,
+}
+
+/// Aggregates to the access point.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Blocks {
+    /// Not agreed on; asked for (again) at this time.
+    Off(u64),
+    /// Data waits: to be asked for once the queue is empty, as the first
+    /// number of the first aggregate is part of the question.
+    Drain,
+    /// Asked for, until then, this many times.
+    Asked(u64, u8),
+    On,
+}
+
+impl Link {
+    fn mode(&self) -> String {
+        ht::name(self.plan.as_ref())
+    }
+
+    fn speed(&self) -> String {
+        let r = self.rates.current();
+        format!("{}.{} Mb/s{}", r.kbps / 1000, r.kbps / 100 % 10, if self.tx_blocks == Blocks::On { " in blocks" } else { "" })
+    }
+
+    fn holding(&self) -> bool {
+        matches!(self.tx_blocks, Blocks::Drain | Blocks::Asked(..))
+    }
+
+    /// Data may flow from now on.
+    fn open(&mut self, now: u64) {
+        self.authorized = true;
+        (self.open_ms, self.moved_ms) = (now, now);
+        if self.plan.is_some() {
+            self.tx_blocks = Blocks::Drain;
+        }
+    }
+}
+
+/// How a frame is sent.
+struct How {
+    /// None: the rates in the station's table.
+    rate: Option<u32>,
+    tid: u8,
+    pm_timeout: u16,
+    /// CCMP with this key (the frame already has its CCMP header).
+    key: Option<[u8; 16]>,
+    /// The frame has its sequence number; else the firmware gives it one.
+    numbered: bool,
+    /// A block acknowledgement request.
+    bar: bool,
 }
 
 /// Words of a command line, "double quotes" keeping spaces in one word.
@@ -2074,54 +2207,181 @@ impl Iwl {
         self.rate_n_flags(if channel <= 14 { 2 } else { 12 })
     }
 
-    /// A data rate from what the AP supports and how loud it is.
-    fn pick_rate(bss: &Bss) -> u8 {
-        let want = match bss.signal {
-            s if s >= -62 => 108,
-            s if s >= -68 => 72,
-            s if s >= -74 => 48,
-            s if s >= -80 => 24,
-            s if s >= -85 => 12,
-            _ => 2,
-        };
+    /// The old data rates that the AP supports.
+    fn old_rates(bss: &Bss) -> Vec<u8> {
         let mut rates: Vec<u8> = bss.rates.iter().map(|r| r & 0x7F).filter(|&r| plcp(r).is_some()).collect();
         if rates.is_empty() {
             rates = if bss.channel <= 14 { vec![2, 4, 11, 22] } else { vec![12, 24, 48] };
         }
         rates.sort();
-        rates.iter().rev().find(|&&r| r <= want).copied().unwrap_or(rates[0])
+        rates
     }
 
-    /// Step the data rate down after repeated losses (and keep a floor).
-    fn adapt_rate(&mut self) {
-        let Some(l) = self.link.as_ref() else { return };
-        if l.tx_fail_run < 4 {
+    /// The data rates to choose from, starting with one likely to get through
+    /// at this signal.
+    fn data_rates(bss: &Bss, newer: Option<Vec<Rate>>, now: u64) -> Rates {
+        let start = match bss.signal {
+            s if s >= -62 => 200_000,
+            s if s >= -68 => 100_000,
+            s if s >= -74 => 40_000,
+            s if s >= -80 => 15_000,
+            s if s >= -85 => 6_000,
+            _ => 1_000,
+        };
+        match newer {
+            Some(list) => Rates::new(list, start, now),
+            None => Rates::new(rates::old(&Self::old_rates(bss)), start, now),
+        }
+    }
+
+    /// `r` as the firmware writes it.
+    fn rate_bits(&self, r: Rate) -> u32 {
+        let l = self.link.as_ref();
+        let ant = if r.streams() == 2 { 3 } else { self.first_tx_ant() as u32 } << 14;
+        let width = match l.and_then(|l| l.plan.as_ref()).map_or(20, |p| p.width) { 80 => 2, 40 => 1, _ => 0 } << 11;
+        // Each is announced (RTS): a collision then costs that, not the block.
+        let newer = ant | width | 1 << 30 | if l.is_some_and(|l| l.short_gi) { 1 << 13 } else { 0 };
+        match r.kind {
+            Kind::Old(r) => self.rate_n_flags(r),
+            Kind::Ht(m) => newer | 1 << 8 | m as u32,
+            Kind::Vht(m, streams) => newer | 1 << 26 | (streams as u32 - 1) << 4 | m as u32,
+        }
+    }
+
+    /// Give the firmware the rate in use and those to fall back to, 16 tries
+    /// in all.
+    fn send_rates(&mut self) -> Result<(), String> {
+        let Some(l) = self.link.as_ref().filter(|l| l.plan.is_some()) else { return Ok(()) };
+        let cur = l.rates.current();
+        let mut table = vec![cur, cur];
+        for r in l.rates.below(cur).filter(|r| r.streams() == cur.streams()).take(2) {
+            table.extend([r, r]);
+        }
+        let mut last = table[table.len() - 1];
+        if cur.streams() == 2 {
+            table.extend(l.rates.below(last).filter(|r| r.streams() == 1).take(3));
+            last = table[table.len() - 1];
+        }
+        let two = table.iter().take_while(|r| r.streams() == 2).count();
+        let old = rates::old(&Self::old_rates(&l.bss));
+        table.extend(old.iter().rev().filter(|r| r.kbps < last.kbps && r.kbps >= 6_000 && r.kbps != 11_000));
+        let lowest = if l.bss.channel <= 14 { old[0] } else { Rate { kind: Kind::Old(12), kbps: 6_000 } };
+        table.resize(16, lowest);
+
+        let mut c = [0u8; 88];
+        c[0] = AP_STA_ID;
+        c[5] = two as u8;
+        c[6] = self.first_tx_ant();
+        c[7] = 3;
+        c[12..14].copy_from_slice(&4000u16.to_le_bytes()); // an aggregate's longest time (us)
+        c[14] = 3; // tries before a frame goes alone
+        c[15] = l.tx_window.min(63) as u8;
+        for (i, r) in table.iter().enumerate() {
+            c[20 + i * 4..24 + i * 4].copy_from_slice(&self.rate_bits(*r).to_le_bytes());
+        }
+        if self.fw.as_ref().is_some_and(|f| f.has_api(18)) {
+            c[84..88].copy_from_slice(&(1u32 << 31).to_le_bytes()); // neither STBC nor beamforming
+        }
+        self.send_cmd(LQ_CMD, 0, &c).map(|_| ())
+    }
+
+    /// Is this rate (as the firmware writes it) the one in use?
+    fn in_use(&self, bits: u32) -> Option<Rate> {
+        let r = self.link.as_ref()?.rates.current();
+        let same = 0xFF | 1 << 8 | 1 << 9 | 3 << 11 | 1 << 13 | 1 << 26;
+        ((bits ^ self.rate_bits(r)) & same == 0).then_some(r)
+    }
+
+    /// TX_CMD's answer for one frame. True if the frame arrived.
+    fn sent_alone(&mut self, d: &[u8]) -> bool {
+        let st = if d.len() >= 38 { le16(d, 36) & 0xFF } else { 0 };
+        let ok = st == 1 || st == 2;
+        if ok { self.tx_ok += 1 } else { self.tx_failed += 1 }
+        if d.len() >= 38 {
+            if let Some(r) = self.in_use(le32(d, 4)) {
+                let l = self.link.as_mut().unwrap();
+                // In the station's table the rate has two tries.
+                let tries = d[3] as u32 + 1;
+                let at_rate = if l.plan.is_some() { tries.min(2) } else { tries };
+                l.rates.count(r, at_rate, (ok && at_rate == tries) as u32);
+            }
+        }
+        ok
+    }
+
+    /// What the card says of the data queue: TX_CMD's answers and BA_NOTIF.
+    fn data_sent(&mut self, p: &Packet) {
+        let d = &p.data;
+        let now = crate::arch::time::now_ms();
+        if p.cmd == TX_CMD && p.seq & 0x8000 == 0 && (p.seq >> 8) as usize & 0x1F == DATA_QUEUE && d.len() >= 38 {
+            if d[0] > 1 {
+                // An aggregate on its way: BA_NOTIF says what came of it.
+                self.agg_rate = le32(d, 4);
+                return;
+            }
+            let at = (p.seq & 0xFF) as usize;
+            let ok = self.sent_alone(d);
+            if let (false, Some(l), Some(t)) = (ok, self.link.as_mut(), self.txq[DATA_QUEUE].as_ref()) {
+                // A frame's place in the ring goes with its number.
+                let back = (t.write + TFD_QUEUE_SIZE - at) % TFD_QUEUE_SIZE;
+                if l.tx_blocks == Blocks::On && back <= t.used() {
+                    l.gave_up = Some(l.data_seq.wrapping_sub(back as u16) & 0xFFF);
+                }
+            }
+            let upto = if d.len() >= 44 { le32(d, 40) as usize & 0xFF } else { (at + 1) % TFD_QUEUE_SIZE };
+            self.reclaim(upto, now);
+        } else if p.cmd == BA_NOTIF && d.len() >= 26 && le16(d, 20) as usize == DATA_QUEUE {
+            let (sent, arrived) = (d[24] as u32, d[25] as u32);
+            if let Some(r) = self.in_use(self.agg_rate) {
+                self.link.as_mut().unwrap().rates.count(r, sent, arrived);
+            }
+            self.tx_ok += arrived as u64;
+            self.reclaim((le16(d, 22) & 0xFF) as usize, now);
+        }
+    }
+
+    /// The card is done with the data queue's frames before place `upto`.
+    fn reclaim(&mut self, upto: usize, now: u64) {
+        let Some(t) = self.txq[DATA_QUEUE].as_mut() else { return };
+        let n = (upto + TFD_QUEUE_SIZE - t.read) % TFD_QUEUE_SIZE;
+        if n == 0 || n > t.used() {
             return;
         }
-        let mut rates: Vec<u8> = l.bss.rates.iter().map(|r| r & 0x7F).filter(|&r| plcp(r).is_some()).collect();
-        rates.sort();
-        let cur = l.rate_500k;
-        if let Some(&lower) = rates.iter().rev().find(|&&r| r < cur) {
-            let rnf = self.rate_n_flags(lower);
-            let l = self.link.as_mut().unwrap();
-            wlog!("TX: {} losses in a row (status {:#x}); rate {} -> {} Mb/s", l.tx_fail_run, l.last_tx_status,
-                cur as f32 / 2.0, lower as f32 / 2.0);
-            l.rate_500k = lower;
-            l.rate = rnf;
-            l.tx_fail_run = 0;
+        for _ in 0..n {
+            byte_count(&self.bc_tbls, DATA_QUEUE, t.read, 1);
+            t.read = (t.read + 1) % TFD_QUEUE_SIZE;
         }
+        if let Some(l) = self.link.as_mut() {
+            l.moved_ms = now;
+        }
+    }
+
+    /// Can the queue that data goes on take a frame now? No more are with the
+    /// card than leave it in about 25 ms: the rest waits in the network code,
+    /// where the connections take turns.
+    pub fn room(&self) -> bool {
+        let Some(l) = self.link.as_ref().filter(|l| l.authorized && self.running) else { return true };
+        let used = |q: usize| self.txq[q].as_ref().map_or(0, |t| t.used());
+        if l.plan.is_none() {
+            return used(BSS_QUEUE) < BSS_QUEUE_SLOTS - 6; // some for the keys
+        }
+        let most = (l.rates.current().kbps as usize / 800).clamp(32, DATA_MOST);
+        !l.holding() && used(DATA_QUEUE) < most
     }
 
     /// Queue an 802.11 frame on the AP's queue. `key`: CCMP with this TK
     /// (the frame already has its CCMP header).
     fn tx_frame(&mut self, frame: &[u8], hdr_len: usize, rate: u32, tid: u8, pm_timeout: u16, key: Option<[u8; 16]>) -> Result<(), String> {
-        let t = self.txq[BSS_QUEUE].as_mut().ok_or("no AP queue")?;
-        let used = (t.write + TFD_QUEUE_SIZE - t.read) % TFD_QUEUE_SIZE;
-        if used >= BSS_QUEUE_SLOTS - 1 {
+        self.tx_on(BSS_QUEUE, frame, hdr_len, &How { rate: Some(rate), tid, pm_timeout, key, numbered: false, bar: false })
+    }
+
+    fn tx_on(&mut self, q: usize, frame: &[u8], hdr_len: usize, how: &How) -> Result<(), String> {
+        let t = self.txq[q].as_mut().ok_or("no AP queue")?;
+        if t.used() >= (t.slots - 1).min(DATA_MOST) {
             return Err(String::from("TX queue full"));
         }
         let idx = t.write;
-        let slot = idx % BSS_QUEUE_SLOTS;
+        let slot = idx % t.slots;
         let buf = t.bufs.at(slot * t.buf_size);
         let buf_phys = t.bufs.phys + (slot * t.buf_size) as u64;
         let padded = (hdr_len + 3) & !3;
@@ -2130,7 +2390,16 @@ impl Iwl {
             return Err(String::from("frame too big"));
         }
         let unicast = frame[4] & 1 == 0;
-        let mut flags: u32 = 1 << 13; // the firmware numbers the frames (SEQ_CTL)
+        let mut flags: u32 = 0;
+        if !how.numbered && !how.bar {
+            flags |= 1 << 13; // the firmware numbers the frames (SEQ_CTL)
+        }
+        if how.bar {
+            flags |= 1 << 6;
+        }
+        if how.rate.is_none() {
+            flags |= 1 << 4; // STA_RATE
+        }
         if unicast {
             flags |= 1 << 3; // ACK
         }
@@ -2139,10 +2408,16 @@ impl Iwl {
         }
         let mut c = [0u8; 56];
         c[0..2].copy_from_slice(&(frame.len() as u16).to_le_bytes());
+        if q == DATA_QUEUE {
+            // The header's length in words, CCMP's too, and that it's padded.
+            let words = (hdr_len + if how.key.is_some() { 8 } else { 0 }) / 2;
+            let assist = (words << 8 | if padded != hdr_len { 1 << 13 } else { 0 }) as u16;
+            c[2..4].copy_from_slice(&assist.to_le_bytes());
+        }
         c[4..8].copy_from_slice(&flags.to_le_bytes());
-        c[12..16].copy_from_slice(&rate.to_le_bytes());
+        c[12..16].copy_from_slice(&how.rate.unwrap_or(0).to_le_bytes());
         c[16] = AP_STA_ID;
-        if let Some(k) = key {
+        if let Some(k) = how.key {
             c[17] = 2; // TX_CMD_SEC_CCM
             c[20..36].copy_from_slice(&k);
         }
@@ -2151,10 +2426,10 @@ impl Iwl {
         c[44..48].copy_from_slice(&(scratch as u32).to_le_bytes());
         c[48] = (scratch >> 32) as u8;
         c[49] = 60; // RTS retries
-        c[50] = 15; // data retries
-        c[51] = tid;
-        c[52..54].copy_from_slice(&pm_timeout.to_le_bytes());
-        let seq = ((BSS_QUEUE as u16) << 8) | idx as u16;
+        c[50] = if how.bar { 60 } else { 15 }; // data retries
+        c[51] = how.tid;
+        c[52..54].copy_from_slice(&how.pm_timeout.to_le_bytes());
+        let seq = ((q as u16) << 8) | idx as u16;
         unsafe {
             let h = [TX_CMD, 0, seq as u8, (seq >> 8) as u8];
             core::ptr::copy_nonoverlapping(h.as_ptr(), buf, 4);
@@ -2171,19 +2446,11 @@ impl Iwl {
         }
         write_tfd(tfd, &tbs);
         // Byte count for the scheduler: frame + CRC + delimiter (+ MIC).
-        let bc = (frame.len() + 8 + if key.is_some() { 8 } else { 0 }) as u16 | (AP_STA_ID as u16) << 12;
-        let tbl = self.bc_tbls.at(BSS_QUEUE * BC_TABLE_BYTES);
-        unsafe {
-            (tbl.add(idx * 2) as *mut u16).write_volatile(bc);
-            if idx < 64 {
-                (tbl.add((TFD_QUEUE_SIZE + idx) * 2) as *mut u16).write_volatile(bc);
-            }
-        }
-        let t = self.txq[BSS_QUEUE].as_mut().unwrap();
+        byte_count(&self.bc_tbls, q, idx, (frame.len() + 8 + if how.key.is_some() { 8 } else { 0 }) as u16);
         t.write = (idx + 1) % TFD_QUEUE_SIZE;
         let wr = t.write as u32;
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        self.w32(HBUS_TARG_WRPTR, wr | (BSS_QUEUE as u32) << 8);
+        self.w32(HBUS_TARG_WRPTR, wr | (q as u32) << 8);
         Ok(())
     }
 
@@ -2233,19 +2500,46 @@ impl Iwl {
         }
         let bss = found.ok_or_else(|| format!("no network '{}' found by the scan", String::from_utf8_lossy(ssid)))?;
         let (wpa, pmk, rsn_ie) = security_for(&bss, pass)?;
-        let rate_500k = Self::pick_rate(&bss);
-        let mut snonce = [0u8; 32];
-        crate::security::entropy::fill(&mut snonce);
-        wlog!("joining '{}' {} ch {} {} dBm, {}; data rate {} Mb/s", bss.ssid_text(), mac_text(&bss.bssid),
-            bss.channel, bss.signal, if wpa { "WPA2-PSK" } else { "open" }, rate_500k as f32 / 2.0);
-        self.link = Some(Link {
-            rate: self.rate_n_flags(rate_500k),
-            rate_500k, bss: bss.clone(), aid: 0, associated: false, authorized: false, wpa,
-            tx_fail_run: 0, last_tx_status: 0, pmk, ptk: None, anonce: [0; 32], snonce,
-            replay: None, rsn_ie, tx_pn: 1, gtk_id: 0, last_rx_seq: 0xFFFF, since_ms: crate::arch::time::now_ms(),
-        });
-        self.state = format!("joining {}", bss.ssid_text());
-        let r = self.join(&bss);
+        let wanted = ht::plan(&bss.newer, bss.channel, &self.ours());
+        let mut plan = wanted.filter(|_| !self.old_only.contains(&bss.bssid));
+        let r = loop {
+            let mut snonce = [0u8; 32];
+            crate::security::entropy::fill(&mut snonce);
+            wlog!("joining '{}' {} ch {} {} dBm, {}, as {}", bss.ssid_text(), mac_text(&bss.bssid),
+                bss.channel, bss.signal, if wpa { "WPA2-PSK" } else { "open" }, ht::name(plan.as_ref()));
+            let now = crate::arch::time::now_ms();
+            self.eapol_rx.clear();
+            self.link = Some(Link {
+                rates: Self::data_rates(&bss, None, now), plan, short_gi: false,
+                data_seq: 0, key_seq: 0, tx_blocks: Blocks::Off(u64::MAX), token: 0, tx_window: 64, gave_up: None,
+                rx_blocks: Default::default(), moved_ms: now, sent: 0, heard: 0, open_ms: now,
+                bss: bss.clone(), aid: 0, associated: false, authorized: false, wpa,
+                pmk, ptk: None, anonce: [0; 32], snonce,
+                replay: None, rsn_ie: rsn_ie.clone(), tx_pn: 1, gtk_id: 0, last_rx_seq: [0xFFFF; 9], since_ms: now,
+            });
+            self.state = format!("joining {}", bss.ssid_text());
+            let r = self.join(&bss);
+            let Err(e) = &r else {
+                if plan.is_none() && wanted.is_some() && !self.old_only.contains(&bss.bssid) {
+                    self.old_only.push(bss.bssid);
+                }
+                break r;
+            };
+            // Once the access point's first key message is answered, frames
+            // pass both ways: what went wrong then isn't the mode, unless the
+            // card's firmware crashed.
+            if plan.is_none() || self.running && self.link.as_ref().is_none_or(|l| l.ptk.is_some()) {
+                break r;
+            }
+            wlog!("join failed: {}; trying the old way", e);
+            if self.running {
+                self.disconnect("joining the old way");
+            } else {
+                self.link = None;
+                self.up()?;
+            }
+            plan = None;
+        };
         match &r {
             Ok(()) => {
                 self.state = format!("connected to {}", bss.ssid_text());
@@ -2259,14 +2553,27 @@ impl Iwl {
         r
     }
 
+    /// What the card can do (Linux: iwl_init_ht_hw_capab, _vht_hw_capab):
+    /// 802.11ac at 80 MHz, a stream for each antenna, packets received in
+    /// frames of up to 4 KiB. No beamforming: that takes more setting up.
+    fn ours(&self) -> ht::Ours {
+        let streams = (self.valid_rx_ant.count_ones().min(self.valid_tx_ant.count_ones()) as u8).clamp(1, 2);
+        // No power saving by antenna, STBC of one stream received.
+        let ht_cap = ht::HT_WIDTH_40 | 3 << 2 | ht::HT_SGI_20 | ht::HT_SGI_40 | 1 << 8 | 1 << 12;
+        // STBC received, aggregates of up to 1 MiB.
+        let vht_cap = ht::VHT_SGI_80 | 1 << 8 | 7 << 23;
+        ht::Ours { ht_cap, ampdu: (3, 5), streams, vht_cap: Some(vht_cap) }
+    }
+
     fn join(&mut self, bss: &Bss) -> Result<(), String> {
+        let plan = self.link.as_ref().and_then(|l| l.plan);
         // Firmware side: the channel (PHY context), the MAC bound to it, the
         // BSSID, the AP as station 1 with queue 4, time on the channel.
         if !self.mac_added {
             self.add_mac_context()?;
             self.mac_added = true;
         }
-        self.phy_context(PHY_ID, if self.phy_added { 2 } else { 1 }, bss.channel)?;
+        self.phy_context(PHY_ID, if self.phy_added { 2 } else { 1 }, bss.channel, plan.as_ref())?;
         self.phy_added = true;
 
         let mut b = [0u8; 24];
@@ -2285,7 +2592,7 @@ impl Iwl {
         self.send_cmd(MAC_CONTEXT_CMD, 0, &m)?;
 
         self.enable_txq(BSS_QUEUE, AP_STA_ID, 8, TX_FIFO_VO)?;
-        self.add_ap_sta(&bss.bssid, false, 0)?;
+        self.add_ap_sta(&bss.bssid, false, 0, None)?;
 
         // Stay on the channel through authentication and association.
         let mut te = [0u8; 36];
@@ -2327,10 +2634,14 @@ impl Iwl {
         }
         wlog!("authenticated");
 
-        // Association: no QoS, no HT (legacy rates), RSN if WPA2.
+        // Association: RSN if WPA2, 802.11n and ac if planned.
         let mut f = self.mgmt_header(0, &bss.bssid);
         let rsn_ie = self.link.as_ref().map(|l| l.rsn_ie.clone()).unwrap_or_default();
         f.extend_from_slice(&assoc_request(bss, &rsn_ie));
+        let ours = self.ours();
+        if let Some(p) = &plan {
+            f.extend_from_slice(&ht::request(&ours, p));
+        }
         let mut assoc = None;
         for attempt in 1..=3 {
             self.tx_frame(&f, 24, mgmt_rate, 8, 3, None)?;
@@ -2352,10 +2663,42 @@ impl Iwl {
         let aid = le16(&assoc, 28) & 0x3FFF;
         wlog!("associated, AID {}", aid);
 
+        let peer = match &plan {
+            Some(p) => {
+                let peer = ht::peer(&ht::Elements::of(&assoc[30..]), &ours, p).ok_or("the access point left 802.11n out")?;
+                wlog!("the access point: {:?}", peer);
+                if p.vht && peer.vht.is_none() {
+                    return Err(String::from("the access point left 802.11ac out"));
+                }
+                let short_gi = match p.width {
+                    80 => peer.vht.as_ref().is_some_and(|v| v.cap & ht::VHT_SGI_80 != 0),
+                    40 => peer.ht_cap & ht::HT_SGI_40 != 0,
+                    _ => peer.ht_cap & ht::HT_SGI_20 != 0,
+                };
+                let list = rates::newer(&peer, p, short_gi);
+                if list.is_empty() {
+                    return Err(String::from("no 802.11n or ac rate in common with the access point"));
+                }
+                let rates = Self::data_rates(bss, Some(list), crate::arch::time::now_ms());
+                if let Some(l) = self.link.as_mut() {
+                    (l.rates, l.short_gi) = (rates, short_gi);
+                }
+                Some(peer)
+            }
+            None => None,
+        };
+
         // The firmware: associated (no beacons to the host), AID, air time.
         let m = self.mac_context_cmd(2, Some(bss.bssid), true, aid, bss.beacon_int, 1);
         self.send_cmd(MAC_CONTEXT_CMD, 0, &m)?;
-        self.add_ap_sta(&bss.bssid, true, aid)?;
+        if peer.is_some() {
+            let start = self.set_txq(DATA_QUEUE, AP_STA_ID, 0, TX_FIFO_BE, true, 64, 0)?;
+            if let Some(l) = self.link.as_mut() {
+                l.data_seq = start;
+            }
+        }
+        self.add_ap_sta(&bss.bssid, true, aid, plan.as_ref().zip(peer.as_ref()))?;
+        self.send_rates()?;
         let mut q = [0u8; 48];
         q[0..4].copy_from_slice(&PHY_ID.to_le_bytes()); // binding id = PHY id
         q[4..8].copy_from_slice(&128u32.to_le_bytes());
@@ -2372,7 +2715,7 @@ impl Iwl {
         let wpa = self.link.as_ref().is_some_and(|l| l.wpa);
         if !wpa {
             if let Some(l) = self.link.as_mut() {
-                l.authorized = true;
+                l.open(crate::arch::time::now_ms());
             }
             return Ok(());
         }
@@ -2403,18 +2746,202 @@ impl Iwl {
         }
     }
 
-    fn add_ap_sta(&mut self, bssid: &[u8; 6], modify: bool, aid: u16) -> Result<(), String> {
+    fn add_ap_sta(&mut self, bssid: &[u8; 6], modify: bool, aid: u16, newer: Option<(&ht::Plan, &ht::Peer)>) -> Result<(), String> {
         let mut c = [0u8; 44];
         c[0] = modify as u8;
         c[2..4].copy_from_slice(&0xFFFFu16.to_le_bytes()); // no aggregation
         c[4..8].copy_from_slice(&MAC_ID.to_le_bytes());
         c[8..14].copy_from_slice(bssid);
         c[16] = AP_STA_ID;
-        let msk: u32 = 3 << 26 | 3 << 28 | 1 << 17;
+        let mut msk: u32 = 3 << 26 | 3 << 28 | 1 << 17;
+        let mut queues = 1u32 << BSS_QUEUE;
+        if let Some((p, peer)) = newer {
+            // Width, two streams, and the longest aggregates and the spacing
+            // in them that the access point takes.
+            let longest = peer.vht.as_ref().map_or(peer.ampdu.0 as u32, |v| v.cap >> 23 & 7);
+            let flags = match p.width { 80 => 2, 40 => 1, _ => 0 } << 26 | ((peer.streams > 1) as u32) << 28
+                | longest << 19 | (peer.ampdu.1 as u32) << 23;
+            c[20..24].copy_from_slice(&flags.to_le_bytes());
+            msk |= 0xF << 19 | 7 << 23;
+            queues |= 1 << DATA_QUEUE;
+            c[17] = 1 << 7; // the queues have changed
+        }
         c[24..28].copy_from_slice(&msk.to_le_bytes());
         c[36..38].copy_from_slice(&aid.to_le_bytes());
-        c[40..44].copy_from_slice(&(1u32 << BSS_QUEUE).to_le_bytes());
+        c[40..44].copy_from_slice(&queues.to_le_bytes());
         self.send_cmd_status(ADD_STA, &c, 1)
+    }
+
+    /// A change to the access point's station: `what` (STA_MODIFY_...).
+    fn modify_sta(&mut self, what: u8, fill: impl FnOnce(&mut [u8; 44])) -> Result<(), String> {
+        let mut c = [0u8; 44];
+        c[0] = 1;
+        c[4..8].copy_from_slice(&MAC_ID.to_le_bytes());
+        c[16] = AP_STA_ID;
+        c[17] = what;
+        fill(&mut c);
+        self.send_cmd_status(ADD_STA, &c, 1)
+    }
+
+    // ---- aggregates (block acknowledgement) ---------------------------------------
+
+    /// May the scheduler send data in aggregates?
+    fn tx_aggregates(&mut self, on: bool) -> Result<(), String> {
+        self.modify_sta(1 << 7 | 1 << 1, |c| {
+            c[2..4].copy_from_slice(&(if on { 0xFFFEu16 } else { 0xFFFF }).to_le_bytes());
+            c[40..44].copy_from_slice(&(1u32 << BSS_QUEUE | 1 << DATA_QUEUE).to_le_bytes());
+        })
+    }
+
+    fn send_action(&mut self, body: &[u8]) -> Result<(), String> {
+        let bss = &self.link.as_ref().ok_or("no link")?.bss;
+        let (bssid, rate) = (bss.bssid, self.mgmt_rate(bss.channel));
+        let mut f = self.mgmt_header(13, &bssid);
+        f.extend_from_slice(body);
+        self.tx_frame(&f, 24, rate, 8, 0, None)
+    }
+
+    /// Get the access point to take aggregates (service calls this).
+    fn agree(&mut self, now: u64) -> Result<(), String> {
+        let empty = self.txq[DATA_QUEUE].as_ref().is_none_or(|t| t.used() == 0);
+        let Some(l) = self.link.as_mut().filter(|l| l.authorized && l.plan.is_some()) else { return Ok(()) };
+        let tries = match l.tx_blocks {
+            Blocks::Off(at) if now >= at => {
+                l.tx_blocks = Blocks::Drain;
+                return Ok(());
+            }
+            Blocks::Drain if empty => 0,
+            Blocks::Asked(until, 3) if now >= until => {
+                wlog!("the access point didn't answer about aggregates");
+                l.tx_blocks = Blocks::Off(now + 60_000);
+                return Ok(());
+            }
+            Blocks::Asked(until, n) if now >= until => n,
+            _ => return Ok(()),
+        };
+        l.token = l.token.wrapping_add(1);
+        l.tx_blocks = Blocks::Asked(now + 100, tries + 1);
+        let (token, start) = (l.token, (l.data_seq << 4).to_le_bytes());
+        // Class 0, acknowledged at once, 64 frames; no time limit.
+        let what = (1u16 << 1 | 64 << 6).to_le_bytes();
+        self.send_action(&[3, 0, token, what[0], what[1], 0, 0, start[0], start[1]])
+    }
+
+    /// An action frame: the ones about aggregates.
+    fn action(&mut self, f: &[u8]) -> Result<(), String> {
+        let now = crate::arch::time::now_ms();
+        let Some(l) = self.link.as_mut().filter(|l| l.associated && l.plan.is_some()) else { return Ok(()) };
+        if f.len() < 30 || f[10..16] != l.bss.bssid || f[24] != 3 {
+            return Ok(());
+        }
+        match f[25] {
+            // It wants to send some.
+            0 if f.len() >= 33 => {
+                let (token, what, limit, start) = (f[26], le16(f, 27), le16(f, 29), le16(f, 31) >> 4);
+                let tid = what >> 2 & 0xF;
+                let size = match what >> 6 { 0 => 64, n => n.min(64) };
+                let mut status = 37u16; // declined
+                if tid < 8 && what & 2 != 0 {
+                    if self.link.as_ref().is_some_and(|l| l.rx_blocks[tid as usize].is_some()) {
+                        self.end_rx_blocks(tid as u8)?;
+                    }
+                    let r = self.modify_sta(1 << 3, |c| {
+                        c[28] = tid as u8;
+                        c[30..32].copy_from_slice(&start.to_le_bytes());
+                    });
+                    match r {
+                        Ok(()) => {
+                            status = 0;
+                            if let Some(l) = self.link.as_mut() {
+                                l.rx_blocks[tid as usize] = Some(Reorder::new(start, size));
+                            }
+                            wlog!("class {} arrives in aggregates of up to {}, from {}", tid, size, start);
+                        }
+                        Err(e) => wlog!("no aggregates for class {}: {}", tid, e),
+                    }
+                }
+                let (st, limit) = (status.to_le_bytes(), limit.to_le_bytes());
+                let what = (what & 1 | 2 | tid << 2 | size << 6).to_le_bytes();
+                self.send_action(&[3, 1, token, st[0], st[1], what[0], what[1], limit[0], limit[1]])
+            }
+            // It answers.
+            1 if f.len() >= 33 => {
+                let (token, status, what) = (f[26], le16(f, 27), le16(f, 29));
+                if token != l.token || !matches!(l.tx_blocks, Blocks::Asked(..)) {
+                    return Ok(());
+                }
+                let window = match what >> 6 { 0 => 64, n => n.min(64) };
+                if status != 0 || window < 2 {
+                    wlog!("the access point takes no aggregates (status {})", status);
+                    l.tx_blocks = Blocks::Off(now + 60_000);
+                    return Ok(());
+                }
+                l.tx_window = window;
+                let start = l.data_seq;
+                if window < 64 {
+                    // Nothing is in the queue, and its place stays.
+                    self.set_txq(DATA_QUEUE, AP_STA_ID, 0, TX_FIFO_BE, true, window as u8, start)?;
+                }
+                self.tx_aggregates(true)?;
+                self.send_rates()?;
+                if let Some(l) = self.link.as_mut() {
+                    (l.tx_blocks, l.moved_ms) = (Blocks::On, now);
+                }
+                wlog!("data goes in aggregates of up to {}, from {}", window, start);
+                Ok(())
+            }
+            // It ends one: its own (bit 11), or ours.
+            2 => {
+                let what = le16(f, 26);
+                let tid = (what >> 12) as u8;
+                if what & 1 << 11 != 0 {
+                    return if tid < 8 { self.end_rx_blocks(tid) } else { Ok(()) };
+                }
+                if tid == 0 && l.tx_blocks == Blocks::On {
+                    wlog!("the access point ends aggregates (reason {})", le16(f, 28));
+                    l.tx_blocks = Blocks::Off(now + 5000);
+                    self.tx_aggregates(false)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn end_rx_blocks(&mut self, tid: u8) -> Result<(), String> {
+        self.reorder(tid as usize, |r, _, out| r.rest(out));
+        if self.link.as_mut().and_then(|l| l.rx_blocks[tid as usize].take()).is_none() {
+            return Ok(());
+        }
+        self.modify_sta(1 << 4, |c| c[29] = tid)
+    }
+
+    /// Do `f` with a class's frames that wait for their turn, and take in
+    /// those whose turn it is.
+    fn reorder(&mut self, tid: usize, f: impl FnOnce(&mut Reorder<(Vec<u8>, u32)>, u64, &mut Vec<(Vec<u8>, u32)>)) {
+        let mut out = Vec::new();
+        if let Some(r) = self.link.as_mut().and_then(|l| l.rx_blocks[tid].as_mut()) {
+            f(r, crate::arch::time::now_ms(), &mut out);
+        }
+        for (frame, status) in out {
+            self.take_data(&frame, status);
+        }
+    }
+
+    /// The network doesn't work in the newer modes: join it the old way (on
+    /// wifi.rs's thread, if it is one the PC joins by itself).
+    fn go_old(&mut self, why: &str) {
+        let Some(bssid) = self.link.as_ref().map(|l| l.bss.bssid) else { return };
+        wlog!("{}: joining the old way", why);
+        if !self.old_only.contains(&bssid) {
+            self.old_only.push(bssid);
+        }
+        if self.running {
+            self.disconnect(why);
+        } else {
+            self.link = None;
+        }
+        super::wifi::rejoin();
     }
 
     /// An EAPOL-Key frame from the AP (4-way and group key handshakes).
@@ -2488,7 +3015,9 @@ impl Iwl {
                 }
             }
             if let Some(l) = self.link.as_mut() {
-                l.authorized = true;
+                if !l.authorized {
+                    l.open(crate::arch::time::now_ms());
+                }
                 wlog!("WPA2 keys installed: link up");
             }
         } else if !pairwise && ack && has_mic {
@@ -2550,14 +3079,24 @@ impl Iwl {
     fn send_data(&mut self, dst: &[u8; 6], ethertype: u16, payload: &[u8], encrypt: bool, pm_timeout: u16) -> Result<(), String> {
         let link = self.link.as_mut().ok_or("no link")?;
         let tk = if encrypt { link.ptk.as_ref().map(|p| p.tk) } else { None };
+        // 802.11n and ac need traffic classes: 7 for the keys, 0 for the rest.
+        let class = link.plan.is_some().then_some(if ethertype == 0x888E { 7u8 } else { 0 });
+        if class == Some(0) && link.holding() {
+            return Err(String::from("agreeing on aggregates"));
+        }
         let mut f = Vec::with_capacity(payload.len() + 48);
-        let fc: u16 = 0x0008 | 0x0100 | if tk.is_some() { 0x4000 } else { 0 };
+        let fc: u16 = 0x0008 | 0x0100 | if class.is_some() { 0x0080 } else { 0 } | if tk.is_some() { 0x4000 } else { 0 };
         f.extend_from_slice(&fc.to_le_bytes());
         f.extend_from_slice(&[0, 0]);
         f.extend_from_slice(&link.bss.bssid);
         f.extend_from_slice(&self.mac);
         f.extend_from_slice(dst);
-        f.extend_from_slice(&[0, 0]);
+        let seq = match class { Some(0) => link.data_seq, Some(_) => link.key_seq, None => 0 };
+        f.extend_from_slice(&(seq << 4).to_le_bytes());
+        if let Some(c) = class {
+            f.extend_from_slice(&[c, 0]);
+        }
+        let hdr = f.len();
         if tk.is_some() {
             let pn = link.tx_pn;
             link.tx_pn += 1;
@@ -2566,8 +3105,27 @@ impl Iwl {
         f.extend_from_slice(&[0xAA, 0xAA, 0x03, 0, 0, 0]);
         f.extend_from_slice(&ethertype.to_be_bytes());
         f.extend_from_slice(payload);
-        let rate = link.rate;
-        self.tx_frame(&f, 24, rate, 0, pm_timeout, tk)
+        let Some(class) = class else {
+            let r = link.rates.current();
+            let rate = self.rate_bits(r);
+            return self.tx_frame(&f, hdr, rate, 0, pm_timeout, tk);
+        };
+        let channel = link.bss.channel;
+        let data = class == 0;
+        let how = How {
+            rate: if data { None } else { Some(self.mgmt_rate(channel)) },
+            tid: class, pm_timeout, key: tk, numbered: true, bar: false,
+        };
+        let was_empty = self.txq[DATA_QUEUE].as_ref().is_none_or(|t| t.used() == 0);
+        self.tx_on(if data { DATA_QUEUE } else { BSS_QUEUE }, &f, hdr, &how)?;
+        if let Some(l) = self.link.as_mut() {
+            let seq = if data { &mut l.data_seq } else { &mut l.key_seq };
+            *seq = (*seq + 1) & 0xFFF;
+            if data && was_empty {
+                l.moved_ms = crate::arch::time::now_ms();
+            }
+        }
+        Ok(())
     }
 
     /// A data frame from the air: the AP's frames for us become Ethernet
@@ -2582,12 +3140,25 @@ impl Iwl {
         if sub & 4 != 0 {
             return; // no data (null frames)
         }
-        let hdr = if sub & 8 != 0 { 26 } else { 24 } + if fc & 0x8000 != 0 && sub & 8 != 0 { 4 } else { 0 };
+        let ours = frame[4..10] == self.mac;
+        let class = if sub & 8 != 0 && frame.len() >= 26 { (frame[24] & 0xF) as usize } else { 8 };
         let seq = le16(frame, 22);
-        if fc & 0x0800 != 0 && seq == link.last_rx_seq {
+        if ours && class < 8 && link.rx_blocks[class].is_some() {
+            return self.reorder(class, |r, now, out| r.put(seq >> 4, (frame.to_vec(), status), now, out));
+        }
+        let last = &mut link.last_rx_seq[class.min(8)];
+        if fc & 0x0800 != 0 && seq == *last {
             return; // a retry of what we had
         }
-        link.last_rx_seq = seq;
+        *last = seq;
+        self.take_data(frame, status);
+    }
+
+    /// The same, in its turn.
+    fn take_data(&mut self, frame: &[u8], status: u32) {
+        let fc = le16(frame, 0);
+        let sub = fc >> 4 & 0xF;
+        let hdr = if sub & 8 != 0 { 26 } else { 24 } + if fc & 0x8000 != 0 && sub & 8 != 0 { 4 } else { 0 };
         let body = if fc & 0x4000 != 0 {
             // Decrypted by the card: CCM, MIC checked; the CCMP header stays,
             // the MIC is still on the end.
@@ -2602,6 +3173,19 @@ impl Iwl {
             }
             &frame[hdr..]
         };
+        // Several packets in one frame, each with its own addresses?
+        if sub & 8 != 0 && frame[24] & 0x80 != 0 {
+            for (to, from, data) in ampdu::packets(body) {
+                self.take_packet(fc, &to, &from, data);
+            }
+        } else {
+            let (to, from) = (frame[4..10].try_into().unwrap(), frame[16..22].try_into().unwrap());
+            self.take_packet(fc, to, from, body);
+        }
+    }
+
+    fn take_packet(&mut self, fc: u16, to: &[u8; 6], from: &[u8; 6], body: &[u8]) {
+        let Some(link) = self.link.as_mut() else { return };
         if body.len() < 8 || body[..6] != [0xAA, 0xAA, 0x03, 0, 0, 0] {
             self.rx_dropped += 1;
             return;
@@ -2619,16 +3203,19 @@ impl Iwl {
             self.rx_dropped += 1;
             return;
         }
-        if frame[16..22] == self.mac {
+        if *from == self.mac {
             return; // our own broadcast, relayed back by the AP
         }
+        if *to == self.mac {
+            link.heard += 1;
+        }
         let mut eth = Vec::with_capacity(payload.len() + 14);
-        eth.extend_from_slice(&frame[4..10]); // DA
-        eth.extend_from_slice(&frame[16..22]); // SA
+        eth.extend_from_slice(to);
+        eth.extend_from_slice(from);
         eth.extend_from_slice(&ethertype.to_be_bytes());
         eth.extend_from_slice(payload);
         self.rx_data += 1;
-        if self.eth_rx.len() >= 256 {
+        if self.eth_rx.len() >= 1024 {
             self.eth_rx.pop_front();
         }
         self.eth_rx.push_back(eth);
@@ -2675,6 +3262,18 @@ impl Iwl {
             q[i * 12..i * 12 + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
         }
         let _ = self.send_cmd(TIME_QUOTA_CMD, 0, &q);
+        if link.plan.is_some() && link.associated {
+            // What is still in the data queue, then the queue.
+            let mut flush = [0u8; 8];
+            flush[0..4].copy_from_slice(&(1u32 << DATA_QUEUE).to_le_bytes());
+            flush[4] = 1 << 1;
+            let _ = self.send_cmd(TXPATH_FLUSH, 0, &flush);
+            crate::arch::time::delay_ms(5);
+            for p in self.rx_poll() {
+                self.note(p);
+            }
+            let _ = self.send_cmd(SCD_QUEUE_CFG, 0, &[0, AP_STA_ID, 0, DATA_QUEUE as u8, 0, 0, TX_FIFO_BE, 64, 0, 0, 0, 0]);
+        }
         let mut r = [0u8; 4];
         r[0] = AP_STA_ID;
         let _ = self.send_cmd(0x19, 0, &r); // REMOVE_STA
@@ -2698,6 +3297,9 @@ impl Iwl {
     /// received frames, the group key handshake, missed beacons.
     pub fn service(&mut self) {
         if !self.running {
+            if self.link.as_ref().is_some_and(|l| l.plan.is_some()) {
+                self.go_old("the card's firmware crashed");
+            }
             return;
         }
         for p in self.rx_poll() {
@@ -2716,11 +3318,54 @@ impl Iwl {
         while let Some(e) = self.eapol_rx.pop_front() {
             self.handle_eapol(&e);
         }
-        self.adapt_rate();
+        let now = crate::arch::time::now_ms();
+        for tid in 0..8 {
+            self.reorder(tid, |r, now, out| r.tick(now, out));
+        }
+        while let Some(i) = self.mgmt_rx.iter().position(|f| le16(f, 0) >> 4 & 0xF == 13) {
+            let Some(f) = self.mgmt_rx.remove(i) else { break };
+            if let Err(e) = self.action(&f) {
+                wlog!("aggregates: {}", e);
+            }
+        }
+        if let Err(e) = self.agree(now) {
+            wlog!("aggregates: {}", e);
+        }
+        if let Some(sn) = self.link.as_mut().and_then(|l| l.gave_up.take()) {
+            self.send_bar((sn + 1) & 0xFFF);
+        }
+        if self.link.as_mut().is_some_and(|l| l.authorized && l.rates.choose(now)) {
+            if let Err(e) = self.send_rates() {
+                wlog!("rates: {}", e);
+            }
+        }
+        // Do the newer modes work? If the card takes nothing from its queue,
+        // or nothing ever comes back, they don't.
+        let used = self.txq[DATA_QUEUE].as_ref().map_or(0, |t| t.used());
+        if let Some(l) = self.link.as_ref().filter(|l| l.authorized && l.plan.is_some()) {
+            if used > 0 && now.saturating_sub(l.moved_ms) > 5000 {
+                self.go_old("the card stopped sending");
+            } else if l.heard == 0 && l.sent >= 3 && now.saturating_sub(l.open_ms) > 8000 {
+                self.go_old("no answers arrive");
+            }
+        }
         // Old notifications nobody waits for.
         while self.pending.len() > 16 {
             self.pending.pop_front();
         }
+    }
+
+    /// Tell the AP not to wait for data before number `sn`.
+    fn send_bar(&mut self, sn: u16) {
+        let Some(l) = self.link.as_ref() else { return };
+        let mut f = Vec::with_capacity(20);
+        f.extend_from_slice(&[0x84, 0, 0, 0]);
+        f.extend_from_slice(&l.bss.bssid);
+        f.extend_from_slice(&self.mac);
+        f.extend_from_slice(&(1u16 << 2).to_le_bytes()); // the short kind, class 0
+        f.extend_from_slice(&(sn << 4).to_le_bytes());
+        let rate = Some(self.mgmt_rate(l.bss.channel));
+        let _ = self.tx_on(BSS_QUEUE, &f, 16, &How { rate, tid: 0, pm_timeout: 0, key: None, numbered: false, bar: true });
     }
 
     /// An Ethernet frame from the network stack, out to the AP.
@@ -2732,8 +3377,9 @@ impl Iwl {
         dst.copy_from_slice(&eth[0..6]);
         let ethertype = u16::from_be_bytes([eth[12], eth[13]]);
         let encrypt = self.link.as_ref().is_some_and(|l| l.wpa);
-        if self.send_data(&dst, ethertype, &eth[14..], encrypt, 0).is_err() {
-            self.tx_failed += 1;
+        match self.send_data(&dst, ethertype, &eth[14..], encrypt, 0) {
+            Ok(()) => if let Some(l) = self.link.as_mut() { l.sent += 1 },
+            Err(_) => self.tx_failed += 1,
         }
     }
 
@@ -2778,16 +3424,19 @@ pub fn security_for(bss: &Bss, pass: Option<&[u8]>) -> Result<(bool, [u8; 32], V
     Ok((wpa, pmk, rsn_ie))
 }
 
-/// The loudest network called `ssid` among scan results.
+/// The best network called `ssid` among scan results: the loudest, but one on
+/// 5 GHz that is loud enough before any on 2.4 GHz. A router with both sounds
+/// louder on 2.4, where a channel is a quarter as wide and shared with more.
 pub fn best_bss(results: &[Bss], ssid: &[u8]) -> Option<Bss> {
     // The exact name first; else one that differs only in case (the
     // terminal shows everything in capitals).
-    results.iter().filter(|b| b.ssid == ssid).max_by_key(|b| b.signal)
-        .or_else(|| results.iter().filter(|b| b.ssid.eq_ignore_ascii_case(ssid)).max_by_key(|b| b.signal))
+    let good = |b: &&Bss| (b.channel > 14 && b.signal >= -70, b.signal);
+    results.iter().filter(|b| b.ssid == ssid).max_by_key(good)
+        .or_else(|| results.iter().filter(|b| b.ssid.eq_ignore_ascii_case(ssid)).max_by_key(good))
         .cloned()
 }
 
-/// The body of an association request: no QoS, no HT (legacy rates).
+/// The body of an association request, but for 802.11n and ac (ht::request).
 pub fn assoc_request(bss: &Bss, rsn_ie: &[u8]) -> Vec<u8> {
     let mut f = Vec::new();
     let mut cap: u16 = 0x0001 | 0x0020; // ESS, short preamble
@@ -2827,6 +3476,18 @@ fn rsn_pairwise_has(rsn: &[u8], suite: u8) -> bool {
     }
     let n = le16(rsn, 6) as usize;
     (0..n).any(|i| rsn.get(8 + 4 * i..12 + 4 * i) == Some(&[0x00, 0x0F, 0xAC, suite][..]))
+}
+
+/// The scheduler's note of how long the frame at `idx` of queue `q` is.
+fn byte_count(tables: &Dma, q: usize, idx: usize, len: u16) {
+    let tbl = tables.at(q * BC_TABLE_BYTES) as *mut u16;
+    let v = len | (AP_STA_ID as u16) << 12;
+    unsafe {
+        tbl.add(idx).write_volatile(v);
+        if idx < 64 {
+            tbl.add(TFD_QUEUE_SIZE + idx).write_volatile(v);
+        }
+    }
 }
 
 fn write_tfd(tfd: *mut u8, tbs: &[(u64, usize)]) {
@@ -2903,6 +3564,11 @@ impl crate::net::network::Nic for WifiNic {
         }
     }
 
+    fn room(&self) -> bool {
+        // Busy scanning or joining: later. Not connected: it's dropped there.
+        WIFI.try_lock().is_some_and(|w| w.as_ref().is_none_or(|i| i.room()))
+    }
+
     fn counts(&self) -> (u64, u64) {
         (self.rx, self.tx)
     }
@@ -2919,8 +3585,8 @@ impl crate::net::network::Nic for WifiNic {
         let Some(guard) = WIFI.try_lock() else { return String::from("Wi-Fi (busy)") };
         let Some(iwl) = guard.as_ref() else { return String::new() };
         match &iwl.link {
-            Some(l) => format!("Wi-Fi '{}' ch {} {} dBm, {} Mb/s, TX ok {} failed {}, RX {} dropped {}",
-                l.bss.ssid_text(), l.bss.channel, l.bss.signal, l.rate_500k as f32 / 2.0,
+            Some(l) => format!("Wi-Fi '{}' ch {} {} dBm, {}, {}, TX ok {} failed {}, RX {} dropped {}",
+                l.bss.ssid_text(), l.bss.channel, l.bss.signal, l.mode(), l.speed(),
                 iwl.tx_ok, iwl.tx_failed, iwl.rx_data, iwl.rx_dropped),
             None => format!("Wi-Fi not connected ({})", iwl.state),
         }

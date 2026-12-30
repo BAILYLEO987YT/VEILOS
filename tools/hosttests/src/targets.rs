@@ -30,6 +30,7 @@ pub static TARGETS: &[Target] = &[
     Target { name: "kept", files: &["src/security/kept.rs"], run: kept, seeds: || vec![sys_kept_seed()], words: &["@crc=", "\n"], max_len: 1 << 11, fixed: false },
     Target { name: "browser", files: &["src/sys/browser/pgp.rs", "src/sys/browser/release.rs"], run: browser, seeds: browser_seeds, words: &["-----BEGIN PGP SIGNATURE-----\n\n", "=", "tag/v", "VEILOS browser 1\n"], max_len: 1 << 11, fixed: false },
     Target { name: "wpa", files: &["src/drivers/net/wpa.rs"], run: wpa, seeds: wpa_seeds, words: &[], max_len: 1 << 11, fixed: false },
+    Target { name: "wifimodes", files: &["src/drivers/net/ht.rs", "src/drivers/net/ampdu.rs"], run: wifi_modes, seeds: wifi_modes_seeds, words: &[], max_len: 1 << 10, fixed: false },
     Target { name: "hidreport", files: &["src/drivers/usb/hid_report.rs"], run: hid_report, seeds: || MOUSE_REPORTS.iter().map(|d| [&[d.len() as u8], *d, &[1, 2, 3, 4, 5, 6]].concat()).collect(), words: &[], max_len: 1 << 9, fixed: false },
     Target { name: "touchpad", files: &["src/drivers/touchpad/device.rs", "src/drivers/touchpad/gestures.rs"], run: touchpad, seeds: touchpad_seeds, words: &[], max_len: 1 << 10, fixed: false },
     Target { name: "sbc", files: &["src/drivers/usb/sbc.rs"], run: sbc, seeds: || vec![[&[2, 1, 0, 53][..], &[0x55; 512]].concat(), vec![0, 0, 1, 250]], words: &[], max_len: 1 << 11, fixed: false },
@@ -788,6 +789,56 @@ pub fn wpa(d: &[u8]) {
         mic(&kek, d);
         // As long a PRF as 802.11 has (PRF-512).
         assert_eq!(prf(&kek, b"label", d, d[0] as usize % 65).len(), d[0] as usize % 65);
+    }
+}
+
+/// A router's elements, 802.11n and ac at 80 MHz on channel 100.
+fn wifi_modes_seeds() -> Vec<Vec<u8>> {
+    let mut v = vec![100, 45, 26, 0xEF, 0x09, 0x17, 0xFF, 0xFF];
+    v.resize(3 + 26, 0);
+    v.extend([61, 22, 100, 5]);
+    v.resize(v.len() + 20, 0);
+    v.extend([221, 7, 0, 0x50, 0xF2, 2, 1, 1, 0, 191, 12, 0xB2, 1, 0x80, 3, 0xFA, 0xFF, 0, 0, 0xFA, 0xFF, 0, 0, 192, 5, 1, 106, 0, 0, 0]);
+    vec![v]
+}
+
+fn wifi_modes(d: &[u8]) {
+    use crate::drivers::net::{ampdu, ht, rates};
+    let Some((&channel, rest)) = d.split_first() else { return };
+    let ours = ht::Ours { ht_cap: 0x11EE, ampdu: (3, 5), streams: 2, vht_cap: Some(0x0380_01A0) };
+    let ap = ht::Elements::of(rest);
+    if let Some(p) = ht::plan(&ap, channel, &ours) {
+        assert!(matches!(p.width, 20 | 40 | 80));
+        // Our 20 MHz is within what is used.
+        assert!(p.center.abs_diff(p.primary) <= (p.width - 20) / 2);
+        assert!(p.vht || p.width <= 40);
+        if let Some(peer) = ht::peer(&ap, &ours, &p) {
+            assert!((1..=2).contains(&peer.streams) && !peer.ht_rates.is_empty());
+            let all = rates::newer(&peer, &p, true);
+            assert!(all.iter().all(|r| r.streams() <= 2 && r.kbps < 900_000));
+            assert!(!all.is_empty() || peer.vht.is_some());
+        }
+    }
+    for (_, _, data) in ampdu::packets(d) {
+        assert!(data.len() + 14 <= d.len());
+    }
+    // Numbers in any order: none handed on twice, or behind one after it.
+    let mut r = ampdu::Reorder::new(channel as u16, 64);
+    let (mut out, mut last) = (Vec::new(), None);
+    for (now, c) in rest.chunks_exact(2).enumerate() {
+        let sn = u16::from_le_bytes([c[0], c[1]]) & 0xFFF;
+        match c[1] >> 4 {
+            0 => r.skip_to(sn, now as u64, &mut out),
+            1 => r.tick(now as u64 * 50, &mut out),
+            _ => r.put(sn, sn, now as u64, &mut out),
+        }
+        for sn in out.drain(..) {
+            assert!(last.is_none_or(|l| ampdu::before(l, sn) || l.abs_diff(sn) == 2048), "{sn} after {last:?}");
+            last = Some(sn);
+        }
+        if c[1] >> 4 == 0 {
+            last = None; // it may have gone on by half the numbers there are
+        }
     }
 }
 

@@ -2,3 +2,9 @@
 pub mod wpa;
 #[path = "../../../src/drivers/net/wifi_saved.rs"]
 pub mod wifi_saved;
+#[path = "../../../src/drivers/net/ampdu.rs"]
+pub mod ampdu;
+#[path = "../../../src/drivers/net/ht.rs"]
+pub mod ht;
+#[path = "../../../src/drivers/net/rates.rs"]
+pub mod rates;

@@ -407,6 +407,12 @@ impl crate::net::network::Nic for E1000 {
         self.tx_count += 1;
     }
 
+    fn room(&self) -> bool {
+        // The next descriptor: never used, or sent (DD).
+        let d = self.desc(TX_DESCS_AT, self.tx_next);
+        unsafe { (d.add(8) as *const u64).read_volatile() == 0 || d.add(12).read_volatile() & 1 != 0 }
+    }
+
     fn counts(&self) -> (u64, u64) {
         (self.rx_count, self.tx_count)
     }

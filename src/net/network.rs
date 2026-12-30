@@ -243,6 +243,10 @@ pub trait Nic: Send {
     /// Move the frames received since the last call into `out`.
     fn poll_rx(&mut self, out: &mut Vec<PacketBuf>);
     fn transmit(&mut self, frame: &[u8]);
+    /// Can it take another frame now? One given to it without room is lost.
+    fn room(&self) -> bool {
+        true
+    }
     /// Frames received and sent so far.
     fn counts(&self) -> (u64, u64);
     /// What identifies the device for hot-removal (its BAR0).
@@ -280,6 +284,9 @@ impl Nic for VirtioNet {
     }
     fn transmit(&mut self, frame: &[u8]) {
         self.hw_transmit(frame);
+    }
+    fn room(&self) -> bool {
+        self.tx_room()
     }
     fn counts(&self) -> (u64, u64) {
         (self.rx_count, self.tx_count)
@@ -334,6 +341,90 @@ struct Member {
     /// The address it made up (link-local) before sleeping or losing its
     /// link: used again as soon as the link is back, while DHCP is asked.
     before: Option<Net>,
+    /// Frames it had no room for yet.
+    waiting: SendQueue,
+}
+
+impl Member {
+    fn send(&mut self, frame: &[u8]) {
+        self.waiting.push(frame);
+        self.drain();
+    }
+
+    /// Give the card what waits, as far as it has room.
+    fn drain(&mut self) {
+        while self.waiting.len > 0 && self.nic.room() {
+            let Some(f) = self.waiting.pop() else { break };
+            self.nic.transmit(&f);
+        }
+    }
+}
+
+/// How many connections get a queue of their own (more share them).
+const SEND_FLOWS: usize = 64;
+/// Frames that may wait for a card; past that, new ones are dropped.
+const SEND_WAITING: usize = 4096;
+
+/// Frames waiting for room in a card's ring. TCP hands over all it may send at
+/// once, a few hundred frames, which is more than a Wi-Fi card's ring holds;
+/// what didn't fit used to be dropped, and each loss made TCP send everything
+/// since again. Each connection has a queue, and they take turns: an upload
+/// doesn't hold up the acknowledgements of a download, or a name lookup.
+struct SendQueue {
+    flows: Vec<alloc::collections::VecDeque<Vec<u8>>>,
+    /// The flows with something in them, the next one first.
+    turns: alloc::collections::VecDeque<u8>,
+    len: usize,
+    dropped: u64,
+}
+
+impl SendQueue {
+    fn new() -> Self {
+        Self { flows: Vec::new(), turns: alloc::collections::VecDeque::new(), len: 0, dropped: 0 }
+    }
+
+    /// The queue for `frame`: by address and ports (IPv4 TCP and UDP).
+    fn flow(frame: &[u8]) -> usize {
+        if frame.len() < 38 || frame[12..14] != [8, 0] {
+            return 0;
+        }
+        let ports = 14 + (frame[14] & 0xF) as usize * 4;
+        let mut h = 0u32;
+        for &b in frame[30..34].iter().chain(frame.get(ports..ports + 4).unwrap_or(&[])) {
+            h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+        }
+        (h ^ h >> 16) as usize % SEND_FLOWS
+    }
+
+    fn push(&mut self, frame: &[u8]) {
+        if self.len >= SEND_WAITING {
+            self.dropped += 1;
+            return;
+        }
+        if self.flows.is_empty() {
+            self.flows.resize_with(SEND_FLOWS, alloc::collections::VecDeque::new);
+        }
+        let i = Self::flow(frame);
+        if self.flows[i].is_empty() {
+            self.turns.push_back(i as u8);
+        }
+        self.flows[i].push_back(frame.to_vec());
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        let i = self.turns.pop_front()?;
+        let f = self.flows[i as usize].pop_front();
+        if !self.flows[i as usize].is_empty() {
+            self.turns.push_back(i);
+        }
+        self.len -= f.is_some() as usize;
+        f
+    }
+
+    fn clear(&mut self) {
+        *self = Self { dropped: self.dropped, ..Self::new() };
+    }
 }
 
 pub struct LogicalNic {
@@ -360,7 +451,7 @@ impl LogicalNic {
 
     fn push(&mut self, nic: alloc::boxed::Box<dyn Nic>) {
         let mac = nic.mac();
-        self.members.push(Member { nic, mac, lease: None, net: None, in_use: false, up: false, asleep: false, before: None });
+        self.members.push(Member { nic, mac, lease: None, net: None, in_use: false, up: false, asleep: false, before: None, waiting: SendQueue::new() });
     }
 
     /// Add another NIC, with a network of its own.
@@ -391,7 +482,7 @@ impl LogicalNic {
             for c in f[20..].chunks_exact_mut(6) {
                 c.copy_from_slice(mac);
             }
-            m.nic.transmit(&f);
+            m.send(&f);
         }
     }
 
@@ -434,6 +525,7 @@ impl LogicalNic {
             if up != m.up {
                 m.up = up;
                 m.lease = None;
+                m.waiting.clear();
                 let was = m.net.take();
                 self.changed |= was.is_some();
                 // A link that comes back (the PC at the other end went to
@@ -491,7 +583,7 @@ impl LogicalNic {
                 self.changed = true;
             }
             for f in out.drain(..) {
-                m.nic.transmit(&f);
+                m.send(&f);
             }
         }
     }
@@ -525,6 +617,7 @@ impl LogicalNic {
     pub fn poll_rx(&mut self) {
         for m in self.members.iter_mut().filter(|m| !m.asleep) {
             m.nic.poll_rx(&mut self.scratch);
+            m.drain();
             for mut p in self.scratch.drain(..) {
                 let f = &mut p.data[..p.len];
                 if f.len() < 14 {
@@ -579,7 +672,7 @@ impl LogicalNic {
             if arp {
                 frame[22..28].copy_from_slice(&m.mac.0);
             }
-            m.nic.transmit(frame);
+            m.send(frame);
         }
     }
 
@@ -597,6 +690,9 @@ impl LogicalNic {
                 out.push(alloc::format!("         {} {}/{} ({}){}", if n.wired { "cable" } else { "Wi-Fi" },
                     n.ip.address(), n.ip.prefix_len(), n.source.name(),
                     if m.in_use { "" } else { ", standing by" }));
+            }
+            if m.waiting.len > 0 || m.waiting.dropped > 0 {
+                out.push(alloc::format!("         {} frame(s) waiting to be sent, {} dropped", m.waiting.len, m.waiting.dropped));
             }
             let detail = if m.asleep { alloc::string::String::from("didn't come back from sleep") } else { m.nic.detail() };
             if !detail.is_empty() {

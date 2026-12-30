@@ -41,7 +41,7 @@ fn bss(n: u8, ssid: &[u8], signal: i8, akm: u8) -> Bss {
     let rsn = (akm != 0).then(|| vec![1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC, akm, 0, 0]);
     Bss {
         bssid: [2, 0, 0, 0, 0, n], ssid: ssid.to_vec(), channel: 6, signal, privacy: akm != 0, rsn, wpa: false,
-        beacon_int: 100, capability: 0, rates: Vec::new(), last_seen: 0,
+        beacon_int: 100, capability: 0, rates: Vec::new(), newer: Default::default(), last_seen: 0,
     }
 }
 

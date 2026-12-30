@@ -2,6 +2,9 @@
 
 pub mod ath10k;
 pub mod e1000;
+pub mod ampdu;
+pub mod ht;
+pub mod rates;
 pub mod iwlwifi;
 pub mod r8169;
 pub mod virtio_net;

@@ -416,6 +416,15 @@ impl VirtioNet {
         }
     }
 
+    /// Is there a free transmit buffer?
+    pub fn tx_room(&self) -> bool {
+        if self.txq.is_null() {
+            return true; // init_queues failed: hw_transmit drops it
+        }
+        let used = unsafe { core::ptr::read_volatile(&raw const (*self.txq).used.idx) };
+        (self.tx_avail_idx.wrapping_sub(used) as usize) < VIRTQ_SIZE
+    }
+
     /// Transmit an Ethernet frame via the TX virtqueue.
     pub fn hw_transmit(&mut self, frame: &[u8]) {
         if frame.len() > MTU || frame.len() == 0 { return; }
@@ -450,17 +459,6 @@ impl VirtioNet {
 
             self.tx_avail_idx = self.tx_avail_idx.wrapping_add(1);
             self.tx_count += 1;
-
-            // DIAGNOSTIC: this proves the frame actually reached the virtqueue,
-            // not just that the app layer queued it into the smoltcp socket.
-            // used.idx is also logged so we can see whether the device is still
-            // acknowledging TX completions (host consuming the ring) or whether
-            // avail.idx and used.idx have started diverging (ring backing up).
-            let tx_used_idx = core::ptr::read_volatile(&raw const (*self.txq).used.idx);
-            crate::serial_println!(
-                "[NET] TX #{}: {} bytes, desc={}, avail.idx={}, used.idx={}",
-                self.tx_count, frame.len(), desc_idx, avail_idx.wrapping_add(1), tx_used_idx
-            );
 
             // Kick TX queue
             let mut notify: Port<u16> = Port::new(self.io_base + 0x10);

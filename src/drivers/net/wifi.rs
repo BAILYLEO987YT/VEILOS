@@ -169,6 +169,12 @@ pub fn join(ssid: &[u8], pass: Option<&str>, keep: bool) {
     ask(Job::Join { ssid: ssid.to_vec(), pass: pass.map(|p| p.as_bytes().to_vec()), keep });
 }
 
+/// A driver lost its network and thinks joining it again will work: does so
+/// if it's one kept. (The driver may hold its lock: this only asks.)
+pub fn rejoin() {
+    ask(Job::Saved);
+}
+
 pub fn leave() {
     ask(Job::Leave);
 }
