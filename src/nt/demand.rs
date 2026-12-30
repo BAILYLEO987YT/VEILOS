@@ -804,15 +804,13 @@ pub fn protect(start: u64, end: u64, new: u32) -> Option<u32> {
 }
 
 /// The contents of [start, end) aren't wanted any more: they read as zeros,
-/// and take no memory, until written again. False if any of it isn't
-/// committed.
+/// and take no memory, until written again. What isn't committed has none and
+/// stays so: V8 discards the whole of a reserved region at once, and ends the
+/// program if that's refused. False without a process.
 pub fn discard(start: u64, end: u64) -> bool {
     let Some(s) = current() else { return false };
     let whole = split(start, end, None);
-    let runs = s.private.lock();
-    if runs.committed_in(start, end) != end - start {
-        return false;
-    }
+    let _runs = s.private.lock();
     if !whole {
         return true; // They may go; they needn't.
     }
