@@ -105,9 +105,13 @@ impl Manifest {
 }
 
 /// The root key built in, if there is one. VEILOS_TEST_ROOT_KEY, set while
-/// building, stands in for root_key.txt's: tools/update_test's throwaway key.
+/// building, stands in for root_key.txt's: tools/update_test's throwaway key,
+/// or "none", for a VEILOS from before signing.
 pub fn root_key() -> Option<[u8; 32]> {
     if let Some(k) = option_env!("VEILOS_TEST_ROOT_KEY") {
+        if k == "none" {
+            return None;
+        }
         // Never fall back: a mistake in a test must not build an unsigned one.
         return Some(unhex(k).expect("VEILOS_TEST_ROOT_KEY isn't 64 hex digits"));
     }

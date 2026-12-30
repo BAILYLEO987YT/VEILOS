@@ -11,6 +11,7 @@ on:
       - src/net/https/**
       - tools/update_test/**
       - tools/release_key.py
+      - tools/release/release-key.txt
       - tools/mkupdate.py
       - src/sys/recovery/**
       - .github/workflows/update-test.yml
@@ -42,17 +43,20 @@ jobs:
       - name: Signatures against VEILOS's own check
         shell: bash
         run: bash tools/update_test/signing.sh
+      - name: The keys in the source belong together
+        run: python tools/release_key.py check
       # As typed there, in PowerShell, with files outside the repository.
       - name: The owner's commands, in PowerShell
         if: runner.os == 'Windows'
         shell: powershell
         run: |
-          python tools\release_key.py root "$env:RUNNER_TEMP\veilos-root.pem"
+          $public = "--root-key", "$env:RUNNER_TEMP\root_key.txt", "--approval", "$env:RUNNER_TEMP\release-key.txt"
+          python tools\release_key.py root "$env:RUNNER_TEMP\veilos-root.pem" $public
           if ($LASTEXITCODE) { exit 1 }
-          python tools\release_key.py release "$env:RUNNER_TEMP\veilos-root.pem" "$env:RUNNER_TEMP\veilos-release.pem"
+          python tools\release_key.py release "$env:RUNNER_TEMP\veilos-root.pem" "$env:RUNNER_TEMP\veilos-release.pem" $public
           if ($LASTEXITCODE) { exit 1 }
-          git diff --stat
-          Get-Content tools\release\release-key.txt
+          python tools\release_key.py check $public
+          if ($LASTEXITCODE) { exit 1 }
 
   update:
     strategy:
