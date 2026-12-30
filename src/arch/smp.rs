@@ -568,9 +568,15 @@ pub fn cpu_index() -> usize {
         .unwrap_or(0)
 }
 
-/// User RSP of the syscall currently executing on this CPU.
+/// User RSP of the syscall the running thread is in: what `syscall_entry`
+/// pushed first on the thread's own kernel stack. (The CPU's `user_rsp` is
+/// only that of the last syscall made on it: another thread's, once this one
+/// has given way in its own.)
 pub fn current_syscall_user_rsp() -> u64 {
-    unsafe { (*percpu_ptr(cpu_index())).user_rsp }
+    match unsafe { (*crate::sched::kthread::current_user()).kernel_rsp } {
+        0 => 0,
+        top => unsafe { *((top - 8) as *const u64) },
+    }
 }
 
 // ── LAPIC access ──────────────────────────────────────────────────────

@@ -129,7 +129,7 @@ fwd_link bcrypt.dll
 # certificates and PKCS #7 messages, memory stores and certificate chains
 # (sspicli keeps them); no system certificate stores yet.
 printf 'LIBRARY crypt32.dll\nEXPORTS\n' > target/forwarders/crypt32.dll.def
-for f in CertCloseStore CertEnumCertificatesInStore CertFreeCertificateContext CertDuplicateCertificateContext CertFindCertificateInStore CertGetNameStringA CertGetNameStringW CertGetIssuerCertificateFromStore CryptQueryObject CryptMsgGetParam CryptMsgClose CertAddCertificateContextToStore CertCreateCertificateChainEngine CertFreeCertificateChain CertFreeCertificateChainEngine CertGetCertificateChain CertOpenStore CertCreateCertificateContext CertVerifyCertificateChainPolicy CertAddEncodedCertificateToStore CertDuplicateCertificateChain CertVerifyRevocation; do printf '    %s=sspicli.%s\n' "$f" "$f" >> target/forwarders/crypt32.dll.def; done
+for f in CertCloseStore CertDuplicateStore CertEnumCertificatesInStore CertFreeCertificateContext CertDuplicateCertificateContext CertFindCertificateInStore CertGetNameStringA CertGetNameStringW CertGetIssuerCertificateFromStore CryptQueryObject CryptMsgGetParam CryptMsgClose CertAddCertificateContextToStore CertCreateCertificateChainEngine CertFreeCertificateChain CertFreeCertificateChainEngine CertGetCertificateChain CertOpenStore CertCreateCertificateContext CertVerifyCertificateChainPolicy CertAddEncodedCertificateToStore CertDuplicateCertificateChain CertVerifyRevocation; do printf '    %s=sspicli.%s\n' "$f" "$f" >> target/forwarders/crypt32.dll.def; done
 for f in CertGetEnhancedKeyUsage CertSerializeCertificateStoreElement CryptHashCertificate2 CertNameToStrW CertFindExtension CertFreeCRLContext CertFreeCTLContext CertOpenSystemStoreA CertOpenSystemStoreW CryptDecodeObjectEx CryptStringToBinaryA CryptStringToBinaryW CryptBinaryToStringA CryptBinaryToStringW PFXImportCertStore CertGetCertificateContextProperty CertAddStoreToCollection CertCompareCertificateName CertControlStore CertFindChainInStore CertGetIntendedKeyUsage CertVerifyTimeValidity CryptAcquireCertificatePrivateKey CryptProtectMemory CryptUnprotectMemory CryptVerifyCertificateSignatureEx CertSetCertificateContextProperty CryptDecodeObject CryptFindOIDInfo CertCreateSelfSignCertificate CertStrToNameW CryptEncodeObjectEx CryptExportPublicKeyInfo CryptSignAndEncodeCertificate; do printf '    %s=kernel32.VeilCryptUnsupported\n' "$f" >> target/forwarders/crypt32.dll.def; done
 for f in CryptProtectData CryptUnprotectData; do printf '    %s=kernel32.%s\n' "$f" "$f" >> target/forwarders/crypt32.dll.def; done
 fwd_link crypt32.dll
@@ -204,12 +204,12 @@ thunk_dll oleaut32.dll kernel32.dll.lib SysAllocString:2 SysAllocStringLen:4 Sys
 EXTRA="$(unsup VeilHresultNotImpl CreateStreamOnHGlobal GetHGlobalFromStream CoGetInterfaceAndReleaseStream CoMarshalInterThreadInterfaceInStream \
     CoRegisterInitializeSpy CoRevokeInitializeSpy CoRegisterMessageFilter CoAllowSetForegroundWindow CoSetProxyBlanket CreateILockBytesOnHGlobal \
     GetHGlobalFromILockBytes StgCreateDocfileOnILockBytes PropVariantCopy RoGetAgileReference \
-    CoGetObject CoIncrementMTAUsage CoMarshalInterface CoUnmarshalInterface CreateBindCtx StgOpenStorageOnILockBytes)
+    CoGetObject CoMarshalInterface CoUnmarshalInterface CreateBindCtx StgOpenStorageOnILockBytes)
 $(unsup VeilNothingToFree CoFreeUnusedLibrariesEx CoFreeUnusedLibraries CoDisconnectObject)
 $(unsup VeilCryptUnsupported OleDuplicateData)
 $(for f in RegisterDragDrop RevokeDragDrop DoDragDrop OleSetClipboard OleGetClipboard OleFlushClipboard OleIsCurrentClipboard ReleaseStgMedium; do printf '    %s=user32.%s\n' "$f" "$f"; done)
 " fwd ole32.dll CoCreateGuid CoCreateInstance CoInitializeEx CoUninitialize CoTaskMemFree CoCreateFreeThreadedMarshaler \
-    CoInitialize OleInitialize OleUninitialize CoGetClassObject CoGetMalloc CoTaskMemAlloc CoTaskMemRealloc PropVariantClear CoWaitForMultipleHandles StringFromGUID2 CLSIDFromString IIDFromString StringFromCLSID CoGetApartmentType CLSIDFromProgID IsEqualGUID
+    CoInitialize OleInitialize OleUninitialize CoGetClassObject CoGetMalloc CoTaskMemAlloc CoTaskMemRealloc PropVariantClear CoWaitForMultipleHandles StringFromGUID2 CLSIDFromString IIDFromString StringFromCLSID CoGetApartmentType CLSIDFromProgID IsEqualGUID CoIncrementMTAUsage CoDecrementMTAUsage
 fwd authz.dll AuthzInitializeResourceManager AuthzFreeResourceManager AuthzInitializeContextFromSid AuthzFreeContext AuthzAccessCheck
 fwd version.dll GetFileVersionInfoSizeW GetFileVersionInfoSizeA GetFileVersionInfoW GetFileVersionInfoA GetFileVersionInfoSizeExW GetFileVersionInfoExW VerQueryValueW VerQueryValueA
 EXTRA="$(unsup VeilHresultNotImpl InitPropVariantFromCLSID InitPropVariantFromStringVector PSCreateMemoryPropertyStore PSFormatForDisplayAlloc PSGetPropertyKeyFromName)
@@ -258,7 +258,7 @@ fwd_link usp10.dll
 printf 'LIBRARY winhttp.dll
 EXPORTS
 ' > target/forwarders/winhttp.dll.def
-for f in WinHttpOpen WinHttpConnect WinHttpOpenRequest WinHttpSendRequest WinHttpReceiveResponse WinHttpQueryDataAvailable WinHttpReadData WinHttpQueryHeaders WinHttpSetTimeouts WinHttpCrackUrl WinHttpAddRequestHeaders WinHttpSetOption WinHttpQueryOption WinHttpGetProxyForUrl WinHttpGetIEProxyConfigForCurrentUser WinHttpWriteData WinHttpQueryAuthSchemes WinHttpSetCredentials; do printf '    %s=kernel32.VeilCryptUnsupported
+for f in WinHttpDetectAutoProxyConfigUrl WinHttpOpen WinHttpConnect WinHttpOpenRequest WinHttpSendRequest WinHttpReceiveResponse WinHttpQueryDataAvailable WinHttpReadData WinHttpQueryHeaders WinHttpSetTimeouts WinHttpCrackUrl WinHttpAddRequestHeaders WinHttpSetOption WinHttpQueryOption WinHttpGetProxyForUrl WinHttpGetIEProxyConfigForCurrentUser WinHttpWriteData WinHttpQueryAuthSchemes WinHttpSetCredentials; do printf '    %s=kernel32.VeilCryptUnsupported
 ' "$f" >> target/forwarders/winhttp.dll.def; done
 printf '    WinHttpCloseHandle=kernel32.VeilNothingToFree
     WinHttpSetStatusCallback=kernel32.VeilNothingToFree
@@ -285,7 +285,7 @@ fi
 
 # powrprof.dll: the power questions GPU drivers ask (kernel32's umd.rs).
 # Last, so the DLLs before it keep their base addresses.
-EXTRA= fwd powrprof.dll PowerDeterminePlatformRole GetPwrCapabilities
+EXTRA= fwd powrprof.dll PowerDeterminePlatformRole GetPwrCapabilities CallNtPowerInformation
 # wintrust.dll: Authenticode checks (sspicli's trust.rs). After powrprof, for
 # the same reason.
 printf 'LIBRARY wintrust.dll\nEXPORTS\n' > target/forwarders/wintrust.dll.def
@@ -402,3 +402,17 @@ none rasapi32.dll VeilErrorNotSupported RasConnectionNotificationW RasDeleteEntr
 none mpr.dll VeilErrorNotSupported WNetOpenEnumW WNetEnumResourceW WNetCloseEnum WNetGetConnectionW WNetGetUniversalNameW
 fwd shcore.dll GetDpiForMonitor GetProcessDpiAwareness SetProcessDpiAwareness GetScaleFactorForMonitor
 none windowscodecs.dll VeilHresultNotImpl WICConvertBitmapSource
+# combase.dll (what ole32 and the WinRT API sets come from) and psapi.dll
+# (kernel32's K32 functions by their old names), for programs that import from
+# them by name: VS Code's Copilot runtime does.
+fwd combase.dll CoCreateGuid CoCreateInstance CoInitializeEx CoUninitialize CoTaskMemAlloc CoTaskMemRealloc CoTaskMemFree CoGetClassObject CoGetMalloc \
+    CoCreateFreeThreadedMarshaler CoWaitForMultipleHandles CoGetApartmentType CoIncrementMTAUsage CoDecrementMTAUsage PropVariantClear \
+    StringFromGUID2 CLSIDFromString IIDFromString StringFromCLSID CLSIDFromProgID \
+    RoInitialize RoUninitialize RoGetActivationFactory RoActivateInstance RoOriginateError RoOriginateErrorW RoOriginateLanguageException \
+    RoGetMatchingRestrictedErrorInfo SetRestrictedErrorInfo GetRestrictedErrorInfo RoFailFastWithErrorContext \
+    WindowsCreateString WindowsCreateStringReference WindowsDeleteString WindowsDuplicateString WindowsConcatString WindowsGetStringRawBuffer \
+    WindowsGetStringLen WindowsIsStringEmpty WindowsStringHasEmbeddedNull WindowsCompareStringOrdinal
+printf 'LIBRARY psapi.dll\nEXPORTS\n' > target/forwarders/psapi.dll.def
+for f in EmptyWorkingSet EnumProcessModules EnumProcessModulesEx EnumProcesses GetMappedFileNameW GetModuleBaseNameW GetModuleFileNameExA GetModuleFileNameExW \
+    GetModuleInformation GetPerformanceInfo GetProcessImageFileNameA GetProcessImageFileNameW GetProcessMemoryInfo QueryWorkingSetEx; do printf '    %s=kernel32.K32%s\n' "$f" "$f" >> target/forwarders/psapi.dll.def; done
+fwd_link psapi.dll

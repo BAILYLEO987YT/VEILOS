@@ -1027,3 +1027,21 @@ fn rtf_text() {
     assert_eq!(read(b"}"), "");
     assert!(hosttests::rtf::is_rtf(b"{\\rtf1}") && !hosttests::rtf::is_rtf(b"plain"));
 }
+
+/// A shortcut's properties, as IPropertyStore sets them, in its file.
+#[test]
+fn shortcut_properties() {
+    use hosttests::props::{from_blocks, to_block};
+    let all = hosttests::targets::props_seed();
+    let b = to_block(&all[..1]);
+    // [MS-PROPSTORE]: the block, a set, a value of 26 characters and a NUL.
+    assert_eq!(b.len(), 8 + 24 + (9 + 4 + 4 + 56) + 4 + 4);
+    assert_eq!((&b[4..8], &b[12..16]), (&[9, 0, 0, 0xA0][..], &b"1SPS"[..]));
+    // Another block before it, and nothing after.
+    let mut file = vec![12, 0, 0, 0, 5, 0, 0, 0xA0, 1, 2, 3, 4];
+    file.extend(to_block(&all));
+    file.extend([0; 4]);
+    let read = from_blocks(&file);
+    assert!(read.len() == 4 && all.iter().all(|p| read.contains(p)));
+    assert!(from_blocks(&[]).is_empty() && to_block(&[]).is_empty());
+}

@@ -4,7 +4,7 @@
 //! CommandLineToArgvW, icon extraction, files and folders as shell items
 //! (item.rs), which IFileOperation moves, copies and deletes (operation.rs),
 //! known folders and ID lists (places.rs), choosing a folder (browse.rs),
-//! shortcuts (shortcut.rs) and opening files (run.rs).
+//! shortcuts (shortcut.rs, their properties in props.rs) and opening files (run.rs).
 
 #![no_std]
 
@@ -19,6 +19,7 @@ mod browse;
 mod item;
 mod operation;
 mod places;
+mod props;
 mod run;
 mod shortcut;
 

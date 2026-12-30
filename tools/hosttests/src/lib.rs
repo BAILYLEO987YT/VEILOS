@@ -35,5 +35,8 @@ pub mod msi;
 /// The text of RTF documents, for rich edit controls.
 #[path = "../../../win32/riched20/src/rtf.rs"]
 pub mod rtf;
+/// Shortcuts' properties, in shell32.
+#[path = "../../../win32/shell32/src/props.rs"]
+pub mod props;
 #[path = "../../../src/net/mesh_map.rs"]
 pub mod mesh_map;
