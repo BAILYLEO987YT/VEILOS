@@ -10,3 +10,9 @@ pub mod ht;
 pub mod rates;
 #[path = "../../../src/drivers/net/signal.rs"]
 pub mod signal;
+#[path = "../../../src/drivers/net/bss.rs"]
+pub mod bss;
+#[path = "../../../src/drivers/net/pmf.rs"]
+pub mod pmf;
+#[path = "../../../src/drivers/net/sae.rs"]
+pub mod sae;

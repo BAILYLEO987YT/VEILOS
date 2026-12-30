@@ -32,6 +32,7 @@ pub static TARGETS: &[Target] = &[
     Target { name: "timezone", files: &["src/sys/timezone.rs", "win32/nt_abi/src/tz.rs"], run: timezone, seeds: timezone_seeds, words: &["VTZ1\n", "zone=", "UTC", "rtc=local"], max_len: 1 << 10, fixed: false },
     Target { name: "kept", files: &["src/security/kept.rs"], run: kept, seeds: || vec![sys_kept_seed()], words: &["@crc=", "\n"], max_len: 1 << 11, fixed: false },
     Target { name: "browser", files: &["src/sys/browser/pgp.rs", "src/sys/browser/release.rs"], run: browser, seeds: browser_seeds, words: &["-----BEGIN PGP SIGNATURE-----\n\n", "=", "tag/v", "VEILOS browser 1\n"], max_len: 1 << 11, fixed: false },
+    Target { name: "wifi_frames", files: &["src/drivers/net/bss.rs", "src/drivers/net/pmf.rs", "src/drivers/net/sae.rs"], run: wifi_frames, seeds: wifi_frames_seeds, words: &[], max_len: 1 << 10, fixed: false },
     Target { name: "wpa", files: &["src/drivers/net/wpa.rs"], run: wpa, seeds: wpa_seeds, words: &[], max_len: 1 << 11, fixed: false },
     Target { name: "wifimodes", files: &["src/drivers/net/ht.rs", "src/drivers/net/ampdu.rs"], run: wifi_modes, seeds: wifi_modes_seeds, words: &[], max_len: 1 << 10, fixed: false },
     Target { name: "hidreport", files: &["src/drivers/usb/hid_report.rs"], run: hid_report, seeds: || MOUSE_REPORTS.iter().map(|d| [&[d.len() as u8], *d, &[1, 2, 3, 4, 5, 6]].concat()).collect(), words: &[], max_len: 1 << 9, fixed: false },
@@ -795,23 +796,38 @@ fn wpa_seeds() -> Vec<Vec<u8>> {
         c.extend([replay, data.len() as u8]);
         c.extend_from_slice(data);
     }
-    vec![a, b, c]
+    // The same of WPA3's, whose message 3 has the beacon's elements and the
+    // management frames' key.
+    let mut k = b.clone();
+    k.extend([0xDD, 28, 0x00, 0x0F, 0xAC, 0x09, 4, 0, 1, 0, 0, 0, 0, 0]);
+    k.extend([0x24; 16]);
+    k.resize(k.len().next_multiple_of(8), 0);
+    let mut e = Vec::new();
+    for (how, info, replay, data) in [(1u8, 0x0088u16, 1u8, &[][..]), (2, 0x13C8, 2, &k[..])] {
+        e.push(how);
+        e.extend(info.to_le_bytes());
+        e.extend([replay, data.len() as u8]);
+        e.extend_from_slice(data);
+    }
+    e.push(1);
+    vec![a, b, c, e]
 }
 
 /// The access point's side of a handshake, for the station's to answer.
 pub struct AccessPoint {
     pub keys: crate::drivers::net::wpa::Ptk,
     pub station: crate::drivers::net::wpa::Handshake,
+    akm: crate::drivers::net::wpa::Akm,
 }
 
 pub const ANONCE: [u8; 32] = [0xA5; 32];
 
 impl AccessPoint {
-    pub fn new() -> Self {
+    pub fn new(akm: crate::drivers::net::wpa::Akm) -> Self {
         use crate::drivers::net::wpa::*;
         // As pmk() gives for "password" at "IEEE"; its 4096 rounds each time would be most of a run.
         let (pmk, ap, us, snonce) = ([0xF4; 32], [2; 6], [4; 6], [0x5A; 32]);
-        AccessPoint { keys: ptk(&pmk, &ap, &us, &ANONCE, &snonce), station: Handshake::new(pmk, ap, us, snonce, vec![0x30, 2, 1, 0]) }
+        AccessPoint { keys: ptk(akm, &pmk, &ap, &us, &ANONCE, &snonce), station: Handshake::new(akm, pmk, ap, us, snonce, vec![0x30, 2, 1, 0], vec![0x30, 2, 1, 0]), akm }
     }
 
     /// RFC 3394 AES key wrap, the other way of wpa.rs's aes_unwrap.
@@ -833,14 +849,17 @@ impl AccessPoint {
     }
 
     pub fn frame(&self, info: u16, replay: u64, data: &[u8]) -> Vec<u8> {
-        crate::drivers::net::wpa::eapol_key(info, replay, &ANONCE, data, &self.keys.kck)
+        crate::drivers::net::wpa::eapol_key(self.akm, info & !7, replay, &ANONCE, data, &self.keys.kck)
     }
 }
 
 /// Frames from the air: as they are, or from one who knows the password (a
 /// right MIC, and key data wrapped with the right key).
 fn wpa_frames(d: &[u8]) {
-    let mut ap = AccessPoint::new();
+    use crate::drivers::net::wpa::{mic_ok, Akm};
+    // The last byte says which of the two it is.
+    let akm = if d.last().is_some_and(|b| b & 1 != 0) { Akm::Sae } else { Akm::Psk };
+    let mut ap = AccessPoint::new(akm);
     let mut b = Bytes(d);
     while !b.0.is_empty() {
         let (how, info, replay, n) = (b.u8(), b.u16(), b.u8() as u64, b.u8() as usize);
@@ -856,7 +875,7 @@ fn wpa_frames(d: &[u8]) {
         }
         if let Some(s) = ap.station.handle(&f) {
             if let Some(r) = &s.reply {
-                assert!(crate::drivers::net::wpa::mic_ok(r, &ap.keys.kck) || info & 0x100 == 0, "{}", s.what);
+                assert!(mic_ok(akm, r, &ap.keys.kck) || info & 0x100 == 0, "{}", s.what);
             }
             assert!(s.tk.is_none_or(|k| k == ap.keys.tk), "a key that isn't the access point's");
         }
@@ -869,12 +888,84 @@ pub fn wpa(d: &[u8]) {
     if let Some((id, key)) = find_gtk(d) {
         assert!(id < 4 && key.len() <= d.len());
     }
+    find_igtk(d);
     if d.len() >= 16 {
         let kek = d[..16].try_into().unwrap();
         aes_unwrap(&kek, &d[16..]);
-        mic(&kek, d);
+        mic(Akm::Psk, &kek, d);
+        mic(Akm::Sae, &kek, d);
         // As long a PRF as 802.11 has (PRF-512).
         assert_eq!(prf(&kek, b"label", d, d[0] as usize % 65).len(), d[0] as usize % 65);
+    }
+}
+
+fn wifi_frames_seeds() -> Vec<Vec<u8>> {
+    // A WPA3 network's beacon.
+    let mut b = vec![0u8; 37];
+    b[1] = 0x80;
+    b.extend([0, 1, 65, 3, 1, 6, 48, 26, 1, 0, 0, 0x0F, 0xAC, 4, 1, 0, 0, 0x0F, 0xAC, 4, 1, 0, 0, 0x0F, 0xAC, 8, 0xC0, 0, 0, 0, 0, 0x0F, 0xAC, 6, 244, 1, 0x20]);
+    // Sent off, signed; a question; an answer to a WPA3 commit.
+    let mut d = vec![1u8];
+    d.extend([0xC0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    d.extend([2; 12]);
+    d.extend([0, 0, 2, 0, 76, 16, 4, 0, 5, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    let q = vec![2, 8, 0, 1, 2];
+    let mut c = vec![3, 98, 3, 0, 1, 0, 0, 0, 19, 0];
+    c.extend([1; 96]);
+    vec![b, d, q, c]
+}
+
+/// What an access point, or anyone near, can send while joining and after.
+fn wifi_frames(d: &[u8]) {
+    use crate::drivers::net::{bss::*, pmf::Guard, sae, wifi_saved::{Band, Secret}};
+    let Some((&kind, d)) = d.split_first() else { return };
+    match kind % 4 {
+        0 if d.len() >= 36 => {
+            let b = Bss::from_frame(d, -50, 6);
+            assert!(b.hidden() == b.ssid.iter().all(|&c| c == 0));
+            for s in [Secret::Open, Secret::Key([1; 32]), Secret::Wpa3(b"password".to_vec())] {
+                let Ok(a) = security_for(&b, &s) else { continue };
+                // Never with less than it was kept with.
+                assert_eq!(a.akm.is_none(), s == Secret::Open);
+                assert!(a.keep == s);
+                assoc_request(&b, &a.ours);
+            }
+            hidden_ways(&[b.clone()], Band::Any, &[]);
+            ways_in(&[b.clone()], &b.ssid, Band::Any, &[]);
+        }
+        1 => {
+            let mut g = Guard::default();
+            g.set((4, [0; 6], [7; 16]));
+            // Not signed with the key: never believed.
+            assert!(!g.believe(d, false, 5));
+            g.tick(6);
+        }
+        2 => {
+            let mut g = Guard::default();
+            g.believe(&[0; 26], false, 5);
+            g.action(d, true);
+            assert!(g.action(d, false).is_none());
+        }
+        _ => {
+            try_again_after(d);
+            // Answers one after the other: no key comes of what isn't sound.
+            struct Said<'a>(&'a [u8], u32);
+            impl sae::Air for Said<'_> {
+                fn send(&mut self, _: &[u8]) -> Result<(), String> { Ok(()) }
+                fn next(&mut self, _: u64) -> Result<Option<Vec<u8>>, String> {
+                    self.1 += 1;
+                    assert!(self.1 < 100, "it goes on for ever");
+                    let Some((&n, rest)) = self.0.split_first() else { return Ok(None) };
+                    let (now, later) = rest.split_at(rest.len().min(n as usize + 8));
+                    self.0 = later;
+                    Ok(Some(now.to_vec()))
+                }
+            }
+            let mut n = 2u8;
+            let mut random = |b: &mut [u8]| { n += 1; b.fill(n) };
+            let pwe = p256::ProjectivePoint::GENERATOR;
+            assert!(sae::authenticate(&mut Said(d, 0), pwe, kind & 4 != 0, &mut random).is_err());
+        }
     }
 }
 

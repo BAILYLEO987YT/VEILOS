@@ -212,8 +212,8 @@ fn likely_speed() {
 
 #[test]
 fn bands_kept() {
-    use hosttests::drivers::net::wifi_saved::{bands_text, parse, parse_bands, text, Band, Saved};
-    let nets = [Saved { ssid: b"Home".to_vec(), key: Some([7; 32]) }, Saved { ssid: b"Cafe".to_vec(), key: None }];
+    use hosttests::drivers::net::wifi_saved::{bands_text, parse, parse_bands, text, Band, Saved, Secret};
+    let nets = [Saved { ssid: b"Home".to_vec(), secret: Secret::Key([7; 32]), hidden: true }, Saved { ssid: b"Cafe".to_vec(), secret: Secret::Open, hidden: false }];
     let bands = [(b"Home".to_vec(), Band::High), (b"Cafe".to_vec(), Band::Any), (vec![0xFF, 0], Band::Low)];
     let file = text(&nets) + &bands_text(&bands);
     // Neither list minds the other's lines: an older VEILOS still reads its own.

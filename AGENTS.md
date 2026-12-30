@@ -39,7 +39,9 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   `src/fs`. After changing how accounts or owners are loaded or saved:
   `python3 tools/accounts_test/run.py KERNEL.img OUTDIR`. After changing the
   Wi-Fi panel (`gui/wifi_panel.rs`, `drivers/net/wifi.rs`), on a `wifi-test`
-  build: `python3 tools/wifi_test/run.py KERNEL.img OUTDIR`.
+  build: `python3 tools/wifi_test/run.py KERNEL.img OUTDIR`. After changing how
+  a network is joined (`bss.rs`, `sae.rs`, `wpa.rs`, `pmf.rs`):
+  `bash tools/wpa_test/run.sh` joins a real access point's software, hostapd.
   `cargo test` doesn't apply to the kernel itself.
 - Runtime verification is a QEMU boot to the desktop:
   `bash tools/boot_test.sh DIR tcg` (CI does this after

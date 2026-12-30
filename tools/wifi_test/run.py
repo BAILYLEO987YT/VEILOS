@@ -3,9 +3,13 @@
 with the made-up card of a `wifi-test` build (src/drivers/net/wifi_test.rs),
 and look at what VEILOS did and kept. Pictures of each step go in OUTDIR.
 
+Two parts at the same time: `panel` (a wrong password, a network kept, its
+band, an open one) and `other` (WPA3, a hidden network, sleep). A third word
+runs only that one.
+
 KERNEL.img is a veilos-bios.img (tools/build.sh --bios --features wifi-test).
 Needs QEMU and mtools. Exit status 0 if everything is as expected."""
-import hashlib, importlib.util, os, subprocess, sys, time
+import atexit, hashlib, importlib.util, os, subprocess, sys, time
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 spec = importlib.util.spec_from_file_location("accounts_run", REPO + "/tools/accounts_test/run.py")
@@ -25,6 +29,10 @@ def want(what, ok):
 
 class Pc(base.Pc):
     pictures = 0
+
+    def __init__(self, *a):
+        super().__init__(*a)
+        atexit.register(self.p.kill)
 
     def show(self, name):
         Pc.pictures += 1
@@ -76,14 +84,117 @@ def line(ssid, word=WORD):
     return ("net=%s %s\n" % (ssid.hex(), key)).encode()
 
 
+def saved_password(ssid):
+    return ("sae=%s %s\n" % (ssid.hex(), WORD.encode().hex())).encode()
+
+
 def main():
     global OUT
     kernel, OUT = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
+    if len(sys.argv) < 4:
+        parts = [subprocess.Popen([sys.executable, __file__, kernel, OUT + "/" + p, p]) for p in ("panel", "other")]
+        return any([p.wait() for p in parts])
     os.makedirs(OUT, exist_ok=True)
     disk = OUT + "/disk.img"
     open(OUT + "/users", "wb").write(base.OLD)
     subprocess.run([sys.executable, REPO + "/tools/mkdisk.py", disk, "--size", "512M", "--add", OUT + "/users=" + base.USERS], check=True, stdout=subprocess.DEVNULL)
+    {"panel": panel, "other": other}[sys.argv[3]](kernel, disk)
+    os.remove(disk)
+    print("%d not as expected" % len(bad))
+    return bool(bad)
 
+
+def other(kernel, disk):
+    pc = Pc(OUT, kernel, disk)
+    pc.panel()
+    time.sleep(6)
+    # The third row, New router: it takes only WPA3.
+    for _ in range(3):
+        pc.key("down")
+    pc.key("ret")
+    time.sleep(0.6)
+    pc.type("wrong word")
+    pc.show("wpa3-typed")
+    pc.key("ret")
+    want("WPA3: a wrong password is said to be one", pc.until("That password didn't work for New router"))
+    time.sleep(1)
+    for _ in "wrong word":
+        pc.key("backspace")
+    pc.type(WORD)
+    pc.key("ret")
+    want("WPA3: joined with the right one", pc.until("test card: on New router"))
+    time.sleep(1.5)
+    pc.show("wpa3-connected")
+    # The last row: a network that doesn't say its name.
+    for _ in range(12):
+        pc.key("down")
+    pc.show("hidden-row")
+    pc.key("ret")
+    time.sleep(0.6)
+    pc.type("quiet place")
+    pc.show("hidden-name")
+    pc.key("ret")
+    pc.type(WORD)
+    pc.show("hidden-typed")
+    pc.key("ret")
+    want("hidden: another name isn't it", pc.until("No hidden network called quiet place here", 40))
+    time.sleep(1)
+    pc.show("hidden-wrong-name")
+    pc.key("up")
+    for _ in "quiet place":
+        pc.key("backspace")
+    pc.key("shift-q")
+    pc.type("uiet place")
+    at = len(pc.log())
+    pc.key("ret")
+    pc.key("ret")
+    want("hidden: joined by its name", pc.until("test card: on Quiet place", 25, at))
+    time.sleep(1.5)
+    pc.show("hidden-connected")
+    want("secure input off after it", pc.log().rfind("[SECURE] off") > pc.log().rfind("[SECURE] on:"))
+    pc.key("esc")
+    # Asleep and awake again.
+    pc.key("meta_l")
+    time.sleep(1.5)
+    at = len(pc.log())
+    pc.mouse(*SLEEP)
+    end = time.monotonic() + 40
+    while pc.tell("query-status")["status"] != "suspended":
+        if time.monotonic() > end:
+            want("asleep", False)
+            break
+        time.sleep(0.1)
+    time.sleep(1)
+    pc.tell("system_wakeup")
+    want("on the network again after sleep", pc.until("on the network again", 40, at) and "test card: on Quiet place" in pc.log()[at:])
+    time.sleep(1)
+    log = pc.off(OUT + "/end1.png")
+    kept = b"VWIFI1\n" + line(b"Quiet place") + saved_password(b"New router") + b"hidden=%s\n" % b"Quiet place".hex().encode()
+    want("both kept, the last joined first", base.get(disk, SAVED) == kept)
+
+    pc = Pc(OUT, kernel, disk)
+    # Visible ones go first: it is heard for sure.
+    want("WPA3: joined by itself at the next start", pc.until("test card: on New router", 20))
+    pc.panel()
+    time.sleep(1)
+    pc.show("next-start")
+    x, y = 1024 - 8 - 360, ROW_TOP
+    pc.mouse(x + 100, y + 16)
+    pc.show("wpa3-on-picked")
+    pc.mouse(x + 14 + 112 + 50, y + 24 + 6 + 14)
+    want("forgetting it leaves it", pc.until("test card: off the network", 10))
+    time.sleep(1)
+    log += pc.off(OUT + "/end2.png")
+
+    pc = Pc(OUT, kernel, disk)
+    want("hidden: joined by itself at the next start", pc.until("test card: on Quiet place", 30))
+    want("those secured in another way weren't asked", "asked number 13" in pc.log() and "asked number 12" not in pc.log())
+    log += pc.off(OUT + "/end3.png")
+    want("the password isn't in the log", WORD not in log)
+    want("no panic", "KERNEL PANIC" not in log)
+
+
+def panel(kernel, disk):
     pc = Pc(OUT, kernel, disk)
     time.sleep(6)
     pc.show("hint")
@@ -172,14 +283,13 @@ def main():
     pc.off(OUT + "/end3.png")
     want("nothing kept", base.get(disk, SAVED) == b"VWIFI1\n")
     want("no panic", "KERNEL PANIC" not in log + pc.log())
-    os.remove(disk)
-    print("%d not as expected" % len(bad))
-    return bool(bad)
 
 
 # The first row of the list, at 1024 x 768: the flyout is 432 high, 8 above
 # the taskbar, and its list starts 140 down.
 ROW_TOP = 768 - 40 - 8 - 432 + 140
+# Start's Sleep.
+SLEEP = 132, 680
 
 if __name__ == "__main__":
     sys.exit(main())

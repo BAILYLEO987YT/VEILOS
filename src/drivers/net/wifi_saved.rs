@@ -2,12 +2,19 @@
 //!
 //!   net=<name in hex> <the 32-byte WPA2 key in hex, or "open">
 //!
-//! the last joined first, then one for each network with a band chosen,
+//! or, for a WPA3 network,
 //!
+//!   sae=<name in hex> <its password in hex>
+//!
+//! as WPA3 makes a new key from the password each time. The last joined comes
+//! first. Then a line for each of them that doesn't say its name, and one for
+//! each network with a band chosen:
+//!
+//!   hidden=<name in hex>
 //!   band=<name in hex> <2.4 or 5>
 //!
-//! on lines of their own, which a VEILOS from before them leaves out. Names
-//! are any bytes, so they are in hex.
+//! A VEILOS from before one of these leaves its lines out. Names are any
+//! bytes, so they are in hex.
 
 use alloc::{string::String, vec::Vec};
 
@@ -15,11 +22,36 @@ const FIRST_LINE: &str = "VWIFI1";
 /// The most kept.
 pub const MAX: usize = 32;
 
+/// What is known of how a network is secured.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Secret {
+    Open,
+    /// WPA2's key, made from its password.
+    Key([u8; 32]),
+    /// The password of a WPA3 network, for no other kind.
+    Wpa3(Vec<u8>),
+    /// A password as typed, for whichever kind it is. Never kept as such.
+    Password(Vec<u8>),
+}
+
+/// Not the secret itself: logs must not have it.
+impl core::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Secret::Open => "Open",
+            Secret::Key(_) => "Key",
+            Secret::Wpa3(_) => "Wpa3",
+            Secret::Password(_) => "Password",
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Saved {
     pub ssid: Vec<u8>,
-    /// None: an open network.
-    pub key: Option<[u8; 32]>,
+    pub secret: Secret,
+    /// It doesn't say its name: access points are asked if they are it.
+    pub hidden: bool,
 }
 
 /// Which of a network's bands to join it on.
@@ -104,14 +136,20 @@ pub fn text(saved: &[Saved]) -> String {
     let mut out = String::from(FIRST_LINE);
     out.push('\n');
     for s in saved {
-        out.push_str("net=");
-        out.push_str(&hex(&s.ssid));
-        out.push(' ');
-        match &s.key {
-            Some(k) => out.push_str(&hex(k)),
-            None => out.push_str("open"),
+        let (kind, secret) = match &s.secret {
+            Secret::Key(k) => ("net=", hex(k)),
+            Secret::Open => ("net=", String::from("open")),
+            Secret::Wpa3(p) => ("sae=", hex(p)),
+            Secret::Password(_) => continue,
+        };
+        for part in [kind, &hex(&s.ssid), " ", &secret, "\n"] {
+            out.push_str(part);
         }
-        out.push('\n');
+    }
+    for s in saved.iter().filter(|s| s.hidden) {
+        for part in ["hidden=", &hex(&s.ssid), "\n"] {
+            out.push_str(part);
+        }
     }
     out
 }
@@ -119,15 +157,28 @@ pub fn text(saved: &[Saved]) -> String {
 /// Lines that aren't whole are left out: a damaged key must not become an
 /// open network.
 pub fn parse(file: &[u8]) -> Vec<Saved> {
+    // A password can be of any length: only its line's end says it is whole.
+    let file = &file[..file.iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1)];
     let Ok(file) = core::str::from_utf8(file) else { return Vec::new() };
-    let mut lines = file.lines();
-    if lines.next() != Some(FIRST_LINE) {
+    if file.lines().next() != Some(FIRST_LINE) {
         return Vec::new();
     }
-    lines.filter_map(|l| {
-        let (ssid, key) = l.strip_prefix("net=")?.split_once(' ')?;
-        let ssid = unhex(ssid.as_bytes()).filter(|s| (1..=32).contains(&s.len()))?;
-        let key = if key == "open" { None } else { Some(unhex_key(key.as_bytes())?) };
-        Some(Saved { ssid, key })
-    }).take(MAX).collect()
+    let name = |s: &str| unhex(s.as_bytes()).filter(|s| (1..=32).contains(&s.len()));
+    let mut out: Vec<Saved> = file.lines().filter_map(|l| {
+        let (kind, rest) = l.split_once('=')?;
+        let (ssid, secret) = rest.split_once(' ')?;
+        let secret = match (kind, secret) {
+            ("net", "open") => Secret::Open,
+            ("net", k) => Secret::Key(unhex_key(k.as_bytes())?),
+            ("sae", p) => Secret::Wpa3(unhex(p.as_bytes()).filter(|p| !p.is_empty())?),
+            _ => return None,
+        };
+        Some(Saved { ssid: name(ssid)?, secret, hidden: false })
+    }).take(MAX).collect();
+    for ssid in file.lines().filter_map(|l| name(l.strip_prefix("hidden=")?)) {
+        for s in out.iter_mut().filter(|s| s.ssid == ssid) {
+            s.hidden = true;
+        }
+    }
+    out
 }
