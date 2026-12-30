@@ -75,6 +75,11 @@ impl Card for Fake {
         self.on.clone()
     }
 
+    /// Comes and goes, a step every 4 seconds.
+    fn signal(&self) -> Option<i8> {
+        self.on.as_ref().map(|_| [-45, -60, -72, -85][(crate::arch::time::now_ms() / 4000 % 4) as usize])
+    }
+
     fn connect(&mut self, ssid: &[u8], pass: Option<&[u8]>) -> Result<(), String> {
         self.on = None;
         let bss = super::iwlwifi::best_bss(&self.heard, ssid).ok_or("no network found by the scan")?;

@@ -14,7 +14,7 @@
 //! nothing.
 
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use spin::Mutex;
 
 use super::iwlwifi::{best_bss, Bss};
@@ -36,6 +36,8 @@ pub trait Card {
     fn heard(&self) -> &[Bss];
     /// The network it is on, with its keys in place.
     fn on(&self) -> Option<Vec<u8>>;
+    /// How strong that network is now, in dBm.
+    fn signal(&self) -> Option<i8>;
     fn connect(&mut self, ssid: &[u8], pass: Option<&[u8]>) -> Result<(), String>;
     /// Leave the network, and don't go back to it after sleep.
     fn leave(&mut self);
@@ -138,12 +140,32 @@ pub fn start() {
 
 pub fn view() -> View {
     // Not kept from the desktop by the card: `on` as last seen if it's busy.
-    let on = try_card(|c| c.on());
+    let now = try_card(|c| (c.on(), c.signal()));
     let mut v = VIEW.lock();
-    if let Some(on) = on {
+    if let Some((on, signal)) = now {
+        // As it is now, not as the last scan heard it.
+        if let (Some(ssid), Some(signal)) = (&on, signal) {
+            if let Some(n) = v.networks.iter_mut().find(|n| n.ssid == *ssid) {
+                n.signal = signal;
+            }
+        }
         v.on = on;
     }
     v.clone()
+}
+
+/// The signal of the network the PC is on, 1 to 4 bars; 0 when it's on none.
+/// As it was if the card is busy.
+pub fn bars() -> u8 {
+    static SHOWN: AtomicU8 = AtomicU8::new(0);
+    if !present() {
+        return 0;
+    }
+    if let Some(signal) = try_card(|c| c.signal()) {
+        let shown = SHOWN.load(Ordering::Relaxed);
+        SHOWN.store(signal.map_or(0, |s| super::signal::bars_after(shown, s)), Ordering::Relaxed);
+    }
+    SHOWN.load(Ordering::Relaxed)
 }
 
 /// Look for the networks around (and start the card, if it's off).

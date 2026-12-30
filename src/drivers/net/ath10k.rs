@@ -42,6 +42,7 @@ use spin::Mutex;
 
 use super::iwlwifi::{mac_text, Bss};
 use super::ht;
+use super::signal::Level;
 use super::wpa::Handshake;
 use crate::arch::time::{delay_ms, delay_us, now_ms};
 
@@ -266,6 +267,9 @@ const RX_DESC: usize = 300;
 const RX_RAW_HEADER: usize = 59 * 4;
 /// The descriptor's word that says (bit 14) if a frame begins here.
 const RX_MSDU_END: usize = 14 * 4;
+/// Its PPDU start's byte with the signal of all antennas together, in dB over
+/// the noise (0x80: not measured).
+const RX_RSSI: usize = 21 * 4 + 16;
 
 /// Buffers for frames being sent: data frames, then a few for management.
 const TX_DATA: usize = 256;
@@ -522,6 +526,8 @@ struct Link {
     sent: u64,
     heard: u64,
     open_ms: u64,
+    /// How strong its frames come in.
+    signal: Level,
 }
 
 pub struct Ath {
@@ -1740,6 +1746,8 @@ impl Ath {
             if buf.r32(at + RX_MSDU_END) & 1 << 14 != 0 {
                 self.rx_head = buf.get(at + RX_RAW_HEADER, 24);
             }
+            // The signal is there with the first frame of a transmission.
+            let rssi = if flags & 1 != 0 { buf.r32(at + RX_RSSI) as i32 & 0xFF } else { 0x80 };
             // The buffer goes back to the card.
             buf.w32(at + 4, 0);
             ring.w32(self.rx_next * 4, phys);
@@ -1749,6 +1757,9 @@ impl Ath {
             match frame {
                 Some(f) if self.rx_head.len() == 24 => {
                     let head = core::mem::take(&mut self.rx_head);
+                    if let Some(l) = self.link.as_mut().filter(|l| rssi != 0x80 && head[10..16] == l.bss.bssid) {
+                        l.signal.hear(NOISE_FLOOR + rssi);
+                    }
                     self.data_frame(&head, &f);
                     self.rx_head = head;
                 }
@@ -1870,6 +1881,7 @@ impl Ath {
             self.events.clear();
             self.link = Some(Link {
                 keys: Handshake::new(pmk, bss.bssid, self.mac, snonce, rsn_ie.clone()),
+                signal: Level::new(bss.signal),
                 bss: bss.clone(), aid: 0, associated: false, authorized: false, wpa, plan, sent: 0, heard: 0, open_ms: 0,
             });
             wlog!("joining as {}", ht::name(plan.as_ref()));
@@ -2302,6 +2314,9 @@ impl super::wifi::Card for Ath {
     }
     fn on(&self) -> Option<Vec<u8>> {
         self.link.as_ref().filter(|_| self.link_up()).map(|l| l.bss.ssid.clone())
+    }
+    fn signal(&self) -> Option<i8> {
+        self.link.as_ref().filter(|_| self.link_up()).map(|l| l.signal.dbm())
     }
     fn connect(&mut self, ssid: &[u8], pass: Option<&[u8]>) -> Result<(), String> {
         Ath::connect(self, ssid, pass)
