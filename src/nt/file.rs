@@ -737,7 +737,29 @@ pub fn vfs_path(nt: &str) -> Option<String> {
     if out.len() > 1 {
         out.pop();
     }
-    Some(out)
+    Some(system_folder(out))
+}
+
+/// Windows' system folder is %windir%\System32, and Sysnative to 32-bit
+/// programs: programs put these names together themselves (VS Code, to find
+/// cmd.exe). VEILOS's is /SYSTEM. A folder really called so is itself.
+fn system_folder(path: String) -> String {
+    let first = path[1..].split('/').next().unwrap_or("");
+    if !(first.eq_ignore_ascii_case("System32") || first.eq_ignore_ascii_case("Sysnative")) {
+        return path;
+    }
+    let end = 1 + first.len();
+    if VFS.stat(&path[..end]).is_some() {
+        return path;
+    }
+    // (Windows' own cmd.exe, if the owner has added it, is used before the
+    // Terminal's.)
+    if path[end..].eq_ignore_ascii_case("/cmd.exe") && crate::gui::open_with::own_cmd() {
+        return String::from("/cmd.exe");
+    }
+    let mut out = String::from("/SYSTEM");
+    out.push_str(&path[end..]);
+    out
 }
 
 /// The path of the file `name`, relative to the directory `root` is a handle to

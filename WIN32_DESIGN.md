@@ -140,7 +140,7 @@ What the usual kinds of installers need (2026-12-29). `tools/rig/installers` has
 |---|---|
 | NSIS, 64-bit and 32-bit | Installs, the program runs, its uninstaller removes everything |
 | MSI | The same, and a newer version replaces an older one, and a package that fails is undone. Node.js 24's own package installs, runs and uninstalls |
-| Inno Setup, 64-bit and 32-bit | The same (6.x; both start with a 32-bit program). Checked by hand: its test installers aren't in the repository. VS Code's (1.151.1) is one. VS Code opens, edits and saves, but its terminal doesn't work: VEILOS has no shell to give it, and the `conpty.dll` it brings needs Windows' console driver (`\Device\ConDrv\Server`) |
+| Inno Setup, 64-bit and 32-bit | The same (6.x; both start with a 32-bit program). Checked by hand: its test installers aren't in the repository. VS Code's (1.151.1) is one. VS Code opens, edits and saves, and its terminal opens ("The Terminal and cmd.exe", below) |
 
 - **Administrators.** An installer's manifest (`requireAdministrator`), or "runas", gives a program an administrator's token if its user is one (`token.rs`, `raise`). Nobody is asked for a password: anyone else gets `ERROR_ELEVATION_REQUIRED`, and is told to sign in as an administrator.
 - **At the next start.** `MoveFileEx` with `MOVEFILE_DELAY_UNTIL_REBOOT` notes the file in `/etc/restart.lst`, sealed, with who asked (`nt/restart.rs`). It's deleted or moved at the next start if that user still may. The registry's `PendingFileRenameOperations` only shows the list: any program can write there, so it isn't acted on.
@@ -168,6 +168,20 @@ A 32-bit EXE runs through `wow64.exe` (`win32/wow64`), a 64-bit host the kernel 
 - Not there: most of COM, Direct3D and OpenGL, .NET, and 32-bit DLLs in an MSI package's actions. Games and larger 32-bit programs haven't been tried.
 
 `win32/tests/w84` (`x86a.exe`) checks this.
+
+## The Terminal and cmd.exe
+
+There is one Terminal (2026-12-30). Its window is the kernel's (`userland/apps.rs`, `terminal_app.rs`), and VEILOS's own commands are too (`task/terminal.rs`). Windows' commands, variables, pipes and batch files are `cmd.exe` in `/SYSTEM` (`win32/cmd`), written from what Microsoft documents. It is also what programs start when they want a shell: batch files, `system()`, Node's `exec`, VS Code's terminal.
+
+- **A line typed in the window** goes to VEILOS's commands or to `cmd.exe`, as `who_runs` (`task/command_line.rs`) says: a command of VEILOS's stays in the kernel, unless it is one for files or that only says something and has a pipe, a `>` or a name with spaces. `cmd.exe` runs one line and ends. What it leaves, the folder, the variables and the errorlevel, it tells the kernel (`VEIL_TERMINAL`, `LEFT`), and the next line or program starts with them. Only the process the window started can say so, not the programs that line runs. Without `/SYSTEM/cmd.exe`, VEILOS's own commands still work.
+- **VEILOS's commands from a program** (`VEIL_TERMINAL`, `RUN`). Its commands act as whoever is signed in, so a program gets only those in `TOLD`, which say something and change nothing, and only without words after them. The rest (accounts, drivers, restart, network settings) are refused, and work in the Terminal's own window. `LS`, `CAT`, `CP`, `RM` and `KILL` are done by `cmd.exe` itself, with the rights it has. Programs in a sandbox get none (`token.rs`).
+- **The owner's own cmd.exe**, at `/cmd.exe`, comes first for programs: `%ComSpec%`, `C:\System32\cmd.exe`, the PowerShell stand-in and batch files that are double-clicked use it. The Terminal's window keeps VEILOS's.
+- **What a line says** is in `lang.rs`, which calls nothing, and is tested and fuzzed on Linux (`tools/hosttests`, target `cmd`); `main.rs` runs it, `commands.rs` has the commands. `python3 tools/test_rig.py cmd1 term1` runs a batch file that checks about 50 things, and types in the Terminal's window.
+- **Where programs look for it.** `C:\System32\...` and, to 32-bit programs, `C:\Sysnative\...` are `/SYSTEM/...` (`vfs_path`), unless there is a folder of that name.
+- **PowerShell isn't there.** VS Code opens its terminal with it when nothing else is chosen, without looking whether it's there, so the same program is at `/SYSTEM/WindowsPowerShell/v1.0/powershell.exe`. It says what it is, takes the Terminal's commands, and refuses a command or script meant for PowerShell.
+- **`conpty.dll`.** Programs bring Windows Terminal's (VS Code), which needs Windows' console driver (`\Device\ConDrv\Server`). The loader gives them the system's, whose pseudo-consoles are kernel32's.
+- **VS Code gives a new terminal five seconds** to open its output, and ends it otherwise, leaving it blank. That happened in the emulator while something else kept the processors busy.
+- Not there: `assoc`, `ftype`, `mklink`, `choice`, `xcopy`, `find`, `findstr` and other programs Windows has beside it, code pages other than UTF-8, and a list of earlier lines in a program's terminal (`doskey`).
 
 ## Open questions (decided as each step starts)
 

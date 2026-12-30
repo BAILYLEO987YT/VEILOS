@@ -926,6 +926,41 @@ fn a_program_by_its_path() {
 }
 
 #[test]
+fn who_runs_a_line() {
+    use hosttests::userland::command_line::{who_runs, Runs::*, TOLD};
+    let mut known = vec!["LS", "CAT", "MKDIR", "CP", "RM", "ECHO", "WIFI", "USERADD", "OWNER", "DFSGET", "REBOOT", "ZIP"];
+    known.extend(TOLD);
+    let who = |line: &str, folder: &str| who_runs(line, folder, &known);
+    let own = |s: &str| Own(s.into());
+    // VEILOS's commands, from the folder it's in.
+    assert_eq!(who("ls", "/"), own("LS /"));
+    assert_eq!(who("ls", "/home/me"), own("LS /home/me"));
+    assert_eq!(who("cat a.txt", "/"), own("cat a.txt"));
+    assert_eq!(who("cat a.txt", "/home/me"), own("cat /home/me/a.txt"));
+    assert_eq!(who("cp a /b", "/home"), own("cp /home/a /b"));
+    assert_eq!(who("dfsget peer1 /x y", "/home"), own("dfsget peer1 /x /home/y"));
+    assert_eq!(who("cls", "/home"), own("CLEAR"));
+    // What they can't say, the command language does.
+    for line in ["cat \"a b\"", "rm *.txt", "ls > x", "ps | find \"x\"", "echo %PATH%", "cat C:\\a", "free & ver"] {
+        assert_eq!(who(line, "/"), Shell, "{line}");
+    }
+    assert_eq!(who("cat a", "/My Files"), Shell);
+    assert_eq!(who("owner a", "/My Files"), Spaces);
+    assert_eq!(who("owner /a", "/My Files"), own("owner /a"));
+    // A password may have anything in it, and goes nowhere else.
+    for line in ["wifi connect home a&b|%c%>d", "useradd me user p&q", "reboot"] {
+        assert_eq!(who(line, "/home"), own(line));
+    }
+    // Windows' commands, programs by name and batch files.
+    for line in ["cd ..", "cd..", "cd\\", "dir/w", "dir /b", "set a=b", "code .", "@echo off", "(echo a)", "/a/b.bat x", "\"C:\\a b\\c.CMD\"", "/a/b.exe > out", "for %i in (a) do @echo %i"] {
+        assert_eq!(who(line, "/"), Shell, "{line}");
+    }
+    for line in ["/a/b.exe -v", "C:\\a\\b.exe", "\"/a b/c.exe\" \"x & y\"", ".\\b.exe", "./b.exe", "/a.txt"] {
+        assert_eq!(who(line, "/"), Path, "{line}");
+    }
+}
+
+#[test]
 fn help_fits_its_window() {
     use hosttests::userland::command_line::*;
     let words = |s: &str| s.split(|c: char| c == ' ' || c == '|').filter(|w| !w.is_empty()).map(String::from).collect::<Vec<_>>();
@@ -1027,4 +1062,76 @@ fn shortcut_properties() {
     let read = from_blocks(&file);
     assert!(read.len() == 4 && all.iter().all(|p| read.contains(p)));
     assert!(from_blocks(&[]).is_empty() && to_block(&[]).is_empty());
+}
+
+/// VEILOS's cmd.exe: what lines stand for (win32/cmd/src/lang.rs).
+#[test]
+fn command_lines() {
+    use hosttests::cmd_lang::*;
+    struct Env(bool);
+    impl Names for Env {
+        fn get(&self, n: &str) -> Option<String> {
+            match n.to_ascii_uppercase().as_str() {
+                "NAME" => Some("Hello World".into()),
+                _ => None,
+            }
+        }
+        fn argument(&self, n: usize) -> Option<String> {
+            ["me.bat", "one", "\"two three\""].get(n).map(|s| s.to_string())
+        }
+        fn all(&self) -> String {
+            "one \"two three\"".into()
+        }
+        fn modified(&self, how: &str, value: &str) -> String {
+            format!("<{how}|{value}>")
+        }
+        fn batch(&self) -> bool {
+            self.0
+        }
+    }
+    let at_prompt = |s: &str| expand(s, &Env(false));
+    let in_file = |s: &str| expand(s, &Env(true));
+    assert_eq!(at_prompt("%name%! %NOPE% 50% %%"), "Hello World! %NOPE% 50% %%");
+    assert_eq!(in_file("%name%! [%NOPE%] %%i %1 %~2 %~dp0 %* %9"), "Hello World! [] %i one <|\"two three\"> <dp|me.bat> one \"two three\" ");
+    assert_eq!(in_file("%NAME:~0,5%|%NAME:~-5%|%NAME:~1,-1%|%NAME:o=0%|%NAME:* =%"), "Hello|World|ello Worl|Hell0 W0rld|World");
+
+    let simple = |s: &str| Node::Simple(s.into(), vec![]);
+    assert_eq!(parse("echo a & echo b"), Ok(Node::All(vec![simple("echo a "), simple("echo b")])));
+    assert_eq!(parse("echo \"a & b\" ^& c"), Ok(simple("echo \"a & b\" & c")));
+    assert_eq!(
+        parse("prog x>out 2>&1"),
+        Ok(Node::Simple("prog x ".into(), vec![Redirect { fd: 1, to: To::Write("out".into()) }, Redirect { fd: 2, to: To::Same(1) }]))
+    );
+    assert_eq!(parse("echo a1>f"), Ok(Node::Simple("echo a1".into(), vec![Redirect { fd: 1, to: To::Write("f".into()) }])));
+    assert_eq!(parse("a | b"), Ok(Node::Pipe("a ".into(), "b".into())));
+    // A bracket is open: another line is asked for; closed, it's one command.
+    assert_eq!(parse("if exist x ("), Err(Wrong::More));
+    let Ok(Node::If { not: true, fold: true, test, yes, no }) = parse("if /i not a==B (\n echo y\n) else echo n") else { panic!() };
+    assert_eq!(test, Test::Compare("a".into(), "==".into(), "B".into()));
+    assert_eq!(*yes, Node::Group(Box::new(simple("echo y")), vec![]));
+    assert_eq!(*no, simple("echo n"));
+    assert!(matches!(parse("if a = b"), Err(Wrong::Here(_))));
+    assert!(matches!(parse(")"), Err(Wrong::Here(_))));
+
+    let Ok(Node::For { kind, options, var: 'a', set, body }) = parse("for /f \"tokens=1,2 delims=,\" %a in ('type x') do echo %a %~nxa %b") else { panic!() };
+    assert_eq!((kind.as_str(), options.as_str(), set.as_str()), ("/F", "\"tokens=1,2 delims=,\"", "'type x'"));
+    let done = put(&body, &[('a', "1".into()), ('b', "2".into())], &|h, v| format!("<{h}|{v}>"));
+    assert_eq!(done, simple("echo 1 <nx|1> 2"));
+
+    assert_eq!(words("a \"b c\",d=e"), ["a", "\"b c\"", "d", "e"]);
+    for (line, name, rest) in [("cd..", "cd", ".."), ("echo.x", "echo", ".x"), ("dir/b", "dir", "/b"), ("dir.exe a", "dir.exe", " a"), ("\"C:\\a b\\c.exe\" d", "C:\\a b\\c.exe", " d")] {
+        assert_eq!(split_command(line), (name.into(), rest.into()));
+    }
+    for (name, pattern, yes) in [("a.txt", "*.TXT", true), ("a.txt", "*.*", true), ("a", "*.*", true), ("ab.c", "?.c", false), ("abcabd", "*abd", true)] {
+        assert_eq!(fits(name, pattern), yes, "{name} {pattern}");
+    }
+    let mut set = vec![];
+    let mut calc = |s: &str| sum(s, &|n| if n == "x" { 5 } else { 0 }, &mut |n, v| set.push((n.to_string(), v)));
+    assert_eq!(calc("1+2*3"), Some(7));
+    assert_eq!(calc("(1+2)*3 << 2"), Some(36));
+    assert_eq!(calc("a=x*2, x-=1"), Some(4));
+    assert_eq!(calc("0x10 + 010 - -1"), Some(25));
+    assert_eq!(calc("1/0"), None);
+    assert_eq!(calc("1+"), None);
+    assert_eq!(set, [("a".to_string(), 10), ("x".to_string(), 4)]);
 }

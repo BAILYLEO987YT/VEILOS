@@ -35,6 +35,9 @@ pub mod msi;
 /// The text of RTF documents, for rich edit controls.
 #[path = "../../../win32/riched20/src/rtf.rs"]
 pub mod rtf;
+/// Command lines and batch files, for cmd.exe.
+#[path = "../../../win32/cmd/src/lang.rs"]
+pub mod cmd_lang;
 /// Shortcuts' properties, in shell32.
 #[path = "../../../win32/shell32/src/props.rs"]
 pub mod props;

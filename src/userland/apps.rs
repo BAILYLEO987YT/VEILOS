@@ -4071,6 +4071,11 @@ pub struct TerminalEmulator {
     text_at: Option<Rect>,
     /// The cursor blinked, and terminal_app hasn't marked it yet.
     blinked: bool,
+    /// The folder lines are run in (empty: `/`), what lines before have set
+    /// (an environment block; None: the system's) and the last errorlevel.
+    folder: String,
+    environment: Option<Vec<u16>>,
+    level: i32,
 }
 
 /// Where a terminal's output is on screen (TerminalEmulator::sel_geometry).
@@ -4191,7 +4196,71 @@ impl TerminalEmulator {
             background: false,
             text_at: None,
             blinked: false,
+            folder: String::new(),
+            environment: None,
+            level: 0,
         }
+    }
+
+    pub fn folder(&self) -> &str {
+        if self.folder.is_empty() { "/" } else { &self.folder }
+    }
+
+    /// EXIT is typed, and to no program and no password question.
+    pub fn says_exit(&self) -> bool {
+        self.live_console().is_none() && self.secret.is_none() && self.input_buf.trim().eq_ignore_ascii_case("exit")
+    }
+
+    /// What's before the line being typed: the folder, once it isn't `/`.
+    pub fn prompt(&self) -> String {
+        if self.folder() == "/" { String::from("> ") } else { alloc::format!("{}> ", self.folder) }
+    }
+
+    /// /SYSTEM/cmd.exe has run a line (Console::finish).
+    pub fn line_over(&mut self, level: i32, folder: String, environment: Option<Vec<u16>>) {
+        self.level = level;
+        self.folder = folder;
+        if environment.is_some() {
+            self.environment = environment;
+        }
+    }
+
+    /// Run `line` by /SYSTEM/cmd.exe, which knows Windows' commands and batch
+    /// files. False if it can't be started.
+    fn run_line(&mut self, line: &str) -> bool {
+        const SHELL: &str = "/SYSTEM/cmd.exe";
+        if !VFS.stat(SHELL).is_some_and(|s| !s.is_dir) {
+            return false;
+        }
+        let command = alloc::format!("\"C:\\SYSTEM\\cmd.exe\" /d /s /c \"{}\"", line);
+        let Ok(process) = self.start_here(SHELL, command, None, true) else { return false };
+        match &process.console {
+            Some(console) => console.one_line(self.level),
+            None => return false,
+        }
+        self.show_console(&process);
+        true
+    }
+
+    /// Start a program with what lines before have set, in the folder they
+    /// went to (`here`, or once it isn't `/`; else the program's own).
+    fn start_here(&self, path: &str, command: String, mode: Option<crate::security::policy::PolicyMode>, here: bool) -> Result<alloc::sync::Arc<crate::sched::process::Process>, &'static str> {
+        let folder = (here || self.folder() != "/").then(|| alloc::format!("C:{}", self.folder().replace('/', "\\")));
+        let options = crate::exec::loader::LaunchOptions {
+            command_line: Some(command), mode, current_dir: folder, environment: self.environment.clone(),
+            ..Default::default()
+        };
+        crate::exec::loader::load_and_spawn_pe_with(path, options, &mut crate::mm::memory::GlobalFrameAllocator)
+    }
+
+    /// A program just started shows here. (It hasn't run yet: it's queued on
+    /// the executor this runs on, so nothing it writes is missed.)
+    fn show_console(&mut self, process: &crate::sched::process::Process) -> bool {
+        let Some(console) = &process.console else { return false };
+        let (cols, rows) = self.grid_size();
+        console.attach(self.slot, cols, rows);
+        self.console = Some(console.clone());
+        true
     }
 
     fn live_console(&self) -> Option<&alloc::sync::Arc<crate::nt::console::Console>> {
@@ -4215,18 +4284,14 @@ impl TerminalEmulator {
             }
         }
         let name = path.rsplit('/').next().unwrap_or(path);
-        let mut frame_allocator = crate::mm::memory::GlobalFrameAllocator;
-        match crate::exec::loader::load_and_spawn_pe_in(path, args, mode, None, &mut frame_allocator) {
-            Ok(process) => match &process.console {
-                // It hasn't run yet (it's queued on the executor this runs
-                // on), so nothing it writes is missed.
-                Some(console) => {
-                    let (cols, rows) = self.grid_size();
-                    console.attach(self.slot, cols, rows);
-                    self.console = Some(console.clone());
+        let dos = alloc::format!("C:{}", path.replace('/', "\\"));
+        let command = if args.is_empty() { alloc::format!("\"{}\"", dos) } else { alloc::format!("\"{}\" {}", dos, args) };
+        match self.start_here(path, command, mode, false) {
+            Ok(process) => {
+                if !self.show_console(&process) {
+                    self.history.push(alloc::format!("  started {}", name));
                 }
-                None => self.history.push(alloc::format!("  started {}", name)),
-            },
+            }
             Err(e) => self.history.push(alloc::format!("  RUN {}: {}", path, e)),
         }
     }
@@ -4238,7 +4303,7 @@ impl TerminalEmulator {
             self.history.push(alloc::format!("  {}: there is no such drive", typed));
             return;
         };
-        let mut path = crate::fs::vfs::clean_path(rest);
+        let mut path = crate::fs::vfs::clean_path(&command_line::in_folder(rest, self.folder()));
         // First, so that it doesn't say what another user has.
         if !crate::security::access::user_may_quiet(&path, crate::security::access::Op::Read) {
             self.history.push(alloc::format!("ERROR: '{}': permission denied", path));
@@ -4706,7 +4771,7 @@ impl TerminalEmulator {
         // Asking for a password: its question instead of "> ", and `*`s.
         let (label, shown) = match &self.secret {
             Some(sp) => (alloc::format!("{}: ", sp.question()), "*".repeat(self.input_buf.chars().count())),
-            None => (String::from("> "), self.input_buf.clone()),
+            None => (self.prompt(), self.input_buf.clone()),
         };
         let input_x = cx + 8 + label.chars().count() as i32 * TERM_CELL_W;
         r.draw_mono(&label, cx + 8, prompt_y + 2, text_c);
@@ -4784,7 +4849,7 @@ impl TerminalEmulator {
                 if let Some(start) = secret_prompt_for(&self.input_buf) {
                     // The command (no password is on its line).
                     self.remember();
-                    self.history.push(alloc::format!("> {}", self.input_buf.trim()));
+                    self.history.push(alloc::format!("{}{}", self.prompt(), self.input_buf.trim()));
                     match start {
                         Ok(sp) => {
                             self.history.push(String::from("  (typing is hidden; Esc cancels)"));
@@ -4816,7 +4881,7 @@ impl TerminalEmulator {
                 } else {
                     self.recall = None;
                 }
-                self.history.push(alloc::format!("> {}", echo));
+                self.history.push(alloc::format!("{}{}", self.prompt(), echo));
                 if first == "RUN" && cmd.len() > 4 {
                     // As typed: arguments keep their case.
                     let mut rest = String::from(self.input_buf.trim()[4..].trim());
@@ -4831,14 +4896,28 @@ impl TerminalEmulator {
                         }
                     }
                     let (path, args) = command_line::split_first(&rest);
-                    self.run_program(&path.to_ascii_lowercase(), args, mode);
-                } else if command_line::is_path(command_line::split_first(&cmd).0) {
-                    let (path, args) = command_line::split_first(&cmd);
-                    self.open_typed(path, args);
+                    let mut path = path.to_ascii_lowercase();
+                    let there = command_line::in_folder(&path, self.folder());
+                    if VFS.stat(&there).is_some() { path = there; }
+                    self.run_program(&path, args, mode);
                 } else if first == "HELP" {
                     self.history.extend(command_line::help(self.grid_size().0));
-                } else {
-                    crate::task::terminal::execute_command_pub(&cmd, &mut self.history);
+                } else if first == "PWD" && cmd.len() == 3 {
+                    self.history.push(String::from(self.folder()));
+                } else if !cmd.is_empty() {
+                    use command_line::Runs;
+                    match command_line::who_runs(&cmd, self.folder(), crate::task::terminal::COMMANDS) {
+                        Runs::Own(cmd) => crate::task::terminal::execute_command_pub(&cmd, &mut self.history),
+                        Runs::Path => {
+                            let (path, args) = command_line::split_first(&cmd);
+                            self.open_typed(path, args);
+                        }
+                        Runs::Spaces => self.history.push(alloc::format!("  {}: give the whole path, from /", first)),
+                        Runs::Shell => if !self.run_line(&cmd) {
+                            // (Without it, what VEILOS's commands can do.)
+                            crate::task::terminal::execute_command_pub(&cmd, &mut self.history);
+                        },
+                    }
                 }
                 self.input_buf.clear();
                 self.cursor = 0;
@@ -4984,7 +5063,7 @@ impl TerminalEmulator {
     }
 
     /// Tab: complete the word before the cursor. The first word is a
-    /// command, unless it has a slash; any other a path (from `/` if it has none, as the commands
+    /// command, unless it has a slash; any other a path (from the folder it's in, as the commands
     /// read it). One match is filled in; several fill in what they share,
     /// and if that adds nothing they are listed.
     fn complete(&mut self) {
@@ -5012,9 +5091,7 @@ impl TerminalEmulator {
                 Some(i) => (&word[..=i], &word[i + 1..]),
                 None => ("", word.as_str()),
             };
-            let dir = if dir_typed.is_empty() { String::from("/") }
-                else if dir_typed.starts_with('/') { String::from(dir_typed) }
-                else { alloc::format!("/{}", dir_typed) };
+            let dir = command_line::in_folder(dir_typed, self.folder());
             let dir_path = if dir.len() > 1 { dir.trim_end_matches('/') } else { "/" };
             if !crate::security::access::user_may_quiet(dir_path, crate::security::access::Op::Read) { return; }
             let Ok(entries) = VFS.list_dir(dir_path) else { return };
@@ -5058,7 +5135,7 @@ impl TerminalEmulator {
             return;
         }
         // Nothing more to fill in: list them.
-        self.history.push(alloc::format!("> {}", self.input_buf));
+        self.history.push(alloc::format!("{}{}", self.prompt(), self.input_buf));
         let names: Vec<String> = found.iter().map(|(f, d)| {
             let short = f.rsplit('/').next().unwrap_or(f);
             if *d { alloc::format!("{}/", short) } else { String::from(short) }

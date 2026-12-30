@@ -1,5 +1,5 @@
-//! The Terminal's command line: a program named by its path, and HELP laid
-//! out for the window. Text only, so tools/hosttests tests it.
+//! The Terminal's command line: who runs a line, a program named by its path,
+//! and HELP laid out for the window. Text only, so tools/hosttests tests it.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -34,6 +34,95 @@ pub fn without_drive(word: &str) -> Option<&str> {
     }
 }
 
+/// VEILOS's commands that only say something, and without words after them
+/// change nothing: programs may have them run (nt/console.rs, VEIL_TERMINAL).
+/// No others: a command acts as whoever is signed in, not as the program.
+pub const TOLD: &[&str] = &[
+    "PS", "WHOAMI", "UPTIME", "CPU", "SLOTS", "DISPLAYS", "USB", "DEVICES", "FREE", "NET", "PEERS", "BATTERY", "TEMPS",
+    "THREADS",
+];
+
+/// The commands for files, which /SYSTEM/cmd.exe has too: it takes over
+/// where these can't say what's meant (names with spaces, `*`, `>`).
+const FILES: &[&str] = &["LS", "CAT", "HEAD", "MKDIR", "CP", "RM"];
+
+/// Which words of a command (1: the first after it) are paths.
+const PATHS: &[(&str, &[usize])] = &[
+    ("LS", &[1]), ("CAT", &[1]), ("HEAD", &[1]), ("MKDIR", &[1]), ("CP", &[1, 2]), ("RM", &[1]),
+    ("OWNER", &[1]), ("CHOWN", &[1]), ("GRANT", &[1]), ("DFSPUT", &[1]), ("DFSGET", &[3]),
+];
+
+/// Who runs a line typed in the Terminal.
+#[derive(Debug, PartialEq)]
+pub enum Runs {
+    /// VEILOS, this command: the line with its paths made whole.
+    Own(String),
+    /// A path: a program or a file to open.
+    Path,
+    /// Windows' command language: /SYSTEM/cmd.exe.
+    Shell,
+    /// Nobody: the folder's name has a space, which this command can't take.
+    Spaces,
+}
+
+/// Who runs `line`, typed in the folder `folder`. `known`: VEILOS's commands.
+pub fn who_runs(line: &str, folder: &str, known: &[&str]) -> Runs {
+    let line = line.trim();
+    let name = line.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+    if name == "CLS" && name.len() == line.len() {
+        return Runs::Own(String::from("CLEAR"));
+    }
+    if !known.contains(&name.as_str()) {
+        let (word, _) = split_first(line);
+        let low = word.to_ascii_lowercase();
+        let batch = low.ends_with(".bat") || low.ends_with(".cmd");
+        // (`dir/w` has a slash, and `cd..\\x`: neither names a file.)
+        let whole = word.starts_with(['/', '\\', '.']) || line.starts_with('"') || without_drive(word) != Some(word);
+        return if is_path(word) && whole && !batch && !joins(line) { Runs::Path } else { Runs::Shell };
+    }
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let shell = match name.as_str() {
+        "ECHO" => true,
+        n if FILES.contains(&n) => joins(line) || line.contains(['"', '*', '?', '\\', ':']) || folder.contains(char::is_whitespace),
+        // (Only these: another's words may be a password.)
+        n if TOLD.contains(&n) => joins(line),
+        _ => false,
+    };
+    if shell {
+        return Runs::Shell;
+    }
+    if name == "LS" && words.len() == 1 {
+        return Runs::Own(alloc::format!("LS {}", folder));
+    }
+    let Some((_, which)) = PATHS.iter().find(|(n, _)| *n == name) else { return Runs::Own(String::from(line)) };
+    if folder == "/" || !which.iter().any(|i| words.get(*i).is_some_and(|w| !w.starts_with('/'))) {
+        return Runs::Own(String::from(line));
+    }
+    if folder.contains(char::is_whitespace) {
+        return Runs::Spaces;
+    }
+    let all: Vec<String> = words.iter().enumerate().map(|(i, w)| if which.contains(&i) { in_folder(w, folder) } else { String::from(*w) }).collect();
+    Runs::Own(all.join(" "))
+}
+
+/// Does `line` have something only the command language knows: a variable, or
+/// outside quotes a pipe, a file to write to, or a second command?
+fn joins(line: &str) -> bool {
+    let mut quoted = false;
+    line.chars().any(|c| {
+        quoted ^= c == '"';
+        c == '%' || (!quoted && matches!(c, '|' | '<' | '>' | '&' | '^'))
+    })
+}
+
+/// `path`, from `folder` unless it's whole.
+pub fn in_folder(path: &str, folder: &str) -> String {
+    if path.starts_with(['/', '\\']) {
+        return String::from(path);
+    }
+    alloc::format!("{}/{}", folder.trim_end_matches('/'), path)
+}
+
 /// HELP: what each group of commands is called, and its commands.
 pub const HELP: &[(&str, &[&str])] = &[
     ("Files", &[
@@ -44,6 +133,7 @@ pub const HELP: &[(&str, &[&str])] = &[
         "CP [from] [to]",
         "RM [file]",
         "PWD",
+        "CD [folder]",
         "ZIP <archive> <file or folder>...",
         "UNZIP [-L|-T|-O] <archive> [folder]",
     ]),
@@ -60,6 +150,12 @@ pub const HELP: &[(&str, &[&str])] = &[
     ("Programs", &[
         "A program's path starts it: /home/you/setup.exe",
         "In quotes if it has spaces: \"/home/you/My App.exe\"",
+    ]),
+    ("Windows", &[
+        "DIR", "COPY", "MOVE", "DEL", "REN", "TYPE", "SET", "START", "WHERE",
+        "FOR", "IF", "CALL", "a.bat",
+        "a | b, a > file, a & b, a && b, %NAME%",
+        "CMD /C HELP says what each does",
     ]),
     ("HW", &[
         "DEVICES",
@@ -206,6 +302,7 @@ pub const HELP: &[(&str, &[&str])] = &[
     ("UI", &[
         "OPEN [TERMINAL|EXPLORER|LAUNCHER]",
         "CLEAR",
+        "EXIT",
     ]),
     ("Editing", &[
         "Up/Down earlier commands",
