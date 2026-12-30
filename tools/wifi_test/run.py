@@ -30,8 +30,8 @@ def want(what, ok):
 class Pc(base.Pc):
     pictures = 0
 
-    def __init__(self, *a):
-        super().__init__(*a)
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
         atexit.register(self.p.kill)
 
     def show(self, name):
