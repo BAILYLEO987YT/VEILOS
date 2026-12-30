@@ -92,41 +92,74 @@ pub unsafe extern "system" fn GetVolumeInformationByHandleW(_h: Handle, name: *m
     unsafe { GetVolumeInformationW(core::ptr::null(), name, name_len, serial, max_component, flags, fs_name, fs_len) }
 }
 
-/// Free space: VEILOS doesn't track it per volume yet, so a fixed answer
-/// (1 GiB free of 4 GiB).
+/// The volume holding the folder `root` (null: the current one): its units,
+/// how many of them are free, the sectors in one and the bytes in a sector.
+unsafe fn space(root: *const u16) -> Result<(u64, u64, u32, u32), NtStatus> {
+    let root = if root.is_null() { &[b'\\' as u16][..] } else { unsafe { wstr(root) } };
+    // C: is the only drive; to the kernel any letter is the same disk.
+    if crate::file::full_path(root).as_slice()[0] | 0x20 != b'c' as u16 {
+        return Err(status::OBJECT_PATH_NOT_FOUND);
+    }
+    // SYNCHRONIZE and FILE_READ_ATTRIBUTES: enough to ask.
+    let h = crate::file::open_exactly(root, 0x0010_0080)?;
+    let r = crate::file::volume_size(h);
+    crate::CloseHandle(h);
+    r
+}
+
 #[no_mangle]
-pub unsafe extern "system" fn GetDiskFreeSpaceExW(_root: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> Bool {
+pub unsafe extern "system" fn GetDiskFreeSpaceExW(root: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> Bool {
+    let (units, unused, sectors, bytes) = match unsafe { space(root) } {
+        Ok(s) => s,
+        Err(s) => return folder_fail(s),
+    };
+    let unit = sectors as u64 * bytes as u64;
     unsafe {
         if !avail.is_null() {
-            *avail = 1 << 30;
+            *avail = unused * unit;
         }
         if !total.is_null() {
-            *total = 4 << 30;
+            *total = units * unit;
         }
         if !free.is_null() {
-            *free = 1 << 30;
+            *free = unused * unit;
         }
     }
     1
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn GetDiskFreeSpaceW(_root: *const u16, spc: *mut u32, bps: *mut u32, free: *mut u32, total: *mut u32) -> Bool {
+pub unsafe extern "system" fn GetDiskFreeSpaceW(root: *const u16, spc: *mut u32, bps: *mut u32, free: *mut u32, total: *mut u32) -> Bool {
+    let (units, unused, sectors, bytes) = match unsafe { space(root) } {
+        Ok(s) => s,
+        Err(s) => return folder_fail(s),
+    };
+    let small = |n: u64| n.min(u32::MAX as u64) as u32;
     unsafe {
         if !spc.is_null() {
-            *spc = 8;
+            *spc = sectors;
         }
         if !bps.is_null() {
-            *bps = 512;
+            *bps = bytes;
         }
         if !free.is_null() {
-            *free = (1 << 30) / 4096;
+            *free = small(unused);
         }
         if !total.is_null() {
-            *total = (4u32 << 30) / 4096;
+            *total = small(units);
         }
     }
     1
+}
+
+/// A folder that isn't there is ERROR_PATH_NOT_FOUND to these, not
+/// ERROR_FILE_NOT_FOUND.
+fn folder_fail(s: NtStatus) -> Bool {
+    fail(s);
+    if crate::GetLastError() == ERROR_FILE_NOT_FOUND {
+        crate::SetLastError(3);
+    }
+    0
 }
 
 #[no_mangle]

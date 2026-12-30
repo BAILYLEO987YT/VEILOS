@@ -743,6 +743,24 @@ fn magnifier_key(code: u16) -> bool {
     true
 }
 
+/// Does the key `code` (a make code, 0xE0xx when extended) type a character?
+/// Not Space, Enter and Tab, which work what has the keyboard, and the
+/// numeric keypad's digits only with Num Lock on.
+fn types_character(code: u16) -> bool {
+    match code {
+        // The number row, the letters and signs, and the key ISO, Brazilian
+        // and Japanese keyboards have more of.
+        0x02..=0x0D | 0x10..=0x1B | 0x1E..=0x29 | 0x2B..=0x35 | 0x56 | 0x73 | 0x7D => true,
+        // The keypad's * - + and /.
+        0x37 | 0x4A | 0x4E | 0xE035 => true,
+        0x47..=0x53 => {
+            use crate::drivers::usb::hid;
+            hid::LOCK_LIGHTS.load(core::sync::atomic::Ordering::Relaxed) & hid::NUM_LOCK != 0
+        }
+        _ => false,
+    }
+}
+
 /// Run the Win+key shortcut for `code` (a make code, 0xE0xx when extended).
 /// False if it isn't one, and the key goes on as usual.
 fn win_shortcut(code: u16) -> bool {
@@ -1116,6 +1134,16 @@ async fn gui_refresh_task() {
                         crate::vsh::shell::start_key();
                         SHORTCUT_KEY.store(code, Relaxed);
                         true
+                    } else if !ctrl && !alt && !WIN_HELD.load(Relaxed) && types_character(code)
+                        && !crate::gui::desktop::dialog_has_keys() && !crate::gui::search::is_open()
+                        && crate::vsh::shell::type_to_search()
+                    {
+                        // Typing with Start open: Search opens, and the key
+                        // goes on to be decoded and typed into it (whatever
+                        // the layout makes of it, dead keys too).
+                        crate::gui::search::open();
+                        ui_dirty = true;
+                        false
                     } else {
                         false
                     };

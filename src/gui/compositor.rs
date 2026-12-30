@@ -610,14 +610,11 @@ impl Compositor {
         let sw = crate::gui::ui::screen_w() as u32;
         let sh = crate::gui::ui::screen_h() as u32;
 
-        let desktop_id = self.create_surface(SurfaceKind::Desktop, 0, 0, 0, sw, sh, "Desktop");
+        // Nothing is drawn here: the desktop paints its own background. A fill
+        // submitted now would wait in the GPU queue until the desktop's first
+        // pass (gpu_driver::tick, main.rs) and cover the wallpaper just drawn.
+        let _desktop_id = self.create_surface(SurfaceKind::Desktop, 0, 0, 0, sw, sh, "Desktop");
         let _cursor_id = self.create_surface(SurfaceKind::Cursor,  0, 0, 0, 8, 8,  "Cursor");
-
-        // Draw initial desktop background via GPU.
-        if let Some(mut dc) = self.get_draw_context(desktop_id, 0) {
-            dc.set_fill_color(20, 20, 35, 255); // VEILOS dark blue-black
-            dc.clear();
-        }
 
         println!("[COMPOSITOR] Desktop ready. {}x{} @ {} Hz", sw, sh, self.vsync_hz);
     }
