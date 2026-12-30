@@ -426,6 +426,42 @@ pub fn drain_session_events() {
     }
 }
 
+/// The Bluetooth the shell was last given (bt::View), and when it was looked
+/// at.
+static BLUETOOTH_SEEN: Mutex<Option<crate::drivers::usb::bt::View>> = Mutex::new(None);
+static LAST_BLUETOOTH: AtomicU64 = AtomicU64::new(0);
+static ASKS_BLUETOOTH: AtomicBool = AtomicBool::new(false);
+const BLUETOOTH_MS: u64 = 250;
+
+/// Does the shell ask whether a pairing code is the same on both? (It has
+/// `on_event bluetooth_changed`.)
+pub fn asks_bluetooth() -> bool {
+    is_active() && ASKS_BLUETOOTH.load(Ordering::Acquire)
+}
+
+/// Tell the script when anything of Bluetooth changed. (It shows its panel by
+/// the variable BT_OPEN.)
+fn show_bluetooth(eng: &mut crate::vsh::vscript::VScriptEngine, ms: u64) -> Vec<String> {
+    let has = eng.has_event("bluetooth_changed");
+    ASKS_BLUETOOTH.store(has, Ordering::Release);
+    if !has || ms.wrapping_sub(LAST_BLUETOOTH.load(Ordering::Relaxed)) < BLUETOOTH_MS {
+        return Vec::new();
+    }
+    LAST_BLUETOOTH.store(ms, Ordering::Relaxed);
+    if matches!(eng.get_global("BT_OPEN"), Some(VValue::Boolean(true))) {
+        crate::drivers::usb::bt::watched();
+    }
+    let view = crate::drivers::usb::bt::view();
+    {
+        let mut seen = BLUETOOTH_SEEN.lock();
+        if *seen == view {
+            return Vec::new();
+        }
+        *seen = view;
+    }
+    eng.trigger_event_with("bluetooth_changed", None, &BTreeMap::new())
+}
+
 /// App names `launch()` understands.
 pub const APPS: &[&str] = &[
     "files", "terminal", "clipboard", "mesh", "launcher", "apps", "editor",
@@ -511,6 +547,8 @@ pub fn start(path: &str) -> Result<String, String> {
         }
         SHELL.lock().clear();
         KNOWN_WINDOWS.lock().clear();
+        // (It's told of Bluetooth again.)
+        *BLUETOOTH_SEEN.lock() = None;
         let start_errs = eng.trigger_source(path, "start");
         let mut all = load_errs;
         all.extend(start_errs);
@@ -1137,6 +1175,7 @@ pub fn pump(ms: u64) -> bool {
                 errs.push(format!("handler: {}", e));
             }
         }
+        errs.extend(show_bluetooth(&mut eng, ms));
         // Pinned to Start, or unpinned, or someone else signed in: the
         // shell rebuilds its list.
         if crate::userland::start_pins::take_changed() {

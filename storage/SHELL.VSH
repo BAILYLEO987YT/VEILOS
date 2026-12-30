@@ -128,6 +128,9 @@ var NET_ADDRESS:   string = "";      // the PC's address; the kernel updates the
 var NET_WIRED:     bool   = false;   // by cable, not Wi-Fi
 var WIFI_PRESENT:  bool   = false;   // it has a Wi-Fi card
 var WIFI_SIGNAL:   int    = 0;       // 1 (weak) to 4 (strong); 0: on no Wi-Fi
+var BT = { present: false, ready: false, state: "", searching: false, busy: false, trouble: "",
+           code: "", code_name: "", paired: [], near: [] };  // Bluetooth, as bluetooth() has it
+var BT_OPEN:       bool   = false;   // its panel shows
 var FOCUSED_WINDOW: int   = 0;       // the active window's id
 var POWER_ASK:     string = "";      // what the question asks: "shutdown",
                                      // "restart", "sign_out"; "" for hidden
@@ -467,6 +470,17 @@ var WifiSignal: element.icon = {
     icon:      wifi_icon(WIFI_SIGNAL),
 };
 
+// -- Tray: Bluetooth -------------------------------------------
+// On a PC that has it; lit while something is connected. Clicking
+// opens its panel (BluetoothPanel).
+var BluetoothButton: element.button = {
+    ...TrayButton,
+    icon:       ICONS[bluetooth],
+    icon_color: if(bluetooth_on(BT) == "", THEME[foreground], THEME[accent_hover]),
+    visible:    BT[present],
+    on_click:   { hide_tip(); toggle_bluetooth(); },
+};
+
 // -- Tray: battery ---------------------------------------------
 // Only on a laptop with its battery in. Clicking opens its flyout,
 // with the brightness slider.
@@ -776,6 +790,161 @@ var QuestionGo: element.button = {
     on_click:   handle_power_go,
 };
 
+// -- Bluetooth's panel ------------------------------------------
+// Above the tray: the devices paired with this PC, to connect or
+// disconnect, and those around to pair with. Settings, Bluetooth
+// has the same, and forgets them. What's in it is added by
+// fill_bluetooth() (Section 7).
+var BluetoothPanel: element.menu = {
+    ...Surface,
+    visible:          BT_OPEN,
+    position:         (8, TASKBAR_HEIGHT + 8, 0),
+    anchor:           ("right", "bottom"),
+    size:             (360, "auto"),
+    on_dismiss:       close_bluetooth,
+    background:       THEME[surface_raised],
+    border_thickness: 1,
+    border_radius:    10,
+    shadow:           (0, 8, 24, #00000088),
+    flow: { axis: "vertical", justify: "start", align: "stretch", gap: 8, padding: 14 },
+};
+
+var BluetoothList: element.column = {
+    size: ("100%", "auto"),
+    flow: { axis: "vertical", justify: "start", align: "stretch", gap: 6 },
+};
+
+var BluetoothHead: element.row = {
+    size: ("100%", "auto"),
+    flow: { axis: "horizontal", justify: "space_between", align: "center", gap: 8 },
+};
+
+var BluetoothTitle: element.label = {
+    ...Surface,
+    background: TRANSPARENT,
+    font_size:  THEME[font_size] + 3,
+    text:       "Bluetooth",
+};
+
+// A device: its icon, its name over how it is, and a button.
+var DeviceRow: element.row = {
+    size:       ("100%", "auto"),
+    min_height: 46,
+    flow:       { axis: "horizontal", justify: "start", align: "center", gap: 10 },
+};
+
+var DeviceIcon: element.icon = {
+    size:      (24, 24),
+    icon_size: 22,
+    color:     if(lit, THEME[accent_hover], THEME[foreground_dim]),
+};
+
+var DeviceWords: element.column = {
+    size: ("100% - 148", "auto"),
+    flow: { axis: "vertical", justify: "start", align: "stretch", gap: 1 },
+};
+
+var DeviceName: element.label = {
+    ...Surface,
+    background: TRANSPARENT,
+    size:       ("100%", "auto"),
+    wrap:       true,
+    text:       title,
+};
+
+var DeviceState: element.label = {
+    ...DeviceName,
+    font_size: THEME[font_size] - 2,
+    color:     THEME[foreground_dim],
+};
+
+// `what` and `address` are given too: see bluetooth_do().
+var DeviceButton: element.button = {
+    ...Button,
+    size:       (104, 30),
+    padding:    0,
+    font_size:  THEME[font_size] - 1,
+    border:     if(THEME[high_contrast] == true, THEME[foreground], THEME[border]),
+    background: THEME[background],
+    on_click:   handle_device,
+};
+
+var DeviceButtonMain: element.button = {
+    ...DeviceButton,
+    background: THEME[accent],
+    color:      THEME[on_accent],
+};
+
+var BluetoothWords: element.label = {
+    ...Surface,
+    background: TRANSPARENT,
+    size:       ("100%", "auto"),
+    wrap:       true,
+    font_size:  THEME[font_size] - 1,
+    color:      THEME[foreground_dim],
+    text:       title,
+};
+
+// What went wrong.
+var BluetoothTrouble: element.label = {
+    ...BluetoothWords,
+    color: THEME[foreground],
+    padding: (8, 10),
+    background: THEME[surface_sunken],
+};
+
+// -- The question while pairing ---------------------------------
+// Some devices show six digits, and so does the PC: the same on
+// both says that it's that device, and nobody between. Shown until
+// it's answered, or a minute has gone.
+var CodeQuestion: element.menu = {
+    ...Surface,
+    visible:          BT[code] != "",
+    position:         (0, 72, 0),
+    anchor:           ("center", "top"),
+    size:             (380, "auto"),
+    background:       THEME[surface_raised],
+    border_thickness: 1,
+    border_radius:    10,
+    shadow:           (0, 8, 24, #00000088),
+    flow: { axis: "vertical", justify: "start", align: "stretch", gap: 10, padding: 20 },
+};
+
+var CodeTitle: element.label = {
+    ...QuestionTitle,
+    icon: ICONS[bluetooth],
+    text: "Pair with {BT[code_name]}?",
+};
+
+var CodeDigits: element.label = {
+    ...Surface,
+    background:    TRANSPARENT,
+    size:          ("100%", "auto"),
+    align:         "center",
+    font_size:     THEME[font_size] + 16,
+    font_features: "tnum",
+    text:          "{BT[code]}",
+};
+
+var CodeText: element.label = {
+    ...QuestionText,
+    size: ("100%", "auto"),
+    text: "Pair only if it shows the same number.",
+};
+
+var CodeNo: element.button = {
+    ...QuestionCancel,
+    label:    "Don't pair",
+    on_click: { bluetooth_do("no", ""); },
+};
+
+var CodeYes: element.button = {
+    ...QuestionGo,
+    background: THEME[accent],
+    label:      "It's the same",
+    on_click:   { bluetooth_do("yes", ""); },
+};
+
 
 // =============================================================
 //  SECTION 6 - Dynamic elements
@@ -988,6 +1157,10 @@ function tip_text(tip) {
         if (NET_WIRED) { return "Connected by cable: {NET_ADDRESS}"; }
         return "Connected by Wi-Fi, {wifi_words(WIFI_SIGNAL)}: {NET_ADDRESS}";
     }
+    if (tip == "bluetooth") {
+        var on = bluetooth_on(BT);
+        return if(on == "", "Bluetooth: nothing connected", "Bluetooth: {on}");
+    }
     if (tip == "battery") {
         return "Battery: {BATTERY_LEVEL}%{if(BATTERY_CHARGING, \", charging\", \"\")}";
     }
@@ -1032,6 +1205,127 @@ function open_tray(name) {
 function handle_clock_click() {
     // The notification centre, with the date at its top.
     launch("notifications");
+}
+
+// -- Bluetooth -------------------------------------------------
+
+// The connected devices' names, or "".
+function bluetooth_on(b) {
+    var names: string = "";
+    for d in b.paired {
+        if (d.connected) {
+            names = names + if(names == "", "", ", ") + d.name;
+        }
+    }
+    return names;
+}
+
+var bt_panel_ref: element_ref;
+var bt_list_ref:  element_ref;
+var bt_filled:    bool = false;
+
+function open_bluetooth() {
+    MENU_OPEN = false;
+    fill_bluetooth();
+    BT_OPEN = true;
+}
+
+function close_bluetooth() {
+    BT_OPEN = false;
+}
+
+function toggle_bluetooth() {
+    if (BT_OPEN) {
+        close_bluetooth();
+    } else {
+        open_bluetooth();
+    }
+}
+
+// How a paired device is, in words.
+function device_state(d) {
+    if (d.doing == "pairing")    { return "Pairing..."; }
+    if (d.doing == "connecting") { return "Connecting..."; }
+    if (d.playing)   { return "Connected. Sound plays on it"; }
+    if (d.connected) { return "Connected, no sound on it"; }
+    return "Not connected";
+}
+
+function device_row(title, words, lit) {
+    var row: element_ref = add element.row(DeviceRow, parent: bt_list_ref);
+    add element.icon(DeviceIcon, parent: row, icon: ICONS[headphones], lit: lit);
+    var w: element_ref = add element.column(DeviceWords, parent: row);
+    add element.label(DeviceName, parent: w, title: title);
+    add element.label(DeviceState, parent: w, title: words);
+    return row;
+}
+
+// The panel's content, in place of what's there.
+function fill_bluetooth() {
+    if (bt_filled) {
+        destroy(bt_list_ref);
+    }
+    bt_filled = true;
+    bt_list_ref = add element.column(BluetoothList, parent: bt_panel_ref);
+    var head: element_ref = add element.row(BluetoothHead, parent: bt_list_ref);
+    add element.label(BluetoothTitle, parent: head);
+    add element.button(DeviceButton, parent: head, label: "Settings", what: "settings", address: "");
+    if (not BT.ready) {
+        add element.label(BluetoothWords, parent: bt_list_ref, title: BT.state + ".");
+        return;
+    }
+    if (BT.trouble != "") {
+        add element.label(BluetoothTrouble, parent: bt_list_ref, title: BT.trouble);
+    }
+    for d in BT.paired {
+        var row = device_row(d.name, device_state(d), d.connected);
+        if (not BT.busy) {
+            if (d.playing) {
+                add element.button(DeviceButton, parent: row, label: "Disconnect", what: "disconnect", address: d.address);
+            } else {
+                add element.button(DeviceButtonMain, parent: row, label: "Connect", what: "connect", address: d.address);
+            }
+        }
+    }
+    add element.divider(MenuDivider, parent: bt_list_ref);
+    var find: element_ref = add element.row(BluetoothHead, parent: bt_list_ref);
+    add element.label(BluetoothWords, parent: find, size: ("100% - 112", "auto"),
+        title: if(BT.searching, "Looking for headphones and speakers...", "New headphones? Put them in pairing mode, then search."));
+    if (not BT.searching and not BT.busy) {
+        add element.button(DeviceButton, parent: find, label: "Search", what: "search", address: "");
+    }
+    // A few, those that can be used; Settings has them all.
+    var n: int = 0;
+    for d in BT.near {
+        if (d.usable and n < 5) {
+            n = n + 1;
+            var row = device_row(d.name, if(d.doing == "", d.kind, device_state({ doing: d.doing, playing: false, connected: false })), false);
+            if (not BT.busy) {
+                add element.button(DeviceButton, parent: row, label: "Pair", what: "pair", address: d.address);
+            }
+        }
+    }
+}
+
+function handle_device(self) {
+    if (self[what] == "settings") {
+        close_bluetooth();
+        handle_settings_page("bluetooth");
+    } else {
+        bluetooth_do(self[what], self[address]);
+    }
+}
+
+// An adapter came or went, a device connected, a search found one.
+on_event bluetooth_changed {
+    BT = bluetooth();
+    if (BT_OPEN) {
+        if (BT.present) {
+            fill_bluetooth();
+        } else {
+            close_bluetooth();
+        }
+    }
 }
 
 // -- App launching ---------------------------------------------
@@ -1115,6 +1409,7 @@ function handle_power_go() {
 
 on_event session_locked(user) {
     MENU_OPEN = false;
+    BT_OPEN = false;
     POWER_ASK = "";
 }
 
@@ -1252,6 +1547,7 @@ on_event start {
     add element.button(ModeButton,     parent: taskbar_right_ref, tip: "mode");
     var network_ref: element_ref = add element.button(NetworkButton, parent: taskbar_right_ref, tip: "network");
     add element.icon(WifiSignal, parent: network_ref);
+    add element.button(BluetoothButton, parent: taskbar_right_ref, tip: "bluetooth");
     add element.button(VolumeButton,   parent: taskbar_right_ref, tip: "volume");
     add element.button(BatteryButton,  parent: taskbar_right_ref, tip: "battery");
     add element.divider(TrayDivider,   parent: taskbar_right_ref);
@@ -1285,6 +1581,17 @@ on_event start {
     var answers: element_ref = add element.row(QuestionButtons, parent: ask_ref);
     add element.button(QuestionCancel, parent: answers);
     add element.button(QuestionGo,     parent: answers);
+
+    // Bluetooth's panel, and its question about a code.
+    bt_filled = false;
+    bt_panel_ref = add element.menu(BluetoothPanel, parent: desktop_ref);
+    var code_ref: element_ref = add element.menu(CodeQuestion, parent: desktop_ref);
+    add element.label(CodeTitle,  parent: code_ref);
+    add element.label(CodeDigits, parent: code_ref);
+    add element.label(CodeText,   parent: code_ref);
+    var same: element_ref = add element.row(QuestionButtons, parent: code_ref);
+    add element.button(CodeNo,  parent: same);
+    add element.button(CodeYes, parent: same);
 
     // The settings panel (SETTINGS.VSH): hidden until opened.
     settings_build(desktop_ref);

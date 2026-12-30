@@ -16,6 +16,13 @@
 //!   default_apps()             [{ ext, app }] the user's choices
 //!   default_app_reset(ext)     forget one: what opens it otherwise does again
 //!   default_app_text(ext)      what opens .ext without a choice
+//!   bluetooth()                { present, ready, state, searching, busy, trouble, code, code_name,
+//!                              paired: [{ address, name, connected, playing, doing }],
+//!                              near: [{ address, name, kind, usable, doing }] }; `doing` is
+//!                              "pairing", "connecting" or ""; on_event bluetooth_changed
+//!                              when any of it does
+//!   bluetooth_do(what, address) "search", "pair", "connect", "disconnect", "forget"; "yes" or
+//!                              "no" to a pairing code (those three need no address: "")
 //!   display_mode(n, delta)     display n's (1 the left) next or previous mode
 //!   display_main(n)            display n becomes the main one
 //!   display_move(n, delta)     display n moves left (-1) or right (1)
@@ -41,6 +48,58 @@ use crate::vsh::vsh_lang::{CallArg, VValue};
 
 fn s(v: &str) -> VValue {
     VValue::String(String::from(v))
+}
+
+/// Bluetooth as scripts see it (drivers/usb/bt.rs).
+pub fn bluetooth() -> BTreeMap<String, VValue> {
+    use crate::drivers::usb::bt::{self, Doing};
+    fn object(items: Vec<(&str, VValue)>) -> VValue {
+        VValue::Object(items.into_iter().map(|(k, v)| (String::from(k), v)).collect())
+    }
+    let doing = |d: Option<Doing>| s(match d {
+        Some(Doing::Pairing) => "pairing",
+        Some(Doing::Connecting) => "connecting",
+        None => "",
+    });
+    let view = bt::view();
+    let mut o = BTreeMap::new();
+    let mut put = |k: &str, v: VValue| {
+        o.insert(String::from(k), v);
+    };
+    put("present", VValue::Boolean(view.is_some()));
+    let v = view.unwrap_or(bt::View {
+        ready: false,
+        state: String::from("VEILOS found no Bluetooth adapter in this PC"),
+        searching: false,
+        busy: false,
+        trouble: String::new(),
+        code: None,
+        paired: Vec::new(),
+        near: Vec::new(),
+    });
+    put("ready", VValue::Boolean(v.ready));
+    put("state", VValue::String(v.state));
+    put("searching", VValue::Boolean(v.searching));
+    put("busy", VValue::Boolean(v.busy));
+    put("trouble", VValue::String(v.trouble));
+    let (name, code) = v.code.unwrap_or_default();
+    put("code_name", VValue::String(name));
+    put("code", VValue::String(code));
+    put("paired", VValue::Array(v.paired.into_iter().map(|d| object(alloc::vec![
+        ("address", VValue::String(d.addr)),
+        ("name", VValue::String(d.name)),
+        ("connected", VValue::Boolean(d.connected)),
+        ("playing", VValue::Boolean(d.playing)),
+        ("doing", doing(d.doing)),
+    ])).collect()));
+    put("near", VValue::Array(v.near.into_iter().map(|d| object(alloc::vec![
+        ("address", VValue::String(d.addr)),
+        ("name", VValue::String(d.name)),
+        ("kind", s(d.kind)),
+        ("usable", VValue::Boolean(d.usable)),
+        ("doing", doing(d.doing)),
+    ])).collect()));
+    o
 }
 
 /// 1.5 GB, 512 MB, 12 KB, as Windows writes sizes (1024s).
@@ -243,6 +302,17 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             crate::gfx::graphics::revert();
             Ok(VValue::Boolean(true))
         }
+        "bluetooth" => Ok(VValue::Object(bluetooth())),
+        "bluetooth_do" => match args {
+            [CallArg { value: VValue::String(what), .. }, CallArg { value: VValue::String(address), .. }] => {
+                let done = crate::drivers::usb::bt::act(what, address);
+                if let Err(e) = &done {
+                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Bluetooth", e);
+                }
+                Ok(VValue::Boolean(done.is_ok()))
+            }
+            _ => Err(String::from("bluetooth_do(what, address): expected two strings")),
+        },
         "default_app_reset" => one_str("default_app_reset").map(|ext| VValue::Boolean(crate::gui::open_with::forget_choice(&ext))),
         "default_app_text" => one_str("default_app_text").map(|ext| {
             VValue::String(crate::gui::open_with::default_for(&ext).unwrap_or_else(|| String::from("asks")))

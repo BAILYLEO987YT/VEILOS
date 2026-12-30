@@ -13,7 +13,7 @@
 //!   page       the page shown; `event show_page` when it changes
 //!   now        every value shown, as an object of texts and true/false
 //!   lists      { themes, accents, displays, volumes, apps, methods, accounts,
-//!              choices }; `event lists_changed` when one does, or
+//!              choices, bt_paired, bt_near }; `event lists_changed` when one does, or
 //!              something else a page is laid out by (LAID_OUT_BY)
 //!   narrow     the window is too narrow for a name and its control side by
 //!              side; `event lists_changed` too
@@ -56,6 +56,7 @@ static DEF: Def = Def {
 /// The pages, and other names they are asked for by.
 const PAGES: &[(&str, &[&str])] = &[
     ("network", &["wifi"]),
+    ("bluetooth", &[]),
     ("display", &[]),
     ("sound", &[]),
     ("personalise", &[]),
@@ -73,10 +74,12 @@ const NARROW: i32 = 620;
 /// is made again. (Not what changes by itself while something is typed.)
 const LAID_OUT_BY: &[&str] = &[
     "admin", "confirmed", "wifi", "dhcp", "dns_auto", "many_displays", "scales", "sound", "text_sizes", "my_lock_own", "update_next",
-    "update_back",
+    "update_back", "bt_present", "bt_ready", "bt_searching", "bt_busy", "bt_trouble", "bt_code",
 ];
 const SECOND: u64 = 1000;
 const SLOW: u64 = 10 * SECOND;
+/// The Bluetooth page follows a search, and a code to compare, as they come.
+const BLUETOOTH: u64 = SECOND / 4;
 
 /// A page asked for while the window is open.
 static WANTED: Mutex<Option<String>> = Mutex::new(None);
@@ -272,6 +275,7 @@ impl Settings {
         self.put("confirmed", VValue::Boolean(!admin || users::elevated()));
         match self.page {
             "network" => self.read_network(),
+            "bluetooth" => self.read_bluetooth(),
             "display" => self.read_displays(),
             "sound" => self.read_sound(),
             "personalise" if slow => self.read_look(),
@@ -329,6 +333,16 @@ impl Settings {
         self.put("dns_auto", VValue::Boolean(set.dns.is_empty()));
     }
 
+    fn read_bluetooth(&mut self) {
+        crate::drivers::usb::bt::watched();
+        // As the shell's scripts have it: what's in it as `now[bt_...]`, its
+        // lists as `lists.bt_...`.
+        for (k, v) in system_api::bluetooth() {
+            let to = if matches!(v, VValue::Array(_)) { &mut self.lists } else { &mut self.now };
+            to.insert(format!("bt_{}", k), v);
+        }
+    }
+
     fn read_displays(&mut self) {
         use crate::gfx::graphics;
         let heads = graphics::heads_info();
@@ -358,7 +372,9 @@ impl Settings {
         self.put("sound", VValue::Boolean(audio::present()));
         let on: Vec<String> = audio::outputs().into_iter().filter(|o| o.1).map(|o| o.0).collect();
         self.say("output", audio::output_choice_name());
-        self.say("output_now", if !audio::present() {
+        self.say("output_now", if let Some(name) = crate::drivers::usb::bt::playing_on() {
+            format!("Playing on {}, by Bluetooth", name)
+        } else if !audio::present() {
             String::from("No sound device was found")
         } else if on.is_empty() {
             String::from("Nothing to play on is connected")
@@ -707,6 +723,9 @@ impl Settings {
             "net_save" => self.save_address(),
             "dns_save" => self.save_dns(),
 
+            // Bluetooth: { what, address }.
+            "bluetooth" => { call("bluetooth_do", &[field(&value, "what"), field(&value, "address")]); }
+
             // Displays: undone in 15 s unless kept (the shell asks).
             "display_main" => { call("display_main", &[value]); }
             "display_left" => { call("display_move", &[value, VValue::Integer(-1)]); }
@@ -939,7 +958,8 @@ impl Program for Settings {
                 win.set("narrow", VValue::Boolean(self.narrow));
                 win.trigger("lists_changed", &[]);
             }
-            if ms.wrapping_sub(self.read_ms) >= SECOND {
+            let every = if self.page == "bluetooth" && self.pick.is_none() { BLUETOOTH } else { SECOND };
+            if ms.wrapping_sub(self.read_ms) >= every {
                 self.again(win, ms.wrapping_sub(self.slow_ms) >= SLOW);
             }
         }
