@@ -83,6 +83,7 @@ fn status_of(e: u32) -> NtStatus {
         WSAENETUNREACH | WSAENETDOWN => status::NETWORK_UNREACHABLE,
         WSAENOBUFS => status::INSUFFICIENT_RESOURCES,
         WSAEFAULT => status::ACCESS_VIOLATION,
+        WSAEACCES => status::ACCESS_DENIED,
         _ => status::INVALID_PARAMETER,
     }
 }
@@ -124,10 +125,9 @@ fn attempt(s: &SocketObj, op: &mut Op, moved: &mut bool) -> Option<End> {
             Some(Ok((status::SUCCESS, 0, Vec::from(addresses))))
         }
         Work::Connect { data } => {
-            let started = s.state.lock().connect_started;
             let ended = match connect_done(s) {
                 Some(r) => r,
-                None if now() >= started + CONNECT_MS => Err(WSAETIMEDOUT),
+                None if given_up(s) => Err(WSAETIMEDOUT),
                 None => return None,
             };
             if ended.is_ok() && !data.is_empty() {
@@ -299,6 +299,14 @@ fn watch(s: &SocketObj) {
     futex::wake(io::key_of(&WATCHED), 1);
 }
 
+/// The question `s` waited for was answered (net/online.rs): its connection
+/// starts, or has failed.
+pub fn answered(s: Arc<SocketObj>) {
+    settle(&s);
+    pump(s.clone());
+    watch(&s);
+}
+
 fn watcher() {
     loop {
         let list = ON_NETWORK.lock().clone();
@@ -371,7 +379,8 @@ pub fn begin(proc: &Process, s: &Arc<SocketObj>, args: u64) -> Res<NtStatus> {
         return Err(WSAEFAULT);
     }
     let buffers = buffers_of(a.buffers, a.count, matches!(a.kind, abi::ACCEPT | abi::RECV))?;
-    let mut to = None;
+    let (mut to, mut ask) = (None, None);
+    let mut lost = false;
     let work = match a.kind {
         abi::ACCEPT => {
             let into = socket_of(proc, a.accept)?;
@@ -390,7 +399,7 @@ pub fn begin(proc: &Process, s: &Arc<SocketObj>, args: u64) -> Res<NtStatus> {
             if s.kind != KIND_TCP || s.local().is_none() {
                 return Err(WSAEINVAL); // ConnectEx wants a bound socket
             }
-            may_reach(proc, s, at, false)?;
+            ask = may_reach(proc, s, at, false)?;
             to = Some(at);
             Work::Connect { data: gather(&buffers)? }
         }
@@ -402,9 +411,8 @@ pub fn begin(proc: &Process, s: &Arc<SocketObj>, args: u64) -> Res<NtStatus> {
         }
         abi::SEND => {
             let to = if a.address != 0 { Some(read_sockaddr(a.address)?) } else { None };
-            if let Some(to) = to {
-                may_reach(proc, s, to, true)?;
-            }
+            // (The user is being asked: `may_send`.)
+            lost = !may_send(proc, s, to, true)?;
             Work::Send { data: gather(&buffers)?, done: 0, to }
         }
         _ => return Err(WSAEOPNOTSUPP),
@@ -412,7 +420,7 @@ pub fn begin(proc: &Process, s: &Arc<SocketObj>, args: u64) -> Res<NtStatus> {
     let event = io::begin_event(proc, a.event).map_err(|_| WSAEINVAL)?;
     // Once an attempt has begun, how it goes is the request's to tell.
     let refused = match to {
-        Some(to) => match connect(s, to, true, None, false) {
+        Some(to) => match connect(s, to, true, None, false, ask) {
             Ok(()) | Err(WSAEWOULDBLOCK) => None,
             Err(e @ (WSAECONNREFUSED | WSAENETUNREACH)) => Some(e),
             Err(WSAEACCES) => {
@@ -438,7 +446,11 @@ pub fn begin(proc: &Process, s: &Arc<SocketObj>, args: u64) -> Res<NtStatus> {
     let ended = {
         let mut waits = s.waits.0.lock();
         let behind = waits.iter().any(|w| w.work.sends() == op.work.sends());
-        let ended = if behind { None } else { attempt(s, &mut op, &mut moved) };
+        let ended = match &op.work {
+            Work::Send { data, .. } if lost => request.claim().then(|| Ok((status::SUCCESS, data.len() as u64, Vec::new()))),
+            _ if behind => None,
+            _ => attempt(s, &mut op, &mut moved),
+        };
         if ended.is_none() {
             waits.push_back(op);
         }

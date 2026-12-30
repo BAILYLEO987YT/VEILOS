@@ -209,7 +209,10 @@ impl crate::exec::image::ImageFile for Bin<'_> {
 }
 
 pub fn icon(d: &[u8]) {
-    use crate::gfx::icon::{from_ico, from_program, Icon};
+    use crate::gfx::icon::{description, from_ico, from_program, Icon};
+    if let Some(d) = description(&Bin(d)) {
+        assert!(!d.is_empty() && d.chars().count() <= 60);
+    }
     for want in [16, 48] {
         for i in [from_ico(d, want), from_program(&Bin(d), 0, want), from_program(&Bin(d), -7, want)] {
             if let Some(Icon::Pixels(w, h, px)) = i {

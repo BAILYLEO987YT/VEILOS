@@ -218,28 +218,35 @@ fn make(path: &str) -> Option<Thumb> {
     Some(shrink(&px, w, h, ch))
 }
 
+/// A program's file, for what's read out of it (gfx/icon.rs).
+pub struct ProgramFile(crate::fs::vfs::VfsFile);
+
+impl crate::exec::image::ImageFile for ProgramFile {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Option<usize> {
+        let mut done = 0;
+        while done < buf.len() {
+            match self.0.read_at(off + done as u64, &mut buf[done..]).ok()? {
+                0 => break,
+                n => done += n,
+            }
+        }
+        Some(done)
+    }
+}
+
+pub fn open_program(path: &str) -> Option<ProgramFile> {
+    crate::fs::vfs::VFS.open(path).ok().map(ProgramFile)
+}
+
 /// Icon `index` in the program or .ico file at `path`, `px` wide.
 fn make_icon(path: &str, index: i32, px: i32) -> Option<Thumb> {
     use crate::gfx::icon::{from_ico, from_program, Icon};
-    struct File(crate::fs::vfs::VfsFile);
-    impl crate::exec::image::ImageFile for File {
-        fn read_at(&self, off: u64, buf: &mut [u8]) -> Option<usize> {
-            let mut done = 0;
-            while done < buf.len() {
-                match self.0.read_at(off + done as u64, &mut buf[done..]).ok()? {
-                    0 => break,
-                    n => done += n,
-                }
-            }
-            Some(done)
-        }
-    }
     let vfs = &crate::fs::vfs::VFS;
     let found = if path.to_ascii_uppercase().ends_with(".ICO") {
         if vfs.stat(path)?.size > MAX_FILE { return None; }
         from_ico(&vfs.read_file(path).ok()?, px as u32)
     } else {
-        from_program(&File(vfs.open(path).ok()?), index, px as u32)
+        from_program(&open_program(path)?, index, px as u32)
     }?;
     let (w, h, ch, pixels) = match found {
         Icon::Png(b) => crate::gui::ui::decode_png_within(&b, 512 * 512)?,

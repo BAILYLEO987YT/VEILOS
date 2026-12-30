@@ -17,5 +17,6 @@ pub mod netconfig;
 pub mod lease;
 pub mod network;
 pub mod noise;
+pub mod online;
 pub mod task_capsule;
 pub mod tls;

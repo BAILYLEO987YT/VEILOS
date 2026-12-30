@@ -76,7 +76,7 @@ const SALT_LEN: usize = 16;
 
 /// The first uid given to a person's account (root is 0, guest 999).
 const FIRST_UID: u32 = 1000;
-const GUEST_UID: u32 = 999;
+pub const GUEST_UID: u32 = 999;
 
 // =====================================================================
 // -----| User Role |-----
@@ -1327,7 +1327,8 @@ impl UserDatabase {
             _ => {}
         }
         let name = self.users[pos].username.clone();
-        self.users.remove(pos);
+        let gone = self.users.remove(pos);
+        crate::net::online::forget_user(gone.uid);
         self.save();
         println!("[USERS] Deleted account '{}'", name);
         Ok(())
@@ -1698,6 +1699,8 @@ impl Session {
     pub fn logout(&mut self) {
         println!("[SESSION] '{}' logged out.", self.username);
         crate::security::encryption::cen_lock_user();
+        // What a guest answered isn't kept for the next one.
+        crate::net::online::forget_user(GUEST_UID);
         self.username   = String::new();
         self.logged_in  = false;
         self.locked     = false;

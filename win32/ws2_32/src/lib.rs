@@ -543,6 +543,7 @@ fn ended_error(s: NtStatus) -> u32 {
         status::NETWORK_UNREACHABLE => WSAENETUNREACH,
         status::INSUFFICIENT_RESOURCES => WSAENOBUFS,
         status::ACCESS_VIOLATION => WSAEFAULT,
+        status::ACCESS_DENIED => WSAEACCES,
         status::BUFFER_OVERFLOW => WSAEMSGSIZE,
         _ => WSAEINVAL,
     }

@@ -737,7 +737,16 @@ fn icon_big() -> Vec<u8> {
     d
 }
 
-/// A program whose resources hold that icon as group 7.
+/// A program's version, as far as it's read: its description, with an
+/// odd number of characters before it and one that writes backwards in it.
+fn version() -> Vec<u8> {
+    let mut v = vec![0u8; 0x5C + 6];
+    v.extend("FileDescription\0\0Rig \u{202E}Browser \0\0".encode_utf16().flat_map(u16::to_le_bytes));
+    v.resize(v.len().next_multiple_of(4), 0);
+    v
+}
+
+/// A program whose resources hold that icon as group 7, and that version.
 pub fn icon_program() -> Vec<u8> {
     const RVA: u32 = 0x3000;
     let mut s = Vec::new();
@@ -752,10 +761,11 @@ pub fn icon_program() -> Vec<u8> {
         }
     };
     const DOWN: u32 = 1 << 31;
-    dir(&mut s, &[(3, DOWN | 32), (14, DOWN | 64)]); // 0
-    dir(&mut s, &[(1, DOWN | 88), (2, DOWN | 112)]); // 32
-    dir(&mut s, &[(7, DOWN | 136)]); // 64
-    for leaf in [160, 176, 192] { // 88, 112, 136
+    dir(&mut s, &[(3, DOWN | 40), (14, DOWN | 72), (16, DOWN | 96)]); // 0
+    dir(&mut s, &[(1, DOWN | 120), (2, DOWN | 144)]); // 40
+    dir(&mut s, &[(7, DOWN | 168)]); // 72
+    dir(&mut s, &[(1, DOWN | 192)]); // 96
+    for leaf in [216, 232, 248, 264] { // 120, 144, 168, 192
         dir(&mut s, &[(1033, leaf)]);
     }
     let (small, big) = (icon_small(), icon_big());
@@ -765,14 +775,15 @@ pub fn icon_program() -> Vec<u8> {
         group.extend((d.len() as u32).to_le_bytes());
         group.extend([id, 0]);
     }
-    let mut at = 208u32;
-    for d in [&small, &big, &group] {
+    let version = version();
+    let mut at = 280u32;
+    for d in [&small, &big, &group, &version] {
         for v in [RVA + at, d.len() as u32, 0, 0] {
             s.extend(v.to_le_bytes());
         }
         at += d.len() as u32;
     }
-    for d in [small, big, group] {
+    for d in [small, big, group, version] {
         s.extend(d);
     }
     let mut f = pe();

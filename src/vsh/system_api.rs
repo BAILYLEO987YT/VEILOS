@@ -17,6 +17,13 @@
 //!   default_apps()             [{ ext, app }] the user's choices
 //!   default_app_reset(ext)     forget one: what opens it otherwise does again
 //!   default_app_text(ext)      what opens .ext without a choice
+//!   online_answer(id, allow)   what the user says to on_event ask_online
+//!   online_programs()          [{ name, path, state }] who may go online:
+//!                              "allowed", "blocked" or "waiting"
+//!   online_set(path, what)     "allow", "block" or "forget" one
+//!   online_asks()              is the user asked about new ones?
+//!   online_ask(on)             ask, or not
+//!                              (those that change something: from a click)
 //!   display_mode(n, delta)     display n's (1 the left) next or previous mode
 //!   display_main(n)            display n becomes the main one
 //!   display_move(n, delta)     display n moves left (-1) or right (1)
@@ -251,6 +258,43 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             crate::gfx::graphics::revert();
             Ok(VValue::Boolean(true))
         }
+        "online_programs" => {
+            use crate::net::online;
+            Ok(VValue::Array(online::programs().into_iter().map(|k| {
+                let mut o = BTreeMap::new();
+                let state = match k.allow { Some(true) => "allowed", Some(false) => "blocked", None => "waiting" };
+                for (key, v) in [("name", k.name), ("path", k.path), ("state", String::from(state))] {
+                    o.insert(String::from(key), VValue::String(v));
+                }
+                VValue::Object(o)
+            }).collect()))
+        }
+        "online_asks" => Ok(VValue::Boolean(crate::net::online::asks())),
+        "online_answer" | "online_set" | "online_ask" if !crate::vsh::shell::user_clicked() => {
+            Err(format!("{}(): only from what a click runs", name))
+        }
+        "online_answer" => match args {
+            [CallArg { value: VValue::Integer(id), .. }, CallArg { value: VValue::Boolean(allow), .. }] => {
+                crate::net::online::answer(*id as u32, *allow);
+                Ok(VValue::None)
+            }
+            _ => Err(String::from("online_answer(id, allow): expected a number and true or false")),
+        },
+        "online_set" => match args {
+            [CallArg { value: VValue::String(path), .. }, CallArg { value: VValue::String(what), .. }] => {
+                let allow = match what.as_str() { "allow" => Some(true), "block" => Some(false), _ => None };
+                crate::net::online::set(path, allow);
+                Ok(VValue::None)
+            }
+            _ => Err(String::from("online_set(path, what): expected two strings")),
+        },
+        "online_ask" => match args {
+            [CallArg { value: VValue::Boolean(on), .. }] => {
+                crate::net::online::set_asks(*on);
+                Ok(VValue::None)
+            }
+            _ => Err(String::from("online_ask(on): expected true or false")),
+        },
         "default_app_reset" => one_str("default_app_reset").map(|ext| VValue::Boolean(crate::gui::open_with::forget_choice(&ext))),
         "default_app_text" => one_str("default_app_text").map(|ext| {
             VValue::String(crate::gui::open_with::default_for(&ext).unwrap_or_else(|| String::from("asks")))

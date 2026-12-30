@@ -1010,7 +1010,7 @@ fn firewall_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
     match parts.get(1).copied() {
         None | Some("LIST") => {
             let rules = network::user_rules();
-            history.push(String::from("  In Security Mode, programs may connect out and may not listen on the network unless a rule says otherwise."));
+            history.push(String::from("  In Security Mode, programs ask you before they first go online (Settings, Apps has your answers), and may not listen on the network, unless a rule says otherwise."));
             history.push(String::from("  Programs in Performance Mode aren't checked. Later rules win."));
             if rules.is_empty() {
                 history.push(String::from("  No rules (/etc/firewall.txt)."));

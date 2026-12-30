@@ -18,6 +18,8 @@
 //!                            error; for a GUI program, which has neither
 //!   mode=performance         hold it in Performance Mode (default: it
 //!                            follows the system's)
+//!   online=ask               its user is asked before it goes online, as people
+//!                            are (default: they aren't, net/online.rs)
 //!   get=/home/rig/x.png      log this file when the program has ended, as
 //!                            "[GET path] base64" lines, then "[GET path] end"
 //!
@@ -82,7 +84,7 @@ pub async fn task() {
     // The desktop first, as when someone starts a program.
     SleepFuture::new(1500).await;
 
-    let (mut program, mut args, mut then, mut beside, mut env, mut log_output, mut mode, mut get) = ("", "", Vec::new(), None, Vec::new(), false, None, Vec::new());
+    let (mut program, mut args, mut then, mut beside, mut env, mut log_output, mut mode, mut get, mut ask) = ("", "", Vec::new(), None, Vec::new(), false, None, Vec::new(), false);
     for line in request.lines() {
         match line.split_once('=') {
             Some(("run", v)) => program = v,
@@ -91,6 +93,7 @@ pub async fn task() {
             Some(("beside", v)) => beside = v.split_once(' '),
             Some(("env", v)) => env.push(String::from(v)),
             Some(("get", v)) => get.push(v),
+            Some(("online", "ask")) => ask = true,
             Some(("stdout", "log")) => log_output = true,
             Some(("mode", "performance")) => mode = Some(crate::security::policy::PolicyMode::Performance),
             _ => {
@@ -102,6 +105,9 @@ pub async fn task() {
     if env.iter().map(|v| v.len() + 1).sum::<usize>() > MAX_ENV {
         crate::serial_println!("[AUTORUN] failed: too much environment");
         return;
+    }
+    if !ask {
+        crate::net::online::set_asks(false);
     }
     let mut code = match run(program, args, beside, &env, log_output, mode).await {
         Some(code) => code,

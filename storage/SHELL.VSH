@@ -129,6 +129,12 @@ var NET_WIRED:     bool   = false;   // by cable, not Wi-Fi
 var WIFI_PRESENT:  bool   = false;   // it has a Wi-Fi card
 var WIFI_SIGNAL:   int    = 0;       // 1 (weak) to 4 (strong); 0: on no Wi-Fi
 var FOCUSED_WINDOW: int   = 0;       // the active window's id
+var ONLINE_ASK:    int    = 0;       // the question about a program going online:
+                                     // its number, 0 when there's none
+var ONLINE_NAME:   string = "";      // the program,
+var ONLINE_PATH:   string = "";      // where it is,
+var ONLINE_PLACE:  string = "";      // what it wants to reach,
+var ONLINE_MORE:   int    = 0;       // and how many questions come after
 var POWER_ASK:     string = "";      // what the question asks: "shutdown",
                                      // "restart", "sign_out"; "" for hidden
 
@@ -776,6 +782,87 @@ var QuestionGo: element.button = {
     on_click:   handle_power_go,
 };
 
+// -- The question before a program goes online ------------------
+// Near the top of the screen, until it's answered: the program
+// waits, and everything else goes on. The answer is kept, and
+// Settings, Apps changes it. Only a click here can give it (see
+// on_event ask_online).
+var OnlineQuestion: element.menu = {
+    ...Surface,
+    visible:          ONLINE_ASK != 0,
+    position:         (0, 72, 0),
+    anchor:           ("center", "top"),
+    size:             (420, "auto"),
+    background:       THEME[surface_raised],
+    border_thickness: 1,
+    border_radius:    10,
+    shadow:           (0, 8, 24, #00000088),
+    flow: {
+        axis:    "vertical",
+        justify: "start",
+        align:   "stretch",
+        gap:     10,
+        padding: 20,
+    },
+};
+
+var OnlineHead: element.row = {
+    size: ("100%", "auto"),
+    flow: { axis: "horizontal", justify: "start", align: "center", gap: 12 },
+};
+
+// The program's own icon, or a plain one if it has none.
+var OnlinePicture: element.icon = {
+    size:      (40, 40),
+    icon_size: 32,
+    color:     THEME[foreground],
+    icon:      APP_ICONS[program][icon],
+    picture:   ONLINE_PATH,
+};
+
+var OnlineTitle: element.label = {
+    ...Surface,
+    background: TRANSPARENT,
+    size:       ("100% - 52", "auto"),
+    wrap:       true,
+    font_size:  THEME[font_size] + 4,
+    text:       "Let {ONLINE_NAME} go online?",
+};
+
+var OnlineText: element.label = {
+    ...QuestionText,
+    size:  ("100%", "auto"),
+    color: THEME[foreground],
+    text:  "It wants to reach {ONLINE_PLACE}. Your answer is remembered, and you can change it in Settings, Apps.",
+};
+
+var OnlinePath: element.label = {
+    ...QuestionText,
+    size: ("100%", "auto"),
+    text: "{ONLINE_PATH}",
+};
+
+var OnlineMore: element.label = {
+    ...QuestionText,
+    size:    ("100%", "auto"),
+    visible: ONLINE_MORE > 0,
+    text:    if(ONLINE_MORE == 1, "1 more program is waiting to ask.", "{ONLINE_MORE} more programs are waiting to ask."),
+};
+
+var OnlineBlock: element.button = {
+    ...QuestionCancel,
+    label:    "Block",
+    on_click: handle_online_block,
+};
+
+var OnlineAllow: element.button = {
+    ...QuestionGo,
+    size:       (110, 34),
+    background: THEME[accent],
+    label:      "Allow",
+    on_click:   handle_online_allow,
+};
+
 
 // =============================================================
 //  SECTION 6 - Dynamic elements
@@ -1100,6 +1187,31 @@ function handle_power_cancel() {
     POWER_ASK = "";
 }
 
+// -- A program going online ------------------------------------
+
+// A program wants to go online and you haven't said whether it may.
+// It comes again when `more`, how many are after it, changes.
+on_event ask_online(id, name, path, place, more) {
+    ONLINE_NAME  = name;
+    ONLINE_PATH  = path;
+    ONLINE_PLACE = place;
+    ONLINE_MORE  = more;
+    ONLINE_ASK   = id;
+}
+
+// Answered, or nothing is left that asks.
+on_event ask_online_over {
+    ONLINE_ASK = 0;
+}
+
+function handle_online_allow() {
+    online_answer(ONLINE_ASK, true);
+}
+
+function handle_online_block() {
+    online_answer(ONLINE_ASK, false);
+}
+
 function handle_power_go() {
     var what = POWER_ASK;
     POWER_ASK = "";
@@ -1285,6 +1397,18 @@ on_event start {
     var answers: element_ref = add element.row(QuestionButtons, parent: ask_ref);
     add element.button(QuestionCancel, parent: answers);
     add element.button(QuestionGo,     parent: answers);
+
+    // The question before a program goes online, likewise.
+    var online_ref: element_ref = add element.menu(OnlineQuestion, parent: desktop_ref);
+    var head: element_ref = add element.row(OnlineHead, parent: online_ref);
+    add element.icon(OnlinePicture, parent: head);
+    add element.label(OnlineTitle,  parent: head);
+    add element.label(OnlineText,   parent: online_ref);
+    add element.label(OnlinePath,   parent: online_ref);
+    add element.label(OnlineMore,   parent: online_ref);
+    var choice: element_ref = add element.row(QuestionButtons, parent: online_ref);
+    add element.button(OnlineBlock, parent: choice);
+    add element.button(OnlineAllow, parent: choice);
 
     // The settings panel (SETTINGS.VSH): hidden until opened.
     settings_build(desktop_ref);

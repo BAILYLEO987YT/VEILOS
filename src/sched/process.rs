@@ -130,6 +130,8 @@ pub struct Process {
     pub confined: core::sync::atomic::AtomicBool,
     /// What it has given up (security/mitigation.rs).
     pub mitigations: crate::security::mitigation::Policies,
+    /// Whether its user lets it go online, as last looked up (net/online.rs).
+    pub online: AtomicU64,
     /// Who may open it, and its threads.
     pub security: Mutex<crate::security::token::Descriptor>,
 
@@ -205,6 +207,7 @@ impl Process {
             missing_calls_return_zero: core::sync::atomic::AtomicBool::new(false),
             trace_syscalls: core::sync::atomic::AtomicBool::new(false),
             raw_input_start: AtomicU64::new(0),
+            online: AtomicU64::new(0),
             trace_net: core::sync::atomic::AtomicBool::new(false),
             console:     None,
             linker:      crate::sched::kthread::TurnLock::new(None),
@@ -328,6 +331,7 @@ impl ProcessManager {
             missing_calls_return_zero: core::sync::atomic::AtomicBool::new(false),
             trace_syscalls: core::sync::atomic::AtomicBool::new(false),
             raw_input_start: AtomicU64::new(0),
+            online: AtomicU64::new(0),
             trace_net: core::sync::atomic::AtomicBool::new(false),
             console: None,
             linker: crate::sched::kthread::TurnLock::new(None),
