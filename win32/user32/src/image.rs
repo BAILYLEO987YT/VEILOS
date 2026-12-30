@@ -490,11 +490,37 @@ fn bitmap_from_dib(d: &[u8], dib_section: bool) -> u64 {
     }
 }
 
+/// Windows' own bitmaps, of which there is OBM_CHECKBOXES: check boxes, radio
+/// buttons and boxes in between, each unchecked and checked, then both pushed.
+/// Programs that draw such boxes take their size from it.
+fn system_bitmap(id: u64) -> u64 {
+    use crate::controls::{check_mark, radio_mark, MARK};
+    use crate::{DeleteDC, SelectObject};
+    const OBM_CHECKBOXES: u64 = 32759;
+    if id != OBM_CHECKBOXES {
+        return 0;
+    }
+    unsafe {
+        let dc = CreateCompatibleDC(0);
+        let bitmap = CreateCompatibleBitmap(0, 4 * MARK, 3 * MARK);
+        let old = SelectObject(dc, bitmap);
+        crate::controls::fill(dc, [0, 0, 4 * MARK, 3 * MARK], 15);
+        for i in 0..4 {
+            let (x, checked, pushed) = (i * MARK, i & 1 != 0, i >= 2);
+            check_mark(dc, x, 0, checked as u32, pushed, 8);
+            radio_mark(dc, x, MARK, checked, pushed, 8);
+            check_mark(dc, x, 2 * MARK, if checked { 2 } else { 0 }, pushed, 8);
+        }
+        SelectObject(dc, old);
+        DeleteDC(dc);
+        bitmap
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn LoadBitmapW(module: u64, name: *const u16) -> u64 {
     if module == 0 {
-        // OBM_* system bitmaps aren't drawn yet.
-        return 0;
+        return system_bitmap(name as u64);
     }
     res_bytes(module, name, RT_BITMAP).map_or(0, |d| bitmap_from_dib(d, false))
 }
@@ -534,7 +560,7 @@ pub extern "system" fn LoadImageW(module: u64, name: *const u16, kind: u32, cx: 
     match kind {
         IMAGE_BITMAP => {
             if module == 0 {
-                return 0;
+                return system_bitmap(name as u64);
             }
             sized(res_bytes(module, name, RT_BITMAP).map_or(0, |d| bitmap_from_dib(d, flags & LR_CREATEDIBSECTION != 0)), cx, cy)
         }
