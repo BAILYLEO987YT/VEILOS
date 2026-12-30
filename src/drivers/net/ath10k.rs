@@ -1843,10 +1843,11 @@ impl Ath {
             return Err(format!("the card is {}", self.state));
         }
         self.disconnect("joining another network");
-        let mut ways = super::iwlwifi::ways_in(&self.scan_results, ssid, &self.old_only);
+        let band = super::wifi::band_of(ssid);
+        let mut ways = super::iwlwifi::ways_in(&self.scan_results, ssid, band, &self.old_only);
         if ways.is_empty() {
             self.scan()?;
-            ways = super::iwlwifi::ways_in(&self.scan_results, ssid, &self.old_only);
+            ways = super::iwlwifi::ways_in(&self.scan_results, ssid, band, &self.old_only);
         }
         let mut r = Err(format!("no network '{}' found by the scan", String::from_utf8_lossy(ssid)));
         for bss in ways {
@@ -2313,6 +2314,9 @@ impl super::wifi::Card for Ath {
     }
     fn on(&self) -> Option<Vec<u8>> {
         self.link.as_ref().filter(|_| self.link_up()).map(|l| l.bss.ssid.clone())
+    }
+    fn channel(&self) -> Option<u8> {
+        self.link.as_ref().map(|l| l.bss.channel)
     }
     fn connect(&mut self, ssid: &[u8], pass: Option<&[u8]>) -> Result<(), String> {
         Ath::connect(self, ssid, pass)

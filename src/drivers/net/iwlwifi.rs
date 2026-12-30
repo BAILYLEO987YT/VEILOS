@@ -48,6 +48,7 @@
 use super::ampdu::{self, Reorder};
 use super::ht;
 use super::rates::{self, Kind, Rate, Rates};
+use super::wifi_saved::Band;
 use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
 use spin::Mutex;
 
@@ -2493,10 +2494,11 @@ impl Iwl {
         if self.link.is_some() {
             self.disconnect("joining another network");
         }
-        let mut ways = ways_in(&self.scan_results, ssid, &self.old_only);
+        let band = super::wifi::band_of(ssid);
+        let mut ways = ways_in(&self.scan_results, ssid, band, &self.old_only);
         if ways.is_empty() {
             self.scan()?;
-            ways = ways_in(&self.scan_results, ssid, &self.old_only);
+            ways = ways_in(&self.scan_results, ssid, band, &self.old_only);
         }
         let mut r = Err(format!("no network '{}' found by the scan", String::from_utf8_lossy(ssid)));
         for bss in ways {
@@ -3435,12 +3437,13 @@ pub fn security_for(bss: &Bss, pass: Option<&[u8]>) -> Result<(bool, [u8; 32], V
     Ok((wpa, pmk, rsn_ie))
 }
 
-/// The best access point called `ssid` among scan results: the likely
-/// fastest (ht::speed), then the loudest.
-pub fn best_bss(results: &[Bss], ssid: &[u8]) -> Option<Bss> {
+/// The best access point called `ssid` among scan results: one on the band
+/// chosen, if any is heard there, then the likely fastest (ht::speed), then
+/// the loudest.
+pub fn best_bss(results: &[Bss], ssid: &[u8], band: Band) -> Option<Bss> {
     // The exact name first; else one that differs only in case (the
     // terminal shows everything in capitals).
-    let good = |b: &&Bss| (ht::speed(&b.newer, b.channel, b.signal), b.signal);
+    let good = |b: &&Bss| (Band::of(b.channel) == band, ht::speed(&b.newer, b.channel, b.signal), b.signal);
     results.iter().filter(|b| b.ssid == ssid).max_by_key(good)
         .or_else(|| results.iter().filter(|b| b.ssid.eq_ignore_ascii_case(ssid)).max_by_key(good))
         .cloned()
@@ -3449,14 +3452,14 @@ pub fn best_bss(results: &[Bss], ssid: &[u8]) -> Option<Bss> {
 /// Those to try for `ssid`, one after the other: the best, then up to two
 /// more of the same name and security, should it be too far off after all.
 /// One in `old_only` counts for what it does in the old mode.
-pub fn ways_in(results: &[Bss], ssid: &[u8], old_only: &[[u8; 6]]) -> Vec<Bss> {
-    let Some(best) = best_bss(results, ssid) else { return Vec::new() };
+pub fn ways_in(results: &[Bss], ssid: &[u8], band: Band, old_only: &[[u8; 6]]) -> Vec<Bss> {
+    let Some(best) = best_bss(results, ssid, band) else { return Vec::new() };
     let mut ways: Vec<Bss> = results.iter()
         .filter(|b| b.ssid == best.ssid && b.security() == best.security()).cloned().collect();
     ways.sort_by_key(|b| {
         let old = old_only.contains(&b.bssid);
         let speed = if old { ht::speed(&Default::default(), b.channel, b.signal) } else { ht::speed(&b.newer, b.channel, b.signal) };
-        core::cmp::Reverse((speed, b.signal))
+        core::cmp::Reverse((Band::of(b.channel) == band, speed, b.signal))
     });
     ways.truncate(3);
     ways
@@ -3644,6 +3647,9 @@ impl super::wifi::Card for Iwl {
     }
     fn on(&self) -> Option<Vec<u8>> {
         self.link.as_ref().filter(|l| l.authorized && self.running).map(|l| l.bss.ssid.clone())
+    }
+    fn channel(&self) -> Option<u8> {
+        self.link.as_ref().map(|l| l.bss.channel)
     }
     fn connect(&mut self, ssid: &[u8], pass: Option<&[u8]>) -> Result<(), String> {
         Iwl::connect(self, ssid, pass)

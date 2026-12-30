@@ -19,6 +19,7 @@ use spin::Mutex;
 
 use super::iwlwifi::{best_bss, Bss};
 use super::wifi_saved::{self, Saved};
+pub use super::wifi_saved::Band;
 
 const SAVED_PATH: &str = "/etc/keys/wifi.cfg";
 /// Tries at the networks kept, when the PC starts.
@@ -36,6 +37,8 @@ pub trait Card {
     fn heard(&self) -> &[Bss];
     /// The network it is on, with its keys in place.
     fn on(&self) -> Option<Vec<u8>>;
+    /// The channel it is on that network on.
+    fn channel(&self) -> Option<u8>;
     fn connect(&mut self, ssid: &[u8], pass: Option<&[u8]>) -> Result<(), String>;
     /// Leave the network, and don't go back to it after sleep.
     fn leave(&mut self);
@@ -56,6 +59,8 @@ pub struct Network {
     pub ssid: Vec<u8>,
     pub signal: i8,
     pub security: Security,
+    /// Heard on both 2.4 and 5 GHz.
+    pub both_bands: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -84,6 +89,8 @@ pub struct View {
     pub networks: Vec<Network>,
     /// The network the PC is on.
     pub on: Option<Vec<u8>>,
+    /// And the band it is on it.
+    pub on_band: Option<Band>,
     pub problem: Option<Problem>,
     /// A scan has ended since the PC started.
     pub looked: bool,
@@ -95,6 +102,8 @@ enum Job {
     Refresh,
     Join { ssid: Vec<u8>, pass: Option<Vec<u8>>, keep: bool },
     Leave,
+    /// The network the PC is on, again: on the band chosen for it.
+    Again(Vec<u8>),
     /// When the PC starts: a network kept, if one is around.
     Saved,
 }
@@ -105,9 +114,13 @@ struct Queue {
 }
 
 static PRESENT: AtomicBool = AtomicBool::new(false);
-static VIEW: Mutex<View> = Mutex::new(View { busy: Busy::No, networks: Vec::new(), on: None, problem: None, looked: false });
+static VIEW: Mutex<View> = Mutex::new(View { busy: Busy::No, networks: Vec::new(), on: None, on_band: None, problem: None, looked: false });
 static QUEUE: Mutex<Queue> = Mutex::new(Queue { jobs: VecDeque::new(), running: false });
 static SAVED: Mutex<Vec<Saved>> = Mutex::new(Vec::new());
+/// The bands chosen, by network name; not here: automatic.
+static BANDS: Mutex<Vec<(Vec<u8>, Band)>> = Mutex::new(Vec::new());
+/// The network joined last, kept or not: for `Job::Again`.
+static JOINED: Mutex<Option<Saved>> = Mutex::new(None);
 
 /// A driver has a card (its `probe`).
 pub fn found() {
@@ -126,7 +139,9 @@ pub fn start() {
     if !present() {
         return;
     }
-    let saved = crate::fs::vfs::VFS.read_file(SAVED_PATH).map(|b| wifi_saved::parse(&b)).unwrap_or_default();
+    let file = crate::fs::vfs::VFS.read_file(SAVED_PATH).unwrap_or_default();
+    let saved = wifi_saved::parse(&file);
+    *BANDS.lock() = wifi_saved::parse_bands(&file);
     let any = !saved.is_empty();
     *SAVED.lock() = saved;
     if any && !crate::sys::recovery::safe_mode() {
@@ -138,9 +153,10 @@ pub fn start() {
 
 pub fn view() -> View {
     // Not kept from the desktop by the card: `on` as last seen if it's busy.
-    let on = try_card(|c| c.on());
+    let on = try_card(|c| (c.on(), c.channel()));
     let mut v = VIEW.lock();
-    if let Some(on) = on {
+    if let Some((on, channel)) = on {
+        v.on_band = channel.filter(|_| on.is_some()).map(Band::of);
         v.on = on;
     }
     v.clone()
@@ -179,6 +195,35 @@ pub fn leave() {
     ask(Job::Leave);
 }
 
+/// The band chosen for a network.
+pub fn band_of(ssid: &[u8]) -> Band {
+    BANDS.lock().iter().find(|b| b.0 == ssid).map_or(Band::Any, |b| b.1)
+}
+
+/// Choose a network's band, from now on; the PC changes to it if it's on
+/// that network. Out of reach there, a network is joined on the other.
+pub fn choose_band(ssid: &[u8], band: Band) {
+    {
+        let mut bands = BANDS.lock();
+        bands.retain(|b| b.0 != ssid);
+        if band != Band::Any {
+            bands.insert(0, (ssid.to_vec(), band));
+            bands.truncate(wifi_saved::MAX);
+        }
+    }
+    let kept = SAVED.lock().clone();
+    save(&kept);
+    let v = view();
+    if v.on.as_deref() == Some(ssid) && v.on_band != Some(band) {
+        {
+            let mut v = VIEW.lock();
+            v.problem = None;
+            v.busy = Busy::Joining(ssid.to_vec());
+        }
+        ask(Job::Again(ssid.to_vec()));
+    }
+}
+
 /// Is any network joined by itself?
 pub fn any_kept() -> bool {
     !SAVED.lock().is_empty()
@@ -196,6 +241,7 @@ pub fn forget(ssid: &[u8]) {
         saved.retain(|s| s.ssid != ssid);
         saved.clone()
     };
+    BANDS.lock().retain(|b| b.0 != ssid);
     save(&kept);
 }
 
@@ -253,6 +299,15 @@ fn work() {
             Job::Leave => {
                 set(Busy::Leaving);
                 card(|c| c.leave());
+                *JOINED.lock() = None;
+            }
+            // Not if it was left meanwhile, or is on the right band already.
+            Job::Again(ssid) => {
+                let change = card(|c| c.on().as_ref() == Some(&ssid)
+                    && best_bss(c.heard(), &ssid, band_of(&ssid)).map(|b| Band::of(b.channel)) != c.channel().map(Band::of));
+                if change == Some(true) {
+                    let _ = do_join(&ssid, None, false);
+                }
             }
             Job::Saved => join_saved(),
         }
@@ -277,7 +332,7 @@ fn finish() {
         v.networks = networks;
         // Not heard just now, but the PC is on it.
         if let Some(on) = on.as_ref().filter(|on| !v.networks.iter().any(|n| n.ssid == **on)) {
-            v.networks.push(Network { ssid: on.clone(), signal: -100, security: Security::Wpa2 });
+            v.networks.push(Network { ssid: on.clone(), signal: -100, security: Security::Wpa2, both_bands: false });
         }
         v.on = on;
     }
@@ -289,7 +344,7 @@ fn problem(ssid: &[u8], text: String, password: bool) {
     VIEW.lock().problem = Some(Problem { ssid: ssid.to_vec(), text, password });
 }
 
-/// One line for each name: its loudest access point, whose security counts
+/// One line for each name: its best access point, whose security counts
 /// (`connect` joins that one).
 fn networks(heard: &[Bss]) -> Vec<Network> {
     let mut out: Vec<Network> = Vec::new();
@@ -297,7 +352,7 @@ fn networks(heard: &[Bss]) -> Vec<Network> {
         if b.ssid.iter().all(|&c| c == 0) || out.iter().any(|n| n.ssid == b.ssid) {
             continue;
         }
-        let b = best_bss(heard, &b.ssid).unwrap_or_else(|| b.clone());
+        let b = best_bss(heard, &b.ssid, band_of(&b.ssid)).unwrap_or_else(|| b.clone());
         let security = match b.security() {
             "open" => Security::Open,
             "WPA2-PSK" => Security::Wpa2,
@@ -305,7 +360,11 @@ fn networks(heard: &[Bss]) -> Vec<Network> {
             "WPA2-EAP" => Security::Other("work or school sign-in"),
             other => Security::Other(other),
         };
-        out.push(Network { ssid: b.ssid, signal: b.signal, security });
+        let on = |band| heard.iter().any(|h| h.ssid == b.ssid && Band::of(h.channel) == band);
+        let both_bands = on(Band::Low) && on(Band::High);
+        // The loudest it is heard, though it may be joined on a fainter band.
+        let signal = heard.iter().filter(|h| h.ssid == b.ssid).map(|h| h.signal).max().unwrap_or(b.signal);
+        out.push(Network { ssid: b.ssid, signal, security, both_bands });
     }
     out.sort_by_key(|n| core::cmp::Reverse(n.signal));
     out
@@ -350,11 +409,13 @@ fn do_join(ssid: &[u8], pass: Option<Vec<u8>>, keep: bool) -> bool {
         return false;
     }
     set(Busy::Joining(ssid.to_vec()));
-    let saved = SAVED.lock().iter().find(|s| s.ssid == ssid).cloned();
-    let mut bss = card(|c| best_bss(c.heard(), ssid)).flatten();
+    let saved = SAVED.lock().iter().find(|s| s.ssid == ssid).cloned()
+        .or_else(|| JOINED.lock().clone().filter(|s| s.ssid == ssid));
+    let band = band_of(ssid);
+    let mut bss = card(|c| best_bss(c.heard(), ssid, band)).flatten();
     if bss.is_none() {
         let _ = card(|c| c.scan());
-        bss = card(|c| best_bss(c.heard(), ssid)).flatten();
+        bss = card(|c| best_bss(c.heard(), ssid, band)).flatten();
     }
     let Some(bss) = bss.filter(|b| b.ssid == ssid) else {
         problem(ssid, format!("{} isn't in range any more.", name(ssid)), false);
@@ -377,10 +438,12 @@ fn do_join(ssid: &[u8], pass: Option<Vec<u8>>, keep: bool) -> bool {
     match done {
         Some(Ok((mac, base))) => {
             attach(mac, base);
+            // 64 hex digits typed are the key itself.
+            let key = key.or_else(|| with.as_deref().and_then(wifi_saved::unhex_key));
+            let joined = Saved { ssid: ssid.to_vec(), key: key.filter(|_| secured) };
+            *JOINED.lock() = Some(joined.clone());
             if keep {
-                // 64 hex digits typed are the key itself.
-                let key = key.or_else(|| with.as_deref().and_then(wifi_saved::unhex_key));
-                keep_network(Saved { ssid: ssid.to_vec(), key: key.filter(|_| secured) });
+                keep_network(joined);
             }
             true
         }
@@ -451,7 +514,8 @@ fn keep_network(new: Saved) {
 
 fn save(saved: &[Saved]) {
     let _ = crate::fs::vfs::VFS.create_dir("/etc/keys");
-    if crate::fs::vfs::VFS.write_file(SAVED_PATH, wifi_saved::text(saved).as_bytes()).is_err() {
+    let text = wifi_saved::text(saved) + &wifi_saved::bands_text(&BANDS.lock());
+    if crate::fs::vfs::VFS.write_file(SAVED_PATH, text.as_bytes()).is_err() {
         crate::serial_println!("[WIFI] couldn't write {}", SAVED_PATH);
     }
 }

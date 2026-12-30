@@ -2,7 +2,12 @@
 //!
 //!   net=<name in hex> <the 32-byte WPA2 key in hex, or "open">
 //!
-//! the last joined first. Names are any bytes, so they are in hex.
+//! the last joined first, then one for each network with a band chosen,
+//!
+//!   band=<name in hex> <2.4 or 5>
+//!
+//! on lines of their own, which a VEILOS from before them leaves out. Names
+//! are any bytes, so they are in hex.
 
 use alloc::{string::String, vec::Vec};
 
@@ -15,6 +20,66 @@ pub struct Saved {
     pub ssid: Vec<u8>,
     /// None: an open network.
     pub key: Option<[u8; 32]>,
+}
+
+/// Which of a network's bands to join it on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Band {
+    /// The one that is likely faster.
+    #[default]
+    Any,
+    /// 2.4 GHz.
+    Low,
+    /// 5 GHz.
+    High,
+}
+
+impl Band {
+    pub fn of(channel: u8) -> Self {
+        if channel <= 14 { Band::Low } else { Band::High }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Band::Any => "Automatic",
+            Band::Low => "2.4 GHz",
+            Band::High => "5 GHz",
+        }
+    }
+}
+
+pub fn bands_text(bands: &[(Vec<u8>, Band)]) -> String {
+    let mut out = String::new();
+    for (ssid, band) in bands {
+        let band = match band {
+            Band::Any => continue,
+            Band::Low => "2.4",
+            Band::High => "5",
+        };
+        out.push_str("band=");
+        out.push_str(&hex(ssid));
+        out.push(' ');
+        out.push_str(band);
+        out.push('\n');
+    }
+    out
+}
+
+pub fn parse_bands(file: &[u8]) -> Vec<(Vec<u8>, Band)> {
+    let Ok(file) = core::str::from_utf8(file) else { return Vec::new() };
+    if file.lines().next() != Some(FIRST_LINE) {
+        return Vec::new();
+    }
+    file.lines().filter_map(|l| {
+        let (ssid, band) = l.strip_prefix("band=")?.split_once(' ')?;
+        let ssid = unhex(ssid.as_bytes()).filter(|s| (1..=32).contains(&s.len()))?;
+        let band = match band {
+            "2.4" => Band::Low,
+            "5" => Band::High,
+            _ => return None,
+        };
+        Some((ssid, band))
+    }).take(MAX).collect()
 }
 
 pub fn hex(b: &[u8]) -> String {

@@ -209,3 +209,15 @@ fn likely_speed() {
         assert!(wide(s) <= wide(s + 1) && narrow(s) <= narrow(s + 1) && old(1, s) <= old(1, s + 1));
     }
 }
+
+#[test]
+fn bands_kept() {
+    use hosttests::drivers::net::wifi_saved::{bands_text, parse, parse_bands, text, Band, Saved};
+    let nets = [Saved { ssid: b"Home".to_vec(), key: Some([7; 32]) }, Saved { ssid: b"Cafe".to_vec(), key: None }];
+    let bands = [(b"Home".to_vec(), Band::High), (b"Cafe".to_vec(), Band::Any), (vec![0xFF, 0], Band::Low)];
+    let file = text(&nets) + &bands_text(&bands);
+    // Neither list minds the other's lines: an older VEILOS still reads its own.
+    assert_eq!(parse(file.as_bytes()), nets);
+    assert_eq!(parse_bands(file.as_bytes()), [bands[0].clone(), bands[2].clone()]);
+    assert!(parse_bands(b"VWIFI1\nband=41 6\nband=4 5\nband=41\n").is_empty() && parse_bands(b"band=41 5\n").is_empty());
+}
