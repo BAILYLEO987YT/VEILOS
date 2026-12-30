@@ -98,7 +98,7 @@ slider still dims the picture.
 
 The tray shows the charge (a click: time left, charger, brightness), `BATTERY` and `BRIGHTNESS`
 work in the terminal, 10% left gives a warning, and `GetSystemPowerStatus` tells Windows programs.
-Closing the lid locks the desktop and turns the light off; it doesn't sleep.
+What closing the lid does is a setting: *Screen off, and sleep by itself*, below.
 
 Not done: `Load`/`LoadTable`, and the ACPI interrupt.
 
@@ -238,8 +238,40 @@ Qualcomm Wi-Fi (`ath10k.rs`) leaves its network before sleeping and resets the c
 background thread loads its firmware and joins the network again (up to five tries), with the key
 kept in memory, never the password; one that had a password isn't joined by itself if it is open now.
 
-Not done: `_DSW`/`_PSW` and power resources, and Intel Wi-Fi, which is off after sleep until `WIFI UP` or the network flyout is opened.
-When a PC sleeps by itself, and what wakes it, is the mesh's: NATIVE_ABI_DESIGN.md, *Sleep*.
+Not done: `_DSW`/`_PSW` (but for the lid) and power resources, and Intel Wi-Fi, which is off after sleep until `WIFI UP` or the network flyout is opened.
+A PC can also sleep until the mesh has work for it: NATIVE_ABI_DESIGN.md, *Sleep*.
+
+### Screen off, and sleep by itself
+
+`sys/idle/`, from the desktop's loop. With nobody at the PC the screen goes off, later the PC
+sleeps, and closing the lid sleeps at once, locks, or does nothing. Each is set for battery and for
+mains, on Settings' Power page, and kept for the whole PC in `/etc/sleep.cfg` (only what was
+changed: `battery.screen=300`, seconds, 0 for never). Until then (`rules.rs`):
+
+| | Screen | Sleep | Lid |
+|---|---|---|---|
+| Laptop, on battery | 5 minutes | 15 minutes | sleeps |
+| Laptop, on mains | 10 minutes | 30 minutes | sleeps |
+| Other PCs | 10 minutes | never | |
+
+- **What holds it off.** Both timers start at the last key or mouse move, or at the end of what a
+  program asked to keep up (`sys/awake.rs`). Sleep also waits for sound, copying, a busy processor
+  and the mesh's work (`mesh_sleep::look`). The lid waits for none of these. `SLEEP STATUS` says
+  what is set and what is in the way.
+- **Screen off** is a black picture with nothing drawn, and the backlight off where VEILOS drives it.
+  A monitor on a cable isn't told to turn off. The key or click that brings it back does nothing else.
+  A crash turns the light on again.
+- **Sleep locks first**, from Start's Sleep too, so whoever wakes the PC finds the lock screen.
+- **The lid wakes it** if its device has a `_PRW` that reaches S3: `_DSW` or `_PSW` is run and its event
+  armed (`hal/wake.rs`). Woken with the lid still closed and nobody there, it sleeps again after
+  30 s, this time with the lid not armed. Used with the lid closed, it stays on.
+- **When it can't**: refused, it tries again after 10 minutes; awake again within 20 s twice in a
+  row, it stays up until someone unlocks it.
+- **Several graphics cards**: such a PC, unless it's a laptop, never sleeps by itself, as only the
+  first card is started again on waking.
+
+`tools/idle_test/run.py` tests this in QEMU with a made-up laptop. QEMU is woken from outside there,
+so that opening a real lid wakes the PC is untried, as is all of this on a real PC.
 
 ## Decisions (agreed 2026-10-28)
 

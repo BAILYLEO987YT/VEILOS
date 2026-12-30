@@ -96,7 +96,15 @@ pub fn tick(steps: i32) {
         let v = BRIGHTNESS.load(Ordering::Relaxed) + steps * KEY_STEP;
         BRIGHTNESS.store(v.clamp(LOWEST, 100), Ordering::Relaxed);
     }
-    if !present() || OFF.load(Ordering::Acquire) {
+    if !present() {
+        return;
+    }
+    if OFF.load(Ordering::Acquire) {
+        // Waking from sleep turns it on, with the lid closed too.
+        // SAFETY: as in `init`, which found it.
+        if unsafe { core::ptr::read_volatile(register(DUTY)) } != 0 {
+            write(0);
+        }
         return;
     }
     let want = BRIGHTNESS.load(Ordering::Relaxed).clamp(LOWEST, 100);
@@ -108,7 +116,7 @@ pub fn tick(steps: i32) {
     }
 }
 
-/// The light off (the lid closed), or back as it was.
+/// The light off (the lid closed, or nobody here: sys/idle.rs), or back as it was.
 pub fn set_off(off: bool) {
     if !present() || OFF.swap(off, Ordering::AcqRel) == off {
         return;
@@ -118,6 +126,13 @@ pub fn set_off(off: bool) {
     } else {
         // `tick` sets it again.
         SET.store(-1, Ordering::Release);
+    }
+}
+
+/// For the crash screen: the light on, whatever turned it off.
+pub fn on_for_crash() {
+    if present() && OFF.load(Ordering::Acquire) {
+        write(crate::gui::desktop::BRIGHTNESS.load(Ordering::Relaxed).clamp(LOWEST, 100));
     }
 }
 

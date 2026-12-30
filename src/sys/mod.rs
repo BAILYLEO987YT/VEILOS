@@ -16,6 +16,7 @@ pub mod keyboard_layout;
 pub mod debugger;
 pub mod heat;
 pub mod hypervisor;
+pub mod idle;
 pub mod disk_info;
 pub mod install;
 pub mod klog;

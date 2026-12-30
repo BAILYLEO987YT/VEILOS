@@ -3240,6 +3240,8 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             if parts.get(1).copied() == Some("STATUS") {
                 history.push(crate::sys::sleep::summary());
                 history.push(crate::sys::sleep::wake_input_line());
+                // When it sleeps by itself, and what is in the way.
+                history.extend(crate::sys::idle::report());
                 history.extend(crate::sys::sleeptest::lines());
             } else if parts.get(1).copied() == Some("TEST") {
                 // What wakes the PC when it shouldn't (sleeptest.rs).

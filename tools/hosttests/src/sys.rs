@@ -9,6 +9,9 @@ pub mod kept;
 pub mod timezone;
 #[path = "../../../src/sys/aml.rs"]
 pub mod aml;
+/// When an unused PC turns its screen off and sleeps.
+#[path = "../../../src/sys/idle/rules.rs"]
+pub mod idle;
 #[path = "../../../src/sys/heat.rs"]
 pub mod heat;
 #[path = "../../../src/sys/zones.rs"]

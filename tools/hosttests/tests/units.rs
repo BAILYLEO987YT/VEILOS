@@ -1289,3 +1289,43 @@ fn uninstall_lines() {
         assert_eq!(is_uninstaller(name), yes, "{name}");
     }
 }
+
+// -----| the screen off, and sleep |-----
+
+#[test]
+fn idle_settings() {
+    use hosttests::sys::idle::*;
+    let mut s = Settings::default();
+    assert_eq!(write(&s), "VSL1\n");
+    s[0] = Chosen { screen: Some(120), sleep: None, lid: Some(Lid::Lock) };
+    s[1] = Chosen { screen: None, sleep: Some(0), lid: Some(Lid::Nothing) };
+    assert_eq!(read(&write(&s)), s);
+    // What isn't understood is left as at the start.
+    assert_eq!(read(""), Settings::default());
+    assert_eq!(read("VPW1\nmains.sleep=60\n"), Settings::default());
+    let odd = read("VSL1\nmains.sleep=soon\nmains.screen=99999999\nmains.lid=open\nroof.lid=sleep\nbattery.sleep=60\nx\n=\n");
+    assert_eq!(odd, [Chosen { sleep: Some(60), ..Default::default() }, Chosen::default()]);
+    // A PC that isn't a laptop doesn't sleep unless asked to.
+    assert_eq!(odd[1].plan(start(Source::Mains, false)).sleep, 0);
+    assert_eq!(odd[1].plan(start(Source::Mains, true)).sleep, 1800);
+    assert_eq!(odd[0].plan(start(Source::Battery, true)), Plan { screen: 300, sleep: 60, lid: Lid::Sleep });
+}
+
+#[test]
+fn idle_times() {
+    use hosttests::sys::idle::*;
+    let up: Vec<u32> = std::iter::successors(Some(60), |s| Some(next(*s, 1))).take(14).map(|s| s / 60).collect();
+    assert_eq!(up, [1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 120, 180, 0, 0]);
+    assert_eq!((next(0, -1), next(60, -1), next(0, -13)), (10_800, 60, 60));
+    // One only the file can say: its neighbours.
+    assert_eq!((next(90, 1), next(90, -1), next(20, -1), next(20, 1), next(80_000, 1)), (120, 60, 60, 60, 0));
+    assert_eq!((words(0), words(60), words(5400), words(7200), words(20)), ("Never".into(), "1 minute".into(), "90 minutes".into(), "2 hours".into(), "20 seconds".into()));
+    let p = Plan { screen: 60, sleep: 120, lid: Lid::Sleep };
+    assert_eq!(due(&p, 59_999, 0, 0, 0, 0), (false, false));
+    assert_eq!(due(&p, 120_000, 0, 0, 0, 0), (true, true));
+    // A film keeps both off; a download, sleep; so does work.
+    assert_eq!(due(&p, 500_000, 0, 500_000, 0, 0), (false, false));
+    assert_eq!(due(&p, 500_000, 0, 0, 500_000, 0), (true, false));
+    assert_eq!(due(&p, 500_000, 0, 0, 0, 400_000), (true, false));
+    assert_eq!(due(&Plan { screen: 0, sleep: 0, ..p }, u64::MAX, 0, 0, 0, 0), (false, false));
+}

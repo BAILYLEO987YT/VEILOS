@@ -91,6 +91,15 @@ var UPDATE_NEXT: string    = "";
 var UPDATE_TEST: bool      = false;
 var UPDATE_BACK: string    = "";
 var POWER_MODE: string     = "";
+// When the screen goes off, when the PC sleeps and what the lid does: plugged
+// in, and (_B) on battery.
+var IDLE_LAPTOP: bool      = false;
+var IDLE_SCREEN: string    = "";
+var IDLE_SLEEP: string     = "";
+var IDLE_LID: string       = "";
+var IDLE_SCREEN_B: string  = "";
+var IDLE_SLEEP_B: string   = "";
+var IDLE_LID_B: string     = "";
 // And what there is of a browser.
 var BROWSER_1: string      = "";
 var BROWSER_2: string      = "";
@@ -236,6 +245,10 @@ var WallPosText:  element.label = { ...SettingsText, text: "Fit: {S_WALLPOS}" };
 var TextSizeText: element.label = { ...SettingsText, text: "Text size: {S_TEXT_SIZE}" };
 var MagnifierText: element.label = { ...SettingsText, text: "Magnifier: {MAGNIFIER}" };
 var PowerText:    element.label = { ...SettingsText, text: "Power: {POWER_MODE}" };
+var IdleText:     element.label = { ...SettingsText, text: "Away: screen {IDLE_SCREEN}, sleep {IDLE_SLEEP}" };
+var IdleLidText:  element.label = { ...SettingsText, text: "  lid: {IDLE_LID}" };
+var IdleTextB:    element.label = { ...SettingsText, text: "On battery: screen {IDLE_SCREEN_B}, sleep {IDLE_SLEEP_B}" };
+var IdleLidTextB: element.label = { ...SettingsText, text: "  lid: {IDLE_LID_B}" };
 var ModeText:     element.label = { ...SettingsText, text: "Mode: {S_MODE}" };
 var VersionText:  element.label = { ...SettingsText, text: "Version: {S_VERSION}" };
 var CpuText:      element.label = { ...SettingsText, text: "Processor: {S_CPU}" };
@@ -369,6 +382,8 @@ var UpdateTestBtn:    element.button = { ...SettingsButton, visible: S_ADMIN, la
 var UpdateBackBtn:    element.button = { ...SettingsButton, visible: S_ADMIN and UPDATE_BACK != "", label: "Go back to {UPDATE_BACK}", on_click: settings_update_back };
 // Get one, or a newer version (sys/browser).
 var PowerBtn:         element.button = { ...SettingsButton, label: "Next", on_click: { power_mode_next(); } };
+var IdleBtn:          element.button = { ...SettingsButton, on_click: settings_idle_next };
+var IdleRow:          element.row    = { ...SettingsRow, visible: IDLE_LAPTOP };
 var BrowserBtn:       element.button = { ...SettingsButton, label: "Browser...", on_click: { browser_dialog(); } };
 // For this one start (sys/recovery): nothing on the disk changes.
 var SafeModeBtn:      element.button = { ...SettingsButton, label: "Restart in safe mode...", on_click: { restart("safe"); } };
@@ -460,6 +475,10 @@ function settings_update_step(btn) {
 function settings_update_cancel(btn) {
     update_step("cancel");
 }
+function settings_idle_next(self) {
+    idle_next(self[what]);
+}
+
 function settings_update_test(btn) {
     update_step(if(UPDATE_TEST, "test-off", "test-on"));
 }
@@ -967,6 +986,19 @@ function settings_build_panel(parent) {
     var pw: element_ref = add element.row(SettingsRow, parent: sys);
     add element.label(PowerText, parent: pw);
     add element.button(PowerBtn, parent: pw);
+    var aw: element_ref = add element.row(SettingsRow, parent: sys);
+    add element.label(IdleText, parent: aw);
+    add element.button(IdleBtn, parent: aw, label: "Screen", what: "mains screen");
+    add element.button(IdleBtn, parent: aw, label: "Sleep", what: "mains sleep");
+    var ab: element_ref = add element.row(IdleRow, parent: sys);
+    add element.label(IdleTextB, parent: ab);
+    add element.button(IdleBtn, parent: ab, label: "Screen", what: "battery screen");
+    add element.button(IdleBtn, parent: ab, label: "Sleep", what: "battery sleep");
+    var al: element_ref = add element.row(IdleRow, parent: sys);
+    add element.label(IdleLidText, parent: al);
+    add element.button(IdleBtn, parent: al, label: "Next", what: "mains lid");
+    add element.label(IdleLidTextB, parent: al);
+    add element.button(IdleBtn, parent: al, label: "Next", what: "battery lid");
     add element.label(SettingsTitle, parent: sys, text: "About");
     add element.label(VersionText, parent: sys);
     add element.label(CpuText, parent: sys);

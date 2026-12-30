@@ -1723,11 +1723,7 @@ fn run_action(a: OsAction) {
         OsAction::Terminal(line, run) => crate::userland::apps::open_terminal_with(&line, run),
         OsAction::Shutdown => crate::gui::session_end::request(crate::gui::session_end::Action::Shutdown),
         OsAction::Restart => crate::gui::session_end::request(crate::gui::session_end::Action::Restart),
-        OsAction::Sleep => {
-            if let Err(e) = crate::sys::sleep::suspend() {
-                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Power", &format!("Can't sleep: {}", e));
-            }
-        }
+        OsAction::Sleep => crate::sys::idle::sleep_now(),
     }
 }
 
