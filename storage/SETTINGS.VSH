@@ -592,6 +592,11 @@ function handle_settings_page(page) {
     if (settings_window(page)) {
         return;
     }
+    // Bluetooth is all in the taskbar's panel (SHELL.VSH).
+    if (page == "bluetooth") {
+        open_bluetooth();
+        return;
+    }
     // The window has more pages than this.
     if (page == "accessibility") {
         page = "personalise";

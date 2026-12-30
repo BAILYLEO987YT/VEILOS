@@ -44,6 +44,9 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   `power-test` build: `python3 tools/power_test/run.py KERNEL.img OUTDIR`.
   After changing Start, Search, the tray's panels or signing in:
   `python3 tools/desktop_test/run.py KERNEL.img OUTDIR` (about a minute).
+  After changing Bluetooth (`drivers/usb/bt.rs`, `a2dp.rs`, its page or panel),
+  on a normal release build:
+  `python3 tools/bluetooth_test/run.py KERNEL.img OUTDIR`.
   `cargo test` doesn't apply to the kernel itself.
 - Runtime verification is a QEMU boot to the desktop:
   `bash tools/boot_test.sh DIR tcg` (CI does this after

@@ -348,7 +348,9 @@ fn paint_volume(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette)
     r.draw_text("Volume", b.x + 14, b.y + 14, p.text_primary);
     // What it plays on now (or that there's nothing to play on).
     let on: Vec<String> = audio::outputs().into_iter().filter(|o| o.1).map(|o| o.0).collect();
-    let device = if !audio::present() {
+    let device = if let Some(name) = crate::drivers::usb::bt::playing_on() {
+        format!("Bluetooth: {}", name)
+    } else if !audio::present() {
         String::from("No sound device found")
     } else if on.is_empty() {
         String::from("HD Audio: no output on")
