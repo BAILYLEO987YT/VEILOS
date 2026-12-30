@@ -18,6 +18,7 @@
   document.addEventListener('fullscreenchange', () => say(document.fullscreenElement ? 'full' : 'not full'));
   addEventListener('resize', () => say('size', innerWidth, innerHeight));
   addEventListener('keydown', e => {
+    say('key', e.key, e.repeat ? 'again' : 'down');
     if (e.key === 'f') (document.fullscreenElement ? document.exitFullscreen() : film.requestFullscreen()).catch(e => say('no full screen:', e.message));
     if (e.key === 'p') film.paused ? film.play().catch(e => say('no film:', e.message)) : film.pause();
   });

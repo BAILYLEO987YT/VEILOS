@@ -1299,7 +1299,7 @@ def use_online(hands):
         if not large:
             hands.click(980, 16)
             time.sleep(3)
-        hands.click(60, 296)
+        hands.click(60, 334)  # Apps, the ninth page
         time.sleep(3)
 
     hands.wait(ASKING, 100)
