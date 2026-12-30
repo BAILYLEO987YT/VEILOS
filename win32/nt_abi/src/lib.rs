@@ -795,6 +795,27 @@ pub mod sent {
 pub const CPU_SEGMENT: u16 = 7 << 3 | 3;
 pub const CPU_SEGMENT_LIMIT: u32 = 0xC5A00;
 
+/// Running a 32-bit program (WIN32_DESIGN.md, "32-bit programs"): the kernel
+/// starts wow64.exe in its place, with its image mapped, and everything in
+/// that process is below 2 GiB, the 64-bit DLLs and their heaps too.
+pub mod wow {
+    /// The code segment 32-bit code runs in.
+    pub const CODE32: u16 = 8 << 3 | 3;
+    /// 64-bit code's, and the data and stack segment of both.
+    pub const CODE64: u16 = 4 << 3 | 3;
+    pub const DATA: u16 = 3 << 3 | 3;
+    /// In the PEB's page: where the program's image is.
+    pub const PEB_IMAGE: usize = 0xE00;
+    /// In the TEB: the 64-bit stack's pointer while 32-bit code runs. The
+    /// kernel puts exceptions there (nt/exception.rs).
+    pub const TEB_STACK: usize = 0x17F0;
+    /// Nothing the program may have starts at or above this: the shared page
+    /// at 0x7FFE0000, then addresses that are negative as an i32.
+    pub const END: u64 = 0x7FFE_0000;
+    /// Where the 64-bit DLLs go.
+    pub const DLLS: u64 = 0x6000_0000;
+}
+
 /// Priorities: what NtSetInformationThread and NtSetInformationProcess keep.
 pub mod priority {
     /// ThreadBasePriority: an i32, -2 to 2, or 16 and -16 for the ends.
@@ -940,6 +961,11 @@ pub mod pinfo {
     pub const TOTALS: u64 = 6;
     /// UTF-16, NUL-terminated: process `handle`'s program, as MAPPED_FILE.
     pub const IMAGE_FILE: u64 = 7;
+    /// The calling thread's 32-bit TEB is at `handle` (nt_abi::wow): FS starts
+    /// there for its 32-bit code.
+    pub const SET_FS: u64 = 8;
+    /// u64: 1 if process `handle` is a 32-bit program's.
+    pub const IS_WOW: u64 = 9;
 }
 
 /// VEIL_D3DKMT's ops, each named for the D3DKMT call (and structure) it is.

@@ -1966,17 +1966,13 @@ pub static DESKTOP_BG: Mutex<DesktopBackground> = Mutex::new(DesktopBackground::
 // =====================================================================
 
 pub const PANEL_HEIGHT: usize = 40;
-/// Height of the VSH shell's taskbar (`Taskbar` in SHELL.VSH), pinned to the bottom.
-pub const SHELL_TASKBAR_HEIGHT: usize = 32;
-
-/// Screen rows windows may occupy: (top, bottom). The built-in panel owns the
-/// top strip; a running VSH shell replaces it with its own bar at the bottom.
 /// The top and bottom of where windows go on the main display: all of it
-/// but the taskbar.
+/// but the shell's bars (`reserve` in SHELL.VSH), or the built-in panel.
 pub fn work_area() -> (i32, i32) {
     let h = main_display().2 as usize;
     if crate::vsh::shell::is_active() {
-        (0, h.saturating_sub(SHELL_TASKBAR_HEIGHT) as i32)
+        let (top, bottom) = crate::vsh::shell::bars();
+        (top, h as i32 - bottom)
     } else {
         (PANEL_HEIGHT as i32, h as i32)
     }

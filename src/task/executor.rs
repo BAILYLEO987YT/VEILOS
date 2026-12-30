@@ -107,9 +107,8 @@ impl Executor {
             // run: it had the CPU instead of halting.
             interrupts::enable();
         } else if self.task_queue.is_empty() {
-            let t0 = unsafe { core::arch::x86_64::_rdtsc() };
-            crate::arch::cpupower::idle(self.next_due());
-            crate::vsh::shell::note_idle(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
+            let due = self.next_due();
+            crate::sched::kthread::rest_counted(crate::arch::smp::cpu_index(), || crate::arch::cpupower::idle(due));
         } else {
             interrupts::enable();
         }

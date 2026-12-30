@@ -410,6 +410,29 @@ pub fn draw(r: &Renderer, path: &str, bytes: u64, mtime: i64, x: i32, y: i32, si
     }
 }
 
+/// The picture the file at `path` has of its own (its size and time from the
+/// listing), `px` big, once it's made: a program's icon, that of what a
+/// shortcut is to, or a small copy of a picture.
+pub fn picture(path: &str, bytes: u64, mtime: i64, px: i32) -> Option<Arc<crate::gui::thumbs::Thumb>> {
+    use crate::gui::thumbs;
+    if is_shortcut(path) {
+        let look = known(path, bytes, mtime)?;
+        let (path, i, bytes, time) = look.icon.as_ref()?;
+        return thumbs::icon(path, *i, *bytes, *time, px);
+    }
+    if thumbs::is_picture(path) { return thumbs::get(path, bytes, mtime); }
+    if has_icons(path) { thumbs::icon(path, 0, bytes, mtime, px) } else { None }
+}
+
+/// What a Start pin is ("folder", "program" or "file"), and may it have a
+/// `picture`?
+pub fn pin_look(path: &str) -> (&'static str, bool) {
+    if VFS.stat(path).is_some_and(|s| s.is_dir) { return ("folder", false); }
+    let program = crate::gui::open_with::is_program(path) || program_of(path).is_some();
+    let picture = is_shortcut(path) || has_icons(path) || crate::gui::thumbs::is_picture(path);
+    (if program { "program" } else { "file" }, picture)
+}
+
 fn draw_look(r: &Renderer, look: &Look, x: i32, y: i32, size: i32, p: ColorPalette) {
     use crate::gui::file_icons::{self, Kind};
     if let Some(t) = look.icon.as_ref().and_then(|(path, i, bytes, time)| crate::gui::thumbs::icon(path, *i, *bytes, *time, size)) {
@@ -446,7 +469,7 @@ pub fn draw_arrow(r: &Renderer, x: i32, y: i32, size: i32) {
 
 /// The icon of an app that's part of VEILOS, as file_icons draws: from
 /// rectangles on a 16 x 16 grid.
-fn draw_app(r: &Renderer, name: &str, x: i32, y: i32, size: i32, p: ColorPalette) {
+pub fn draw_app(r: &Renderer, name: &str, x: i32, y: i32, size: i32, p: ColorPalette) {
     if name == "files" { return crate::gui::file_icons::draw(r, crate::gui::file_icons::Kind::Folder, x, y, size, p); }
     const fn rgb(r: u8, g: u8, b: u8) -> Color { Color { r, g, b } }
     let tile = match name {
@@ -563,7 +586,7 @@ impl AppPanel {
             let dup = list.iter().any(|a| a.title.eq_ignore_ascii_case(&title) && a.look.place == look.place);
             if !dup && !matches!(look.place, Place::Gone(_)) { list.push(PanelApp { title, look, on_desktop }); }
         };
-        for (name, title) in builtin_apps() { add(String::from(title), for_app(name), "/"); }
+        for (name, title) in builtin_apps().filter(|a| crate::gui::search::offered(a.0)) { add(String::from(title), for_app(name), "/"); }
         let user = crate::security::users::SESSION.lock().username.clone();
         for r in crate::native::package::list().unwrap_or_default().into_iter().filter(|r| r.installed) {
             let path = format!("{}/{}", crate::native::package::app_folder(&user, &r.id), r.entry);

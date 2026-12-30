@@ -760,6 +760,11 @@ impl crate::net::network::Nic for Rtl {
         self.tx_count += 1;
     }
 
+    fn room(&self) -> bool {
+        // (`poll_rx` moves `tx_done` on, by `push_tx`.) One stays free.
+        (self.tx_next + 1) % TX_DESC != self.tx_done
+    }
+
     fn counts(&self) -> (u64, u64) {
         (self.rx_count, self.tx_count)
     }

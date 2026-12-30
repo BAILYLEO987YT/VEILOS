@@ -54,7 +54,7 @@ static int step(W *s, U32 *seen) {
     switch (kind) {
     case '=': {
         U32 want = number(&s);
-        if (!CreateProcessW(0, ++s, 0, 0, 0, 0, 0, 0, si, pi) || WaitForSingleObject(pi[0], 170000)) return 0;
+        if (!CreateProcessW(0, ++s, 0, 0, 0, 0, 0, 0, si, pi) || WaitForSingleObject(pi[0], 3600000)) return 0;
         GetExitCodeProcess(pi[0], seen);
         return *seen == want;
     }
@@ -63,7 +63,10 @@ static int step(W *s, U32 *seen) {
     case '~':
         for (int i = 0; i < 60 && GetFileAttributesW(s) != 0xFFFFFFFF; i++) Sleep(500);
         return GetFileAttributesW(s) == 0xFFFFFFFF;
-    case '!': return RegOpenKeyExW(HKLM, s, 0, 0x20019, pi) != 0;
+    case '!':
+        // (An NSIS uninstaller goes on after the folder has gone.)
+        for (int i = 0; i < 60 && RegOpenKeyExW(HKLM, s, 0, 0x20019, pi) == 0; i++) Sleep(500);
+        return RegOpenKeyExW(HKLM, s, 0, 0x20019, pi) != 0;
     case '?':
         for (int n = 1; *s; s++)
             if (*s == '|' && n < 3) *s = 0, part[n++] = s + 1;

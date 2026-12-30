@@ -1,8 +1,14 @@
 ; An installer of one program, as NSIS makes most of them.
 Unicode true
+; (The program it installs is a 64-bit one either way.)
+!ifdef X86
+Target x86-unicode
+OutFile "hello-nsis-32.exe"
+!else
 Target amd64-unicode
-Name "Hello NSIS"
 OutFile "hello-nsis.exe"
+!endif
+Name "Hello NSIS"
 InstallDir "$PROGRAMFILES64\HelloNSIS"
 RequestExecutionLevel admin
 !include MUI2.nsh

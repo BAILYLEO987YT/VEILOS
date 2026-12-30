@@ -499,6 +499,34 @@ fn pngs_read_back() {
     }
 }
 
+/// An icon's path: what is covered, and what is refused.
+#[test]
+fn vector_icons() {
+    use hosttests::gfx::vecicon::*;
+    let at = |m: &[u8], x: usize, y: usize| m[y * 24 + x];
+    // A line 2 wide along y = 12: rows 11 and 12, with round ends.
+    let line = Icon::parse("M4 12h16").unwrap().mask(24, 512);
+    assert_eq!((at(&line, 10, 11), at(&line, 10, 12), at(&line, 10, 9), at(&line, 10, 14), at(&line, 1, 12)), (255, 255, 0, 0, 0));
+    // A filled square, by relative and by absolute commands.
+    let square = Icon::parse("M6 6h12v12h-12z").unwrap().mask(24, 0);
+    assert_eq!((at(&square, 6, 6), at(&square, 17, 17), at(&square, 5, 6), at(&square, 18, 17)), (255, 255, 0, 0));
+    assert_eq!(square, Icon::parse("M6,6 L18,6 18,18 6,18 Z").unwrap().mask(24, 0));
+    // A circle of radius 8 as two arcs, either way round, and as one large
+    // arc and a small one, their flags run together.
+    for path in ["M4 12a8 8 0 1 0 16 0a8 8 0 1 0-16 0z", "M4 12a8 8 0 0 1 16 0a8 8 0 0 1-16 0z", "M12 4a8 8 0 108 8M20 12a8 8 0 00-8-8"] {
+        let area: u32 = Icon::parse(path).unwrap().mask(24, 0).iter().map(|&v| v as u32).sum::<u32>() / 255;
+        let want = if path.contains("108 8M") { 0 } else { 201 };
+        assert!(want == 0 || area.abs_diff(want) <= 4, "{path}: {area}");
+        let ring = Icon::parse(path).unwrap().mask(24, 512);
+        assert_eq!((at(&ring, 12, 12), at(&ring, 12, 4) > 200, at(&ring, 4, 12) > 200, at(&ring, 12, 19) > 200), (0, true, true, true), "{path}");
+        assert_eq!((at(&ring, 12, 1), at(&ring, 1, 12), at(&ring, 22, 12)), (0, 0, 0), "{path}");
+    }
+    assert!(Icon::parse("").unwrap().is_empty());
+    for bad in ["h4", "M4", "M4 4 X", "M4 4 a3 5 30 0 1 4 4", "M1 1 l999 0", "M1 1 a2 2 0 2 0 1 1", "M . 4"] {
+        assert!(Icon::parse(bad).is_err(), "{bad}");
+    }
+}
+
 #[test]
 fn fonts() {
     use hosttests::gfx::font::*;
@@ -642,14 +670,14 @@ fn vsh_limits_say_so() {
 #[test]
 fn vsh_scripts_shipped() {
     let mut n = 0;
-    for p in ["config.vsh", "SHELL.VSH", "SETTINGS.VSH", "THEMES/DARK.VSH", "THEMES/LIGHT.VSH", "THEMES/HIGH_CONTRAST.VSH", "tests/ui_demo/ui.vsh", "tests/shape_demo/ui.vsh", "tests/input_test/input.vsh", "system/apps/files/ui.vsh", "system/apps/files/example_override.vsh", "system/apps/terminal/ui.vsh", "system/apps/terminal/example_override.vsh"] {
+    for p in ["config.vsh", "SHELL.VSH", "ICONS.VSH", "SETTINGS.VSH", "THEMES/DARK.VSH", "THEMES/LIGHT.VSH", "THEMES/HIGH_CONTRAST.VSH", "tests/ui_demo/ui.vsh", "tests/shape_demo/ui.vsh", "tests/input_test/input.vsh", "system/apps/files/ui.vsh", "system/apps/files/example_override.vsh", "system/apps/terminal/ui.vsh", "system/apps/terminal/example_override.vsh"] {
         let (_, errors) = vsh(&std::fs::read_to_string(repo("storage").join(p)).unwrap());
         for e in errors {
             assert!(!e.contains("LEX") && !e.contains("PARSE") && !e.contains("nested") && !e.contains("too l") && !e.contains("memory"), "{p}: {e}");
         }
         n += 1;
     }
-    assert_eq!(n, 13);
+    assert_eq!(n, 14);
 }
 
 #[test]
@@ -967,4 +995,18 @@ fn icons_of_files_and_programs() {
     assert_eq!(from_program(&program, 1, 32), None);
     assert_eq!(from_program(&program, -8, 32), None);
     assert_eq!(from_program(&hosttests::targets::Bin(&images::pe()), 0, 32), None);
+}
+
+/// Rich edit controls: an RTF document's text.
+#[test]
+fn rtf_text() {
+    let decode = |cp: u32, b: &[u8]| {
+        assert_eq!(cp, 1252);
+        b.iter().map(|&b| b as u16).collect()
+    };
+    let read = |b: &[u8]| String::from_utf16(&hosttests::rtf::text(b, &decode)).unwrap();
+    assert_eq!(read(hosttests::targets::RTF), "LICENCE\r\n\u{b7}\tcaf\u{e9} \u{201c}a\u{201d}\u{a0}{b}\r\n\u{f0b7}x\u{2014}y");
+    assert_eq!(read(b"{\\rtf1 a{\\header no}b\\"), "ab");
+    assert_eq!(read(b"}"), "");
+    assert!(hosttests::rtf::is_rtf(b"{\\rtf1}") && !hosttests::rtf::is_rtf(b"plain"));
 }

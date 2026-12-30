@@ -9,6 +9,7 @@ use crate::images::{self, Sparse};
 
 pub static TARGETS: &[Target] = &[
     Target { name: "gif", files: &["src/gfx/gif_decoder.rs"], run: gif, seeds: gif_seeds, words: &[], max_len: 1 << 16, fixed: false },
+    Target { name: "vecicon", files: &["src/gfx/vecicon.rs"], run: vecicon, seeds: vecicon_seeds, words: &[], max_len: 1 << 11, fixed: false },
     Target { name: "font", files: &["src/gfx/font.rs"], run: font, seeds: || vec![images::font()], words: &[], max_len: 1 << 14, fixed: true },
     Target { name: "png", files: &["src/gfx/png_write.rs"], run: png, seeds: || vec![vec![7; 300], (0..=255).collect()], words: &[], max_len: 1 << 14, fixed: false },
     Target { name: "icon", files: &["src/gfx/icon.rs"], run: icon, seeds: || vec![images::ico(), images::icon_program()], words: &[], max_len: 1 << 14, fixed: true },
@@ -30,6 +31,7 @@ pub static TARGETS: &[Target] = &[
     Target { name: "kept", files: &["src/security/kept.rs"], run: kept, seeds: || vec![sys_kept_seed()], words: &["@crc=", "\n"], max_len: 1 << 11, fixed: false },
     Target { name: "browser", files: &["src/sys/browser/pgp.rs", "src/sys/browser/release.rs"], run: browser, seeds: browser_seeds, words: &["-----BEGIN PGP SIGNATURE-----\n\n", "=", "tag/v", "VEILOS browser 1\n"], max_len: 1 << 11, fixed: false },
     Target { name: "wpa", files: &["src/drivers/net/wpa.rs"], run: wpa, seeds: wpa_seeds, words: &[], max_len: 1 << 11, fixed: false },
+    Target { name: "wifimodes", files: &["src/drivers/net/ht.rs", "src/drivers/net/ampdu.rs"], run: wifi_modes, seeds: wifi_modes_seeds, words: &[], max_len: 1 << 10, fixed: false },
     Target { name: "hidreport", files: &["src/drivers/usb/hid_report.rs"], run: hid_report, seeds: || MOUSE_REPORTS.iter().map(|d| [&[d.len() as u8], *d, &[1, 2, 3, 4, 5, 6]].concat()).collect(), words: &[], max_len: 1 << 9, fixed: false },
     Target { name: "touchpad", files: &["src/drivers/touchpad/device.rs", "src/drivers/touchpad/gestures.rs"], run: touchpad, seeds: touchpad_seeds, words: &[], max_len: 1 << 10, fixed: false },
     Target { name: "sbc", files: &["src/drivers/usb/sbc.rs"], run: sbc, seeds: || vec![[&[2, 1, 0, 53][..], &[0x55; 512]].concat(), vec![0, 0, 1, 250]], words: &[], max_len: 1 << 11, fixed: false },
@@ -37,6 +39,7 @@ pub static TARGETS: &[Target] = &[
     Target { name: "pci", files: &["src/hal/pci.rs"], run: pci, seeds: pci_seeds, words: &[], max_len: 1 << 13, fixed: true },
     Target { name: "cab", files: &["win32/msi/src/cab.rs", "win32/msi/src/huffman.rs", "win32/msi/src/lzx.rs", "win32/msi/src/mszip.rs"], run: crate::msi::cabinet, seeds: || vec![crate::msi::lzx_cabinet().0], words: &["MSCF", "CK"], max_len: 1 << 13, fixed: true },
     Target { name: "msi", files: &["win32/msi/src/cfb.rs", "win32/msi/src/table.rs"], run: crate::msi::package, seeds: || vec![crate::msi::SMALL.to_vec()], words: &[], max_len: 1 << 15, fixed: true },
+    Target { name: "rtf", files: &["win32/riched20/src/rtf.rs"], run: rtf, seeds: || vec![RTF.to_vec()], words: &["{\\rtf1", "\\uc", "\\u-", "\\'", "\\bin", "\\*", "}"], max_len: 1 << 13, fixed: false },
     Target { name: "condition", files: &["win32/msi/src/expr.rs"], run: crate::msi::condition, seeds: || vec![b"NOT (A>=1 OR [N]=\"b\") AND &F=3".to_vec(), b"{[[N]] [#f] [$C] [%P]}[\\[]x[~]".to_vec()], words: &["AND ", "(", "[", "{", "><", "\""], max_len: 1 << 12, fixed: false },
 ];
 
@@ -70,6 +73,20 @@ impl<'a> Bytes<'a> {
 }
 
 // -----| pictures |-----
+
+fn vecicon_seeds() -> Vec<Vec<u8>> {
+    vec![b"M4 12h16M12 4v16".to_vec(), b"M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0zM8.5,4 Q12 2 15 4 c1 2 3 -4 -.5 8 L2 2V9 z".to_vec()]
+}
+
+/// A script's icon: read, then drawn both ways.
+pub fn vecicon(d: &[u8]) {
+    use crate::gfx::vecicon::*;
+    let Ok(text) = std::str::from_utf8(d) else { return };
+    let Ok(icon) = Icon::parse(text) else { return };
+    for (px, stroke) in [(18, 460), (7, 0)] {
+        assert_eq!(icon.mask(px, stroke).len(), (px * px) as usize);
+    }
+}
 
 fn gif_seeds() -> Vec<Vec<u8>> {
     vec![images::gif()]
@@ -791,6 +808,56 @@ pub fn wpa(d: &[u8]) {
     }
 }
 
+/// A router's elements, 802.11n and ac at 80 MHz on channel 100.
+fn wifi_modes_seeds() -> Vec<Vec<u8>> {
+    let mut v = vec![100, 45, 26, 0xEF, 0x09, 0x17, 0xFF, 0xFF];
+    v.resize(3 + 26, 0);
+    v.extend([61, 22, 100, 5]);
+    v.resize(v.len() + 20, 0);
+    v.extend([221, 7, 0, 0x50, 0xF2, 2, 1, 1, 0, 191, 12, 0xB2, 1, 0x80, 3, 0xFA, 0xFF, 0, 0, 0xFA, 0xFF, 0, 0, 192, 5, 1, 106, 0, 0, 0]);
+    vec![v]
+}
+
+fn wifi_modes(d: &[u8]) {
+    use crate::drivers::net::{ampdu, ht, rates};
+    let Some((&channel, rest)) = d.split_first() else { return };
+    let ours = ht::Ours { ht_cap: 0x11EE, ampdu: (3, 5), streams: 2, vht_cap: Some(0x0380_01A0) };
+    let ap = ht::Elements::of(rest);
+    if let Some(p) = ht::plan(&ap, channel, &ours) {
+        assert!(matches!(p.width, 20 | 40 | 80));
+        // Our 20 MHz is within what is used.
+        assert!(p.center.abs_diff(p.primary) <= (p.width - 20) / 2);
+        assert!(p.vht || p.width <= 40);
+        if let Some(peer) = ht::peer(&ap, &ours, &p) {
+            assert!((1..=2).contains(&peer.streams) && !peer.ht_rates.is_empty());
+            let all = rates::newer(&peer, &p, true);
+            assert!(all.iter().all(|r| r.streams() <= 2 && r.kbps < 900_000));
+            assert!(!all.is_empty() || peer.vht.is_some());
+        }
+    }
+    for (_, _, data) in ampdu::packets(d) {
+        assert!(data.len() + 14 <= d.len());
+    }
+    // Numbers in any order: none handed on twice, or behind one after it.
+    let mut r = ampdu::Reorder::new(channel as u16, 64);
+    let (mut out, mut last) = (Vec::new(), None);
+    for (now, c) in rest.chunks_exact(2).enumerate() {
+        let sn = u16::from_le_bytes([c[0], c[1]]) & 0xFFF;
+        match c[1] >> 4 {
+            0 => r.skip_to(sn, now as u64, &mut out),
+            1 => r.tick(now as u64 * 50, &mut out),
+            _ => r.put(sn, sn, now as u64, &mut out),
+        }
+        for sn in out.drain(..) {
+            assert!(last.is_none_or(|l| ampdu::before(l, sn) || l.abs_diff(sn) == 2048), "{sn} after {last:?}");
+            last = Some(sn);
+        }
+        if c[1] >> 4 == 0 {
+            last = None; // it may have gone on by half the numbers there are
+        }
+    }
+}
+
 /// Report descriptors: a mouse as they come from the shop (five buttons, 12
 /// bits of movement, a wheel, report 1), and QEMU's.
 pub const MOUSE_REPORTS: &[&[u8]] = &[
@@ -1005,4 +1072,12 @@ fn meshmap(d: &[u8]) {
     for e in edges(&nodes, true) {
         assert!(e.from < nodes.len() && e.to < nodes.len() && e.from != e.to);
     }
+}
+
+/// What makers of licences write.
+pub const RTF: &[u8] = b"{\\rtf1\\ansi\\ansicpg1252\\deff0{\\fonttbl{\\f0\\fswiss{\\*\\panose 02}Arial;}}{\\colortbl;\\red0\\green0\\blue255;}\r\n{\\*\\generator Word;}\\pard\\b LICENCE\\b0\\par\r\n{\\pntext\\f1\\'B7\\tab}caf\\'e9 \\u8220?a\\u8221?\\~\\{b\\}{\\v gone}\\line\r\n\\uc2\\u-3913\\'a1\\'a2x{\\pict\\bin3 }}}}\\emdash y}after";
+
+fn rtf(d: &[u8]) {
+    let text = crate::rtf::text(d, &|_, b| b.iter().map(|&b| b as u16).collect());
+    assert!(text.len() <= d.len());
 }

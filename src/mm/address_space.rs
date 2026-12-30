@@ -73,7 +73,80 @@ pub fn log_kernel_layout() {
             .map(|(i, _)| i)
             .collect();
         crate::serial_println!("[ASPACE] kernel 1 GiB slots in the low 512 GiB: {:?}", gib);
+        let pieces: alloc::vec::Vec<u64> = (0..2 * GIB / LARGE).filter(|&i| kernel_has(i * LARGE)).collect();
+        crate::serial_println!("[ASPACE] kernel 2 MiB pieces in the lowest 2 GiB: {:?}", pieces);
     }
+}
+
+const GIB: u64 = 1 << 30;
+const LARGE: u64 = 1 << 21;
+
+/// A 32-bit program's image is made for 0x400000 and often can't move, but
+/// the kernel uses some of the lowest GiB. So an address space for one shares
+/// the two lowest GiBs a level further down: their page directories are its
+/// own, and in them the 2 MiB pieces the kernel has something in point at the
+/// kernel's tables. (Devices' registers that low are mapped before any
+/// program runs.) For the address space at `cr3`, active, with nothing mapped
+/// there yet. False if there's no memory for it.
+#[must_use]
+pub fn open_low(cr3: u64) -> bool {
+    let pdpt = table(table(cr3)[0].addr().as_u64());
+    for gib in 0..2 {
+        let Some(frame) = crate::mm::memory::allocate_frame() else { return false };
+        let own = table(frame.start_address().as_u64());
+        own.zero();
+        if let Some(kernel) = kernel_low_pd(gib) {
+            for (o, k) in own.iter_mut().zip(kernel.iter()) {
+                *o = k.clone();
+            }
+        }
+        pdpt[gib].set_addr(frame.start_address(), PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE);
+    }
+    flush_here();
+    true
+}
+
+/// The kernel's page directory for one of the lowest GiBs, if it has any.
+fn kernel_low_pd(gib: usize) -> Option<&'static mut PageTable> {
+    let e = &kernel_low_pdpt()?[gib];
+    e.flags().contains(PageTableFlags::PRESENT).then(|| table(e.addr().as_u64()))
+}
+
+/// Has the address space at `cr3` page directories of its own (`open_low`)
+/// for the GiB of `va`?
+fn is_open(cr3: u64, va: u64) -> bool {
+    if va >= 2 * GIB || cr3 == kernel_cr3() {
+        return false;
+    }
+    let low = &table(cr3)[0];
+    let gib = (va / GIB) as usize;
+    let e = &table(low.addr().as_u64())[gib];
+    e.flags().contains(PageTableFlags::PRESENT) && kernel_low_pdpt().is_none_or(|k| k[gib].addr() != e.addr())
+}
+
+/// Is there something of the kernel's in the 2 MiB at `va`, in the lowest two
+/// GiBs?
+fn kernel_has(va: u64) -> bool {
+    kernel_low_pd((va / GIB) as usize).is_some_and(|pd| pd[(va % GIB / LARGE) as usize].flags().contains(PageTableFlags::PRESENT))
+}
+
+/// `past_kernel_slot` for an address space with the lowest two GiBs open, and
+/// `base..base + size` in those.
+pub fn past_kernel_piece(base: u64, size: u64) -> Option<u64> {
+    let mut p = base & !(LARGE - 1);
+    while p < base.saturating_add(size).min(2 * GIB) {
+        if kernel_has(p) {
+            return Some(p + LARGE);
+        }
+        p += LARGE;
+    }
+    None
+}
+
+/// True if `va` falls in what the address space at `cr3` shares with the
+/// kernel.
+pub fn is_shared(cr3: u64, va: u64) -> bool {
+    if is_open(cr3, va) { kernel_has(va) } else { is_kernel_slot(va) }
 }
 
 /// True if `va` falls in a slot shared with the kernel (see module docs), in
@@ -95,7 +168,6 @@ pub fn is_kernel_slot(va: u64) -> bool {
 /// Firmware may put devices' registers anywhere, a whole 512 GiB slot up
 /// included, so nothing that picks an address may skip this.
 pub fn past_kernel_slot(base: u64, size: u64) -> Option<u64> {
-    const GIB: u64 = 1 << 30;
     let mut p = base & !(GIB - 1);
     while p < base.saturating_add(size) {
         if is_kernel_slot(p) {
@@ -214,12 +286,12 @@ pub fn for_each_entry(cr3: u64, start: u64, end: u64, mut f: impl FnMut(u64, &mu
             continue;
         }
         let e3 = &table(e4.addr().as_u64())[index(2)];
-        if !there(e3) || is_kernel_slot(va) {
+        if !there(e3) || is_kernel_slot(va) && !is_open(cr3, va) {
             va = after(2);
             continue;
         }
         let e2 = &table(e3.addr().as_u64())[index(1)];
-        if !there(e2) {
+        if !there(e2) || is_shared(cr3, va) {
             va = after(1);
             continue;
         }
@@ -239,7 +311,6 @@ pub fn for_each_entry(cr3: u64, start: u64, end: u64, mut f: impl FnMut(u64, &mu
 /// The 2 MiB pages with any of [start, end) in the tables at `cr3`: where each
 /// starts, and its entry. Slots shared with the kernel are left out.
 pub fn for_each_large(cr3: u64, start: u64, end: u64, mut f: impl FnMut(u64, &mut PageTableEntry)) {
-    const LARGE: u64 = crate::mm::memory::LARGE_PAGE;
     let l4 = table(cr3);
     let mut va = start & !(LARGE - 1);
     while va < end {
@@ -249,12 +320,12 @@ pub fn for_each_large(cr3: u64, start: u64, end: u64, mut f: impl FnMut(u64, &mu
             continue;
         }
         let e3 = &table(e4.addr().as_u64())[((va >> 30) & 511) as usize];
-        if !e3.flags().contains(PageTableFlags::PRESENT) || e3.flags().contains(PageTableFlags::HUGE_PAGE) || is_kernel_slot(va) {
+        if !e3.flags().contains(PageTableFlags::PRESENT) || e3.flags().contains(PageTableFlags::HUGE_PAGE) || is_kernel_slot(va) && !is_open(cr3, va) {
             va = (va | ((1 << 30) - 1)) + 1;
             continue;
         }
         let e2 = &mut table(e3.addr().as_u64())[((va >> 21) & 511) as usize];
-        if e2.flags().contains(PageTableFlags::PRESENT | PageTableFlags::HUGE_PAGE) {
+        if e2.flags().contains(PageTableFlags::PRESENT | PageTableFlags::HUGE_PAGE) && !is_shared(cr3, va) {
             f(va, e2);
         }
         va += LARGE;
@@ -341,6 +412,17 @@ pub fn destroy(cr3: u64) {
         let pdpt_phys = low.addr().as_u64();
         let pdpt = table(pdpt_phys);
         let kpdpt = kernel_low_pdpt();
+        // Directories of its own for the lowest GiBs (`open_low`): what the
+        // kernel has in them isn't this address space's.
+        for j in 0..2 {
+            if is_open(cr3, j as u64 * GIB) {
+                for (i, e) in table(pdpt[j].addr().as_u64()).iter_mut().enumerate() {
+                    if kernel_has(j as u64 * GIB + i as u64 * LARGE) {
+                        e.set_unused();
+                    }
+                }
+            }
+        }
         for j in 0..512 {
             let e = &pdpt[j];
             if !e.flags().contains(PageTableFlags::PRESENT) { continue; }

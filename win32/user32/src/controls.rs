@@ -240,6 +240,39 @@ pub unsafe extern "system" fn DrawEdge(hdc: u64, r: *mut [i32; 4], edge: u32, fl
     1
 }
 
+/// How large a check box and a radio button's circle are.
+pub const MARK: i32 = 13;
+
+/// A check box, `check`ed 1 or in between 2. (Its border is the same all
+/// round: lit at the bottom right, half of it is gone on a white page.)
+pub fn check_mark(hdc: u64, bx: i32, by: i32, check: u32, pushed: bool, ink: i32) {
+    fill(hdc, [bx, by, bx + MARK, by + MARK], 16);
+    fill(hdc, [bx + 1, by + 1, bx + MARK - 1, by + MARK - 1], if pushed || check == 2 { 15 } else { 5 });
+    if check != 0 {
+        let c = if check == 2 { 16 } else { ink };
+        for i in 0..7 {
+            let (x, y) = (bx + 3 + i, if i < 2 { by + 6 + i } else { by + 9 - (i - 2) });
+            fill(hdc, [x, y - 1, x + 1, y + 2], c);
+        }
+    }
+}
+
+/// A radio button's circle, with a dot if it's the one chosen.
+pub fn radio_mark(hdc: u64, bx: i32, by: i32, chosen: bool, pushed: bool, ink: i32) {
+    for y in 0..MARK {
+        for x in 0..MARK {
+            let (dx, dy) = (x * 2 - 12, y * 2 - 12);
+            let c = match dx * dx + dy * dy {
+                0..=16 if chosen => ink,
+                0..=100 => if pushed { 15 } else { 5 },
+                101..=144 => 16,
+                _ => continue,
+            };
+            fill(hdc, [bx + x, by + y, bx + x + 1, by + y + 1], c);
+        }
+    }
+}
+
 /// `kind`: DFC_CAPTION 1, DFC_MENU 2, DFC_SCROLL 3, DFC_BUTTON 4.
 #[no_mangle]
 pub unsafe extern "system" fn DrawFrameControl(hdc: u64, r: *mut [i32; 4], kind: u32, state: u32) -> Bool {
@@ -252,26 +285,10 @@ pub unsafe extern "system" fn DrawFrameControl(hdc: u64, r: *mut [i32; 4], kind:
     let checked = state & 0x400 != 0;
     let (cx, cy) = ((c[0] + c[2]) / 2, (c[1] + c[3]) / 2);
     match (kind, state & 0xFF) {
-        // DFCS_BUTTONCHECK, DFCS_BUTTON3STATE: a box.
-        (4, 0) | (4, 8) => {
-            let b = [c[0], c[1], c[0] + 13, c[1] + 13];
-            crate::paint::FillRect(hdc, &b, crate::paint::GetSysColorBrush(5));
-            let mut e = b;
-            edge_ring(hdc, &mut e, 0xF, 16, 16);
-            if checked {
-                crate::paint::FillRect(hdc, &[b[0] + 3, b[1] + 3, b[2] - 3, b[3] - 3], ink);
-            }
-        }
+        // DFCS_BUTTONCHECK, DFCS_BUTTON3STATE: a box in the middle.
+        (4, 0) | (4, 8) => check_mark(hdc, cx - 6, cy - 6, if !checked { 0 } else if state & 0xFF == 8 { 2 } else { 1 }, pushed, if state & 0x100 != 0 { 17 } else { 8 }),
         // DFCS_BUTTONRADIO
-        (4, 4) => {
-            let b = [c[0] + 1, c[1] + 1, c[0] + 12, c[1] + 12];
-            crate::paint::FillRect(hdc, &b, crate::paint::GetSysColorBrush(5));
-            let mut e = b;
-            edge_ring(hdc, &mut e, 0xF, 16, 16);
-            if checked {
-                crate::paint::FillRect(hdc, &[b[0] + 3, b[1] + 3, b[2] - 3, b[3] - 3], ink);
-            }
-        }
+        (4, 4) => radio_mark(hdc, cx - 6, cy - 6, checked, pushed, if state & 0x100 != 0 { 17 } else { 8 }),
         _ => {
             // A button face, with what it shows.
             crate::paint::FillRect(hdc, &c, crate::paint::GetSysColorBrush(15));
@@ -557,33 +574,10 @@ fn paint_button(hwnd: Hwnd, hdc: u64) {
             let left_text = style & BS_LEFTTEXT != 0;
             let bx = if left_text { r[2] - size } else { r[0] };
             let by = (r[1] + r[3] - size) / 2;
-            let b = [bx, by, bx + size, by + size];
             if radio {
-                // A round box: a sunken circle, filled, with a dot.
-                for y in 0..size {
-                    for x in 0..size {
-                        let (dx, dy) = (x * 2 - 12, y * 2 - 12);
-                        let d = dx * dx + dy * dy;
-                        let c = if d > 144 { None } else if d > 100 { Some(if dx + dy < 0 { 16 } else { 20 }) } else { Some(if pushed { 15 } else { 5 }) };
-                        if let Some(c) = c {
-                            fill(hdc, [bx + x, by + y, bx + x + 1, by + y + 1], c);
-                        }
-                        if check == 1 && d <= 16 {
-                            fill(hdc, [bx + x, by + y, bx + x + 1, by + y + 1], 8);
-                        }
-                    }
-                }
+                radio_mark(hdc, bx, by, check == 1, pushed, 8);
             } else {
-                fill(hdc, b, if pushed || check == 2 { 15 } else { 5 });
-                edge(hdc, b, true);
-                if check != 0 {
-                    // A check mark.
-                    let c = if check == 2 { 16 } else { 8 };
-                    for i in 0..7 {
-                        let (x, y) = (bx + 3 + i, if i < 2 { by + 6 + i } else { by + 9 - (i - 2) });
-                        fill(hdc, [x, y - 1, x + 1, y + 2], c);
-                    }
-                }
+                check_mark(hdc, bx, by, check, pushed, 8);
             }
             let tr = if left_text { [r[0], r[1], bx - 4, r[3]] } else { [bx + size + 4, r[1], r[2], r[3]] };
             if image != 0 && style & BS_ICON != 0 {

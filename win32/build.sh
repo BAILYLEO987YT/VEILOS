@@ -44,6 +44,9 @@ done
 clangcl /nologo /c /O1 /GS- msi/msiexec.c /Fotarget/msiexec.obj
 lld /nologo /Brepro /SUBSYSTEM:WINDOWS /ENTRY:start /NODEFAULTLIB /MACHINE:X64 target/msiexec.obj "$OUT/msi.dll.lib" "$OUT/kernel32.dll.lib" /OUT:"$SYSTEM/msiexec.exe"
 
+# wow64.exe, which runs 32-bit programs.
+cp "$OUT/wow64.exe" "$SYSTEM/wow64.exe"
+
 # msftedit.dll (and the older riched32.dll): the same rich edit DLL.
 cp "$OUT/riched20.dll" "$SYSTEM/msftedit.dll"
 cp "$OUT/riched20.dll" "$SYSTEM/riched32.dll"
@@ -164,10 +167,9 @@ for f in DsRoleGetPrimaryDomainInformation NetGetJoinInformation NetLocalGroupAd
 fwd_link netapi32.dll
 printf 'LIBRARY wtsapi32.dll\nEXPORTS\n    WTSFreeMemory=kernel32.VeilNothingToFree\n    WTSQuerySessionInformationW=kernel32.VeilCryptUnsupported\n    WTSRegisterSessionNotification=kernel32.VeilCryptUnsupported\n    WTSUnRegisterSessionNotification=kernel32.VeilCryptUnsupported\n    WTSEnumerateSessionsW=kernel32.VeilCryptUnsupported\n    WTSQueryUserToken=kernel32.VeilCryptUnsupported\n' > target/forwarders/wtsapi32.dll.def
 fwd_link wtsapi32.dll
-EXTRA="$(unsup VeilCryptUnsupported DeleteProfileW CreateEnvironmentBlock DestroyEnvironmentBlock EnterCriticalPolicySection LeaveCriticalPolicySection \
-    RegisterGPNotification UnregisterGPNotification)
+EXTRA="$(unsup VeilCryptUnsupported DeleteProfileW CreateEnvironmentBlock DestroyEnvironmentBlock EnterCriticalPolicySection LeaveCriticalPolicySection)
 $(unsup VeilHresultNotImpl CreateAppContainerProfile)
-" fwd userenv.dll GetUserProfileDirectoryW GetProfileType DeriveAppContainerSidFromAppContainerName
+" fwd userenv.dll RegisterGPNotification UnregisterGPNotification GetUserProfileDirectoryW GetProfileType DeriveAppContainerSidFromAppContainerName
 # A DLL of one-jump thunks, for exports that must keep Windows' ordinals
 # (lld numbers forwarded exports itself): thunk_dll OUT IMPORT_LIB name:ordinal...
 # A function without one is numbered from 5001, which no Windows DLL uses.

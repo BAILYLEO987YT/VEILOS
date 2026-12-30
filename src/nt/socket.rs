@@ -74,7 +74,8 @@ pub(crate) type Res<T> = Result<T, u32>;
 
 // -----| sizes and times |-----
 
-const TCP_BUFFER: usize = 128 * 1024;
+const TCP_RECEIVE: usize = 512 * 1024;
+const TCP_SEND: usize = 256 * 1024;
 const LOOP_BUFFER: usize = 256 * 1024;
 const UDP_SLOTS: usize = 64;
 const UDP_BUFFER: usize = 64 * 1024;
@@ -558,7 +559,7 @@ fn new_udp() -> udp::Socket<'static> {
 }
 
 fn new_tcp() -> tcp::Socket<'static> {
-    tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; TCP_BUFFER]), tcp::SocketBuffer::new(vec![0u8; TCP_BUFFER]))
+    tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; TCP_RECEIVE]), tcp::SocketBuffer::new(vec![0u8; TCP_SEND]))
 }
 
 /// Connects to `to`, waiting until `limit` (None: until the attempt is

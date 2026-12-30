@@ -34,8 +34,8 @@
 //! firmware's framebuffer, no display, sound or (unless chosen) network
 //! driver, no Windows kernel drivers, no firmware ACPI code (a laptop's
 //! battery and lid), the shell, settings panel and themes
-//! built into the kernel in place of /config.vsh, /SHELL.VSH, /SETTINGS.VSH
-//! and /THEMES, no user scripts or looks, nothing launched at sign-in, no
+//! built into the kernel in place of /config.vsh, /SHELL.VSH, /ICONS.VSH,
+//! /SETTINGS.VSH and /THEMES, no user scripts or looks, nothing launched at sign-in, no
 //! mesh. Accounts, roles, file ownership and saved keys work as ever.
 //!
 //! **For the updater** (a new build that doesn't start): `builds()` says how

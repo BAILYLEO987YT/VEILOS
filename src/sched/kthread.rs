@@ -201,6 +201,8 @@ pub struct UserCtx {
     pub dying: usize,
     /// Its Windows thread id.
     pub tid: u32,
+    /// Where FS starts for its 32-bit code (its 32-bit TEB; 0: it has none).
+    pub fs_base: u64,
     /// Address of its thread's `nt::suspend::Stop` (0: none).
     pub stop: usize,
     /// A kernel thread doing a program's work for it (closing a finished
@@ -226,7 +228,8 @@ pub struct UserCtx {
 
 impl UserCtx {
     const fn new(pid: u32) -> Self {
-        UserCtx { jump: [0; 8], jump_valid: false, kernel_rsp: 0, pid, kill: false, dying: 0, tid: 0, stop: 0, acting_for: 0, write_policy: WRITE_BY_MODE, syscall_proc: None, taking_turns: false }
+        UserCtx { jump: [0; 8], jump_valid: false, kernel_rsp: 0, pid, kill: false, dying: 0, tid: 0,
+            fs_base: 0, stop: 0, acting_for: 0, write_policy: WRITE_BY_MODE, syscall_proc: None, taking_turns: false }
     }
 }
 
@@ -767,9 +770,34 @@ pub fn halted(cycles: u64) {
     });
 }
 
-/// Idle cycles on all CPUs so far.
+/// When each CPU resting in its idle loop went to sleep (TSC); 0: it isn't.
+static RESTING_SINCE: [AtomicU64; crate::arch::smp::MAX_CPUS] = [const { AtomicU64::new(0) }; crate::arch::smp::MAX_CPUS];
+
+/// CPU `cpu`'s idle loop: `sleep`, counted as idle time, also while it lasts
+/// (an idle CPU sleeps for up to half a second at a time).
+pub fn rest_counted(cpu: usize, sleep: impl FnOnce()) {
+    let t0 = rdtsc();
+    RESTING_SINCE[cpu].store(t0, AtomicOrdering::Release);
+    sleep();
+    RESTING_SINCE[cpu].store(0, AtomicOrdering::Release);
+    note_idle(rdtsc().wrapping_sub(t0));
+}
+
+/// Idle cycles on all CPUs so far, those resting now included. Asked while a
+/// CPU wakes, it may be a rest short: compare two with `saturating_sub`.
 pub fn idle_time() -> u64 {
-    IDLE_TSC.load(AtomicOrdering::Relaxed)
+    let now = rdtsc();
+    let resting: u64 = RESTING_SINCE.iter().map(|s| s.load(AtomicOrdering::Acquire)).filter(|&s| s != 0).map(|s| now.saturating_sub(s)).sum();
+    IDLE_TSC.load(AtomicOrdering::Acquire).wrapping_add(resting)
+}
+
+/// How busy the whole PC was between two readings, each (TSC, `idle_time`):
+/// thousandths of all its CPUs' time.
+pub fn busy_permille(from: (u64, u64), to: (u64, u64)) -> u32 {
+    let ncpu = crate::arch::smp::CPU_ONLINE.load(AtomicOrdering::Acquire).count_ones().max(1) as u64;
+    let all = to.0.saturating_sub(from.0).saturating_mul(ncpu).max(1);
+    let idle = to.1.saturating_sub(from.1).min(all);
+    1000 - (idle.saturating_mul(1000) / all) as u32
 }
 
 fn now_ms() -> u64 {
@@ -893,6 +921,9 @@ unsafe fn reschedule_until(cpu: usize, becomes: State, idle: bool, wake_at: u64)
             ct.threads[cur].kernel_gs_base = kgs.read();
             gs.write(ct.threads[next].gs_base);
             kgs.write(ct.threads[next].kernel_gs_base);
+            if ct.threads[next].user.fs_base != 0 {
+                load_wow_segments(ct.threads[next].user.fs_base);
+            }
         }
         // Windows drivers' KeGetCurrentThread: this thread's own record.
         crate::arch::smp::set_current_thread(cpu, ct.threads[next].nt_address());
@@ -1569,6 +1600,23 @@ pub fn current_user() -> *mut UserCtx {
         let cur = ct.current;
         &mut ct.threads[cur].user as *mut UserCtx
     })
+}
+
+/// What 32-bit code needs in its segment registers: 64-bit code has them in
+/// no use, and another CPU's may hold anything.
+fn load_wow_segments(fs_base: u64) {
+    unsafe {
+        core::arch::asm!("mov ds, {0:e}", "mov es, {0:e}", "mov fs, {0:e}", in(reg) nt_abi::wow::DATA as u32, options(nostack, preserves_flags));
+        x86_64::registers::model_specific::Msr::new(0xC000_0100).write(fs_base);
+    }
+}
+
+/// The running thread's 32-bit code has its TEB at `fs_base`.
+pub fn set_fs_base(fs_base: u64) {
+    without_interrupts(|| {
+        unsafe { (*current_user()).fs_base = fs_base };
+        load_wow_segments(fs_base);
+    });
 }
 
 /// The running thread's id (a boot thread's is its CPU << 48).

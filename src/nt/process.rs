@@ -349,7 +349,15 @@ pub fn new_thread(proc: &Arc<Process>, rip: u64, args: [u64; 3], stack_size: u64
 
     // Zero pages as they're touched; a gap below catches overflow.
     let stack_size = stack_size.max(THREAD_STACK).next_multiple_of(0x1_0000);
-    let stack_base = NEXT_STACK.fetch_add(stack_size + THREAD_STACK, Ordering::Relaxed);
+    let low = {
+        let mut vad = proc.vad.lock();
+        // (With a gap above, below whatever comes next.)
+        vad.is_low().then(|| vad.reserve_view((stack_size + 0x1_0000) as usize))
+    };
+    let stack_base = match low {
+        Some(at) => at.ok_or(status::NO_MEMORY)?,
+        None => NEXT_STACK.fetch_add(stack_size + THREAD_STACK, Ordering::Relaxed),
+    };
     let stack_top = stack_base + stack_size;
     // As if called: a null return address and home space.
     let rsp = stack_top - 40;
@@ -1010,6 +1018,13 @@ pub fn process_info(proc: &Arc<Process>, op: u64, h: u64, out: u64, size: u64) -
         unsafe { core::ptr::copy_nonoverlapping(units.as_ptr() as *const u8, out as *mut u8, units.len() * 2) };
         status::SUCCESS
     };
+    if op == pinfo::SET_FS {
+        if h >= nt_abi::wow::END || !proc.vad.lock().is_low() {
+            return status::INVALID_PARAMETER;
+        }
+        crate::sched::kthread::set_fs_base(h);
+        return status::SUCCESS;
+    }
     if op == pinfo::TOTALS {
         let all = crate::sched::process::PROCESSOR.lock().all();
         let all: Vec<_> = all.iter().filter(|p| p.is_alive()).collect();
@@ -1027,6 +1042,7 @@ pub fn process_info(proc: &Arc<Process>, op: u64, h: u64, out: u64, size: u64) -
     };
     match op {
         pinfo::HANDLE_COUNT => numbers(&[target.handles.lock().live_count() as u64]),
+        pinfo::IS_WOW => numbers(&[target.vad.lock().is_low() as u64]),
         pinfo::PROCESS_CYCLES => numbers(&[target.cycles()]),
         pinfo::MAPPED_FILE => {
             let path = target.in_memory(|| crate::nt::demand::mapped_file(arg)).flatten();

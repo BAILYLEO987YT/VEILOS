@@ -622,10 +622,22 @@ pub unsafe extern "system" fn lstrcpynA(to: *mut u8, from: *const u8, cap: i32) 
     to
 }
 
-/// There are no 32-bit programs, so no folder of their system files: what
-/// Windows answers where that's so.
+/// Where 32-bit programs' system DLLs would be. None are there: they have the
+/// 64-bit ones, through wow64.exe.
 #[no_mangle]
-pub extern "system" fn GetSystemWow64DirectoryW(_out: *mut u16, _cap: u32) -> u32 {
-    crate::SetLastError(120); // ERROR_CALL_NOT_IMPLEMENTED
-    0
+pub unsafe extern "system" fn GetSystemWow64DirectoryW(out: *mut u16, cap: u32) -> u32 {
+    if cap < 12 {
+        return 12;
+    }
+    unsafe { crate::system::put_wide("C:\\SysWOW64", out, cap) };
+    11
+}
+
+/// The same in the ANSI codepage: what Inno Setup looks for to tell a 64-bit
+/// Windows.
+#[no_mangle]
+pub unsafe extern "system" fn GetSystemWow64DirectoryA(out: *mut u8, cap: u32) -> u32 {
+    let mut w = [0u16; 12];
+    let n = unsafe { GetSystemWow64DirectoryW(w.as_mut_ptr(), 12) } as usize;
+    unsafe { crate::util::narrow_out(&w[..n], out, cap) }
 }

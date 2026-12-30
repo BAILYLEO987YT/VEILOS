@@ -27,8 +27,10 @@
 //     in order.
 //
 // Scans are passive: the card only listens, so it needs no knowledge of the
-// country's rules. A network is joined without QoS or 802.11n (54 Mb/s at
-// most), as on the Intel card.
+// country's rules. A network is joined with 802.11n or ac where it has them
+// (ht.rs), up to 80 MHz wide: the firmware then also gathers frames into
+// aggregates and answers the access point's requests to. Should that fail, the
+// network is joined the old way (802.11a/g, 54 Mb/s at most).
 //
 // Interrupts are off at the PCI level; everything is polled. The firmware is
 // read from /lib/firmware/ath10k (Qualcomm's licence is beside it). QEMU
@@ -39,6 +41,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use spin::Mutex;
 
 use super::iwlwifi::{mac_text, Bss};
+use super::ht;
 use super::wpa::Handshake;
 use crate::arch::time::{delay_ms, delay_us, now_ms};
 
@@ -88,7 +91,7 @@ const BUF: usize = 2048;
 /// Our side of each engine: (source entries, largest message, destination entries).
 const HOST_CE: [(usize, usize, usize); 8] = [
     (16, 256, 0),   // boot loader and HTC control, to the card
-    (0, 2048, 128), // the same and HTT, from the card
+    (0, 2048, 512), // the same and HTT, from the card
     (0, 2048, 128), // WMI events
     (32, 2048, 0),  // WMI commands
     (256, 256, 0),  // HTT, to the card
@@ -235,6 +238,18 @@ const CIPHER_CCM: u32 = 4;
 
 const PDEV_TX_CHAIN_MASK: u32 = 1;
 const PDEV_RX_CHAIN_MASK: u32 = 2;
+/// Narrower frames when part of a wide channel is busy.
+const PDEV_DYNAMIC_BW: u32 = 10;
+
+/// How the station and the access point are on a channel (WMI's numbers).
+fn phy_mode(plan: Option<&ht::Plan>, mhz: u32) -> u32 {
+    match plan {
+        None => (mhz < 3000) as u32, // 11a, 11g
+        Some(p) if p.vht => match p.width { 80 => 10, 40 => 9, _ => 8 },
+        Some(p) if p.width == 40 => 6,
+        Some(_) => if mhz < 3000 { 5 } else { 4 },
+    }
+}
 
 const ABI: [u32; 6] = [1 << 24, 53, 0x5F41_4351, 0x4C4D, 0, 0];
 const NUM_VDEVS: u32 = 4;
@@ -249,6 +264,8 @@ const RX_FILL: usize = RX_RING / 2 - 1;
 /// word 1 has the flags and word 59 on the start of the frame as it was sent.
 const RX_DESC: usize = 300;
 const RX_RAW_HEADER: usize = 59 * 4;
+/// The descriptor's word that says (bit 14) if a frame begins here.
+const RX_MSDU_END: usize = 14 * 4;
 
 /// Buffers for frames being sent: data frames, then a few for management.
 const TX_DATA: usize = 256;
@@ -499,6 +516,12 @@ struct Link {
     authorized: bool,
     wpa: bool,
     keys: Handshake,
+    /// 802.11n or ac; None: joined the old way.
+    plan: Option<ht::Plan>,
+    /// Data sent and received since the keys were in, and when that was.
+    sent: u64,
+    heard: u64,
+    open_ms: u64,
 }
 
 pub struct Ath {
@@ -523,12 +546,20 @@ pub struct Ath {
     chunks: Vec<(u32, Dma, usize)>,
     pub mac: [u8; 6],
     chains: u32,
+    /// The firmware's 802.11n and ac abilities (its own bits for the first).
+    ht_caps: u32,
+    vht_caps: u32,
+    /// Networks (BSSID) that only the old way of joining worked with.
+    old_only: Vec<[u8; 6]>,
     // HTT
     htt: VecDeque<Vec<u8>>,
     htt_version: (u8, u8),
     rx_ring: Option<(Dma, Dma, Vec<Dma>)>,
     /// Where the next buffer goes in the receive ring.
     rx_next: usize,
+    /// The start, as sent, of the frame that the last piece received was in:
+    /// several packets can come in one frame, and only the first has it.
+    rx_head: Vec<u8>,
     tx_bufs: Vec<Dma>,
     tx_free: Vec<u16>,
     tx_mgmt_next: usize,
@@ -616,7 +647,7 @@ impl Ath {
         }
         Ok(Ath {
             base, subsystem, pipes, diag: Dma::new(BUF)?, fw: None, running: false, state: String::from("not started"),
-            chip_id: 0, control: VecDeque::new(), wmi_ep: 0, htt_ep: 0, credits: 0, credit_size: 0, seq: [0; 16],
+            rx_head: Vec::new(), ht_caps: 0, vht_caps: 0, old_only: Vec::new(), chip_id: 0, control: VecDeque::new(), wmi_ep: 0, htt_ep: 0, credits: 0, credit_size: 0, seq: [0; 16],
             events: VecDeque::new(), full_reorder: false, chunks: Vec::new(), mac: [0; 6], chains: 1,
             htt: VecDeque::new(), htt_version: (0, 0), rx_ring: None, rx_next: 0,
             tx_bufs: Vec::new(), tx_free: Vec::new(), tx_mgmt_next: 0, mgmt_by_wmi: false,
@@ -762,6 +793,12 @@ impl Ath {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         self.w(ce + CE_SR_WR, write);
         Ok(())
+    }
+
+    /// Has the engine that takes frames to send a free entry?
+    fn tx_ring_room(&self) -> bool {
+        let at = self.r(CE_BASE + 4 * 0x400 + CE_SRRI);
+        at == u32::MAX || self.pipes[4].src.as_ref().is_none_or(|r| r.next(r.write) != at as usize & (r.n - 1))
     }
 
     /// Take back what the card has read; true when nothing is outstanding.
@@ -1274,6 +1311,8 @@ impl Ath {
             return Err(format!("unknown firmware interface {:x?}", abi));
         }
         self.chains = (1 << le32(s, 36).clamp(1, 4)) - 1;
+        (self.ht_caps, self.vht_caps) = (le32(s, 40), le32(s, 44));
+        wlog!("802.11n {:#x}, ac {:#x}", self.ht_caps, self.vht_caps);
         // Four services to a word.
         let map = find(&parts, TAG_ARRAY_U32).unwrap_or(&[]);
         let bit = |n: usize| le32(map, n / 4 * 4) >> (n % 4) & 1 != 0;
@@ -1495,6 +1534,7 @@ impl Ath {
         self.start_htt()?;
         self.set_param(PDEV_TX_CHAIN_MASK, self.chains)?;
         self.set_param(PDEV_RX_CHAIN_MASK, self.chains)?;
+        self.set_param(PDEV_DYNAMIC_BW, 1)?;
         self.send_channels()?;
         self.create_vdev()?;
         self.vdev_param(VDEV_TX_ENCAP, 1)?; // we send frames in 802.11 form
@@ -1624,7 +1664,14 @@ impl Ath {
         }
         // The frame's kind (3 management, 1 plain 802.11), with its header.
         let flags0 = 1 | if mgmt { 3 << 5 } else { 1 << 5 } | if mgmt || encrypt { 0 } else { 1 << 2 };
-        let flags1: u16 = if mgmt { 17 } else { 16 } << 6 | 1 << 11;
+        // The class: best effort, or voice for the keys (frames in a class are
+        // what the firmware can aggregate); 16 is none, 17 management.
+        let class = match &self.link {
+            _ if mgmt => 17,
+            Some(l) if l.plan.is_some() => if frame.get(30..32) == Some(&[0x88, 0x8E]) { 7 } else { 0 },
+            _ => 16,
+        };
+        let flags1: u16 = class << 6 | 1 << 11;
         let mut m = vec![1u8, flags0];
         m.extend_from_slice(&flags1.to_le_bytes());
         m.extend_from_slice(&(frame.len() as u16).to_le_bytes());
@@ -1688,7 +1735,11 @@ impl Ath {
             }
             // Too long, or failed its length, MIC, decryption or checksum.
             let good = !offload && flags & 1 << 31 != 0 && flags & (1 << 17 | 7 << 27 | 1 << 30) == 0 && len <= BUF - RX_DESC;
-            let frame = if good { Some((buf.get(at + RX_RAW_HEADER, 24), buf.get(at + RX_DESC, len))) } else { None };
+            let frame = if good { Some(buf.get(at + RX_DESC, len)) } else { None };
+            // The first packet of a frame has the frame's own start.
+            if buf.r32(at + RX_MSDU_END) & 1 << 14 != 0 {
+                self.rx_head = buf.get(at + RX_RAW_HEADER, 24);
+            }
             // The buffer goes back to the card.
             buf.w32(at + 4, 0);
             ring.w32(self.rx_next * 4, phys);
@@ -1696,8 +1747,12 @@ impl Ath {
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             index.w32(0, self.rx_next as u32);
             match frame {
-                Some((raw, f)) => self.data_frame(&raw, &f),
-                None => self.rx_dropped += 1,
+                Some(f) if self.rx_head.len() == 24 => {
+                    let head = core::mem::take(&mut self.rx_head);
+                    self.data_frame(&head, &f);
+                    self.rx_head = head;
+                }
+                _ => self.rx_dropped += 1,
             }
         }
     }
@@ -1734,12 +1789,15 @@ impl Ath {
         if f[from..from + 6] == self.mac {
             return; // our own broadcast, relayed back
         }
+        if let Some(l) = self.link.as_mut().filter(|_| f[to..to + 6] == self.mac) {
+            l.heard += 1;
+        }
         let mut eth = Vec::with_capacity(payload.len() + 14);
         eth.extend_from_slice(&f[to..to + 6]);
         eth.extend_from_slice(&f[from..from + 6]);
         eth.extend_from_slice(&f[hdr + 6..]);
         self.rx_data += 1;
-        if self.eth_rx.len() >= 256 {
+        if self.eth_rx.len() >= RX_FILL {
             self.eth_rx.pop_front();
         }
         self.eth_rx.push_back(eth);
@@ -1800,17 +1858,43 @@ impl Ath {
         crate::security::entropy::fill(&mut snonce);
         wlog!("joining '{}' ch {} {} dBm, {}", bss.ssid_text(), bss.channel, bss.signal, if wpa { "WPA2-PSK" } else { "open" });
         self.state = format!("joining {}", bss.ssid_text());
-        (self.lost, self.peer_mapped) = (None, false);
-        self.mgmt_rx.clear();
-        self.eapol_rx.clear();
-        self.eth_rx.clear();
-        self.events.clear();
-        self.link = Some(Link {
-            keys: Handshake::new(pmk, bss.bssid, self.mac, snonce, rsn_ie.clone()),
-            bss: bss.clone(), aid: 0, associated: false, authorized: false, wpa,
-        });
         let begun = now_ms();
-        let r = self.join(&bss, &rsn_ie);
+        let wanted = ht::plan(&bss.newer, bss.channel, &self.ours());
+        // Aggregates arrive out of order; the firmware puts that right.
+        let mut plan = wanted.filter(|_| self.full_reorder && !self.old_only.contains(&bss.bssid));
+        let r = loop {
+            (self.lost, self.peer_mapped) = (None, false);
+            self.mgmt_rx.clear();
+            self.eapol_rx.clear();
+            self.eth_rx.clear();
+            self.events.clear();
+            self.link = Some(Link {
+                keys: Handshake::new(pmk, bss.bssid, self.mac, snonce, rsn_ie.clone()),
+                bss: bss.clone(), aid: 0, associated: false, authorized: false, wpa, plan, sent: 0, heard: 0, open_ms: 0,
+            });
+            wlog!("joining as {}", ht::name(plan.as_ref()));
+            let r = self.join(&bss, &rsn_ie, plan.as_ref());
+            let Err(e) = &r else {
+                if plan.is_none() && wanted.is_some() && !self.old_only.contains(&bss.bssid) {
+                    self.old_only.push(bss.bssid);
+                }
+                break r;
+            };
+            // Once the access point sends its keys, frames pass both ways:
+            // what went wrong then isn't the mode, unless the card crashed.
+            let crashed = self.crash_check();
+            if plan.is_none() || !crashed && self.link.as_ref().is_some_and(|l| l.keys.begun()) {
+                break r;
+            }
+            wlog!("join failed: {}; trying the old way", e);
+            if crashed {
+                self.up()?;
+            } else {
+                self.disconnect("joining the old way");
+            }
+            self.state = format!("joining {}", bss.ssid_text());
+            plan = None;
+        };
         match &r {
             Ok(()) => {
                 self.state = format!("connected to {}", bss.ssid_text());
@@ -1823,6 +1907,33 @@ impl Ath {
             }
         }
         r
+    }
+
+    /// What the card can do, for the access point. No beamforming: that takes
+    /// more setting up.
+    fn ours(&self) -> ht::Ours {
+        let (ht, vht) = (self.ht_caps, self.vht_caps);
+        let bit = |from: u32, to: u16| if ht & from != 0 { to } else { 0 };
+        let streams = self.chains.count_ones() as u8;
+        let mut ht_cap = ht::HT_WIDTH_40 | 1 << 12 | 3 << 2; // no power saving by antenna
+        ht_cap |= bit(1 << 1, ht::HT_SGI_20) | bit(1 << 11, ht::HT_SGI_40);
+        ht_cap |= ((ht >> 4 & 3) as u16) << 8; // STBC received
+        if streams > 1 {
+            ht_cap |= bit(1 << 3, 1 << 7);
+        }
+        if ht & 1 << 6 != 0 || ht & 3 << 12 == 3 << 12 {
+            ht_cap |= 1; // LDPC
+        }
+        if vht & 3 != 0 {
+            ht_cap |= 1 << 11; // long A-MSDUs
+        }
+        let beamforming = 3 << 11 | 7 << 13 | 7 << 16 | 3 << 19;
+        let wider = 3 << 2 | 1 << 6;
+        let mut vht_cap = vht & !(beamforming | wider);
+        if streams < 2 {
+            vht_cap &= !(1 << 7);
+        }
+        ht::Ours { ht_cap, ampdu: (3, 6), streams, vht_cap: (vht != 0).then_some(vht_cap) }
     }
 
     fn management(&self, subtype: u8, bssid: &[u8; 6], body: &[u8]) -> Vec<u8> {
@@ -1860,13 +1971,9 @@ impl Ath {
         Err(String::from("the access point doesn't answer"))
     }
 
-    fn join(&mut self, bss: &Bss, rsn_ie: &[u8]) -> Result<(), String> {
-        let mhz = match bss.channel as u32 {
-            14 => 2484,
-            c @ 1..=13 => 2407 + 5 * c,
-            c => 5000 + 5 * c,
-        };
-        let mode = if mhz < 3000 { 1 } else { 0 }; // 11g or 11a
+    fn join(&mut self, bss: &Bss, rsn_ie: &[u8], plan: Option<&ht::Plan>) -> Result<(), String> {
+        let mhz = ht::mhz_of(bss.channel);
+        let mode = phy_mode(plan, mhz);
         // Our station on the network's channel, and the access point as its
         // peer.
         let mut start = words(&[0, 0, bss.beacon_int as u32, 1, 0]);
@@ -1874,7 +1981,7 @@ impl Ath {
         start.extend_from_slice(&words(&[0, 0, 0, 0]));
         let mut m = Vec::new();
         tlv(&mut m, TAG_VDEV_START, &start);
-        tlv(&mut m, TAG_CHANNEL, &words(&[mhz, mhz, 0, mode, 40 << 8 | 40 << 16, 40 << 8]));
+        tlv(&mut m, TAG_CHANNEL, &words(&[mhz, plan.map_or(mhz, |p| p.center), 0, mode, 40 << 8 | 40 << 16, 40 << 8]));
         tlv(&mut m, TAG_ARRAY_STRUCT, &[]);
         self.command(CMD_VDEV_START, &m)?;
         let ev = self.wait_event(EV_VDEV_STARTED, 5000)?;
@@ -1901,13 +2008,29 @@ impl Ath {
             return Err(format!("authentication refused (status {})", le16(&a, 28)));
         }
         wlog!("authenticated");
-        let f = self.management(0, &bss.bssid, &super::iwlwifi::assoc_request(bss, rsn_ie));
+        let mut ask = super::iwlwifi::assoc_request(bss, rsn_ie);
+        let ours = self.ours();
+        if let Some(p) = plan {
+            ask.extend_from_slice(&ht::request(&ours, p));
+        }
+        let f = self.management(0, &bss.bssid, &ask);
         let a = self.ask(&f, 1).map_err(|e| format!("association: {}", e))?;
         if le16(&a, 26) != 0 {
             return Err(format!("association refused (status {})", le16(&a, 26)));
         }
         let (capability, aid) = (le16(&a, 24), le16(&a, 28) & 0x3FFF);
         wlog!("associated, AID {}", aid);
+        let peer = match plan {
+            Some(p) => {
+                let peer = ht::peer(&ht::Elements::of(&a[30..]), &ours, p).ok_or("the access point left 802.11n out")?;
+                wlog!("the access point: {:?}", peer);
+                if p.vht && peer.vht.is_none() {
+                    return Err(String::from("the access point left 802.11ac out"));
+                }
+                Some((p, peer))
+            }
+            None => None,
+        };
 
         // Rates in 500 kb/s; the old 2.4 GHz ones are marked with bit 7.
         let mut rates: Vec<u8> = bss.rates.iter().map(|r| r & 0x7F).filter_map(|r| match r {
@@ -1921,18 +2044,61 @@ impl Ath {
             rates = vec![12, 24, 48];
         }
         let wpa = self.link.as_ref().is_some_and(|l| l.wpa);
+        // May send; the handshake comes first.
+        let mut flags = 1 | if wpa { 4 } else { 0 };
+        let (mut ht_cap, mut longest, mut spacing, mut abilities, mut streams, mut vht_cap) = (0u32, 0u32, 0, 0, 1, 0);
+        let (mut ht_rates, mut vht_rates) = (Vec::new(), [0u32; 4]);
+        if let Some((p, peer)) = &peer {
+            flags |= 1 << 1 | 1 << 12; // classes, 802.11n
+            ht_cap = peer.ht_cap as u32;
+            longest = (1 << (13 + peer.ampdu.0)) - 1;
+            spacing = [0, 1, 1, 1, 2, 4, 8, 16][peer.ampdu.1 as usize];
+            abilities = 1 << 3;
+            streams = peer.streams as u32;
+            if ht_cap & 1 != 0 {
+                flags |= 1 << 16; // LDPC
+            }
+            if p.width >= 40 {
+                flags |= 1 << 13;
+                abilities |= 1 << 1;
+            }
+            if peer.ht_cap & (ht::HT_SGI_20 | ht::HT_SGI_40) != 0 {
+                abilities |= 1 << 2;
+            }
+            if ht_cap & 1 << 7 != 0 {
+                flags |= 1 << 15; // STBC
+                abilities |= 1 << 5;
+            }
+            if ht_cap >> 8 & 3 != 0 {
+                flags |= 1 << 15;
+                abilities |= (ht_cap >> 8 & 3) << 6;
+            }
+            if peer.ht_rates.iter().any(|&r| r >= 8) {
+                abilities |= 1; // two streams
+            }
+            ht_rates = peer.ht_rates.clone();
+            if let Some(v) = &peer.vht {
+                flags |= 1 << 25;
+                if p.width == 80 {
+                    flags |= 1 << 26;
+                }
+                vht_cap = v.cap;
+                longest = longest.max((1 << (13 + (v.cap >> 23 & 7))) - 1);
+                vht_rates = [v.rx.1 as u32, v.rx.0 as u32, v.tx.1 as u32, v.tx.0 as u32];
+            }
+        }
         let mut b = wmi_mac(&bss.bssid).to_vec();
         b.extend_from_slice(&words(&[
-            0, 1, aid as u32,
-            1 | if wpa { 4 } else { 0 }, // may send; the handshake comes first
-            capability as u32, 1, 0, 0, 0, 0, 1, 0, mode, 0, 0, rates.len() as u32, 0,
+            0, 1, aid as u32, flags, capability as u32, 1, ht_cap, longest, spacing, abilities, streams, vht_cap,
+            mode, 0, 0, rates.len() as u32, ht_rates.len() as u32,
         ]));
+        ht_rates.resize(ht_rates.len().next_multiple_of(4), 0);
         rates.resize(rates.len().next_multiple_of(4), 0);
         let mut m = Vec::new();
         tlv(&mut m, TAG_PEER_ASSOC, &b);
         tlv(&mut m, TAG_ARRAY_BYTE, &rates);
-        tlv(&mut m, TAG_ARRAY_BYTE, &[]);
-        tlv(&mut m, TAG_VHT_RATES, &[0; 16]);
+        tlv(&mut m, TAG_ARRAY_BYTE, &ht_rates);
+        tlv(&mut m, TAG_VHT_RATES, &words(&vht_rates));
         self.command(CMD_PEER_ASSOC, &m)?;
         let mut b = words(&[0, aid as u32]);
         b.extend_from_slice(&wmi_mac(&bss.bssid));
@@ -2049,8 +2215,17 @@ impl Ath {
         self.poll();
         if self.crash_check() {
             self.running = false;
+            self.go_old("the card's firmware crashed");
             self.link = None;
             return;
+        }
+        if let Some(l) = self.link.as_mut().filter(|l| l.authorized) {
+            if l.open_ms == 0 {
+                l.open_ms = now_ms();
+            }
+            if l.heard == 0 && l.sent >= 3 && now_ms() - l.open_ms > 8000 {
+                self.go_old("no answers arrive");
+            }
         }
         if let Err(e) = self.handshake() {
             wlog!("WPA2: {}", e);
@@ -2063,14 +2238,30 @@ impl Ath {
         }
     }
 
+    /// The network doesn't work in the newer modes, if it was joined in one:
+    /// join it the old way (on wifi.rs's thread, if it is one the PC joins by
+    /// itself).
+    fn go_old(&mut self, why: &str) {
+        let Some(bssid) = self.link.as_ref().filter(|l| l.plan.is_some()).map(|l| l.bss.bssid) else { return };
+        wlog!("{}: joining the old way", why);
+        if !self.old_only.contains(&bssid) {
+            self.old_only.push(bssid);
+        }
+        if self.running {
+            self.disconnect(why);
+        }
+        super::wifi::rejoin();
+    }
+
     fn transmit_eth(&mut self, eth: &[u8]) {
         let Some(link) = self.link.as_ref().filter(|l| l.authorized && self.running) else { return };
         if eth.len() < 14 {
             return;
         }
         let (wpa, dst) = (link.wpa, eth[..6].try_into().unwrap());
-        if self.send_data(&dst, [eth[12], eth[13]], &eth[14..], wpa).is_err() {
-            self.tx_failed += 1;
+        match self.send_data(&dst, [eth[12], eth[13]], &eth[14..], wpa) {
+            Ok(()) => if let Some(l) = self.link.as_mut() { l.sent += 1 },
+            Err(_) => self.tx_failed += 1,
         }
     }
 
@@ -2088,7 +2279,7 @@ impl Ath {
             v.push(format!("  MAC {}, data path version {}.{}", mac_text(&self.mac), self.htt_version.0, self.htt_version.1));
         }
         if let Some(l) = &self.link {
-            v.push(format!("  network '{}' ch {} {} dBm, {}, AID {}, {}", l.bss.ssid_text(), l.bss.channel, l.bss.signal,
+            v.push(format!("  network '{}' ch {} {} dBm, {}, {}, AID {}, {}", l.bss.ssid_text(), l.bss.channel, l.bss.signal, ht::name(l.plan.as_ref()),
                 if l.wpa { "WPA2" } else { "open" }, l.aid, if l.authorized { "link UP" } else { "joining" }));
         }
         v.push(format!("  frames: sent {} failed {}, received {} dropped {}", self.tx_ok, self.tx_failed, self.rx_data, self.rx_dropped));
@@ -2235,6 +2426,12 @@ impl crate::net::network::Nic for AthNic {
         }
     }
 
+    fn room(&self) -> bool {
+        // Busy starting or joining: later. Not connected: it's dropped there.
+        let Some(guard) = WIFI.try_lock() else { return false };
+        guard.as_ref().is_none_or(|a| !a.link_up() || (!a.tx_free.is_empty() && a.tx_ring_room()))
+    }
+
     fn counts(&self) -> (u64, u64) {
         (self.rx, self.tx)
     }
@@ -2251,8 +2448,8 @@ impl crate::net::network::Nic for AthNic {
         let Some(guard) = WIFI.try_lock() else { return String::from("Wi-Fi (busy)") };
         let Some(ath) = guard.as_ref() else { return String::new() };
         match &ath.link {
-            Some(l) => format!("Wi-Fi '{}' ch {} {} dBm, sent {} failed {}, received {} dropped {}", l.bss.ssid_text(),
-                l.bss.channel, l.bss.signal, ath.tx_ok, ath.tx_failed, ath.rx_data, ath.rx_dropped),
+            Some(l) => format!("Wi-Fi '{}' ch {} {} dBm, {}, sent {} failed {}, received {} dropped {}", l.bss.ssid_text(),
+                l.bss.channel, l.bss.signal, ht::name(l.plan.as_ref()), ath.tx_ok, ath.tx_failed, ath.rx_data, ath.rx_dropped),
             None => format!("Wi-Fi not connected ({})", ath.state),
         }
     }

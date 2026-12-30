@@ -165,6 +165,12 @@ pub fn load_fonts() -> (usize, usize) {
         for f in faces {
             lib.add(f);
         }
+        // "default" is one font everywhere: the one the kernel's own windows
+        // and screens use, not whichever file came first (which was
+        // Cascadia Mono, so the shell was in a typewriter's letters).
+        if let Some(family) = crate::gui::text::default_face(&lib).map(|f| f.family.clone()) {
+            lib.set_default_family(&family);
+        }
     }
     if let Some(mut g) = GLYPHS.try_lock() {
         g.clear();

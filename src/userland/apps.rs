@@ -5323,7 +5323,15 @@ pub fn terminal_slot_for_window(id: u32) -> Option<usize> {
 pub struct AppEntry {
     pub name:        &'static str,
     pub description: &'static str,
-    pub icon_color:  Color,
+    /// The app whose icon it has (gui::shortcuts::draw_app).
+    pub icon:        &'static str,
+}
+
+/// Path data (gfx::vecicon) drawn as lines, `size` pixels square.
+fn draw_vector(path: &str, x: i32, y: i32, size: i32, c: Color) {
+    let Ok(icon) = crate::gfx::vecicon::Icon::parse(path) else { return };
+    let rgba = icon.mask(size, 461).iter().flat_map(|&a| [c.r, c.g, c.b, a]).collect();
+    crate::gui::thumbs::draw(&crate::gui::thumbs::Thumb { rgba, w: size, h: size }, x, y, size);
 }
 
 /// Whether an app's name holds what's typed in the search box, in any case
@@ -5333,13 +5341,13 @@ fn app_matches(name: &str, search: &str) -> bool {
 }
 
 const APP_ENTRIES: &[AppEntry] = &[
-    AppEntry { name: "File Manager",  description: "Browse and manage files",     icon_color: Color { r: 88,  g: 130, b: 220 } },
-    AppEntry { name: "Terminal",      description: "Command line shell",           icon_color: Color { r: 55,  g: 185, b: 95  } },
-    AppEntry { name: "Policy Toggle", description: "Switch Security/Performance",  icon_color: Color { r: 220, g: 170, b: 40  } },
-    AppEntry { name: "Profile",       description: "Performance profiler",         icon_color: Color { r: 210, g: 55,  b: 55  } },
-    AppEntry { name: "Packages",      description: "Package manager",              icon_color: Color { r: 140, g: 90,  b: 210 } },
-    AppEntry { name: "Clipboard",     description: "Clipboard History Viewer",     icon_color: Color { r: 210, g: 140, b: 30  } },
-    AppEntry { name: "Mesh Manager",  description: "VEIL-MESH Cluster Management", icon_color: Color { r: 100, g: 200, b: 250 } },
+    AppEntry { name: "File Manager",  description: "Browse and manage files",     icon: "files" },
+    AppEntry { name: "Terminal",      description: "Command line shell",           icon: "terminal" },
+    AppEntry { name: "Policy Toggle", description: "Switch Security/Performance",  icon: "settings" },
+    AppEntry { name: "Profile",       description: "Performance profiler",         icon: "taskmgr" },
+    AppEntry { name: "Packages",      description: "Package manager",              icon: "installer" },
+    AppEntry { name: "Clipboard",     description: "Clipboard History Viewer",     icon: "clipboard" },
+    AppEntry { name: "Mesh Manager",  description: "VEIL-MESH Cluster Management", icon: "mesh" },
 ];
 
 #[derive(PartialEq, Clone, Copy)]
@@ -5384,17 +5392,17 @@ impl AppLauncher {
         r.fill_rect(Rect::new(cx, qs_y, cw, 44), p.surface);
         r.stroke_rect(Rect::new(cx, qs_y, cw, 44), p.border);
         let qs_buttons = [
-            ("Power", p.danger),
-            ("Volume", p.accent),
-            ("Brightness", p.warning),
-            ("Network", p.success),
-            ("Lock", p.text_secondary),
-            ("Sign out", p.text_secondary),
+            ("Power", p.danger, "M12 3v9M7 6.6a8 8 0 1 0 10 0"),
+            ("Volume", p.text_primary, "M4 9.5v5h3.5L12 19V5L7.5 9.5zM15.5 9a4 4 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"),
+            ("Brightness", p.text_primary, "M12 8a4 4 0 1 0 .01 0zM12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M18.7 5.3l-1.4 1.4M6.7 17.3l-1.4 1.4"),
+            ("Network", p.text_primary, "M5 4h14v10h-3v3H8v-3H5zM12 17v4M9 7v3M12 7v3M15 7v3"),
+            ("Lock", p.text_primary, "M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3"),
+            ("Sign out", p.text_primary, "M14 4H5v16h9M10 12h11M17.5 8.5L21 12l-3.5 3.5"),
         ];
         let qs_btn_w = cw / qs_buttons.len() as u32;
-        for (i, (lbl, col)) in qs_buttons.iter().enumerate() {
+        for (i, (lbl, col, icon)) in qs_buttons.iter().enumerate() {
             let bx = cx + (i as u32 * qs_btn_w) as i32;
-            r.fill_rect(Rect::new(bx + (qs_btn_w as i32 - 20) / 2, qs_y + 4, 20, 20), *col);
+            draw_vector(icon, bx + (qs_btn_w as i32 - 20) / 2, qs_y + 4, 20, *col);
             r.draw_text(lbl, bx + (qs_btn_w as i32 - r.text_width(lbl)) / 2, qs_y + 28, p.text_primary);
         }
 
@@ -5435,8 +5443,8 @@ impl AppLauncher {
             r.fill_rect(Rect::new(ax, ay, cell_w - 8, cell_h - 8), p.surface);
             r.stroke_rect(Rect::new(ax, ay, cell_w - 8, cell_h - 8), p.border);
 
-            r.fill_rect(Rect::new(ax + 8, ay + 8, icon_size, icon_size - 16), app.icon_color);
-            r.draw_text(app.name, ax + 8, ay + icon_size as i32 - 4, p.text_primary);
+            crate::gui::shortcuts::draw_app(&r, app.icon, ax + (cell_w as i32 - 8 - 32) / 2, ay + 8, 32, p);
+            r.draw_text(app.name, ax + (cell_w as i32 - 8 - r.text_width(app.name)) / 2, ay + icon_size as i32 - 4, p.text_primary);
         }
 
         // Right side: Frequent files or Overlay

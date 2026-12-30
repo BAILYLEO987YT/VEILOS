@@ -32,5 +32,8 @@ pub mod sys;
 pub mod userland;
 pub mod hal;
 pub mod msi;
+/// The text of RTF documents, for rich edit controls.
+#[path = "../../../win32/riched20/src/rtf.rs"]
+pub mod rtf;
 #[path = "../../../src/net/mesh_map.rs"]
 pub mod mesh_map;

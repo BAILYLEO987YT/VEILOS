@@ -64,7 +64,7 @@ Most of this is checked in QEMU. VEILOS also runs on one real "test PC" (i7-6700
 | **Devices** | USB keyboards, mice and hubs with hot-plug, Intel HD Audio, Bluetooth headphones, PCIe hot-plug |
 | **Networking** | DHCP or static IPv4, TCP/UDP, DNS and TLS over virtio-net, Intel and Realtek (RTL8106E, RTL8168G) Ethernet, and WPA2 Wi-Fi on Intel 7265/3165 and Qualcomm QCA9377 cards, joined from the taskbar's network flyout. A cable and Wi-Fi work at the same time, each with its own address |
 
-**The biggest gaps:** web pages are drawn by the CPU, not the GPU (Chrome, Edge and Brave run, with their sandbox and sound, and VEILOS can get Brave for you), and 32-bit programs don't run, which many Windows installers are (64-bit NSIS installers and MSI packages work, as do programs that only need copying).
+**The biggest gaps:** web pages are drawn by the CPU, not the GPU (Chrome, Edge and Brave run, with their sandbox and sound, and VEILOS can get Brave for you), and 32-bit programs run only as far as installers need (NSIS, Inno Setup and MSI installers work, as do 64-bit programs that only need copying).
 
 ## Building from source
 
@@ -188,7 +188,7 @@ The build scripts run on Linux and in Git Bash on Windows (C needs LLVM; Rust li
 | [goal.md](goal.md), [ideas.txt](ideas.txt) | The original goals and the idea backlog | Reference |
 | [AGENTS.md](AGENTS.md) | Checking a change, reading the repository and its conventions, written for AI coding agents | Kept current |
 
-To customise VEILOS, start from the commented scripts it ships with: [SHELL.VSH](storage/SHELL.VSH) (the shell), [config.vsh](storage/config.vsh) (settings) and [DARK.VSH](storage/THEMES/DARK.VSH) (a theme).
+To customise VEILOS, start from the commented scripts it ships with: [SHELL.VSH](storage/SHELL.VSH) (the shell), [ICONS.VSH](storage/ICONS.VSH) (its icons), [config.vsh](storage/config.vsh) (settings) and [DARK.VSH](storage/THEMES/DARK.VSH) (a theme).
 
 ## Roadmap
 

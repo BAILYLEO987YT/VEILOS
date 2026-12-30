@@ -351,6 +351,23 @@ pub unsafe extern "system" fn DiscardVirtualMemory(base: usize, size: usize) -> 
     if status::is_success(s) { 0 } else { unsafe { crate::RtlNtStatusToDosError(s) } }
 }
 
+/// userenv: signal `event` when the group policy has changed. There is none,
+/// so it never does, as on a Windows PC outside a company. (VS Code ends if
+/// it can't ask.)
+#[no_mangle]
+pub extern "system" fn RegisterGPNotification(event: Handle, _machine: Bool) -> Bool {
+    if event == 0 {
+        crate::SetLastError(6); // ERROR_INVALID_HANDLE
+        return 0;
+    }
+    1
+}
+
+#[no_mangle]
+pub extern "system" fn UnregisterGPNotification(_event: Handle) -> Bool {
+    1
+}
+
 #[no_mangle]
 pub extern "system" fn GetProcessInformation(_p: Handle, _class: u32, _info: *mut u8, _size: u32) -> Bool {
     unsupported()
@@ -369,7 +386,7 @@ pub unsafe extern "system" fn IsWow64Process2(_p: Handle, process_machine: *mut 
 }
 
 /// Whether 32-bit programs run here. Installers ask before they start.
-const RUNS_X86: bool = false;
+const RUNS_X86: bool = true;
 
 /// Whether programs for `machine` run, besides this machine's own.
 #[no_mangle]

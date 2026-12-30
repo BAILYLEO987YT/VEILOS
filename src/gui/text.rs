@@ -61,7 +61,12 @@ fn ui_font<'a>(lib: &'a crate::gfx::font::FontLibrary) -> Option<&'a Font> {
             return Some(f);
         }
     }
-    // The first upright regular face that isn't monospaced, else any.
+    default_face(lib)
+}
+
+/// What "default" is: the first upright regular face that isn't monospaced,
+/// else any.
+pub fn default_face(lib: &crate::gfx::font::FontLibrary) -> Option<&Font> {
     lib.faces().iter().find(|f| !is_mono(f) && !f.italic && f.weight <= 500)
         .or_else(|| lib.faces().first())
 }

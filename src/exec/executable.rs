@@ -179,6 +179,13 @@ fn c_string(data: &[u8], at: usize) -> alloc::string::String {
     data.get(at..).unwrap_or_default().iter().take(MAX_NAME).take_while(|&&b| b != 0).map(|&b| b as char).collect()
 }
 
+/// Is it a 32-bit x86 image (PE32), by its headers?
+pub fn is_x86(headers: &[u8]) -> bool {
+    let Some(pe) = headers.get(0x3C..0x40).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else { return false };
+    let word = |at: usize| headers.get(at..at.saturating_add(2)).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    word(pe.saturating_add(4)) == Some(0x14C) && word(pe.saturating_add(24)) == Some(0x10B)
+}
+
 impl PeFile {
     /// Where `rva` is in the file. The sections are the file's own say, so
     /// the sums are made in 64 bits; the offset may still be past its end.
