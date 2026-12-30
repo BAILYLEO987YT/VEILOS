@@ -14,4 +14,5 @@ pub mod png_write;
 pub mod raster3d;
 pub mod render2d;
 pub mod render2d_kernel;
+pub mod vecicon;
 pub mod vga_buffer;

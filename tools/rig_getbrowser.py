@@ -211,15 +211,19 @@ class Person:
         time.sleep(10)
         rows = self.hands.picture("desktop")
         self.width, self.height = len(rows[0]), len(rows)
-        # Start's entry for it: the menu ends above the taskbar, and each
-        # entry is 32 high.
+        # Start's tile for it: the menu ends above the taskbar, its last row
+        # of apps is 95 above that, and each row is 82 high.
         with open(os.path.join(REPO, "storage", "SHELL.VSH"), encoding="utf-8") as f:
-            entries = re.findall(r"^ *add element\.button\((Menu\w+), +parent: menu_ref\)", f.read(), re.M)
-        below = len(entries) - 1 - entries.index("MenuBrowser")
-        self.entry = (100, self.height - 64 - 32 * below)
+            shell = f.read()
+        apps = re.search(r"var START_APPS: list = \[(.*?)\n\];", shell, re.S).group(1)
+        apps = re.findall(r'^ *\{ app: "(\w+)"', apps, re.M)
+        columns = int(re.search(r"var START_COLUMNS: int = (\d+)", shell).group(1))
+        row, column = divmod(apps.index("browser"), columns)
+        below = (len(apps) - 1) // columns - row
+        self.entry = (68 + 96 * column, self.height - 173 - 82 * below)
 
     def start_entry(self):
-        """The Start menu's second entry (storage/SHELL.VSH), the menu open."""
+        """The Start menu's tile for the browser (storage/SHELL.VSH), the menu open."""
         self.hands.click(*self.entry)
 
     def dialog(self):

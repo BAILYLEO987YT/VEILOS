@@ -15,6 +15,7 @@ To change how VEILOS looks and behaves, read these scripts:
 
   /config.vsh      system settings, such as tiling and the clipboard
   /SHELL.VSH       the taskbar, menus and the rest of the shell
+  /ICONS.VSH       the icons in them
   /SETTINGS.VSH    the plain Settings panel, for safe mode and for when the
                    Settings window's script is broken
 

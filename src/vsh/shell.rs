@@ -116,7 +116,6 @@ pub fn set_clock_source(f: fn() -> DateTime) {
 static LAST_RTC_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 
 // CPU usage: idle cycles accumulated by the executor's hlt (see executor.rs hook).
-static IDLE_CYCLES: AtomicU64 = AtomicU64::new(0);
 static CPU_SAMPLE: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, u64::MAX)); // (tsc, idle, second)
 static LAST_VOLUME: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_NET_SEC: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -153,6 +152,7 @@ enum OsAction {
     /// active one already.
     Toggle(u32),
     Lock,
+    SignOut,
     /// Power, from shutdown() / restart() (which asked first if they had to)
     /// and sleep().
     Shutdown,
@@ -267,8 +267,10 @@ pub fn nav_key(code: u16, shift: bool) -> bool {
     }
     let k = match code {
         0x0F => if shift { Nav::Prev } else { Nav::Next },
-        0xE048 | 0xE04B => Nav::Prev,
-        0xE050 | 0xE04D => Nav::Next,
+        0xE048 => Nav::Up,
+        0xE050 => Nav::Down,
+        0xE04B => Nav::Prev,
+        0xE04D => Nav::Next,
         0xE047 => Nav::First,
         0xE04F => Nav::Last,
         0x1C | 0xE01C | 0x39 => Nav::Activate,
@@ -834,6 +836,11 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             let list = crate::userland::start_pins::pinned().into_iter().map(|p| {
                 let mut o = BTreeMap::new();
                 o.insert(String::from("title"), VValue::String(crate::userland::start_pins::label_of(&p)));
+                // "folder", "program" or "file"; and where its picture
+                // is, if it has one of its own ("": it doesn't).
+                let (kind, picture) = crate::gui::shortcuts::pin_look(&p);
+                o.insert(String::from("kind"), VValue::String(String::from(kind)));
+                o.insert(String::from("picture"), VValue::String(if picture { p.clone() } else { String::new() }));
                 o.insert(String::from("target"), VValue::String(p));
                 VValue::Object(o)
             }).collect();
@@ -848,6 +855,11 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             Ok(other) => Err(format!("{}(id): expected a window id, got {}", name, other.to_display())),
             Err(e) => Err(e),
         },
+        // As the App Launcher's Sign out, once the script has asked.
+        "sign_out" => {
+            PENDING.lock().push(OsAction::SignOut);
+            Ok(VValue::None)
+        }
         "lock_session" => {
             PENDING.lock().push(OsAction::Lock);
             Ok(VValue::None)
@@ -991,39 +1003,22 @@ pub fn write_rtc(t: &DateTime) {
 }
 
 // =====================================================================
-// -----| CPU usage (executor hook) |-----
+// -----| CPU usage |-----
 // =====================================================================
 
-/// Add to executor.rs `sleep_if_idle`, around `enable_and_hlt()`:
-/// `let t0 = rdtsc(); interrupts::enable_and_hlt(); crate::vsh::shell::note_idle(rdtsc() - t0);`
-pub fn note_idle(cycles: u64) {
-    IDLE_CYCLES.fetch_add(cycles, Ordering::Relaxed);
-    // The whole machine's (the Task Manager's), with the other CPUs'.
-    crate::sched::kthread::note_idle(cycles);
-}
-
-fn rdtsc() -> u64 {
-    // SAFETY: rdtsc has no preconditions.
-    unsafe { core::arch::x86_64::_rdtsc() }
-}
-
-/// CPU busy % of the core the executor runs on, over the last whole second.
-/// None until a second has passed or if the idle hook is not installed.
+/// How busy the whole PC was over the last second, in percent, as the Task
+/// Manager has it. None until another second has passed.
 fn cpu_usage(sec: u64) -> Option<f64> {
     let mut s = CPU_SAMPLE.lock();
     if s.2 == sec {
         return None;
     }
-    let (tsc, idle) = (rdtsc(), IDLE_CYCLES.load(Ordering::Relaxed));
-    let prev = *s;
-    *s = (tsc, idle, sec);
-    if prev.2 == u64::MAX || idle == 0 {
+    let now = (crate::arch::time::rdtsc(), crate::sched::kthread::idle_time());
+    let prev = core::mem::replace(&mut *s, (now.0, now.1, sec));
+    if prev.2 == u64::MAX {
         return None;
     }
-    let total = tsc.wrapping_sub(prev.0).max(1);
-    let idle_d = idle.wrapping_sub(prev.1).min(total);
-    let busy_permille = 1000 - idle_d * 1000 / total;
-    Some(busy_permille as f64 / 10.0)
+    Some(crate::sched::kthread::busy_permille((prev.0, prev.1), now) as f64 / 10.0)
 }
 
 // =====================================================================
@@ -1077,7 +1072,7 @@ pub fn pump(ms: u64) -> bool {
     let now_sec = now.hour as u64 * 3600 + now.minute as u64 * 60 + now.second as u64;
 
     // Window list diff (the window manager is not modified).
-    let mut opened: Vec<(u32, String)> = Vec::new();
+    let mut opened: Vec<(u32, String, &'static str, String)> = Vec::new();
     let mut closed: Vec<u32> = Vec::new();
     let mut retitled: Vec<(u32, String)> = Vec::new();
     let mut focused: i64 = 0;
@@ -1097,7 +1092,12 @@ pub fn pump(ms: u64) -> bool {
             match known.iter_mut().find(|(id, _)| *id == w.id) {
                 // Announced once it has a title (a Windows program names
                 // its window after creating it).
-                None if !title.is_empty() => opened.push((w.id, title)),
+                None if !title.is_empty() => {
+                    // (Not just now, if the program's list of modules is busy.)
+                    if let Some(program) = program_of(w.owner_pid) {
+                        opened.push((w.id, title, w.app, program));
+                    }
+                }
                 Some((_, t)) if *t != title => {
                     *t = title.clone();
                     retitled.push((w.id, title));
@@ -1112,7 +1112,7 @@ pub fn pump(ms: u64) -> bool {
         }
         known.retain(|(id, _)| !closed.contains(id));
         for o in &opened {
-            known.push(o.clone());
+            known.push((o.0, o.1.clone()));
         }
     }
 
@@ -1127,6 +1127,8 @@ pub fn pump(ms: u64) -> bool {
     let handlers = SHELL.lock().take_handlers();
     let mut errs: Vec<String> = Vec::new();
     let mut changed;
+    let bars;
+    let wanted;
     {
         let mut eng = crate::vsh::vscript::GLOBAL_ENGINE.lock();
         // 1. Element handlers queued by the pointer hook.
@@ -1175,8 +1177,12 @@ pub fn pump(ms: u64) -> bool {
         }
         // 2. Window events.
         let src = SOURCE.lock().clone();
-        for (id, title) in &opened {
+        for (id, title, app, program) in &opened {
             let mut p = BTreeMap::new();
+            // Which of VEILOS's own apps it's of ("files"), or its program's
+            // path: what its icon is found by.
+            p.insert(String::from("app"), VValue::String(String::from(*app)));
+            p.insert(String::from("program"), VValue::String(program.clone()));
             p.insert(String::from("id"), VValue::Integer(*id as i64));
             p.insert(String::from("title"), VValue::String(title.clone()));
             errs.extend(eng.trigger_event_with("window_opened", None, &p));
@@ -1197,7 +1203,7 @@ pub fn pump(ms: u64) -> bool {
         if let Some(cpu) = cpu_usage(now_sec) {
             eng.set_global("CPU_USAGE", VValue::Float(cpu));
             // The package temperature beside it, when the CPU has a sensor.
-            let temp = crate::arch::cpupower::package_temp().map(|t| alloc::format!(" {}C", t)).unwrap_or_default();
+            let temp = crate::arch::cpupower::package_temp().map(|t| alloc::format!(" {}\u{b0}C", t)).unwrap_or_default();
             eng.set_global("CPU_TEMP", VValue::String(temp));
         }
         // Of the PC's memory, as the Task Manager has it.
@@ -1233,6 +1239,10 @@ pub fn pump(ms: u64) -> bool {
             }
             eng.set_global("NET_ADDRESS", VValue::String(addr));
             eng.set_global("NET_DNS", VValue::String(dns));
+            // How it's connected, and whether it could be by Wi-Fi.
+            let nets = crate::net::network::local_nets();
+            eng.set_global("NET_WIRED", VValue::Boolean(nets.first().is_some_and(|n| n.wired)));
+            eng.set_global("WIFI_PRESENT", VValue::Boolean(crate::drivers::net::wifi::present()));
         }
         // Security or Performance Mode, for the tray (kept as it was if the
         // policy is being changed right now).
@@ -1269,7 +1279,11 @@ pub fn pump(ms: u64) -> bool {
         changed |= sh.layout((mx, 0, mw as i32, mh as i32), fonts);
         changed |= core::mem::replace(&mut sh.state_changed, false);
         errs.extend(sh.take_errors());
+        bars = sh.reserved();
+        wanted = sh.pictures_wanted();
     }
+    keep_off(bars);
+    changed |= find_pictures(wanted, ms);
     if !errs.is_empty() {
         log_errors(&errs);
     }
@@ -1282,7 +1296,7 @@ pub fn pump(ms: u64) -> bool {
         OsAction::Launch(app) => !matches!(app.as_str(),
             "volume" | "network_settings" | "battery" | "keyboard" | "search" | "calendar" | "notifications"),
         OsAction::Open(_) | OsAction::Focus(_) | OsAction::Toggle(_) | OsAction::Terminal(..)
-            | OsAction::Lock => true,
+            | OsAction::Lock | OsAction::SignOut => true,
         OsAction::Shutdown | OsAction::Restart | OsAction::Sleep | OsAction::PinMenu(_) | OsAction::AppMenu(_) => false,
     });
     if to_window {
@@ -1299,6 +1313,97 @@ pub fn pump(ms: u64) -> bool {
         }
     }
     acted
+}
+
+/// The path of the program process `pid` runs; empty if it has none (the
+/// kernel's own windows). None: it can't be told just now.
+fn program_of(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return Some(String::new());
+    }
+    let process = crate::sched::process::PROCESSOR.try_lock()?.find(pid);
+    let Some(process) = process else { return Some(String::new()) };
+    let linker = process.linker.try_lock()?;
+    Some(linker.as_ref().and_then(|l| l.exe_path()).unwrap_or_default())
+}
+
+// -----| what the shell's bars take of the screen |-----
+
+/// The rows at the main display's top and bottom the shell's bars take:
+/// what its script says (`reserve`), as they are laid out.
+static BARS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub fn bars() -> (i32, i32) {
+    match BARS.load(Ordering::Relaxed) {
+        // Not said: a bar of 32 rows at the bottom, as SHELL.VSH had when
+        // there was no way to say.
+        u64::MAX => (0, (32 * crate::gui::ui_runtime::scale() / 100) as i32),
+        v => ((v >> 32) as i32, v as u32 as i32),
+    }
+}
+
+/// The bars as laid out: when they changed, windows keep off them.
+fn keep_off(now: Option<(i32, i32)>) {
+    let v = now.map_or(u64::MAX, |(t, b)| (t as u64) << 32 | b as u64);
+    let was = bars();
+    BARS.store(v, Ordering::Relaxed);
+    if bars() != was {
+        crate::gui::desktop::displays_changed();
+        crate::gui::damage::all();
+    }
+}
+
+// -----| the pictures its elements show (`picture`) |-----
+
+/// Asked for and not made yet: the file, how big, its size and time, and
+/// until when to wait for it.
+static MAKING: Mutex<Vec<(String, i32, u64, i64, u64)>> = Mutex::new(Vec::new());
+const PICTURE_WAIT_MS: u64 = 10_000;
+
+/// Give the shell the pictures it wants, once each is made (gui::thumbs, on
+/// another CPU). True if it got one. With no lock held.
+fn find_pictures(wanted: Vec<(String, i32)>, ms: u64) -> bool {
+    let mut making = MAKING.lock();
+    making.retain(|m| wanted.iter().any(|w| w.0 == m.0 && w.1 == m.1));
+    let mut got = false;
+    for (path, px) in wanted {
+        use crate::security::access::{user_may_quiet, Op};
+        let known = making.iter().position(|m| m.0 == path && m.1 == px);
+        let at = match known {
+            Some(i) => i,
+            None => {
+                let Some(s) = crate::fs::vfs::VFS.stat(&path).filter(|s| !s.is_dir && user_may_quiet(&path, Op::Read)) else {
+                    SHELL.lock().set_picture(&path, px, None);
+                    continue;
+                };
+                making.push((path.clone(), px, s.size, s.mtime, ms + PICTURE_WAIT_MS));
+                making.len() - 1
+            }
+        };
+        let (size, mtime, until) = (making[at].2, making[at].3, making[at].4);
+        let thumb = crate::gui::shortcuts::picture(&path, size, mtime, px);
+        if thumb.is_none() && ms < until {
+            // Asked again at the next pass.
+            continue;
+        }
+        making.remove(at);
+        SHELL.lock().set_picture(&path, px, thumb.map(|t| premultiplied(&t, px)));
+        got = true;
+    }
+    got
+}
+
+/// `t` no bigger than `px`, as the shell draws it.
+fn premultiplied(t: &crate::gui::thumbs::Thumb, px: i32) -> crate::gui::ui_runtime::CanvasImage {
+    let small;
+    let t = if t.w > px || t.h > px {
+        small = crate::gui::thumbs::shrink_to(&t.rgba, t.w, t.h, 4, px);
+        &small
+    } else {
+        t
+    };
+    let px = t.rgba.chunks_exact(4).map(|p| crate::gfx::render2d::Color32::rgba(p[0], p[1], p[2], p[3]).premul_px()).collect();
+    crate::gui::ui_runtime::CanvasImage { w: t.w, h: t.h, px }
 }
 
 /// Once after a start, to a user signed in on a PC on no network, with a
@@ -1321,7 +1426,7 @@ fn wifi_hint() {
     DONE.store(true, Ordering::Relaxed);
     if crate::net::network::local_nets().is_empty() && !crate::drivers::net::wifi::any_kept() {
         crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Not connected",
-            "To join a Wi-Fi network, click \"No net\" at the right of the taskbar.");
+            "To join a Wi-Fi network, click the network icon at the right of the taskbar.");
     }
 }
 
@@ -1434,6 +1539,7 @@ fn run_action(a: OsAction) {
                 crate::gui::desktop::CONTEXT_MENU.lock().open(items, (at >> 32) as u32 as i32, at as u32 as i32, None);
             }
         }
+        OsAction::SignOut => crate::gui::session_end::request(crate::gui::session_end::Action::SignOut),
         OsAction::Lock => crate::gui::desktop::lock_desktop(),
         OsAction::Terminal(line, run) => crate::userland::apps::open_terminal_with(&line, run),
         OsAction::Shutdown => crate::gui::session_end::request(crate::gui::session_end::Action::Shutdown),

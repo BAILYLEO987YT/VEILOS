@@ -91,6 +91,12 @@ pub const APPS: &[(&str, &str, &str)] = &[
     ("launcher", "App Launcher", "apps launcher start programs"),
 ];
 
+/// Is an app one to offer? The App Launcher is the Start menu of a PC whose
+/// shell isn't running; beside the shell's own it's the same list twice.
+pub fn offered(name: &str) -> bool {
+    name != "launcher" || !crate::vsh::shell::is_active()
+}
+
 /// Settings: title, what it does, words it's found by.
 const SETTINGS: &[(Setting, &str, &str, &str)] = &[
     (Setting::Panel(""), "Settings", "Network, display, sound, look, accounts, system", "settings options preferences control panel"),
@@ -263,6 +269,7 @@ fn find(query: &str) -> Vec<Hit> {
         return hits;
     }
     for (i, &(name, title, words)) in APPS.iter().enumerate() {
+        if !offered(name) { continue; }
         // With nothing typed, all of them, in their own order.
         let s = if q.is_empty() { 100 - i as u32 } else { score(title, &q).max(score(words, &q).saturating_sub(10)) };
         if s > 0 {

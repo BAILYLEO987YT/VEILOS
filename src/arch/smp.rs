@@ -1313,9 +1313,7 @@ pub fn park_and_wait_for_work() -> ! {
         if asked || crate::sys::sleep::freeze_requested() {
             x86_64::instructions::interrupts::enable();
         } else {
-            let t0 = unsafe { core::arch::x86_64::_rdtsc() };
-            crate::arch::cpupower::idle(None);
-            crate::sched::kthread::note_idle(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
+            crate::sched::kthread::rest_counted(cpu, || crate::arch::cpupower::idle(None));
         }
         IDLE_APS.fetch_and(!(1u64 << cpu), Ordering::AcqRel);
     }

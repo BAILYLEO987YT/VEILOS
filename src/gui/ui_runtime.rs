@@ -28,6 +28,7 @@ use core::cell::Cell;
 
 use crate::gfx::font::{fit_with_ellipsis_with, measure_with, draw_text_with, FontLibrary, GlyphCache, TextStyle};
 use crate::gfx::render2d::*;
+use crate::gfx::vecicon;
 use crate::vsh::vsh_lang::{CallArg, ElementDef, Expr, Handler, Host, Interp, InterpPart, ObjEntry, VValue};
 
 // =====================================================================
@@ -47,12 +48,14 @@ pub const SNAPSHOT_KEYS: &[&str] = &[
     "size", "min_width", "max_width", "min_height", "max_height", "position", "anchor", "padding",
     "border_thickness", "shadow", "flow", "rotation", "text_align", "align",
     "cursor", "font_features", "z", "drag_window", "secure", "max_length", "private", "scroll", "wrap",
+    "icon_size", "icon_gap", "reserve",
 ];
 
 /// Re-evaluated when a variable they read is written.
 pub const LIVE_KEYS: &[&str] = &[
     "text", "label", "background", "color", "border", "visible", "opacity", "font_size",
     "font_weight", "font_family", "border_radius",
+    "icon", "icon_color", "icon_stroke", "picture",
 ];
 
 /// Packaged live style overrides for interaction states.
@@ -135,6 +138,10 @@ impl Kind {
     }
     fn has_text(self) -> bool {
         matches!(self, Kind::Button | Kind::Label)
+    }
+    /// Takes `icon` and `picture`.
+    fn has_icon(self) -> bool {
+        matches!(self, Kind::Button | Kind::Label | Kind::Icon)
     }
 }
 
@@ -523,6 +530,13 @@ pub struct Snap {
     pub scroll: bool,
     /// A label's text goes on in more lines when it's wider than the label.
     pub wrap: bool,
+    /// The side of the square its icon or picture is drawn in, and the space
+    /// between that and the text.
+    pub icon_size: i32,
+    pub icon_gap: i32,
+    /// On the desktop: a bar along this edge of the main display, which
+    /// windows keep off (`Shell::reserved`).
+    pub reserve: Option<VAnchor>,
 }
 
 /// The text size (accessibility), in percent: the shell is laid out and
@@ -576,6 +590,8 @@ impl Snap {
         self.position = self.position.map(|(x, y)| (sc_dim(x), sc_dim(y)));
         self.padding = self.padding.map(sc);
         self.border_thickness = self.border_thickness.map(sc);
+        self.icon_size = sc(self.icon_size);
+        self.icon_gap = sc(self.icon_gap);
         if let Some(sh) = self.shadow.as_mut() {
             sh.dx = sc(sh.dx);
             sh.dy = sc(sh.dy);
@@ -615,6 +631,9 @@ impl Snap {
             private: false,
             scroll: false,
             wrap: false,
+            icon_size: 18,
+            icon_gap: 8,
+            reserve: None,
         }
     }
 
@@ -648,6 +667,16 @@ impl Snap {
             "private" => self.private = val_bool(v)?,
             "scroll" => self.scroll = val_bool(v)?,
             "wrap" => self.wrap = val_bool(v)?,
+            "icon_size" => self.icon_size = val_px(v, 1, vecicon::MAX_PX as i64)?,
+            "icon_gap" => self.icon_gap = val_px(v, 0, 256)?,
+            "reserve" => {
+                self.reserve = match val_str(v)?.as_str() {
+                    "none" => None,
+                    "top" => Some(VAnchor::Top),
+                    "bottom" => Some(VAnchor::Bottom),
+                    o => return Err(format!("reserve '{}' (top | bottom | none)", o)),
+                }
+            }
             "anchor" => {
                 // (horizontal, vertical); a single "center" centres both ways.
                 let l = list_of(v);
@@ -731,6 +760,16 @@ pub struct Live {
     pub radius: u16,
     /// White wash drawn over the body (default hover / press feedback).
     pub wash: u8,
+    /// The icon before the text: SVG path data on a 24 x 24 grid
+    /// (gfx::vecicon). Empty: none.
+    pub icon: String,
+    /// Its colour; `color` unless given.
+    pub icon_color: Option<Color32>,
+    /// How wide its lines are, in 1/256 of the grid's unit; 0: filled.
+    pub icon_stroke: i32,
+    /// On the desktop: a program, icon, picture or shortcut file whose icon
+    /// is drawn instead of `icon`, once it's read.
+    pub picture: String,
 }
 
 impl Live {
@@ -752,6 +791,10 @@ impl Live {
             font_family: String::from("default"),
             radius: 0,
             wash: 0,
+            icon: String::new(),
+            icon_color: None,
+            icon_stroke: 460, // 1.8
+            picture: String::new(),
         }
     }
 
@@ -785,6 +828,20 @@ impl Live {
             "font_family" => self.font_family = val_str(v)?,
             "border_radius" => self.radius = val_px(v, 0, 512)? as u16,
             "wash" => self.wash = val_px(v, 0, 255)? as u8,
+            "icon" => {
+                let path = val_str(v)?;
+                // Read now, so what's wrong with it is said.
+                vecicon::Icon::parse(&path)?;
+                self.icon = path;
+            }
+            "icon_color" => self.icon_color = Some(val_color(v)?),
+            "icon_stroke" => {
+                self.icon_stroke = match v {
+                    VValue::Float(f) if *f >= 0.0 && *f <= 12.0 => (*f * 256.0 + 0.5) as i32,
+                    _ => val_px(v, 0, 12)? * 256,
+                }
+            }
+            "picture" => self.picture = val_str(v)?,
             _ => {}
         }
         Ok(())
@@ -797,6 +854,9 @@ impl Live {
             "color" => self.color = ERROR_COLOR,
             "border" => self.border = ERROR_COLOR,
             "text" | "label" => self.text = String::from("?"),
+            // A box with a cross.
+            "icon" => self.icon = String::from("M4 4H20V20H4ZL20 20M20 4L4 20"),
+            "icon_color" => self.icon_color = Some(ERROR_COLOR),
             _ => {}
         }
     }
@@ -858,6 +918,9 @@ pub struct Elem {
     canvas_reported: (i32, i32),
     /// A field's text and caret.
     field: Option<FieldState>,
+    /// The picture for `live.picture`: which, how big it was asked for, and
+    /// it (None: it has none).
+    picture: Option<(String, i32, Option<CanvasImage>)>,
 }
 
 /// What a canvas element shows: premultiplied 0xAARRGGBB pixels, `w` x `h`,
@@ -1194,6 +1257,10 @@ pub enum Nav {
     Prev,
     First,
     Last,
+    /// The nearest one above or below; the previous or next where there is
+    /// none (along a bar, or at a grid's edge).
+    Up,
+    Down,
     /// Enter or Space: the focused element's on_click.
     Activate,
 }
@@ -1455,6 +1522,7 @@ impl Shell {
             canvas: None,
             canvas_reported: (-1, -1),
             field,
+            picture: None,
         };
         self.elems.insert(id, e);
         match parent {
@@ -1744,6 +1812,15 @@ impl Shell {
     }
 
     /// A line of text's height in `live`'s font (a field's, whatever it holds).
+    /// The side of its icon's square and the space after it: nothing without
+    /// an icon, and no space without text.
+    fn icon_room(e: &Elem, l: &Live, text_w: i32) -> (i32, i32) {
+        if !e.kind.has_icon() || (l.icon.is_empty() && l.picture.is_empty()) {
+            return (0, 0);
+        }
+        (e.snap.icon_size, if text_w > 0 { e.snap.icon_gap } else { 0 })
+    }
+
     fn line_height(live: &Live, fonts: Option<&FontLibrary>) -> i32 {
         match fonts.and_then(|l| l.pick(&live.font_family, live.font_weight, false)) {
             Some(f) => {
@@ -1797,13 +1874,17 @@ impl Shell {
         let pad = Self::content_pad(e);
         let (px, py) = (pad[1] + pad[3], pad[0] + pad[2]);
         if e.snap.wrap && e.kind == Kind::Label && e.children.is_empty() && !e.live.text.is_empty() {
-            let room = avail.0.min(e.snap.max.0) - px;
+            let (iw, gap) = Self::icon_room(e, &e.live, 1);
+            let room = avail.0.min(e.snap.max.0) - px - iw - gap;
             let (lines, tw, lh) = Self::wrapped(e, &e.live, room.max(1), fonts);
-            return (tw + px, lines.len() as i32 * lh + py);
+            return (tw + iw + gap + px, (lines.len() as i32 * lh).max(iw) + py);
         }
-        if e.kind.has_text() && e.children.is_empty() {
-            let (tw, th) = Self::text_size(e, &e.live, fonts);
-            return (tw + px, th + py);
+        // (Those with a place of their own, as a tip above a button, don't
+        // count: it's still as big as its text.)
+        if e.kind.has_icon() && !e.children.iter().any(|c| self.elems.get(c).is_some_and(Self::in_flow)) {
+            let (tw, th) = if e.kind.has_text() { Self::text_size(e, &e.live, fonts) } else { (0, 0) };
+            let (iw, gap) = Self::icon_room(e, &e.live, tw);
+            return (iw + gap + tw + px, th.max(iw) + py);
         }
         if e.kind == Kind::Divider && e.children.is_empty() {
             return (sc(1), sc(1));
@@ -1952,27 +2033,39 @@ impl Shell {
             e.scrolled.set(at);
             content.y -= at;
         }
-        // Too long for the row: children shrink toward their minimums, each in
-        // proportion to how far above it they are (a taskbar full of window
-        // buttons used to push the tray and clock off the screen).
+        // Too long for the row: children shrink, none below its minimum. In a
+        // row the widest go first, down to one width, so a taskbar full of
+        // windows takes from the long titles and leaves the short ones, the
+        // tray and the clock whole. In a column each gives in proportion to
+        // how far above its minimum it is.
         if total > main_len && !scrolls {
             let mins: Vec<i32> = flow_kids
                 .iter()
                 .map(|(c, _)| self.min_main(*c, flow.horizontal, (content.w, content.h), fonts, depth + 1))
                 .collect();
-            let slack: Vec<i64> = flow_kids
-                .iter()
-                .zip(&mins)
-                .map(|((_, s), &m)| ((if flow.horizontal { s.0 } else { s.1 }) - m).max(0) as i64)
-                .collect();
-            let all_slack: i64 = slack.iter().sum();
-            if all_slack > 0 {
-                let deficit = ((total - main_len) as i64).min(all_slack);
-                for ((_, s), &sl) in flow_kids.iter_mut().zip(&slack) {
-                    let cut = (deficit * sl + all_slack - 1) / all_slack; // round up: fit for sure
-                    let cut = cut.min(sl) as i32;
-                    if flow.horizontal { s.0 -= cut } else { s.1 -= cut }
-                    total -= cut;
+            if flow.horizontal {
+                let room = main_len - flow.gap * (n - 1);
+                let at = |w: i32, m: i32, cap: i32| w.min(cap.max(m));
+                let fits = |cap: i32| flow_kids.iter().zip(&mins).map(|((_, s), &m)| at(s.0, m, cap) as i64).sum::<i64>() <= room as i64;
+                // The largest cap that fits (0 when even the minimums don't).
+                let (mut cap, mut over) = (0, flow_kids.iter().map(|(_, s)| s.0).max().unwrap_or(0) + 1);
+                while over - cap > 1 {
+                    let mid = cap + (over - cap) / 2;
+                    if fits(mid) { cap = mid } else { over = mid }
+                }
+                for ((_, s), &m) in flow_kids.iter_mut().zip(&mins) { s.0 = at(s.0, m, cap); }
+                total = flow_kids.iter().map(|(_, s)| s.0).sum::<i32>() + flow.gap * (n - 1);
+            } else {
+                let slack: Vec<i64> = flow_kids.iter().zip(&mins).map(|((_, s), &m)| (s.1 - m).max(0) as i64).collect();
+                let all_slack: i64 = slack.iter().sum();
+                if all_slack > 0 {
+                    let deficit = ((total - main_len) as i64).min(all_slack);
+                    for ((_, s), &sl) in flow_kids.iter_mut().zip(&slack) {
+                        let cut = (deficit * sl + all_slack - 1) / all_slack; // round up: fit for sure
+                        let cut = cut.min(sl) as i32;
+                        s.1 -= cut;
+                        total -= cut;
+                    }
                 }
             }
         }
@@ -2952,6 +3045,18 @@ impl Shell {
     }
 
     /// A key while the shell has the keyboard. True if it was taken.
+    /// Which of `stops` is nearest straight above or below `id`: in the
+    /// closest row, the closest across.
+    fn beside(&self, id: u32, stops: &[u32], down: bool) -> Option<usize> {
+        let r = self.elems.get(&id)?.rect;
+        let mid = |r: &IRect| r.x + r.w / 2;
+        stops.iter().enumerate()
+            .filter_map(|(i, s)| self.elems.get(s).map(|e| (i, e.rect)))
+            .filter(|(_, o)| if down { o.y >= r.bottom() } else { o.bottom() <= r.y })
+            .min_by_key(|(_, o)| (if down { o.y - r.bottom() } else { r.y - o.bottom() }, (mid(o) - mid(&r)).abs()))
+            .map(|(i, _)| i)
+    }
+
     pub fn nav(&mut self, k: Nav) -> bool {
         if !self.kb_engaged {
             return false;
@@ -2986,6 +3091,10 @@ impl Shell {
             Nav::Prev => (at + n - 1) % n,
             Nav::First => 0,
             Nav::Last => n - 1,
+            Nav::Up | Nav::Down => {
+                let down = k == Nav::Down;
+                self.beside(f, &stops, down).unwrap_or(if down { (at + 1) % n } else { (at + n - 1) % n })
+            }
             Nav::Activate => at,
         };
         self.set_focus(stops[to]);
@@ -3075,6 +3184,15 @@ impl Shell {
         hsh.bytes(l.font_family.as_bytes());
         hsh.bytes(l.text.as_bytes());
         hsh.u32(l.wash as u32);
+        if !l.icon.is_empty() || !l.picture.is_empty() {
+            hsh.bytes(l.icon.as_bytes());
+            hsh.color(l.icon_color.unwrap_or(l.color));
+            hsh.u32(l.icon_stroke as u32);
+            hsh.u32(e.snap.icon_size as u32);
+            hsh.u32(e.snap.icon_gap as u32);
+            hsh.bytes(l.picture.as_bytes());
+            hsh.u32(Self::picture_of(e, l).is_some() as u32);
+        }
         hsh.u32(fonts_ver as u32);
         hsh.0
     }
@@ -3100,10 +3218,29 @@ impl Shell {
             let b = Borders { top: bt[0] as u16, right: bt[1] as u16, bottom: bt[2] as u16, left: bt[3] as u16 };
             c.stroke_shape(&shape, &b, &Paint::Solid(l.border), 255, cache);
         }
-        if e.kind.has_text() && !l.text.is_empty() {
+        // The icon, and what is left of the width for the text. Without
+        // text (or room for any) the icon is where the text would be.
+        let p = e.snap.padding;
+        let mut content = IRect::new(at.x + p[3], at.y + p[0], (at.w - p[1] - p[3]).max(0), (at.h - p[0] - p[2]).max(0));
+        let align = e.snap.text_align.unwrap_or(if e.kind == Kind::Label { TextAlign::Left } else { TextAlign::Center });
+        let text_w = if e.kind.has_text() { Self::text_size(e, l, fonts).0 } else { 0 };
+        let (side, gap) = Self::icon_room(e, l, text_w);
+        let mut text_fits = true;
+        if side > 0 {
+            text_fits = text_w > 0 && content.w >= side + gap + text_w.min(side);
+            let all = if text_fits { (side + gap + text_w).min(content.w) } else { side };
+            let x = match align {
+                TextAlign::Left => content.x,
+                TextAlign::Center => content.x + (content.w - all) / 2,
+                TextAlign::Right => content.right() - all,
+            };
+            Self::draw_icon(e, l, IRect::new(x, content.y + (content.h - side) / 2, side, side), c);
+            if text_fits {
+                content = IRect::new(x + side + gap, content.y, all - side - gap, content.h);
+            }
+        }
+        if e.kind.has_text() && !l.text.is_empty() && text_fits {
             if let Some(f) = fonts.and_then(|lib| lib.pick(&l.font_family, l.font_weight, false)) {
-                let p = e.snap.padding;
-                let content = IRect::new(at.x + p[3], at.y + p[0], (at.w - p[1] - p[3]).max(0), (at.h - p[0] - p[2]).max(0));
                 let mut st = TextStyle::px(sc_font(l.font_size));
                 if e.snap.tabular {
                     st = st.tabular();
@@ -3128,7 +3265,6 @@ impl Shell {
                 }
                 let shown = fit_with_ellipsis_with(f, &fb, &l.text, &st, content.w * 64);
                 let tw = (measure_with(f, &fb, &shown, &st) + 63) / 64;
-                let align = e.snap.text_align.unwrap_or(if e.kind == Kind::Button { TextAlign::Center } else { TextAlign::Left });
                 let x = match align {
                     TextAlign::Left => content.x,
                     TextAlign::Center => content.x + (content.w - tw) / 2,
@@ -3140,6 +3276,69 @@ impl Shell {
                 c.pop_clip(prev);
             }
         }
+    }
+
+    fn picture_of<'a>(e: &'a Elem, l: &Live) -> Option<&'a CanvasImage> {
+        e.picture.as_ref().filter(|p| !l.picture.is_empty() && p.0 == l.picture).and_then(|p| p.2.as_ref())
+    }
+
+    /// Its picture if that's here, else its icon, in the square `at`.
+    fn draw_icon(e: &Elem, l: &Live, at: IRect, c: &mut Canvas) {
+        if let Some(p) = Self::picture_of(e, l) {
+            c.blit_premul(&p.px, p.w, p.h, at.x + (at.w - p.w) / 2, at.y + (at.h - p.h) / 2, 255);
+            return;
+        }
+        let side = at.w.min(vecicon::MAX_PX);
+        if let Ok(icon) = vecicon::Icon::parse(&l.icon) {
+            if !icon.is_empty() {
+                c.blit_mask(&icon.mask(side, l.icon_stroke), side, side, at.x, at.y, l.icon_color.unwrap_or(l.color), 255);
+            }
+        }
+    }
+
+    /// The pictures wanted and not here: each file, and how big.
+    pub fn pictures_wanted(&self) -> Vec<(String, i32)> {
+        let mut out: Vec<(String, i32)> = Vec::new();
+        for e in self.elems.values() {
+            let want = &e.live.picture;
+            if want.is_empty() || !e.kind.has_icon() || e.rect.is_empty() {
+                continue;
+            }
+            let have = e.picture.as_ref().is_some_and(|p| p.0 == *want && p.1 == e.snap.icon_size);
+            if !have && !out.iter().any(|o| o.0 == *want && o.1 == e.snap.icon_size) {
+                out.push((want.clone(), e.snap.icon_size));
+            }
+        }
+        out
+    }
+
+    /// The picture for the file `path` at `px`; None: it has none, so the
+    /// icon stays.
+    pub fn set_picture(&mut self, path: &str, px: i32, img: Option<CanvasImage>) {
+        for e in self.elems.values_mut() {
+            if e.live.picture == path && e.snap.icon_size == px {
+                e.picture = Some((String::from(path), px, img.clone()));
+            }
+        }
+    }
+
+    /// The rows at the screen's top and bottom its bars take (`reserve`).
+    /// None: no bar says.
+    pub fn reserved(&self) -> Option<(i32, i32)> {
+        let mut out = None;
+        for e in self.elems.values() {
+            let Some(edge) = e.snap.reserve else { continue };
+            let (top, bottom) = out.get_or_insert((0, 0));
+            if e.rect.is_empty() {
+                continue;
+            }
+            match edge {
+                VAnchor::Top => *top = (*top).max(e.rect.bottom()),
+                _ => *bottom = (*bottom).max(self.screen.1 - e.rect.y),
+            }
+        }
+        // Windows keep at least half of the screen.
+        out.map(|(t, b)| (t.clamp(0, self.screen.1 / 4), b.clamp(0, self.screen.1 / 4)))
     }
 
     fn paint_one(&mut self, id: u32, c: &mut Canvas, cache: &mut Cache, fonts: Option<&FontLibrary>, glyphs: &mut GlyphCache, fonts_ver: u64) {
@@ -3515,6 +3714,17 @@ pub struct DateTime {
 }
 
 /// strftime subset: %H %M %S %I %p %d %m %y %Y %%. Unknown codes are kept literally.
+const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/// 0 is Sunday (Sakamoto's method).
+fn weekday(t: &DateTime) -> usize {
+    const SHIFT: [u32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let m = t.month.clamp(1, 12);
+    let y = t.year as u32 + 400 - (m < 3) as u32;
+    ((y + y / 4 - y / 100 + y / 400 + SHIFT[m as usize - 1] + t.day as u32) % 7) as usize
+}
+
 pub fn format_time(fmt: &str, t: &DateTime) -> String {
     let mut out = String::new();
     let mut it = fmt.chars();
@@ -3531,6 +3741,9 @@ pub fn format_time(fmt: &str, t: &DateTime) -> String {
             Some('p') => out.push_str(if t.hour < 12 { "AM" } else { "PM" }),
             Some('d') => out.push_str(&format!("{:02}", t.day)),
             Some('m') => out.push_str(&format!("{:02}", t.month)),
+            // "Wed" and "Dec".
+            Some('a') => out.push_str(DAYS[weekday(t)]),
+            Some('b') => out.push_str(MONTHS[(t.month.clamp(1, 12) - 1) as usize]),
             Some('y') => out.push_str(&format!("{:02}", t.year % 100)),
             Some('Y') => out.push_str(&format!("{}", t.year)),
             Some('%') => out.push('%'),

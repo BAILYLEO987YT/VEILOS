@@ -270,6 +270,7 @@ pub fn set_driver(_admin: &Admin, kind: Kind, name: &str, off: bool) -> Result<(
 const SHIPPED: &[(&str, &[u8])] = &[
     ("/config.vsh", include_bytes!("../../../storage/config.vsh")),
     ("/SHELL.VSH", include_bytes!("../../../storage/SHELL.VSH")),
+    ("/ICONS.VSH", include_bytes!("../../../storage/ICONS.VSH")),
     ("/SETTINGS.VSH", include_bytes!("../../../storage/SETTINGS.VSH")),
     ("/THEMES/DARK.VSH", include_bytes!("../../../storage/THEMES/DARK.VSH")),
     ("/THEMES/LIGHT.VSH", include_bytes!("../../../storage/THEMES/LIGHT.VSH")),
@@ -302,6 +303,7 @@ pub fn settings_files() -> Vec<SettingsFile> {
     let about = |p: &str| match p {
         "/config.vsh" => "the system's settings script",
         "/SHELL.VSH" => "taskbar and Start menu",
+        "/ICONS.VSH" => "the taskbar's and Start menu's icons",
         "/SETTINGS.VSH" => "the Settings panel",
         "/etc/display.cfg" => "displays: modes, order, scale",
         "/etc/sound.cfg" => "volume and output",

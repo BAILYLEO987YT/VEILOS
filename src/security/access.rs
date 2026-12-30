@@ -188,7 +188,7 @@ const SHIPPED: &[&str] = &[
 const NEEDED: &[&str] = &[
     "/system", "/etc", "/boot", "/var", "/var/log", "/var/cache/mesh", "/home", "/tmp", "/net", "/mnt",
     "/desktop", MESH_SHARED, "/program files", "/program files (x86)",
-    "/veilos.vol", "/shell.vsh", "/settings.vsh", "/config.vsh", "/wallpapr.jpg",
+    "/veilos.vol", "/shell.vsh", "/icons.vsh", "/settings.vsh", "/config.vsh", "/wallpapr.jpg",
     "/themes/dark.vsh", "/themes/light.vsh", "/themes/high_contrast.vsh",
     // The desktop's two fonts, and those for other scripts, Windows programs
     // and PDFs.
