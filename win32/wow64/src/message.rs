@@ -42,38 +42,47 @@ fn private(message: u32, _wp: u64) -> Option<(&'static str, bool)> {
     })
 }
 
-/// WM_USER and up mean what the window's class says.
-fn by_class(hwnd: u64, message: u32) -> Option<(&'static str, bool)> {
+/// The classes of windows whose own messages have structures.
+const OWN: [&core::ffi::CStr; 7] = [c"RichEdit50W", c"RichEdit20W", c"RichEdit20A", c"RichEdit60W", c"RichEdit", c"tooltips_class32", c"ToolbarWindow32"];
+
+/// WM_USER and up mean what the window's class says, or, for a message handed
+/// to a window procedure (`proc`), the class whose procedure that is: a
+/// program may have made its own class out of it, under another name (Delphi's
+/// controls, Inno Setup's among them, are all made so).
+fn by_class(hwnd: u64, proc: Option<u32>, message: u32) -> Option<(&'static str, bool)> {
     if !(USER..USER + 0x100).contains(&message) {
         return None;
     }
     let mut name = [0u8; 32];
     let n = unsafe { crate::sys::GetClassNameA(hwnd, name.as_mut_ptr(), 32) }.max(0) as usize;
     let name = &name[..n.min(32)];
-    let starts = |s: &str| name.len() >= s.len() && name[..s.len()].eq_ignore_ascii_case(s.as_bytes());
+    let class = OWN.iter().find(|c| name.eq_ignore_ascii_case(c.to_bytes())).or_else(|| {
+        let proc = proc? as u64;
+        OWN.iter().find(|c| {
+            let mut info = [0u64; 9]; // WNDCLASSA: the procedure is its second field
+            let known = unsafe { crate::sys::GetClassInfoA(0, c.as_ptr() as *const u8, info.as_mut_ptr() as *mut u8) };
+            known != 0 && info[1] == proc
+        })
+    })?;
+    let class = class.to_bytes();
     let m = message - USER;
-    if starts("RichEdit") {
-        return match m {
-            73 | 74 => Some(("EDITSTREAM", true)),
-            75 => Some(("TEXTRANGE", false)),
-            _ => None,
-        };
-    }
-    if starts("tooltips_class32") {
-        return match m {
+    match class {
+        b"tooltips_class32" => match m {
             4 | 5 | 6 | 7 | 8 | 9 | 11 | 12 | 13 | 14 | 15 | 50 | 51 | 53 | 54 | 56 | 57 | 58 | 59 | 60 => Some(("TOOLINFO", true)),
             _ => None,
-        };
-    }
-    if starts("ToolbarWindow32") {
-        return match m {
+        },
+        b"ToolbarWindow32" => match m {
             21 | 67 => Some(("TBBUTTON", false)),
             23 => Some(("TBBUTTON", true)),
             19 => Some(("TBADDBITMAP", false)),
             _ => None,
-        };
+        },
+        _ => match m {
+            73 | 74 => Some(("EDITSTREAM", true)),
+            75 => Some(("TEXTRANGE", false)),
+            _ => None,
+        },
     }
-    None
 }
 
 fn notify(code: i32) -> (&'static str, bool) {
@@ -91,7 +100,7 @@ fn notify(code: i32) -> (&'static str, bool) {
 }
 
 /// 64-bit code sends the program a message.
-pub fn to_program(_hwnd: u64, message: u32, wp: u64, lp: u64, call: impl FnOnce(u32, u32) -> u64) {
+pub fn to_program(hwnd: u64, message: u32, wp: u64, lp: u64, call: impl FnOnce(u32, u32) -> u64) {
     if lp < 0x1_0000 || lp >= 0x8000_0000 {
         call(wp as u32, lp as u32);
         return;
@@ -116,7 +125,7 @@ pub fn to_program(_hwnd: u64, message: u32, wp: u64, lp: u64, call: impl FnOnce(
     let (name, back) = if message == 0x4E {
         notify(unsafe { *(lp as *const i32).add(4) })
     } else {
-        match structure(message, wp) {
+        match structure(message, wp).or_else(|| by_class(hwnd, None, message)) {
             Some(s) => s,
             None => {
                 call(wp as u32, lp as u32);
@@ -138,8 +147,9 @@ pub fn to_program(_hwnd: u64, message: u32, wp: u64, lp: u64, call: impl FnOnce(
     }
 }
 
-/// The program sends a message, to a window of its own or anyone's.
-pub fn from_program(hwnd: u64, message: u32, wp: u32, lp: u32, call: impl FnOnce(u64, u64) -> u64) -> u64 {
+/// The program sends a message, to a window of its own or anyone's, or hands
+/// one to the native window procedure `proc`.
+pub fn from_program(hwnd: u64, proc: Option<u32>, message: u32, wp: u32, lp: u32, call: impl FnOnce(u64, u64) -> u64) -> u64 {
     let wide = wp as i32 as i64 as u64;
     let plain = lp as i32 as i64 as u64;
     if lp < 0x1_0000 || lp >= 0x8000_0000 {
@@ -160,7 +170,7 @@ pub fn from_program(hwnd: u64, message: u32, wp: u32, lp: u32, call: impl FnOnce
             return r;
         }
     }
-    let found = if message == 0x4E { Some(notify(unsafe { *(lp as *const i32).add(2) })) } else { structure(message, wide).or_else(|| by_class(hwnd, message)) };
+    let found = if message == 0x4E { Some(notify(unsafe { *(lp as *const i32).add(2) })) } else { structure(message, wide).or_else(|| by_class(hwnd, proc, message)) };
     let Some((name, back)) = found else { return call(wide, plain) };
     let mut room: Room = [0; 128];
     widen(name, lp, room.as_mut_ptr() as *mut u8);

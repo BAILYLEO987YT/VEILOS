@@ -25,6 +25,17 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcA(h, m, w, l);
 }
 static BOOL CALLBACK count(HWND h, LPARAM l) { (*(int *)l)++; return h != 0; }
+/* A class of the program's own made out of a rich edit control's, as Delphi's
+ * controls are: the control's messages pass through the program's procedure. */
+static WNDPROC rich;
+static LRESULT CALLBACK over_rich(HWND h, UINT m, WPARAM w, LPARAM l) { return CallWindowProcW(rich, h, m, w, l); }
+struct stream { DWORD_PTR cookie; DWORD error; DWORD (CALLBACK *read)(DWORD_PTR, BYTE *, LONG, LONG *); };
+static DWORD CALLBACK stream_in(DWORD_PTR cookie, BYTE *to, LONG n, LONG *done) {
+    int *left = (int *)cookie;
+    *done = 0;
+    if (*left && n >= 6) { lstrcpynA((char *)to, "hello", 6); *done = 5; *left = 0; }
+    return 0;
+}
 /* An SEH frame by hand: fs:[0]. */
 struct frame { struct frame *next; void *handler; void *esp, *ebp, *eip; };
 static DWORD seen, seen_at, unwound;
@@ -94,6 +105,22 @@ void start(void) {
     check(painted, "WM_PAINT");
     check(SendMessageA(h, WM_COPYDATA, 0, (LPARAM)&cd) == 99 && sent, "WM_COPYDATA");
     check(EnumThreadWindows(GetCurrentThreadId(), count, (LPARAM)&windows) && windows >= 1, "EnumThreadWindows");
+    LoadLibraryA("riched20.dll");
+    {
+        WNDCLASSW r;
+        int left = 1;
+        struct stream in = {(DWORD_PTR)&left, 0, stream_in};
+        HWND e;
+        check(GetClassInfoW(0, L"RichEdit20W", &r), "rich edit class");
+        rich = r.lpfnWndProc;
+        r.lpfnWndProc = over_rich;
+        r.hInstance = c.hInstance;
+        r.lpszClassName = L"x86a-rich";
+        check(RegisterClassW(&r), "class made out of it");
+        e = CreateWindowExW(0, L"x86a-rich", L"", WS_CHILD | ES_MULTILINE, 0, 0, 100, 50, h, 0, c.hInstance, 0);
+        SendMessageW(e, WM_USER + 73, 1, (LPARAM)&in); /* EM_STREAMIN, SF_TEXT */
+        check(GetWindowTextW(e, w, 100) == 5 && !lstrcmpW(w, L"hello"), "EM_STREAMIN");
+    }
     DestroyWindow(h);
     check(CreateProcessA(0, "C:\\tests\\w1test.exe", 0, 0, 0, 0, 0, 0, &si, &pi) && WaitForSingleObject(pi.hProcess, 20000) == 0 && GetExitCodeProcess(pi.hProcess, &code), "CreateProcess");
     say(failed ? "x86a: %d wrong" : "x86a: all passed", failed);

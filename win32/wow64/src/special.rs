@@ -68,6 +68,12 @@ pub fn find(name: &str) -> Option<Special> {
             let what = if name < 0x1_0000 { Err(name as u16) } else { Ok(unsafe { core::ffi::CStr::from_ptr(name as *const i8) }.to_bytes()) };
             let found = module::find(|m| m.base == if base == 0 { module::main_base() } else { base }).map_or(0, |m| module::export(&m, what));
             if found == 0 {
+                let name = match what {
+                    Ok(n) => alloc::string::String::from_utf8_lossy(n).into_owned(),
+                    Err(n) => alloc::format!("#{n}"),
+                };
+                let of = module::find(|m| m.base == base).map_or_else(|| alloc::format!("{base:#x}"), |m| m.name);
+                crate::say(&alloc::format!("wow64: GetProcAddress({of}, {name}) not found"));
                 unsafe { sys::SetLastError(127) };
             }
             found as u64
@@ -86,6 +92,15 @@ pub fn find(name: &str) -> Option<Special> {
             unsafe { *(c.arg(1) as *mut u32) = 1 };
             1
         },
+        "IsWow64Process2" => |c| {
+            unsafe {
+                *(c.arg(1) as *mut u16) = 0x14C; // x86, on x64
+                if c.arg(2) != 0 {
+                    *(c.arg(2) as *mut u16) = 0x8664;
+                }
+            }
+            1
+        },
         "RaiseException" => seh::raise,
         "RtlUnwind" => seh::unwind,
         "SetUnhandledExceptionFilter" => seh::set_filter,
@@ -102,12 +117,12 @@ pub fn find(name: &str) -> Option<Special> {
                 return call32(f, &[c.arg(1), c.arg(2), c.arg(3), c.arg(4)]);
             }
             let (hwnd, m) = (c.wide(1), c.arg(2));
-            message::from_program(hwnd, m, c.arg(3), c.arg(4), |wp, lp| call64(c.native, &with(&[f as u64, hwnd, m as u64, wp, lp]), 5))
+            message::from_program(hwnd, Some(f), m, c.arg(3), c.arg(4), |wp, lp| call64(c.native, &with(&[f as u64, hwnd, m as u64, wp, lp]), 5))
         },
         "SendDlgItemMessageA" | "SendDlgItemMessageW" => |c| {
             let (dlg, id, m) = (c.wide(0), c.wide(1), c.arg(2));
             let hwnd = unsafe { sys::GetDlgItem(dlg, id as i32) };
-            message::from_program(hwnd, m, c.arg(3), c.arg(4), |wp, lp| call64(c.native, &with(&[dlg, id, m as u64, wp, lp]), 5))
+            message::from_program(hwnd, None, m, c.arg(3), c.arg(4), |wp, lp| call64(c.native, &with(&[dlg, id, m as u64, wp, lp]), 5))
         },
         "GetWindowLongA" => |c| window_long(c, false, None),
         "GetWindowLongW" => |c| window_long(c, true, None),

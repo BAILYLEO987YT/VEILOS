@@ -632,3 +632,12 @@ pub unsafe extern "system" fn GetSystemWow64DirectoryW(out: *mut u16, cap: u32) 
     unsafe { crate::system::put_wide("C:\\SysWOW64", out, cap) };
     11
 }
+
+/// The same in the ANSI codepage: what Inno Setup looks for to tell a 64-bit
+/// Windows.
+#[no_mangle]
+pub unsafe extern "system" fn GetSystemWow64DirectoryA(out: *mut u8, cap: u32) -> u32 {
+    let mut w = [0u16; 12];
+    let n = unsafe { GetSystemWow64DirectoryW(w.as_mut_ptr(), 12) } as usize;
+    unsafe { crate::util::narrow_out(&w[..n], out, cap) }
+}

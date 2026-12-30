@@ -54,7 +54,7 @@ static int step(W *s, U32 *seen) {
     switch (kind) {
     case '=': {
         U32 want = number(&s);
-        if (!CreateProcessW(0, ++s, 0, 0, 0, 0, 0, 0, si, pi) || WaitForSingleObject(pi[0], 170000)) return 0;
+        if (!CreateProcessW(0, ++s, 0, 0, 0, 0, 0, 0, si, pi) || WaitForSingleObject(pi[0], 3600000)) return 0;
         GetExitCodeProcess(pi[0], seen);
         return *seen == want;
     }

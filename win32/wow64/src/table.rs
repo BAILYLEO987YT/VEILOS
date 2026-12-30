@@ -1,7 +1,7 @@
 //! The functions of Windows' DLLs that 32-bit programs can call, and what each
 //! one's arguments are: api.rs says how to read them.
 
-pub const DLLS: &[&str] = &["advapi32.dll", "bcrypt.dll", "bcryptprimitives.dll", "comctl32.dll", "comdlg32.dll", "crypt32.dll", "dwmapi.dll", "gdi32.dll", "imm32.dll", "kernel32.dll", "mpr.dll", "msi.dll", "msimg32.dll", "msvcrt.dll", "netapi32.dll", "ntdll.dll", "ole32.dll", "oleacc.dll", "oleaut32.dll", "powrprof.dll", "psapi.dll", "rpcrt4.dll", "secur32.dll", "setupapi.dll", "shcore.dll", "shell32.dll", "shlwapi.dll", "ucrtbase.dll", "urlmon.dll", "user32.dll", "uxtheme.dll", "version.dll", "winhttp.dll", "wininet.dll", "winmm.dll", "winspool.drv", "ws2_32.dll", "wsock32.dll", "wtsapi32.dll"];
+pub const DLLS: &[&str] = &["advapi32.dll", "bcrypt.dll", "bcryptprimitives.dll", "comctl32.dll", "comdlg32.dll", "crypt32.dll", "dwmapi.dll", "gdi32.dll", "imm32.dll", "kernel32.dll", "mpr.dll", "msftedit.dll", "msi.dll", "msimg32.dll", "msvcrt.dll", "netapi32.dll", "ntdll.dll", "ole32.dll", "oleacc.dll", "oleaut32.dll", "powrprof.dll", "psapi.dll", "riched20.dll", "riched32.dll", "rpcrt4.dll", "secur32.dll", "setupapi.dll", "shcore.dll", "shell32.dll", "shlwapi.dll", "ucrtbase.dll", "urlmon.dll", "user32.dll", "uxtheme.dll", "version.dll", "winhttp.dll", "wininet.dll", "winmm.dll", "winspool.drv", "ws2_32.dll", "wsock32.dll", "wtsapi32.dll"];
 
 /// Functions imported by number.
 pub const ORDINALS: &[(&str, u16, &str)] = &[("comctl32", 17, "InitCommonControls"), ("comctl32", 410, "SetWindowSubclass"), ("comctl32", 412, "RemoveWindowSubclass"), ("comctl32", 413, "DefSubclassProc"), ("shell32", 680, "IsUserAnAdmin"), ("oleaut32", 2, "SysAllocString"), ("oleaut32", 4, "SysAllocStringLen"), ("oleaut32", 5, "SysReAllocStringLen"), ("oleaut32", 6, "SysFreeString"), ("oleaut32", 7, "SysStringLen"), ("oleaut32", 8, "VariantInit"), ("oleaut32", 9, "VariantClear"), ("oleaut32", 10, "VariantCopy"), ("oleaut32", 11, "VariantCopyInd"), ("oleaut32", 12, "VariantChangeType"), ("oleaut32", 147, "VariantChangeTypeEx"), ("oleaut32", 149, "SysStringByteLen"), ("oleaut32", 150, "SysAllocStringByteLen"), ("oleaut32", 200, "GetErrorInfo")];
@@ -405,6 +405,7 @@ kernel32 GetSystemTime 1
 kernel32 GetSystemTimeAsFileTime 1
 kernel32 GetSystemTimes 3
 kernel32 GetSystemWindowsDirectoryW 2
+kernel32 GetSystemWow64DirectoryA 2
 kernel32 GetSystemWow64DirectoryW 2
 kernel32 GetTempFileNameA 4
 kernel32 GetTempFileNameW 4
@@ -463,7 +464,9 @@ kernel32 IsDebuggerPresent
 kernel32 IsProcessorFeaturePresent 1
 kernel32 IsValidCodePage 1
 kernel32 IsValidLocale 2
+kernel32 IsWow64GuestMachineSupported 2
 kernel32 IsWow64Process !2
+kernel32 IsWow64Process2 !3
 kernel32 LCMapStringW 6
 kernel32 LeaveCriticalSection !1
 kernel32 LoadLibraryA !1

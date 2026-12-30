@@ -293,7 +293,7 @@ pub fn by_spec(native: u64, spec: &str, args: *const u32, regs: &mut Regs, this:
     }
     regs.pop = if cdecl { 0 } else { at as u32 * 4 };
     let r = match sent {
-        Some((i, message, wp, lp)) => message::from_program(a[0], message, wp, lp, |wp, lp| {
+        Some((i, message, wp, lp)) => message::from_program(a[0], None, message, wp, lp, |wp, lp| {
             a[i + 1] = wp;
             a[i + 2] = lp;
             call64(native, &a, n)

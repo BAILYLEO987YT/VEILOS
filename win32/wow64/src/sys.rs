@@ -40,6 +40,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     pub fn MessageBoxA(h: u64, text: *const u8, title: *const u8, kind: u32) -> i32;
     pub fn GetClassNameA(h: u64, out: *mut u8, n: i32) -> i32;
+    pub fn GetClassInfoA(instance: u64, name: *const u8, out: *mut u8) -> i32;
     pub fn GetWindowLongPtrW(h: u64, i: i32) -> u64;
     pub fn GetWindowLongPtrA(h: u64, i: i32) -> u64;
     pub fn SetWindowLongPtrW(h: u64, i: i32, v: u64) -> u64;

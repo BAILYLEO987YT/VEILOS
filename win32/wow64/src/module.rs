@@ -361,6 +361,11 @@ pub fn load(path: &[u16]) -> Result<u32, u32> {
         return Ok(m.base);
     }
     if let Some(known) = known {
+        // The real one too: a program may want only the window classes it
+        // registers (rich edit controls).
+        let mut name = String::from(known);
+        name.push('\0');
+        unsafe { sys::LoadLibraryA(name.as_ptr()) };
         return Ok(system(known));
     }
     let base = map(&read(&full)?)?;

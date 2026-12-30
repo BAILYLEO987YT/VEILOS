@@ -2,7 +2,7 @@
 //! rich edit controls as plain edit controls. The classes pass everything to
 //! EDIT and answer the rich edit messages over it: text, selection, ranges,
 //! finding, streaming in and out as text. Formatting is accepted and not
-//! shown (one font, one colour), and RTF is not parsed.
+//! shown (one font, one colour); of RTF, the text is taken (rtf.rs).
 
 #![no_std]
 
@@ -11,6 +11,7 @@ extern crate alloc;
 #[path = "../../dllrt.rs"]
 #[allow(dead_code)]
 mod dllrt;
+mod rtf;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -80,6 +81,7 @@ const EM_SETEDITSTYLE: u32 = WM_USER + 204;
 const EM_GETEDITSTYLE: u32 = WM_USER + 205;
 
 const SF_TEXT: u64 = 1;
+const SF_RTF: u64 = 2;
 const SF_UNICODE: u64 = 0x10;
 const SFF_SELECTION: u64 = 0x8000;
 const FR_DOWN: u64 = 1;
@@ -186,6 +188,17 @@ fn stream_args(es: *mut u8) -> (u64, u64) {
     unsafe { (core::ptr::read_unaligned(es as *const u64), core::ptr::read_unaligned(es.add(12) as *const u64)) }
 }
 
+fn decode(codepage: u32, b: &[u8]) -> Vec<u16> {
+    let convert = |cp| {
+        let mut out = alloc::vec![0u16; b.len()];
+        let n = unsafe { MultiByteToWideChar(cp, 0, b.as_ptr(), b.len() as i32, out.as_mut_ptr(), out.len() as i32) };
+        out.truncate(n.max(0) as usize);
+        out
+    };
+    let out = convert(codepage);
+    if out.is_empty() { convert(1252) } else { out }
+}
+
 fn stream_in(hwnd: Hwnd, format: u64, lp: i64) -> i64 {
     let es = lp as *mut u8;
     if es.is_null() {
@@ -207,7 +220,9 @@ fn stream_in(hwnd: Hwnd, format: u64, lp: i64) -> i64 {
         }
         bytes.extend_from_slice(&chunk[..got as usize]);
     }
-    let text: Vec<u16> = if format & SF_UNICODE != 0 {
+    let text: Vec<u16> = if format & SF_RTF != 0 && rtf::is_rtf(&bytes) {
+        rtf::text(&bytes, &decode)
+    } else if format & SF_UNICODE != 0 {
         bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
     } else if bytes.is_empty() {
         Vec::new()

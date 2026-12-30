@@ -37,6 +37,7 @@ pub static TARGETS: &[Target] = &[
     Target { name: "pci", files: &["src/hal/pci.rs"], run: pci, seeds: pci_seeds, words: &[], max_len: 1 << 13, fixed: true },
     Target { name: "cab", files: &["win32/msi/src/cab.rs", "win32/msi/src/huffman.rs", "win32/msi/src/lzx.rs", "win32/msi/src/mszip.rs"], run: crate::msi::cabinet, seeds: || vec![crate::msi::lzx_cabinet().0], words: &["MSCF", "CK"], max_len: 1 << 13, fixed: true },
     Target { name: "msi", files: &["win32/msi/src/cfb.rs", "win32/msi/src/table.rs"], run: crate::msi::package, seeds: || vec![crate::msi::SMALL.to_vec()], words: &[], max_len: 1 << 15, fixed: true },
+    Target { name: "rtf", files: &["win32/riched20/src/rtf.rs"], run: rtf, seeds: || vec![RTF.to_vec()], words: &["{\\rtf1", "\\uc", "\\u-", "\\'", "\\bin", "\\*", "}"], max_len: 1 << 13, fixed: false },
     Target { name: "condition", files: &["win32/msi/src/expr.rs"], run: crate::msi::condition, seeds: || vec![b"NOT (A>=1 OR [N]=\"b\") AND &F=3".to_vec(), b"{[[N]] [#f] [$C] [%P]}[\\[]x[~]".to_vec()], words: &["AND ", "(", "[", "{", "><", "\""], max_len: 1 << 12, fixed: false },
 ];
 
@@ -1005,4 +1006,12 @@ fn meshmap(d: &[u8]) {
     for e in edges(&nodes, true) {
         assert!(e.from < nodes.len() && e.to < nodes.len() && e.from != e.to);
     }
+}
+
+/// What makers of licences write.
+pub const RTF: &[u8] = b"{\\rtf1\\ansi\\ansicpg1252\\deff0{\\fonttbl{\\f0\\fswiss{\\*\\panose 02}Arial;}}{\\colortbl;\\red0\\green0\\blue255;}\r\n{\\*\\generator Word;}\\pard\\b LICENCE\\b0\\par\r\n{\\pntext\\f1\\'B7\\tab}caf\\'e9 \\u8220?a\\u8221?\\~\\{b\\}{\\v gone}\\line\r\n\\uc2\\u-3913\\'a1\\'a2x{\\pict\\bin3 }}}}\\emdash y}after";
+
+fn rtf(d: &[u8]) {
+    let text = crate::rtf::text(d, &|_, b| b.iter().map(|&b| b as u16).collect());
+    assert!(text.len() <= d.len());
 }
