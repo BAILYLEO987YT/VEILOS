@@ -527,7 +527,7 @@ pub fn suspend() -> Result<String, String> {
         firmware.awake();
         let _ = crate::hal::resume_devices(&saved);
         crate::net::mesh_sleep::awake();
-        crate::drivers::net::ath10k::after_sleep();
+        crate::drivers::net::wifi::after_sleep();
         return Err(format!("CPU(s) {:#x} didn't stop for sleep", missing));
     }
     crate::drivers::storage::nvme::settle();
@@ -665,7 +665,7 @@ pub fn suspend() -> Result<String, String> {
     WAKE_STACKS.lock().clear();
     crate::gui::ui::request_full_repaint();
     crate::net::mesh_sleep::awake();
-    crate::drivers::net::ath10k::after_sleep();
+    crate::drivers::net::wifi::after_sleep();
 
     crate::sys::power::disarm_sleep_smi();
     if !slept {

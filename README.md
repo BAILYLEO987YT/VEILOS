@@ -62,7 +62,7 @@ Most of this is checked in QEMU. VEILOS also runs on one real "test PC" (i7-6700
 | **Accounts and security** | A first-boot wizard, account tiles and a lock screen, passwords, PINs, plug-in sign-in methods, saved keys with a recovery key, file ownership, and security and audit logs ([ACCOUNTS_DESIGN.md](ACCOUNTS_DESIGN.md)) |
 | **Storage** | SATA (AHCI), NVMe and USB drives, GPT and MBR, FAT32 read/write with a journal, exFAT read-only until an administrator turns writing on, NTFS read-only, `INSTALL` to an internal disk (UEFI) |
 | **Devices** | USB keyboards, mice and hubs with hot-plug, Intel HD Audio, Bluetooth headphones, PCIe hot-plug |
-| **Networking** | DHCP or static IPv4, TCP/UDP, DNS and TLS over virtio-net, Intel and Realtek (RTL8106E, RTL8168G) Ethernet, and WPA2 Wi-Fi on Intel 7265/3165 and Qualcomm QCA9377 cards, joined from the taskbar's network flyout. A cable and Wi-Fi work at the same time, each with its own address |
+| **Networking** | DHCP or static IPv4, TCP/UDP, DNS and TLS over virtio-net, Intel and Realtek (RTL8106E, RTL8168G) Ethernet, and WPA2 and WPA3 Wi-Fi on Intel 7265/3165 and Qualcomm QCA9377 cards, joined from the taskbar's network flyout. A cable and Wi-Fi work at the same time, each with its own address |
 
 **The biggest gaps:** web pages are drawn by the CPU, not the GPU (Chrome, Edge and Brave run, with their sandbox and sound, and VEILOS can get Brave for you), and 32-bit programs run only as far as installers need (NSIS, Inno Setup and MSI installers work, as do 64-bit programs that only need copying).
 
@@ -159,7 +159,7 @@ The build scripts run on Linux and in Git Bash on Windows (C needs LLVM; Rust li
 | [`mm/`](src/mm) | Physical memory, the kernel heap, per-process address spaces, ASLR |
 | [`sched/`](src/sched) | Processes, kernel threads, the scheduler, the worker pool |
 | [`hal/`](src/hal) | The device model and driver binding, PCI, PCIe hot-plug, the IOMMU (VT-d) |
-| [`drivers/`](src/drivers) | Storage (AHCI, IDE, NVMe), network (e1000, r8169, virtio-net, iwlwifi, ath10k, WPA2), USB (storage, input, Bluetooth), audio |
+| [`drivers/`](src/drivers) | Storage (AHCI, IDE, NVMe), network (e1000, r8169, virtio-net, iwlwifi, ath10k, WPA2 and WPA3), USB (storage, input, Bluetooth), audio |
 | [`fs/`](src/fs) | The VFS, the block layer, what was read kept in memory (`file_cache.rs`), FAT, exFAT, NTFS |
 | [`net/`](src/net) | The network stack and its settings, TLS, the distributed mesh (task capsules, checkpoints) |
 | [`security/`](src/security) | Security Mode, execution policy, capabilities, sandboxing, users, file ownership, sign-in methods, credentials, encryption |

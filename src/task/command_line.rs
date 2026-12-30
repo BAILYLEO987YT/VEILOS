@@ -256,6 +256,9 @@ pub const HELP: &[(&str, &[&str])] = &[
     ]),
     ("Wi-Fi", &[
         "WIFI [STATUS|UP|SCAN]",
+        "WIFI CONNECT <ssid> [password]",
+        "WIFI HIDDEN <ssid> [password] (one that doesn't say its name)",
+        "WIFI DISCONNECT",
     ]),
     ("Power", &[
         "REBOOT",

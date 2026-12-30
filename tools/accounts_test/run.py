@@ -58,6 +58,7 @@ class Pc:
         while "event" in (a := json.loads(self.f.readline())):
             pass
         assert "error" not in a, a
+        return a["return"]
 
     def key(self, keys):
         self.tell("send-key", keys=[{"type": "qcode", "data": k} for k in keys.split("-")], **{"hold-time": 40})
