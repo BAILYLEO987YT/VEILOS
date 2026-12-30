@@ -14,6 +14,7 @@ pub static TARGETS: &[Target] = &[
     Target { name: "png", files: &["src/gfx/png_write.rs"], run: png, seeds: || vec![vec![7; 300], (0..=255).collect()], words: &[], max_len: 1 << 14, fixed: false },
     Target { name: "icon", files: &["src/gfx/icon.rs"], run: icon, seeds: || vec![images::ico(), images::icon_program()], words: &[], max_len: 1 << 14, fixed: true },
     Target { name: "lnk", files: &["src/gui/lnk.rs"], run: lnk, seeds: || vec![images::lnk(), crate::gui::lnk::parse(&images::lnk()).unwrap().to_bytes(true)], words: &[], max_len: 1 << 12, fixed: false },
+    Target { name: "props", files: &["win32/shell32/src/props.rs"], run: props, seeds: || vec![crate::props::to_block(&props_seed())], words: &["1SPS"], max_len: 1 << 11, fixed: false },
     Target { name: "pe", files: &["src/exec/executable.rs"], run: pe, seeds: || vec![images::pe(), images::elf()], words: &[], max_len: 1 << 14, fixed: true },
     Target { name: "image", files: &["src/exec/image.rs"], run: image, seeds: || vec![images::pe()], words: &[], max_len: 1 << 14, fixed: true },
     Target { name: "sxs", files: &["src/exec/sxs.rs"], run: sxs, seeds: || vec![SXS_PROGRAM.into(), SXS_ASSEMBLY.into()], words: &["<file name='", "<dependentAssembly>", "<assemblyIdentity name=\"", "<!--", "/>"], max_len: 1 << 13, fixed: false },
@@ -218,6 +219,26 @@ pub fn icon(d: &[u8]) {
 }
 
 /// What's written from what was read reads the same.
+/// A shortcut's properties, as VS Code's installer sets them, and more.
+pub fn props_seed() -> Vec<crate::props::Prop> {
+    use crate::props::{Prop, Value};
+    let set = [0x55, 0x28, 0x4C, 0x9F, 0x79, 0x9F, 0x39, 0x4B, 0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3];
+    vec![
+        Prop { set, id: 5, value: Value::Text("Microsoft.VisualStudioCode".encode_utf16().collect()) },
+        Prop { set: [7; 16], id: 2, value: Value::Plain(19, [1, 2, 3, 4, 0, 0, 0, 0]) },
+        Prop { set, id: 9, value: Value::Plain(11, [0xFF, 0xFF, 0, 0, 0, 0, 0, 0]) },
+        Prop { set, id: 26, value: Value::Guid([9; 16]) },
+    ]
+}
+
+/// What's read is written and read back the same.
+pub fn props(d: &[u8]) {
+    use crate::props::{from_blocks, to_block};
+    let p = from_blocks(d);
+    let q = from_blocks(&to_block(&p));
+    assert!(p.len() == q.len() && p.iter().all(|x| q.contains(x)), "{p:?} {q:?}");
+}
+
 pub fn lnk(d: &[u8]) {
     use crate::gui::lnk::parse;
     let Some(l) = parse(d) else { return };

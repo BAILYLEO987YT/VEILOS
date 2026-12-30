@@ -8,3 +8,5 @@ pub mod ampdu;
 pub mod ht;
 #[path = "../../../src/drivers/net/rates.rs"]
 pub mod rates;
+#[path = "../../../src/drivers/net/signal.rs"]
+pub mod signal;

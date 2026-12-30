@@ -127,6 +127,7 @@ var BATTERY_CHARGING: bool = false;
 var NET_ADDRESS:   string = "";      // the PC's address; the kernel updates these
 var NET_WIRED:     bool   = false;   // by cable, not Wi-Fi
 var WIFI_PRESENT:  bool   = false;   // it has a Wi-Fi card
+var WIFI_SIGNAL:   int    = 0;       // 1 (weak) to 4 (strong); 0: on no Wi-Fi
 var FOCUSED_WINDOW: int   = 0;       // the active window's id
 var POWER_ASK:     string = "";      // what the question asks: "shutdown",
                                      // "restart", "sign_out"; "" for hidden
@@ -449,7 +450,21 @@ var KeyboardButton: element.button = {
 var NetworkButton: element.button = {
     ...TrayButton,
     icon:     if(not NETWORK_UP, ICONS[offline], if(NET_WIRED, ICONS[cable], ICONS[wifi])),
+    // On Wi-Fi it's the dim part; WifiSignal over it is the lit one.
+    icon_color: if(NETWORK_UP and not NET_WIRED,
+                   if(THEME[high_contrast] == true, TRANSPARENT, THEME[border]), THEME[foreground]),
     on_click: { open_tray("network_settings"); },
+};
+
+// How strong the Wi-Fi is: as much of its icon as WIFI_SIGNAL says.
+var WifiSignal: element.icon = {
+    position:  (0, 0),
+    anchor:    ("center", "center"),
+    size:      (18, 18),
+    icon_size: 18,
+    visible:   NETWORK_UP and not NET_WIRED,
+    color:     THEME[foreground],
+    icon:      wifi_icon(WIFI_SIGNAL),
 };
 
 // -- Tray: battery ---------------------------------------------
@@ -935,6 +950,20 @@ function app_color(app) {
     return APP_ICONS[program][color];
 }
 
+function wifi_icon(signal) {
+    if (signal == 1) { return ICONS[wifi_1]; }
+    if (signal == 2) { return ICONS[wifi_2]; }
+    if (signal == 3) { return ICONS[wifi_3]; }
+    return ICONS[wifi];
+}
+
+function wifi_words(signal) {
+    if (signal == 1) { return "weak signal"; }
+    if (signal == 2) { return "fair signal"; }
+    if (signal == 3) { return "good signal"; }
+    return "strong signal";
+}
+
 function battery_icon(level, charging) {
     if (charging) { return ICONS[battery_charging]; }
     if (level <= 10) { return ICONS[battery_0]; }
@@ -956,7 +985,8 @@ function tip_text(tip) {
         if (not NETWORK_UP) {
             return if(WIFI_PRESENT, "Not connected. Click to join Wi-Fi", "Not connected. Is the network cable in?");
         }
-        return "Connected by {if(NET_WIRED, \"cable\", \"Wi-Fi\")}: {NET_ADDRESS}";
+        if (NET_WIRED) { return "Connected by cable: {NET_ADDRESS}"; }
+        return "Connected by Wi-Fi, {wifi_words(WIFI_SIGNAL)}: {NET_ADDRESS}";
     }
     if (tip == "battery") {
         return "Battery: {BATTERY_LEVEL}%{if(BATTERY_CHARGING, \", charging\", \"\")}";
@@ -1220,7 +1250,8 @@ on_event start {
     add element.button(KeyboardButton, parent: taskbar_right_ref, tip: "keyboard");
     add element.button(CpuButton,      parent: taskbar_right_ref, tip: "cpu");
     add element.button(ModeButton,     parent: taskbar_right_ref, tip: "mode");
-    add element.button(NetworkButton,  parent: taskbar_right_ref, tip: "network");
+    var network_ref: element_ref = add element.button(NetworkButton, parent: taskbar_right_ref, tip: "network");
+    add element.icon(WifiSignal, parent: network_ref);
     add element.button(VolumeButton,   parent: taskbar_right_ref, tip: "volume");
     add element.button(BatteryButton,  parent: taskbar_right_ref, tip: "battery");
     add element.divider(TrayDivider,   parent: taskbar_right_ref);

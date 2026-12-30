@@ -8,6 +8,7 @@ use core::ptr::null_mut;
 
 use crate::com::*;
 use crate::dllrt::Lock;
+use crate::props::{self, Prop, Value};
 use crate::{ansi, places, wstr, WideCharToMultiByte};
 
 pub const CLSID: Guid = Guid(0x00021401, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
@@ -15,6 +16,8 @@ const IID_LINK_A: Guid = Guid(0x000214EE, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
 const IID_LINK_W: Guid = Guid(0x000214F9, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
 const IID_PERSIST: Guid = Guid(0x0000010C, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
 const IID_PERSIST_FILE: Guid = Guid(0x0000010B, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+
+const IID_PROPERTY_STORE: Guid = Guid(0x886D8EEB, 0x8CF2, 0x4446, [0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99]);
 
 const S_FALSE: HResult = 1;
 const E_OUTOFMEMORY: HResult = 0x8007_000Eu32 as i32;
@@ -41,6 +44,7 @@ pub struct Shortcut {
     pub icon_index: i32,
     pub show: u32,
     pub key: u16,
+    pub props: Vec<Prop>,
 }
 
 // -----| .lnk files |-----
@@ -96,6 +100,7 @@ impl Shortcut {
             b.extend_from_slice(&(t.len() as u16).to_le_bytes());
             b.extend(text(&t[..t.len() as u16 as usize]));
         }
+        b.extend(props::to_block(&self.props));
         b.extend_from_slice(&[0; 4]); // No more blocks.
         b
     }
@@ -144,6 +149,7 @@ impl Shortcut {
             }
         }
         [s.description, _, s.folder, s.arguments, s.icon] = texts;
+        s.props = props::from_blocks(b.get(at..)?);
         while s.target.is_empty() && flags & HAS_ENVIRONMENT != 0 {
             let size = u32_at(at).filter(|&n| n >= 4)? as usize;
             if u32_at(at + 4)? == ENVIRONMENT_BLOCK {
@@ -201,6 +207,7 @@ struct State {
 pub struct Link {
     ansi: Side,
     file: Side,
+    store: Side,
     state: Lock<State>,
 }
 type This = *mut Obj<Link>;
@@ -268,6 +275,7 @@ static NARROW: Vtbl<21> = side_vtbl!(
     of_side!(set_path, t, s: *const u8),
 );
 static FILE: Vtbl<9> = side_vtbl!(class_id, is_dirty, load, save, save_completed, current_file);
+static STORE: Vtbl<8> = side_vtbl!(count, key_at, get_value, set_value, commit);
 
 unsafe extern "system" fn query_link(this: *mut Head, iid: *const Guid, out: *mut *mut Head) -> HResult {
     if out.is_null() || iid.is_null() {
@@ -283,6 +291,7 @@ unsafe extern "system" fn query_link(this: *mut Head, iid: *const Guid, out: *mu
             }
             IID_LINK_A => b.ansi.give(out),
             IID_PERSIST | IID_PERSIST_FILE => b.file.give(out),
+            IID_PROPERTY_STORE => b.store.give(out),
             _ => {
                 *out = null_mut();
                 E_NOINTERFACE
@@ -294,10 +303,11 @@ unsafe extern "system" fn query_link(this: *mut Head, iid: *const Guid, out: *mu
 /// A new one, with one reference.
 pub fn make() -> *mut Head {
     let state = State { link: Shortcut::default(), changed: false, file: Vec::new() };
-    let made = new(&LINK, Link { ansi: Side::new(&NARROW), file: Side::new(&FILE), state: Lock::new(state) });
+    let made = new(&LINK, Link { ansi: Side::new(&NARROW), file: Side::new(&FILE), store: Side::new(&STORE), state: Lock::new(state) });
     unsafe {
         (*made).body.ansi.of(made as *mut Head);
         (*made).body.file.of(made as *mut Head);
+        (*made).body.store.of(made as *mut Head);
     }
     made as *mut Head
 }
@@ -512,4 +522,110 @@ unsafe extern "system" fn current_file(this: *mut Side, out: *mut *mut u16) -> H
     let file = unsafe { state(this) }.lock().file.clone();
     let hr = unsafe { crate::item::text_out(if file.is_empty() { &[b'*' as u16, b'.' as u16, b'l' as u16, b'n' as u16, b'k' as u16] } else { &file }, out) };
     if hr == S_OK && file.is_empty() { S_FALSE } else { hr }
+}
+
+// -----| IPropertyStore |-----
+
+/// PROPERTYKEY.
+#[repr(C)]
+struct Key {
+    set: [u8; 16],
+    id: u32,
+}
+/// PROPVARIANT: its kind, then a number or where the value is. (24 bytes: some
+/// kinds have two words.)
+#[repr(C)]
+struct Variant {
+    vt: u16,
+    reserved: [u16; 3],
+    value: [u8; 8],
+    more: u64,
+}
+const VT_BSTR: u16 = 8;
+
+unsafe extern "system" fn count(this: *mut Side, out: *mut u32) -> HResult {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe { *out = state(this).lock().link.props.len() as u32 };
+    S_OK
+}
+unsafe extern "system" fn key_at(this: *mut Side, i: u32, out: *mut Key) -> HResult {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let s = unsafe { state(this) }.lock();
+    let Some(p) = s.link.props.get(i as usize) else { return E_INVALIDARG };
+    unsafe { out.write_unaligned(Key { set: p.set, id: p.id }) };
+    S_OK
+}
+/// A property that isn't there is VT_EMPTY.
+unsafe extern "system" fn get_value(this: *mut Side, key: *const Key, out: *mut Variant) -> HResult {
+    if key.is_null() || out.is_null() {
+        return E_POINTER;
+    }
+    let key = unsafe { key.read_unaligned() };
+    let mut v = Variant { vt: 0, reserved: [0; 3], value: [0; 8], more: 0 };
+    let found = unsafe { state(this) }.lock().link.props.iter().find(|p| p.set == key.set && p.id == key.id).map(|p| p.value.clone());
+    // The caller's to free.
+    let copy = |b: &[u8]| unsafe {
+        let p = crate::CoTaskMemAlloc(b.len());
+        if !p.is_null() {
+            core::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len());
+        }
+        p as u64
+    };
+    let at = match found {
+        None => None,
+        Some(Value::Plain(vt, b)) => {
+            (v.vt, v.value) = (vt, b);
+            None
+        }
+        Some(Value::Text(t)) => {
+            v.vt = props::VT_LPWSTR;
+            Some(copy(&text(&crate::item::z(&t))))
+        }
+        Some(Value::Guid(g)) => {
+            v.vt = props::VT_CLSID;
+            Some(copy(&g))
+        }
+    };
+    if let Some(p) = at {
+        if p == 0 {
+            v.vt = 0;
+        }
+        v.value = p.to_le_bytes();
+    }
+    unsafe { out.write_unaligned(v) };
+    if at == Some(0) { E_OUTOFMEMORY } else { S_OK }
+}
+/// VT_EMPTY takes the property away.
+unsafe extern "system" fn set_value(this: *mut Side, key: *const Key, v: *const Variant) -> HResult {
+    if key.is_null() || v.is_null() {
+        return E_POINTER;
+    }
+    let (key, vt, raw) = unsafe { (key.read_unaligned(), (*v).vt, (*v).value) };
+    let at = u64::from_le_bytes(raw);
+    let value = match vt {
+        0 => None,
+        VT_BSTR | props::VT_LPWSTR => Some(Value::Text(if at == 0 { Vec::new() } else { unsafe { wstr(at as *const u16) } })),
+        props::VT_CLSID if at != 0 => Some(Value::Guid(unsafe { (at as *const [u8; 16]).read_unaligned() })),
+        _ => {
+            let Some(n) = props::plain_size(vt) else { return E_INVALIDARG };
+            let mut b = [0; 8];
+            b[..n].copy_from_slice(&raw[..n]);
+            Some(Value::Plain(vt, b))
+        }
+    };
+    let mut s = unsafe { state(this) }.lock();
+    match value {
+        Some(value) => props::put(&mut s.link.props, Prop { set: key.set, id: key.id, value }),
+        None => s.link.props.retain(|p| p.set != key.set || p.id != key.id),
+    }
+    s.changed = true;
+    S_OK
+}
+/// They're written with the rest, by IPersistFile::Save.
+unsafe extern "system" fn commit(_this: *mut Side) -> HResult {
+    S_OK
 }

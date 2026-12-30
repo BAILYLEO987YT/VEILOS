@@ -658,6 +658,7 @@ ole32 CoInitializeSecurity =9:0
 ole32 CoTaskMemAlloc 1
 ole32 CoTaskMemFree 1
 ole32 CoTaskMemRealloc 2
+ole32 PropVariantClear =PV
 ole32 CoUninitialize
 ole32 CreateILockBytesOnHGlobal =3:80004001
 ole32 IIDFromString 2

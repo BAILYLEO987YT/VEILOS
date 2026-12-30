@@ -1,7 +1,7 @@
 //! The network flyout (gui/flyout.rs) on a PC with a Wi-Fi card: how the PC
 //! is connected, the Wi-Fi networks around, and, once one is picked, its
-//! password and whether to join it by itself from now on. The work is
-//! drivers/net/wifi.rs's.
+//! password, whether to join it by itself from now on, and its band if it has
+//! two. The work is drivers/net/wifi.rs's.
 //!
 //! In the list: a press, or Up, Down and Enter, picks a network, and the
 //! wheel scrolls. With a network picked the panel has the keyboard: what is
@@ -15,7 +15,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use spin::Mutex;
 
-use crate::drivers::net::wifi::{self, Busy, Network, Security, View};
+use crate::drivers::net::wifi::{self, Band, Busy, Network, Security, View};
 use crate::gfx::graphics::Color;
 use crate::gui::gui_toolkit::{ColorPalette, Rect, Renderer};
 
@@ -57,6 +57,7 @@ enum Control {
     Password,
     Show,
     Keep,
+    Band(Band),
     Connect,
     Disconnect,
     Forget,
@@ -138,6 +139,13 @@ fn controls(b: Rect, k: &Picked, v: &View) -> Vec<(Rect, Control)> {
         out.push((Rect::new(x, y, w as u32, 24), Control::Keep));
         y += 34;
     }
+    // Also when only one is heard now but the other was chosen before.
+    if !other && !guest() && (k.net.both_bands || wifi::band_of(&k.net.ssid) != Band::Any) {
+        for (i, band) in [Band::Any, Band::High, Band::Low].into_iter().enumerate() {
+            out.push((Rect::new(x + i as i32 * (w + 8) / 3, y + 20, (w as u32 - 16) / 3, BTN_H), Control::Band(band)));
+        }
+        y += 58;
+    }
     y += 6;
     let mut at = x;
     if on {
@@ -180,6 +188,8 @@ fn act(p: &mut Panel, c: Control, v: &View) {
         Control::Password => {}
         Control::Show => k.show = !k.show,
         Control::Keep => k.keep = !k.keep,
+        Control::Band(band) if v.busy == Busy::No && wifi::band_of(&k.net.ssid) != band => wifi::choose_band(&k.net.ssid, band),
+        Control::Band(_) => {}
         Control::Connect if may_connect(k, v) => {
             let asked = asks(k, v);
             k.sent = true;
@@ -329,15 +339,13 @@ fn button(r: &Renderer, b: Rect, label: &str, fill: Color, text: Color, border: 
 }
 
 fn bars(r: &Renderer, x: i32, bottom: i32, signal: i8, p: &ColorPalette) {
-    let n = match signal {
-        -55..=i8::MAX => 4,
-        -67..=-56 => 3,
-        -78..=-68 => 2,
-        _ => 1,
-    };
+    let n = crate::drivers::net::signal::bars(signal) as i32;
     for i in 0..4 {
         let h = 4 + 4 * i;
-        r.fill_rect(Rect::new(x + i * 5, bottom - h, 3, h as u32), if i < n { p.text_primary } else { p.border });
+        // In high contrast the border is as bright as the text: only the lit ones.
+        if i < n || p.border != p.text_primary {
+            r.fill_rect(Rect::new(x + i * 5, bottom - h, 3, h as u32), if i < n { p.text_primary } else { p.border });
+        }
     }
 }
 
@@ -379,7 +387,10 @@ pub fn paint(r: &Renderer, b: Rect, p: ColorPalette) {
         (Busy::Leaving, _) => (String::from("Disconnecting..."), p.text_secondary),
         (Busy::No, Some(q)) => (q.text.clone(), p.danger),
         (Busy::No, None) => match &v.on {
-            Some(s) => (format!("Connected to {}", wifi::name(s)), p.success),
+            Some(s) => (match v.on_band {
+                Some(band) => format!("Connected to {} on {}", wifi::name(s), band.name()),
+                None => format!("Connected to {}", wifi::name(s)),
+            }, p.success),
             None if v.looked && v.networks.is_empty() => (String::from("No networks found"), p.text_secondary),
             None if panel.picked.is_some() => (String::new(), p.text_secondary),
             None => (String::from("Pick a network to join it"), p.text_secondary),
@@ -457,6 +468,13 @@ fn paint_picked(r: &Renderer, b: Rect, k: &Picked, v: &View, p: &ColorPalette) {
                 }
                 r.draw_text("Connect to it when VEILOS starts", c.x + 26, c.y + 8, p.text_primary);
             }
+            Control::Band(band) => {
+                if *band == Band::Any {
+                    r.draw_text("Band", c.x, c.y - 14, p.text_secondary);
+                }
+                let chosen = wifi::band_of(&k.net.ssid) == *band;
+                button(r, *c, band.name(), if chosen { p.accent } else { p.surface }, p.text_primary, p.border);
+            }
             Control::Connect => {
                 let ready = may_connect(k, v);
                 button(r, *c, "Connect", if ready { p.accent } else { p.surface }, if ready { p.text_primary } else { p.text_disabled }, p.border);
@@ -469,6 +487,7 @@ fn paint_picked(r: &Renderer, b: Rect, k: &Picked, v: &View, p: &ColorPalette) {
     // What to know about it, under the buttons.
     let mut y = list.last().map_or(b.y + LIST_Y + 40, |(c, _)| c.y + c.h as i32 + 16);
     let notes: [&str; 2] = match k.net.security {
+        _ if is_on(&k.net, v) && wifi::band_of(&k.net.ssid) != Band::Any => ["If this band is out of reach, VEILOS uses the", "other one."],
         _ if is_on(&k.net, v) => ["", ""],
         Security::Other("WPA3") => ["It only takes WPA3, which VEILOS can't do yet.", "Set the router to WPA2/WPA3 to join it."],
         Security::Other(_) => ["VEILOS can't join this kind of network yet, only", "open ones and those with a WPA2 password."],

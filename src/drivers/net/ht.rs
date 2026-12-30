@@ -131,6 +131,38 @@ pub fn plan(ap: &Elements, channel: u8, ours: &Ours) -> Option<Plan> {
     Some(p)
 }
 
+/// How fast a network heard on `channel` at `signal` dBm is likely to be, in
+/// kb/s on the air: to choose among access points, not to promise anything.
+/// Twice the width takes in twice the noise, so it needs 3 dB more for the
+/// same modulation, but carries twice as much. A card with one antenna gets
+/// half, the same for all of them.
+pub fn speed(ap: &Elements, channel: u8, signal: i8) -> u32 {
+    /// What a 20 MHz channel hears of nothing at all, with the card's own noise.
+    const NOISE: i32 = -92;
+    /// Signal over noise that each modulation needs, in dB, and its bits for
+    /// each subcarrier, in twelfths.
+    const STEPS: [(i32, u32); 10] = [(2, 6), (5, 12), (9, 18), (11, 24), (15, 36), (18, 48), (20, 54), (25, 60), (29, 72), (31, 80)];
+    // Whatever either of our cards could do.
+    let any = Ours { ht_cap: HT_WIDTH_40, ampdu: (3, 5), streams: 2, vht_cap: Some(0) };
+    // Subcarriers, what the width costs, the last step there is, streams.
+    let (carriers, cost, last, streams) = match plan(ap, channel, &any) {
+        None => (48, 0, 6, 1),
+        Some(p) => {
+            let (carriers, cost) = match p.width {
+                80 => (234, 6),
+                40 => (108, 3),
+                _ => (52, 0),
+            };
+            let two = ap.ht_cap.is_some_and(|c| c[4] != 0);
+            (carriers, cost, if !p.vht { 7 } else if p.width == 20 { 8 } else { 9 }, 1 + two as u32)
+        }
+    };
+    let over = signal as i32 - NOISE - cost;
+    let step = STEPS[..=last].iter().rev().find(|s| over >= s.0).map_or(0, |s| s.1);
+    // 250,000 symbols a second.
+    carriers * step * streams * 250 / 12
+}
+
 /// The rates of `streams` streams, all of them, in 802.11ac's form.
 fn vht_map(streams: u8) -> u16 {
     (0..8).fold(0, |m, i| m | (if i < streams { 2 } else { NO_STREAM }) << (2 * i))

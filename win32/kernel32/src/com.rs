@@ -151,6 +151,26 @@ pub extern "system" fn OleUninitialize() {
     CoUninitialize();
 }
 
+/// Keep the multithreaded apartment there with no thread in it. Rust's
+/// `windows` crate does before its first WinRT call.
+#[no_mangle]
+pub unsafe extern "system" fn CoIncrementMTAUsage(cookie: *mut usize) -> HResult {
+    if cookie.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { *cookie = IN_MTA.fetch_add(1, Ordering::Relaxed) as usize + 1 };
+    S_OK
+}
+
+#[no_mangle]
+pub extern "system" fn CoDecrementMTAUsage(cookie: usize) -> HResult {
+    if cookie == 0 {
+        return E_INVALIDARG;
+    }
+    IN_MTA.fetch_sub(1, Ordering::Relaxed);
+    S_OK
+}
+
 /// APTTYPE_STA (0), MTA (1) or MAINSTA (3); a thread with none is in the
 /// multithreaded one if there is one (qualifier 1).
 #[no_mangle]
@@ -516,9 +536,12 @@ pub unsafe extern "system" fn PropVariantClear(pv: *mut u8) -> HResult {
         return E_INVALIDARG;
     }
     let vt = unsafe { *(pv as *const u16) };
-    if vt == 31 || vt == 30 {
-        // VT_LPWSTR, VT_LPSTR
+    if vt == 31 || vt == 30 || vt == 72 {
+        // VT_LPWSTR, VT_LPSTR, VT_CLSID
         CoTaskMemFree(unsafe { *(pv.add(8) as *const *mut u8) });
+    } else if vt == 8 {
+        // VT_BSTR
+        unsafe { crate::toolchain::SysFreeString(*(pv.add(8) as *const *mut u16)) };
     } else if vt == 65 {
         // VT_BLOB: its size, then where it is.
         CoTaskMemFree(unsafe { *(pv.add(16) as *const *mut u8) });
