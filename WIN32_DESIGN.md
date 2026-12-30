@@ -140,7 +140,7 @@ What the usual kinds of installers need (2026-12-29). `tools/rig/installers` has
 |---|---|
 | NSIS, 64-bit and 32-bit | Installs, the program runs, its uninstaller removes everything |
 | MSI | The same, and a newer version replaces an older one, and a package that fails is undone. Node.js 24's own package installs, runs and uninstalls |
-| Inno Setup, 64-bit and 32-bit | The same (6.x; both start with a 32-bit program). Checked by hand: its test installers aren't in the repository. The check marks in its lists aren't drawn yet |
+| Inno Setup, 64-bit and 32-bit | The same (6.x; both start with a 32-bit program). Checked by hand: its test installers aren't in the repository. VS Code's (1.151.1) is one. VS Code opens, edits and saves, and its terminal opens ("The command prompt", below) |
 
 - **Administrators.** An installer's manifest (`requireAdministrator`), or "runas", gives a program an administrator's token if its user is one (`token.rs`, `raise`). Nobody is asked for a password: anyone else gets `ERROR_ELEVATION_REQUIRED`, and is told to sign in as an administrator.
 - **At the next start.** `MoveFileEx` with `MOVEFILE_DELAY_UNTIL_REBOOT` notes the file in `/etc/restart.lst`, sealed, with who asked (`nt/restart.rs`). It's deleted or moved at the next start if that user still may. The registry's `PendingFileRenameOperations` only shows the list: any program can write there, so it isn't acted on.
@@ -168,6 +168,16 @@ A 32-bit EXE runs through `wow64.exe` (`win32/wow64`), a 64-bit host the kernel 
 - Not there: most of COM, Direct3D and OpenGL, .NET, and 32-bit DLLs in an MSI package's actions. Games and larger 32-bit programs haven't been tried.
 
 `win32/tests/w84` (`x86a.exe`) checks this.
+
+## The command prompt
+
+`cmd.exe` in `/SYSTEM` is VEILOS's own (`win32/cmd`, 2026-12-30), written from what Microsoft documents. It runs batch files, `system()` and Node's `exec`, and is `%ComSpec%` unless the owner has put Windows' at `/cmd.exe`.
+
+- **What a line says** is in `lang.rs`, which calls nothing, and is tested and fuzzed on Linux (`tools/hosttests`, target `cmd`); `main.rs` runs it, `commands.rs` has the commands. `python3 tools/test_rig.py cmd1` runs a batch file that checks about 40 things.
+- **Where programs look for it.** `C:\System32\...` and, to 32-bit programs, `C:\Sysnative\...` are `/SYSTEM/...` (`vfs_path`), unless there is a folder of that name.
+- **PowerShell isn't there.** VS Code opens its terminal with it when nothing else is chosen, without looking whether it's there, so the same program is at `/SYSTEM/WindowsPowerShell/v1.0/powershell.exe`. It says what it is, takes cmd's commands, and refuses a command or script meant for PowerShell.
+- **`conpty.dll`.** Programs bring Windows Terminal's (VS Code), which needs Windows' console driver (`\Device\ConDrv\Server`). The loader gives them the system's, whose pseudo-consoles are kernel32's.
+- Not there: `assoc`, `ftype`, `mklink`, `choice`, `xcopy`, `find`, `findstr` and other programs Windows has beside it, code pages other than UTF-8, and a list of earlier batch lines (`doskey`).
 
 ## Open questions (decided as each step starts)
 

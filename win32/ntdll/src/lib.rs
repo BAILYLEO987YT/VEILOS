@@ -364,6 +364,9 @@ pub extern "system" fn RtlNtStatusToDosError(s: NtStatus) -> u32 {
         status::INVALID_LOCK_RANGE => 307,      // ERROR_INVALID_LOCK_RANGE
         status::NOTIFY_ENUM_DIR => 1022,        // ERROR_NOTIFY_ENUM_DIR
         status::PENDING => 997,                 // ERROR_IO_PENDING
+        // A Win32 error made a status (NTSTATUS_FROM_WIN32, facility 7) is
+        // itself: libuv keeps errors so, and looks for a pipe's end in them.
+        s if matches!(s as u32 >> 16, 0xC007 | 0x8007) => s as u32 & 0xFFFF,
         _ => 317,                               // ERROR_MR_MID_NOT_FOUND
     }
 }

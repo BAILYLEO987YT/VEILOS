@@ -1,0 +1,12 @@
+[package]
+name = "cmd"
+version = "0.1.0"
+edition = "2021"
+description = "VEILOS cmd.exe: a command prompt that runs batch files"
+
+[[bin]]
+name = "cmd"
+path = "src/main.rs"
+test = false
+
+[dependencies]

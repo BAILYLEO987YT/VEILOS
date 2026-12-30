@@ -9,8 +9,8 @@
 //! 3. A program registered for it in the registry, as Windows installers do
 //!    (`HKCR\.ext` names a ProgID; its `shell\open\command` is run).
 //! 4. VEILOS's own: an .msi package in Windows Installer, text in the Text Editor, pictures in the viewer, sound
-//!    in Music, a PDF in the PDF viewer, a batch file in /cmd.exe if the
-//!    user has put one there (VEILOS has none), else in the Text Editor.
+//!    in Music, a PDF in the PDF viewer, a batch file in the command
+//!    prompt (/SYSTEM/cmd.exe, or /cmd.exe if the user has put one there).
 //! 5. A file with no extension whose start reads as text: the Text Editor.
 //! 6. Otherwise the user is asked, as Windows asks.
 //!
@@ -136,6 +136,12 @@ fn handler_label(h: &Handler) -> String {
 
 // -----| VEILOS's own |-----
 
+/// Has the owner put Windows' cmd.exe on the disk? It's used in place of
+/// VEILOS's (/SYSTEM/cmd.exe), then.
+pub fn own_cmd() -> bool {
+    is_file("/cmd.exe")
+}
+
 fn builtin(ext: &str) -> Option<Handler> {
     if VIEWER_EXTS.contains(&ext) {
         return Some(Handler::Viewer);
@@ -147,8 +153,9 @@ fn builtin(ext: &str) -> Option<Handler> {
         "PDF" => Some(Handler::Pdf),
         "ZIP" => Some(Handler::Zip),
         // As Explorer runs them: cmd /c, in a console window.
-        "BAT" | "CMD" if is_file("/cmd.exe") => {
-            Some(Handler::Program { exe: String::from("/cmd.exe"), args: String::from("/c \"%1\"") })
+        "BAT" | "CMD" if own_cmd() || is_file("/SYSTEM/cmd.exe") => {
+            let exe = if own_cmd() { "/cmd.exe" } else { "/SYSTEM/cmd.exe" };
+            Some(Handler::Program { exe: String::from(exe), args: String::from("/c \"%1\"") })
         }
         "BAT" | "CMD" | "VSH" | "SH" | "PS1" => Some(Handler::Editor),
         "MSI" if is_file(MSIEXEC) => Some(Handler::Program { exe: String::from(MSIEXEC), args: String::from("/i \"%1\"") }),
