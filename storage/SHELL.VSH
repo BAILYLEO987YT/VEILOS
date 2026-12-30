@@ -138,6 +138,8 @@ var ONLINE_NAME:   string = "";      // the program,
 var ONLINE_PATH:   string = "";      // where it is,
 var ONLINE_PLACE:  string = "";      // what it wants to reach,
 var ONLINE_MORE:   int    = 0;       // and how many questions come after
+var online_block_ref: element_ref;   // its buttons
+var online_allow_ref: element_ref;
 var POWER_ASK:     string = "";      // what the question asks: "shutdown",
                                      // "restart", "sign_out"; "" for hidden
 
@@ -1491,7 +1493,10 @@ function handle_power_cancel() {
 
 // A program wants to go online and you haven't said whether it may.
 // It comes again when `more`, how many are after it, changes.
+// online_shown() says which elements answer it: VEILOS asks by
+// itself, plainly, if they aren't on the screen.
 on_event ask_online(id, name, path, place, more) {
+    online_shown(online_block_ref, online_allow_ref);
     ONLINE_NAME  = name;
     ONLINE_PATH  = path;
     ONLINE_PLACE = place;
@@ -1709,8 +1714,8 @@ on_event start {
     add element.label(OnlinePath,   parent: online_ref);
     add element.label(OnlineMore,   parent: online_ref);
     var choice: element_ref = add element.row(QuestionButtons, parent: online_ref);
-    add element.button(OnlineBlock, parent: choice);
-    add element.button(OnlineAllow, parent: choice);
+    online_block_ref = add element.button(OnlineBlock, parent: choice);
+    online_allow_ref = add element.button(OnlineAllow, parent: choice);
 
     // Bluetooth's panel, and its question about a code.
     bt_filled = false;
