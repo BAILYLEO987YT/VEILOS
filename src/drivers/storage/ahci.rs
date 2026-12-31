@@ -76,6 +76,24 @@ Initializing AHCI controller at {}:{}:{}...", dev.bus, dev.device, dev.function)
 /// `resume`.
 static RUNNING: spin::Mutex<alloc::vec::Vec<(u64, usize, u64)>> = spin::Mutex::new(alloc::vec::Vec::new());
 
+/// For CPU WHY: whether each disk's link goes to rest by itself (PxCMD.ALPE:
+/// the controller lets it when no command waits), and how it is now. Reads
+/// only.
+pub fn link_rest() -> alloc::vec::Vec<alloc::string::String> {
+    const PXCMD_ALPE: u32 = 1 << 26;
+    RUNNING.lock().iter().map(|&(abar, i, _)| {
+        // SAFETY: a controller this driver started; reading these changes nothing.
+        let port = unsafe { &(*(abar as *const HbaMemory)).ports[i] };
+        let rests = port.command_and_status.read() & PXCMD_ALPE != 0;
+        let now = match port.sata_status.read() >> 8 & 0xF {
+            1 => "awake",
+            2 | 6 | 8 => "resting",
+            _ => "not known",
+        };
+        alloc::format!("SATA disk {}: its link {}, {} now", i, if rests { "may rest" } else { "isn't told to rest" }, now)
+    }).collect()
+}
+
 /// After S3: the controller forgot everything. AHCI mode and ownership back,
 /// then each port that ran: link up, its command list and FIS area (the same
 /// memory) back, started. Disks keep their block-layer devices.

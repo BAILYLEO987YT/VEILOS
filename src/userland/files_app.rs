@@ -307,7 +307,7 @@ impl Program for App {
 
     fn event(&mut self, win: &Win, ev: Event) {
         match ev {
-            Event::Emit(name, value) => {
+            Event::Emit(name, value, _) => {
                 win.keys_after_click();
                 self.emit(win, &name, &value);
             }

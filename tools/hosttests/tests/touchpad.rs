@@ -389,6 +389,56 @@ fn one_finger_in_a_report() {
 }
 
 #[test]
+fn a_press_with_a_second_finger() {
+    // A finger in a report: only the first of a frame has the button, the
+    // others say 0. One finger points; the thumb comes, presses, and lets go.
+    let (chip, mut d) = open(1);
+    let mut h = Hand::new();
+    let frames = [(1u8, false), (2, false), (2, true), (2, true), (2, false), (1, false)];
+    for (n, (count, button)) in frames.into_iter().enumerate() {
+        for (id, x, y) in [(0, 1500 + n as u16, 800), (1, 900, 1900)].into_iter().take(count as usize) {
+            let first = id == 0;
+            chip.0.borrow_mut().pad.touch(&[(true, id, x, y)], if first { count } else { 0 }, first && button);
+        }
+        h.now += 10;
+        for s in d.look(h.now).0 {
+            let Said::Fingers(f) = s else { panic!("a mouse's report") };
+            let s = h.g.frame(&f);
+            h.note(s);
+        }
+    }
+    assert_eq!(h.clicks, "Ll");
+}
+
+#[test]
+fn reports_that_come_faster_than_looks() {
+    let look = |d: &mut Device<Master<Regs>>, now: u64| {
+        let (said, end) = d.look(now);
+        end.unwrap();
+        said.into_iter().map(|s| match s { Said::Fingers(f) => f, Said::Mouse(_) => panic!("a mouse's report") }).collect::<Vec<_>>()
+    };
+    // As the Inspiron 3583's: a finger in a report. Three frames of two
+    // fingers since the last look: all are read, in their order and time.
+    let (chip, mut d) = open(1);
+    look(&mut d, 1000);
+    for n in 0..3u16 {
+        chip.0.borrow_mut().pad.touch(&[(true, 0, 100 * n, 0)], 2, n > 0);
+        chip.0.borrow_mut().pad.touch(&[(true, 1, 1500, 1900)], 0, n > 0);
+    }
+    let f = look(&mut d, 1030);
+    assert_eq!(f.iter().map(|f| (f.now, f.contacts.iter().flatten().count(), f.button)).collect::<Vec<_>>(), [(1010, 2, false), (1020, 2, true), (1030, 2, true)]);
+    assert!(look(&mut d, 1040).is_empty());
+    // The second half alone, its first missed: not a frame without fingers.
+    chip.0.borrow_mut().pad.touch(&[(true, 1, 1500, 1800)], 0, true);
+    assert!(look(&mut d, 1050).is_empty());
+    // No finger at all is one.
+    chip.0.borrow_mut().pad.touch(&[], 0, false);
+    let f = look(&mut d, 1060);
+    assert_eq!((f.len(), f[0].contacts, f[0].button), (1, [None; 5], false));
+    assert_eq!(chip.0.borrow().pad.odd, [""; 0]);
+}
+
+#[test]
 fn after_a_sleep_and_errors() {
     let (chip, mut d) = open(5);
     {
@@ -602,6 +652,61 @@ fn the_pads_button() {
         h.wait(400);
         assert_eq!(h.clicks, is, "{places:?}");
     }
+}
+
+#[test]
+fn a_thumb_presses_and_a_finger_drags() {
+    // One finger points, the thumb presses below it: left, and the pointer
+    // goes as far as with one finger, wherever the pressing one rests.
+    let go = |thumb: Option<(i32, i32)>| {
+        let mut h = Hand::new();
+        let places = |n: i32| [Some((400 + 5 * n, 300)), thumb].into_iter().flatten().collect::<Vec<_>>();
+        h.at(&places(0)[..1], false);
+        h.at(&places(0), true);
+        for n in 1..=40 {
+            h.at(&places(n), true);
+        }
+        h.at(&places(40), false);
+        assert_eq!((h.clicks.as_str(), h.scroll), ("Ll", 0), "{thumb:?}");
+        // Let go of, with the thumb still resting there: no scrolling.
+        let moved = h.moved;
+        for n in 41..=60 {
+            h.at(&places(n), false);
+        }
+        assert!(h.scroll == 0 && h.moved.0 > moved.0, "{thumb:?}");
+        moved
+    };
+    let alone = go(None);
+    assert!(alone.0 > 100 && alone.1 == 0);
+    for thumb in [(300, 640), (100, 600), (450, 690)] {
+        assert_eq!(go(Some(thumb)), alone, "{thumb:?}");
+    }
+    // In the right corner it's the right button, as with one finger.
+    let mut h = Hand::new();
+    h.at(&[(500, 200), (800, 650)], true);
+    h.at(&[], false);
+    assert_eq!(h.clicks, "Rr");
+}
+
+#[test]
+fn fingers_change_during_a_drag() {
+    // The finger that drags is lifted and put back further left, while the
+    // other holds the button: still held, and on from there.
+    let mut h = Hand::new();
+    h.at(&[(300, 650)], false);
+    h.at(&[(300, 650)], true);
+    for _ in 0..2 {
+        for n in 0..=20 {
+            h.at(&[(300, 650), (500 + 10 * n, 300)], true);
+        }
+        h.at(&[(300, 650)], true);
+    }
+    assert_eq!(h.clicks, "L");
+    assert!(h.moved.0 > 300 && h.moved.1 == 0, "{:?}", h.moved);
+    h.at(&[(300, 650)], false);
+    h.at(&[], false);
+    h.wait(400);
+    assert_eq!(h.clicks, "Ll");
 }
 
 #[test]

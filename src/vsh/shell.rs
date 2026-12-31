@@ -453,12 +453,13 @@ pub fn drain_session_events() {
 }
 
 /// Running what an element does when it's clicked.
-static IN_HANDLER: AtomicBool = AtomicBool::new(false);
+static IN_CLICK: AtomicBool = AtomicBool::new(false);
 
 /// May a script answer for the user what they alone may (whether a program
-/// goes online)? Only when they've clicked something, not as it loads.
+/// goes online, whether a pairing code is the same)? Only when they've clicked
+/// something, not as it loads, on an event or as the pointer passes over.
 pub fn user_clicked() -> bool {
-    IN_HANDLER.load(Ordering::Acquire)
+    IN_CLICK.load(Ordering::Acquire)
 }
 
 /// The question about going online the shell was last given (online::VIEWS).
@@ -1280,13 +1281,13 @@ pub fn pump(ms: u64) -> bool {
     {
         let mut eng = crate::vsh::vscript::GLOBAL_ENGINE.lock();
         // 1. Element handlers queued by the pointer hook.
-        IN_HANDLER.store(true, Ordering::Release);
-        for (h, me) in handlers {
+        for (h, me, clicked) in handlers {
+            IN_CLICK.store(clicked, Ordering::Release);
             if let Err(e) = eng.run_handler(&h, alloc::vec![me]) {
                 errs.push(format!("handler: {}", e));
             }
         }
-        IN_HANDLER.store(false, Ordering::Release);
+        IN_CLICK.store(false, Ordering::Release);
         // A program that wants to go online (net::online): the shell asks.
         errs.extend(show_online(&mut eng));
         errs.extend(show_bluetooth(&mut eng, ms));

@@ -61,7 +61,7 @@ class Pc(base.Pc):
         self.key("ret")
         time.sleep(1)
 
-    def mouse(self, x, y):
+    def mouse(self, x, y, click=True):
         """Into the top left corner, then to (x, y), and a click."""
         def move(dx, dy):
             self.tell("input-send-event", events=[{"type": "rel", "data": {"axis": a, "value": v}} for a, v in (("x", dx), ("y", dy))])
@@ -73,7 +73,7 @@ class Pc(base.Pc):
             move(sx, sy)
             x, y = x - sx, y - sy
         time.sleep(0.4)
-        for down in (True, False):
+        for down in (True, False) if click else ():
             self.tell("input-send-event", events=[{"type": "btn", "data": {"button": "left", "down": down}}])
             time.sleep(0.15)
         time.sleep(0.6)
