@@ -52,6 +52,14 @@ jobs:
       - name: Build VEILOS.zip
         run: bash tools/package_release.sh
 
+      # After VEILOS.zip: that one starts dist/ afresh.
+      - name: Build the SDK's downloads
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-mingw-w64-x86-64
+          rustup target add x86_64-unknown-linux-musl x86_64-pc-windows-gnu
+          bash tools/package_sdk.sh
+
       - name: Install QEMU
         run: |
           sudo apt-get update -q
@@ -86,6 +94,7 @@ jobs:
           name: release
           path: |
             dist/VEILOS.zip
+            dist/VEILOS-SDK-*.zip
             dist/update/
           retention-days: 1
           compression-level: 0
@@ -138,12 +147,14 @@ jobs:
             echo "Built from [\`$short\`](https://github.com/${{ github.repository }}/commit/$GITHUB_SHA): $(git log -1 --format=%s)"
             echo
             echo "**To try it:** download **VEILOS.zip** below, unzip it, install [QEMU](https://www.qemu.org/download/), then run \`run-windows.bat\` (Windows) or \`sh run.sh\` (macOS / Linux). Log in as \`admin\` / \`veilos\`. README.txt in the zip has the details."
+            echo
+            echo "**To make apps and games for it:** download **VEILOS-SDK-Windows.zip** or **VEILOS-SDK-Linux.zip**, unzip it and follow [the guide](https://github.com/${{ github.repository }}/blob/main/sdk/README.md)."
           } > "$RUNNER_TEMP/notes.md"
           gh release delete latest --yes --cleanup-tag 2>/dev/null || true
           # The update's description last: VEILOS only looks for the rest after it.
           shopt -s nullglob
           update=(dist/update/*.zip dist/update/*.sig dist/update/*.txt)
-          gh release create latest dist/VEILOS.zip "${update[@]}" \
+          gh release create latest dist/VEILOS.zip dist/VEILOS-SDK-Windows.zip dist/VEILOS-SDK-Linux.zip "${update[@]}" \
             --title "VEILOS latest build ($short)" \
             --notes-file "$RUNNER_TEMP/notes.md" \
             --target "$GITHUB_SHA" \

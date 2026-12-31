@@ -7,14 +7,14 @@
 //! - A native app is `#![no_std]` with `alloc`: `String`, `Vec`, `format!`
 //!   and `Box` work; `std` doesn't. The `veil` crate is the rest.
 //!
-//! `build.sh` builds it, packs it with `veil.toml` and makes the package.
+//! `veilpack build` builds it and makes the package.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
 use alloc::format;
-use veil::fs::{self, open, File};
+use veil::fs;
 use veil::ui::{Event, EventValue, Value, Window};
 
 veil::main!(main);
@@ -24,20 +24,11 @@ const COUNT_FILE: &str = "count.txt";
 
 /// The saved count; `Ok(None)` the first time, before there is a file.
 fn load_count() -> veil::Result<Option<i64>> {
-    let file = match File::open(COUNT_FILE, open::READ) {
-        Ok(f) => f,
-        Err(e) if fs::is_not_found(&e) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let bytes = file.read_all()?;
-    let text = core::str::from_utf8(&bytes).unwrap_or("").trim();
-    Ok(Some(text.parse().unwrap_or(0)))
-}
-
-fn save_count(count: i64) -> veil::Result<()> {
-    let file = File::open(COUNT_FILE, open::WRITE | open::CREATE | open::TRUNCATE)?;
-    file.write_at(0, format!("{}", count).as_bytes())?;
-    Ok(())
+    match fs::read_to_string(COUNT_FILE) {
+        Ok(text) => Ok(Some(text.trim().parse().unwrap_or(0))),
+        Err(e) if fs::is_not_found(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn status(win: &Window, text: &str) {
@@ -86,7 +77,7 @@ fn main() -> i32 {
                     _ => continue, // an event this program doesn't know
                 }
                 let _ = win.set("count", Value::Int(count));
-                match save_count(count) {
+                match fs::write(COUNT_FILE, format!("{}", count)) {
                     Ok(()) => status(&win, "Saved."),
                     Err(e) => status(&win, &format!("Not saved: {}", e)),
                 }

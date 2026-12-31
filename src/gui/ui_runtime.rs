@@ -379,12 +379,14 @@ pub struct Flow {
     pub padding: [i32; 4],
 }
 
-fn parse_flow(v: &VValue) -> Result<Flow, String> {
+/// `horizontal`: the way it goes without an `axis`, from the element's kind (a
+/// column that only gives a gap stays a column).
+fn parse_flow(v: &VValue, horizontal: bool) -> Result<Flow, String> {
     let m = match v {
         VValue::Object(m) => m,
         other => return Err(format!("flow must be an object, got {}", other.type_name())),
     };
-    let mut f = Flow { horizontal: true, justify: Justify::Start, align: Align::Start, gap: 0, padding: [0; 4] };
+    let mut f = Flow { horizontal, justify: Justify::Start, align: Align::Start, gap: 0, padding: [0; 4] };
     for (k, x) in m {
         match k.as_str() {
             "axis" => {
@@ -740,7 +742,7 @@ impl Snap {
                     _ => return Err(String::from("shadow must be (x, y, blur, colour) or (x, y, blur, spread, colour)")),
                 }
             }
-            "flow" => self.flow = Some(parse_flow(v)?),
+            "flow" => self.flow = Some(parse_flow(v, self.flow.as_ref().map_or(true, |f| f.horizontal))?),
             "rotation" => self.rotation = val_px(v, -36000, 36000)?,
             "text_align" | "align" => {
                 self.text_align = Some(match val_str(v)?.as_str() {

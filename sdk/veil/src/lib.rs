@@ -10,8 +10,8 @@
 //!   and its switches, [`ability`] for giving abilities up, [`ring`] for
 //!   many requests in one system call or none, [`cell`] for running part
 //!   of the app as a process with fewer abilities, [`net`] for sockets,
-//!   and [`crew`] for
-//!   running work on every CPU);
+//!   [`crew`] for running work on every CPU, and [`draw`] for shapes and
+//!   text in a canvas);
 //! - with the default `runtime` feature, a heap allocator (so `alloc`'s
 //!   `Vec`, `String` and `Box` work) and a panic handler that prints the
 //!   panic and ends the app;
@@ -38,6 +38,7 @@ extern crate alloc;
 pub use veil_abi as abi;
 use veil_abi::{status, Handle, Status};
 
+pub mod draw;
 #[cfg(feature = "runtime")]
 mod runtime;
 
@@ -231,6 +232,11 @@ pub mod sys {
         let mut ns = 0u64;
         let _ = check(unsafe { super::ffi::veil_sys_clock(&mut ns) });
         ns
+    }
+
+    /// Milliseconds since the machine started.
+    pub fn now_ms() -> u64 {
+        clock_ns() / 1_000_000
     }
 
     /// The CPUs, and which the app may pin threads to.
@@ -1305,6 +1311,33 @@ pub mod fs {
         fn drop(&mut self) {
             unsafe { super::ffi::veil_file_close(self.0) };
         }
+    }
+
+    /// The whole file at `path` (needs `files.read`).
+    pub fn read(path: &str) -> Result<alloc::vec::Vec<u8>> {
+        File::open(path, open::READ)?.read_all()
+    }
+
+    /// The whole file as text; bytes that aren't UTF-8 become U+FFFD.
+    pub fn read_to_string(path: &str) -> Result<alloc::string::String> {
+        Ok(alloc::string::String::from_utf8_lossy(&read(path)?).into_owned())
+    }
+
+    /// Makes or replaces the file at `path` (needs `files.write`).
+    pub fn write(path: &str, data: impl AsRef<[u8]>) -> Result<()> {
+        let file = File::open(path, open::WRITE | open::CREATE | open::TRUNCATE)?;
+        let mut left = data.as_ref();
+        let mut at = 0;
+        while !left.is_empty() {
+            match file.write_at(at, left)? {
+                0 => return Err(Error(veil_abi::status::IO_ERROR)),
+                n => {
+                    at += n as u64;
+                    left = &left[n..];
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Describes the file or folder at `path`.

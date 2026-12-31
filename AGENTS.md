@@ -4,6 +4,11 @@ Instructions for AI coding agents working on VEILOS. This file is loaded at the
 start of every session, so it is kept short: [README.md](README.md) has the
 full overview, layout tables and build options.
 
+**Writing an app or game *for* VEILOS, not VEILOS itself?** Stop here and read
+[sdk/README.md](sdk/README.md) and [sdk/templates/AGENTS.md](sdk/templates/AGENTS.md)
+(`{SDK}` there is the `sdk` folder). The rest of this file and the kernel's code don't
+apply to apps.
+
 VEILOS is a from-scratch x86_64 OS in Rust (`no_std`, bare-metal target
 `x86_64-unknown-none` with `build-std`) that runs Windows programs through its
 own NT syscall layer and Rust-written Windows DLLs.
