@@ -332,12 +332,13 @@ To give the app its own colours and keep the rest of the user's theme:
 set APP_THEME = { accent: #e0559a, accent_hover: #ee6fae, border_radius: 10 };
 ```
 
-The window's frame follows it too. An app can also set `WINDOW_SHAPE`
+The window's frame follows it too. The system gives a window round corners and a
+shadow, and square corners while it is tiled. An app can also set `WINDOW_SHAPE`
 (`{ radius: 12 }`, `{ radii: [12, 12, 0, 0] }`, `{ mask: "assets/shape.png" }`) and
 `WINDOW_FRAME` (`"system"`, or `"none"` to draw its own title bar with
-`drag_window` and `window_close()`; [`tests/shape_demo`](../tests/shape_demo) does
-both). `WINDOW_TITLE` and `WINDOW_MAXIMIZED` can be read. `set` works for nothing
-else.
+`drag_window` and `window_close()`: square unless it sets a shape;
+[`tests/shape_demo`](../tests/shape_demo) does both). `WINDOW_TITLE` and
+`WINDOW_MAXIMIZED` can be read. `set` works for nothing else.
 
 With `ui.user_script` in `veil.toml`, people can restyle your window with a script
 of their own, `/home/<user>/apps/<app id>.vsh`, loaded after yours.
