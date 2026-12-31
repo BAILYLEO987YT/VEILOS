@@ -395,6 +395,13 @@ file or folder to another user, to "shared" or to "system" with
 whole folders, logged). Giving something to "system" makes it root-only
 from then on, and the call says so first.
 
+**Desktops (2026-12-31).** Each account has its own desktop, `<home>/Desktop`,
+beside Documents, Downloads, Music, Pictures and Videos, made at its first
+sign-in (`src/userland/home_folders.rs`). `/desktop` was one for all. On a PC
+with one account what was in it is moved to that account's Desktop; with
+several nobody can tell whose each file is, so it stays, shared, with a
+shortcut to it on each Desktop.
+
 ### 3. Sign-in
 
 **Steps and methods.** Each account has a list of sign-in steps. Each step

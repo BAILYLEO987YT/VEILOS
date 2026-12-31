@@ -82,7 +82,7 @@ class Pc:
 
 
 def start_of(disk):
-    """Where the volume is: the GPT's or MBR's first partition."""
+    """Where the volume is: the GPT's or MBR's largest partition."""
     with open(disk, "rb") as f:
         head = f.read(4096)
     if head[512:520] == b"EFI PART":
@@ -93,7 +93,8 @@ def start_of(disk):
             if any(e[:16]) and b - a > best:
                 best, at = b - a, a * 512
         return at
-    return int.from_bytes(head[454:458], "little") * 512
+    parts = [(int.from_bytes(head[i + 12:i + 16], "little"), int.from_bytes(head[i + 8:i + 12], "little")) for i in range(446, 510, 16)]
+    return max(parts)[1] * 512
 
 
 def mtools(disk, *command, data=None):

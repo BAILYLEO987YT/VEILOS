@@ -571,6 +571,11 @@ pub fn label() -> &'static str {
     if LIVE.lock().installed.is_some() { "Brave" } else { "Get a browser" }
 }
 
+/// The program whose icon stands for the browser: "" while there is none.
+pub fn picture() -> &'static str {
+    if LIVE.lock().installed.is_some() { PROGRAM } else { "" }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Act {
     Close,

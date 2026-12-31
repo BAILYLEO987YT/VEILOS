@@ -1,5 +1,5 @@
 //! How the user has files shown: in the Unix or the Windows style, names
-//! that start with a dot or not, and the icons they chose (gui::icon_rules).
+//! that are hidden or not, and the icons they chose (gui::icon_rules).
 //!
 //! They are the File Manager's options (native::builtin), so they are kept
 //! in `<home>/apps/org.veilos.files.options.vsh`, and the user's own
@@ -7,7 +7,9 @@
 //!
 //!   set APP_OPTIONS = {
 //!       style:  "windows",      // or "unix"
-//!       hidden: false,          // leave out names starting with a dot
+//!       hidden: true,           // show hidden files too: names starting
+//!                               // with a dot, and VEILOS's and programs'
+//!                               // own in a home (userland::home_folders)
 //!       icons:  [ { match: "*.log", icon: "script" } ],
 //!   };
 //!
@@ -44,7 +46,7 @@ const NAME: &str = "File Manager";
 pub enum Menu {
     /// The Windows style (false: the Unix one).
     Windows(bool),
-    /// Show names that start with a dot.
+    /// Show hidden files.
     Hidden(bool),
     /// Choose the icon of what's selected.
     Icon,
@@ -55,7 +57,7 @@ pub enum Menu {
 
 pub struct Prefs {
     pub windows: bool,
-    /// Names starting with a dot are listed.
+    /// Hidden files are listed.
     pub hidden: bool,
     pub rules: Vec<Rule>,
     /// The rules' pictures: path, size and time changed.
@@ -97,11 +99,11 @@ fn read() -> Arc<Prefs> {
         }
     };
     let hidden = match o.get("hidden") {
-        None => true,
+        None => false,
         Some(VValue::Boolean(b)) => *b,
         Some(v) => {
             wrong.push(format!("hidden is true or false, not {}", v.to_display()));
-            true
+            false
         }
     };
     let (rules, errors) = icon_rules::parse(o.get("icons").unwrap_or(&VValue::None));

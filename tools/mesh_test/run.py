@@ -163,7 +163,7 @@ def main():
         c.line("mesh")
         time.sleep(4)
         c.picture(out + "/map-small.png")
-        c.click(979, 16)    # maximise
+        c.click(454, 15)    # maximise
         time.sleep(1.5)
         c.picture(out + "/map-before.png")
         assert "[APPUI]" not in c.log(), "the window's script failed (see controller.log)"

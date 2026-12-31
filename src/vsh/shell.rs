@@ -1412,6 +1412,10 @@ pub fn pump(ms: u64) -> bool {
         crate::vsh::system_api::display_globals(&mut eng, ms);
         // The magnifier (Settings shows it; Win+Plus/Minus/Esc change it).
         eng.set_global("MAGNIFIER", VValue::String(crate::gui::magnifier::describe()));
+        // The width the taskbar has, as the shell's sizes are written (they
+        // are for text at 100%).
+        let width = crate::gui::desktop::main_display().1 as i64;
+        eng.set_global("SCREEN_WIDTH", VValue::Integer(width * 100 / crate::gui::ui_runtime::scale().max(1) as i64));
         // The keyboard layout in use, for the tray (shown with more than one).
         eng.set_global("KBD_SHORT", VValue::String(String::from(crate::sys::keyboard_layout::info().short)));
         eng.set_global("KBD_COUNT", VValue::Integer(crate::sys::keyboard_layout::list().len() as i64));

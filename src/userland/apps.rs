@@ -753,6 +753,9 @@ pub struct FileManagerState {
     pub embed: core::cell::Cell<Option<Embed>>,
     /// A program is choosing files here (userland::file_picker).
     pub pick: Option<Pick>,
+    /// "Replace it?", for a file an app of VEILOS's own is to save over
+    /// (userland::file_picker): its path.
+    pub confirm_save: Option<String>,
     /// The icon being chosen for something here.
     pub icon_panel: Option<crate::userland::icon_panel::IconPanel>,
 }
@@ -783,6 +786,8 @@ pub struct Pick {
     pub name_focus: bool,
     /// A file was opened (a double-click, Enter): it's the answer.
     pub opened: bool,
+    /// The file `confirm_save` asked about: it may be replaced.
+    pub agreed: Option<String>,
 }
 
 impl Pick {
@@ -1979,7 +1984,7 @@ pub fn parent_dir(path: &str) -> String {
 /// relative to it, with "." and ".." (and "\" read as "/"). Each name is
 /// matched as the folder spells it, so "/fonts" finds "/FONTS". The full
 /// path and whether it is a folder; None if there's no such entry.
-fn resolve_path(cwd: &str, typed: &str) -> Option<(String, bool)> {
+pub(crate) fn resolve_path(cwd: &str, typed: &str) -> Option<(String, bool)> {
     let typed = typed.replace('\\', "/");
     let mut parts: Vec<String> = if typed.starts_with('/') {
         Vec::new()
@@ -2052,6 +2057,7 @@ impl FileManagerState {
             view_w: core::cell::Cell::new(0),
             embed: core::cell::Cell::new(None),
             pick: None,
+            confirm_save: None,
             icon_panel: None,
         }
     }
@@ -2157,7 +2163,7 @@ impl FileManagerState {
                 let any = !list.is_empty();
                 if !any { self.notice = Some("This folder is empty"); }
                 for e in list {
-                    if !prefs.hidden && e.name.starts_with('.') { continue; }
+                    if !prefs.hidden && (e.name.starts_with('.') || crate::userland::home_folders::is_own(&self.cwd, &e.name)) { continue; }
                     // What a program can't use isn't offered to it.
                     let is_dir = e.file_type == crate::fs::vfs::FileType::Directory;
                     if self.pick.as_ref().is_some_and(|k| !k.lists(&e.name, is_dir)) { continue; }
@@ -2748,6 +2754,16 @@ impl FileManagerState {
             let (panel, b) = Self::replace_layout(win, list);
             paint_replace_panel(r, panel, &b, t, p);
         }
+        if let Some(path) = self.confirm_save.as_ref() {
+            let panel = Self::confirm_rect(win, list);
+            look::panel(panel, &p);
+            let inner = panel.w as i32 - 32;
+            let name = path.rsplit('/').next().unwrap_or(path);
+            look::title(&alloc::format!("Replace {}?", name), panel.x + 16, panel.y + 16, inner, &p);
+            r.draw_text(&r.fit_text("There is a file with this name. What's in it now is lost.", inner), panel.x + 16, panel.y + 40, p.text_secondary);
+            panel_button_paint(Self::panel_button(panel, 1), "Replace", Kind::Danger, p);
+            panel_button_paint(Self::panel_button(panel, 0), "Cancel", Kind::Plain, p);
+        }
         if let Some((title, rows)) = self.properties.as_ref() {
             paint_properties_panel(r, self.properties_rect(win, list), title, rows, p);
         }
@@ -3119,7 +3135,16 @@ impl FileManagerState {
     /// A rename, a question or the Properties panel has this window's input.
     pub fn modal(&self) -> bool {
         self.rename.is_some() || self.confirm_delete.is_some() || self.properties.is_some()
-            || self.confirm_replace.is_some() || self.icon_panel.is_some()
+            || self.confirm_replace.is_some() || self.icon_panel.is_some() || self.confirm_save.is_some()
+    }
+
+    /// "Replace it?" was answered.
+    fn answer_save(&mut self, replace: bool) {
+        let Some(path) = self.confirm_save.take() else { return };
+        if let Some(pick) = self.pick.as_mut().filter(|_| replace) {
+            pick.agreed = Some(path);
+            pick.opened = true;
+        }
     }
 
     // -----| Pasting and dropping files in |-----
@@ -3261,7 +3286,7 @@ impl FileManagerState {
         use crate::gui::desktop::{ContextAction as A, ContextMenuItem};
         use crate::security::access::{user_may_quiet, Op};
         use crate::userland::file_prefs::Menu;
-        if self.confirm_delete.is_some() || self.properties.is_some() || self.confirm_replace.is_some() || self.icon_panel.is_some() { return None; }
+        if self.confirm_delete.is_some() || self.properties.is_some() || self.confirm_replace.is_some() || self.icon_panel.is_some() || self.confirm_save.is_some() { return None; }
         self.path_edit = None;
         self.cursor = None;
         // A right click away from the rename box ends it, as a left click
@@ -3386,7 +3411,7 @@ impl FileManagerState {
             items.push(item(if self.icons_view { "View as details" } else { "View as icons" }, A::FmView(!self.icons_view), true));
             let prefs = crate::userland::file_prefs::get();
             items.push(item(if prefs.windows { "Unix style" } else { "Windows style" }, A::Files(Menu::Windows(!prefs.windows)), true));
-            items.push(item(if prefs.hidden { "Hide names starting with a dot" } else { "Show names starting with a dot" }, A::Files(Menu::Hidden(!prefs.hidden)), true));
+            items.push(item(if prefs.hidden { "Hide hidden files" } else { "Show hidden files" }, A::Files(Menu::Hidden(!prefs.hidden)), true));
             // The order sorted by now, and which way a click on it would go.
             for (by, label, up, down) in [
                 (SortBy::Name, "Sort by name", "A to Z", "Z to A"),
@@ -3570,6 +3595,15 @@ impl FileManagerState {
             if panel.click(Self::panel_rect(win, list, panel.height(list.h.saturating_sub(8))), x, y) { self.icon_panel = None; }
             return true;
         }
+        if self.confirm_save.is_some() {
+            let panel = Self::confirm_rect(win, list);
+            if Self::panel_button(panel, 1).contains(x, y) {
+                self.answer_save(true);
+            } else if Self::panel_button(panel, 0).contains(x, y) {
+                self.answer_save(false);
+            }
+            return true;
+        }
         if self.confirm_replace.is_some() {
             use crate::gui::clipboard::Clash;
             let (_, b) = Self::replace_layout(win, list);
@@ -3616,6 +3650,14 @@ impl FileManagerState {
     pub fn on_key(&mut self, ch: char) {
         if let Some(panel) = self.icon_panel.as_mut() {
             if panel.key(ch) { self.icon_panel = None; }
+            return;
+        }
+        if self.confirm_save.is_some() {
+            match ch {
+                '\n' | '\r' | 'y' | 'Y' | 'r' | 'R' => self.answer_save(true),
+                '\x1b' | 'n' | 'N' => self.answer_save(false),
+                _ => {}
+            }
             return;
         }
         if self.confirm_replace.is_some() {
@@ -3674,7 +3716,7 @@ impl FileManagerState {
         use pc_keyboard::KeyCode as K;
         let shift = crate::native::builtin::held().1;
         let alt = crate::native::builtin::held().2;
-        if self.properties.is_some() || self.confirm_delete.is_some() || self.confirm_replace.is_some() || self.icon_panel.is_some() { return; }
+        if self.properties.is_some() || self.confirm_delete.is_some() || self.confirm_replace.is_some() || self.icon_panel.is_some() || self.confirm_save.is_some() { return; }
         if let Some(edit) = self.edit_box() {
             edit.raw_key(key);
             return;
@@ -3708,7 +3750,7 @@ impl FileManagerState {
 
     /// Enter: open what's selected. One entry opens (a folder is gone
     /// into); several open each of their files, as Explorer does.
-    fn open_selection(&mut self) {
+    pub(crate) fn open_selection(&mut self) {
         if self.in_bin() {
             if !self.selected_bin_items().is_empty() { self.show_properties(); }
             return;
@@ -5562,9 +5604,6 @@ impl AppLauncher {
                         lines.push((alloc::format!("Gateway {}", gw), p.text_secondary));
                     }
                     drop(cfg);
-                    for l in crate::net::network::nic_status() {
-                        lines.push((String::from(l.trim()), p.text_secondary));
-                    }
                 } else {
                     lines.push((String::from("Wired: not connected"), p.danger));
                 }

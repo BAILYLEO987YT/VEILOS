@@ -22,11 +22,13 @@ base, want = wifi.base, wifi.want
 KEPT, LINES = "/home/boss/personal.cfg", ["mouse_speed=10", "wheel_reversed=yes"]
 # The pointer's own width.
 WIDTH = 12
-# On a 1024 x 768 screen, with Settings beside the File Manager: the first
-# piece of the speed, 12 apart; the wheel's switch; the page; and part of the
-# bare desktop, to measure on.
-PIECE, REVERSE = (736, 196), (712, 311)
-PAGE, BARE = (670, 40, 1005, 360), (0, 540, 1024, 660)
+# On a 1024 x 768 screen, with Settings at its usual size: the first
+# piece of the speed, 12 apart; the wheel's switch; two pages in its list, the second
+# longer than the window; the page; and the strip of the desktop under the
+# window, to measure on.
+PIECE, REVERSE = (755, 216), (885, 276)
+MOUSE, ACCOUNTS = (181, 257), (181, 494)
+PAGE, BARE = (320, 100, 930, 680), (0, 695, 1024, 727)
 
 
 class Pc(wifi.Pc):
@@ -66,7 +68,7 @@ class Pc(wifi.Pc):
     def far(self, name, counts):
         """How wide what changes is when the mouse moves so many counts to
         the right: that far, and the pointer."""
-        self.go(60, 600)
+        self.go(60, 706)
         before = self.screen(name + "-from", BARE)
         self.move(counts, 0)
         box = ImageChops.difference(before, self.screen(name + "-to", BARE)).getbbox()
@@ -74,6 +76,7 @@ class Pc(wifi.Pc):
 
     def scrolls_down(self, name, button):
         """Does the wheel turned so, from the page's top, move it?"""
+        self.click(*ACCOUNTS)
         self.go(840, 300)
         before = self.screen(name + "-top", PAGE)
         self.press(button)
@@ -84,6 +87,7 @@ class Pc(wifi.Pc):
         # was clicked.)
         for _ in range(2 if moved else 0):
             self.press("wheel-up" if button == "wheel-down" else "wheel-down")
+        self.click(*MOUSE)
         return moved
 
     def settings(self):

@@ -35,6 +35,7 @@ static FILES: Def = Def {
     place: "files",
     at: (60, 60),
     size: (760, 480),
+    min: (0, 0),
     takes_tab: false,
 };
 

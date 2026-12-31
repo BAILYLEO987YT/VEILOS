@@ -12,7 +12,8 @@
 //
 //  APP_OPTIONS:
 //      style:   "unix" or "windows"
-//      hidden:  false leaves out names that start with a dot
+//      hidden:  true shows hidden files too: names that start with a
+//               dot, and VEILOS's and programs' own in a home folder
 //      sidebar: false leaves out the places at the side
 //      icons:   which files have which icon, the first that fits:
 //               [ { match: "*.log", icon: "script", color: #c2603a },
@@ -29,7 +30,7 @@
 //      back, forward, up, refresh, new_folder
 //      view    (switches details and icons; or emit("view", "icons"))
 //      style   (switches Unix and Windows; or emit("style", "windows"))
-//      hidden  (shows and leaves out names that start with a dot)
+//      hidden  (shows and leaves out hidden files)
 //      ok, cancel, types   (when a program is choosing a file)
 // =============================================================
 

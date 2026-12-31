@@ -187,7 +187,7 @@ fn about() -> VValue {
 
 fn storage() -> VValue {
     let vols = crate::fs::vfs::VFS.volumes();
-    let list = vols.iter().map(|v| {
+    let list = vols.iter().filter(|v| !crate::fs::block::is_startup_volume(&v.path)).map(|v| {
         let ro = if v.read_only { ", read-only" } else { "" };
         let text = match (v.total, v.free) {
             (Some(t), Some(f)) => format!("{}  {}, {} free of {}{}", v.path, v.fs, size_text(f), size_text(t), ro),
@@ -481,6 +481,7 @@ pub fn display_globals(eng: &mut crate::vsh::vscript::VScriptEngine, now_ms: u64
         }
     }
     eng.set_global("BROWSER_LABEL", s(crate::sys::browser::label()));
+    eng.set_global("BROWSER_PICTURE", s(crate::sys::browser::picture()));
     let mut lines = lines_of(&crate::sys::browser::summary(), 62).into_iter();
     for name in ["BROWSER_1", "BROWSER_2"] {
         eng.set_global(name, VValue::String(lines.next().unwrap_or_default()));

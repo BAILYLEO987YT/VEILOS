@@ -16,7 +16,7 @@ base, want, bad = wifi.base, wifi.want, wifi.bad
 
 MENU = "/ProgramData/Microsoft/Windows/Start Menu/Programs"
 # Settings' button to fill the screen, then the first two Remove buttons.
-MAXIMISE, FIRST, SECOND = (465, 379), (940, 261), (940, 318)
+MAXIMISE, FIRST, SECOND = (893, 76), (940, 261), (940, 318)
 INSTALLERS = REPO + "/tools/rig/installers"
 
 

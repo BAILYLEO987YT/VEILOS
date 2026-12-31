@@ -18,18 +18,24 @@
 //! broken, and for a program that may not be given what the user chooses
 //! outside its sandbox (security::token refuses it the call).
 //!
+//! VEILOS's own apps with no window laid out by VSH (Music, the Text Editor)
+//! choose files in the same window: `ask`. There's no dialog behind it then:
+//! what comdlg32 does with an answer, `answer_own` does here.
+//!
 //! The window is made and changed on the GUI task (`tick`), as every window
 //! of native::builtin's is; the system call only notes what's asked.
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
-use crate::gui::desktop::DESKTOP_WM;
+use crate::fs::vfs::VFS;
+use crate::gui::desktop::{notify, NotifCategory, DESKTOP_WM};
 use crate::nt::file::{out_ok, ptr_ok};
 use crate::userland::apps::{FileManagerState, NameEdit, Pick, FILE_MANAGER_POOL};
+use crate::security::access::{user_may, Op};
 use crate::userland::file_prefs;
 use nt_abi::{picker, status, NtStatus};
 
@@ -69,8 +75,36 @@ struct Doing {
     text: String,
 }
 
+/// What one of VEILOS's own apps wants a file for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Want { PlayMusic, OpenText, SaveText }
+
+/// An app of VEILOS's own that asked, instead of a program's dialog.
+#[derive(Clone, Copy)]
+struct Own {
+    want: Want,
+    /// Its window.
+    asker: u32,
+}
+
+/// How its choosing ended.
+pub enum Answer {
+    File(String),
+    Cancelled,
+    /// The window couldn't be made.
+    NoWindow,
+}
+
+static ANSWERS: Mutex<VecDeque<(Own, Answer)>> = Mutex::new(VecDeque::new());
+/// How many windows such apps have open here: `tick` looks whether the apps'
+/// are still there.
+static OWN_OPEN: AtomicUsize = AtomicUsize::new(0);
+/// Their numbers, where a dialog has its window handle (those are 32-bit).
+static NEXT_OWN: AtomicU64 = AtomicU64::new(1 << 40);
+
 struct Face {
     hwnd: u64,
+    own: Option<Own>,
     tid: u32,
     /// Its File Manager window; 0 until it's made.
     window: u32,
@@ -190,6 +224,7 @@ fn set(tid: u32, hwnd: u64, arg: u64) -> NtStatus {
     if !crate::nt::user::set_off_screen(hwnd, true) { return status::NOT_SUPPORTED; }
     FACES.lock().push(Face {
         hwnd, tid,
+        own: None,
         window: 0,
         ok: w.ok.clone(),
         label: w.label.clone(),
@@ -246,6 +281,7 @@ pub fn dialog_gone(hwnd: u64) {
 
 /// Make, change and close the windows as the dialogs want. True: draw again.
 pub fn tick() -> bool {
+    if OWN_OPEN.load(Ordering::Acquire) > 0 { leave_with_askers(); }
     if !WORK.swap(false, Ordering::AcqRel) { return false; }
     loop {
         // One face at a time, with none locked while its window is made.
@@ -254,6 +290,7 @@ pub fn tick() -> bool {
             if let Some(i) = faces.iter().position(|f| f.gone) {
                 let f = faces.remove(i);
                 drop(faces);
+                if f.own.is_some() { OWN_OPEN.fetch_sub(1, Ordering::AcqRel); }
                 if let Some(w) = crate::native::builtin::win(f.window) { w.close(); }
                 continue;
             }
@@ -268,6 +305,11 @@ pub fn tick() -> bool {
                 }
             }
             None => {
+                let own = FACES.lock().iter().find(|f| f.hwnd == hwnd).and_then(|f| f.own);
+                if let Some(own) = own {
+                    finish(hwnd, own, Answer::NoWindow);
+                    continue;
+                }
                 // Its own window, then.
                 if let Some(f) = FACES.lock().iter_mut().find(|f| f.hwnd == hwnd) { f.plain = true; }
                 crate::nt::user::set_off_screen(hwnd, false);
@@ -291,7 +333,181 @@ pub fn tick() -> bool {
         let mut wm = DESKTOP_WM.lock();
         if wm.windows.iter().any(|w| w.id == id) { wm.focus(id); }
     }
+    // With nothing locked: the app may ask for another.
+    loop {
+        let Some((own, answer)) = ANSWERS.lock().pop_front() else { break };
+        done(own, answer);
+    }
     true
+}
+
+// =====================================================================
+// -----| VEILOS's own apps |-----
+// =====================================================================
+
+/// The app with window `asker` wants a file: a window to choose it in opens,
+/// at `folder`, with `name` in its box. What's chosen goes to the app
+/// (`done`). False if there can be no such window (safe mode, or too many
+/// File Managers are open).
+pub fn ask(want: Want, asker: u32, folder: &str, name: &str) -> bool {
+    if crate::sys::recovery::safe_mode() || crate::userland::apps::free_file_manager().is_none() { return false; }
+    let mut faces = FACES.lock();
+    // It has one open: that one, in front.
+    if let Some(f) = faces.iter_mut().find(|f| f.own.is_some_and(|o| o.asker == asker) && !f.gone) {
+        if f.own.is_some_and(|o| o.want == want) {
+            f.focus = true;
+            work();
+            return true;
+        }
+        f.gone = true;
+    }
+    let save = want == Want::SaveText;
+    let kind = |label: &str, patterns: &[&str]| (String::from(label), patterns.iter().map(|p| String::from(*p)).collect::<Vec<_>>());
+    let every = kind("All files", &[]);
+    let filters = match want {
+        Want::PlayMusic => alloc::vec![kind("Music", &["*.wav", "*.mp3", "*.flac", "*.ogg", "*.oga"]), every],
+        Want::OpenText => alloc::vec![every, kind("Text files (*.txt)", &["*.txt"])],
+        Want::SaveText => alloc::vec![kind("Text files (*.txt)", &["*.txt"]), every],
+    };
+    // Something else than a text file keeps being that.
+    let filter = (save && !name.to_ascii_lowercase().ends_with(".txt")) as usize;
+    let w = Wanted {
+        flags: if save { picker::SAVE } else { 0 },
+        seq: 0,
+        title: String::from(if save { "Save as" } else { "Open" }),
+        ok: String::from(if save { "Save" } else { "Open" }),
+        label: String::from("File name"),
+        folder: String::from(folder),
+        name: String::from(name),
+        filters,
+        filter,
+    };
+    faces.push(Face {
+        hwnd: NEXT_OWN.fetch_add(1, Ordering::Relaxed),
+        own: Some(Own { want, asker }),
+        tid: 0,
+        window: 0,
+        ok: w.ok.clone(),
+        label: w.label.clone(),
+        wanted: Some(w),
+        seen: Seen::default(),
+        doing: VecDeque::new(),
+        seq: 0,
+        busy: false,
+        focus: false,
+        gone: false,
+        plain: false,
+    });
+    OWN_OPEN.fetch_add(1, Ordering::AcqRel);
+    work();
+    true
+}
+
+/// The user's own folder `name` (home_folders), or their home if that isn't
+/// there.
+pub fn home_folder(name: &str) -> String {
+    let Some(home) = crate::userland::recycle::home() else { return String::from("/") };
+    let folder = crate::userland::apps::join_in(&home, name);
+    if VFS.stat(&folder).is_some_and(|s| s.is_dir) { folder } else { home }
+}
+
+/// An app's window has closed: the one it had open here goes too.
+fn leave_with_askers() {
+    let Some(wm) = DESKTOP_WM.try_lock() else { return };
+    let Some(mut faces) = FACES.try_lock() else { return };
+    let there = |id: u32| wm.windows.iter().any(|w| w.id == id);
+    for f in faces.iter_mut().filter(|f| !f.gone) {
+        // (And one of these closed without a word, at a sign-out.)
+        if f.own.is_some_and(|o| !there(o.asker)) || f.own.is_some() && f.window != 0 && !there(f.window) {
+            f.gone = true;
+            work();
+        }
+    }
+}
+
+fn finish(hwnd: u64, own: Own, answer: Answer) {
+    let mut faces = FACES.lock();
+    let Some(f) = faces.iter_mut().find(|f| f.hwnd == hwnd && !f.gone) else { return };
+    f.gone = true;
+    drop(faces);
+    ANSWERS.lock().push_back((own, answer));
+    work();
+}
+
+/// Give the app what was chosen.
+fn done(own: Own, answer: Answer) {
+    {
+        let mut wm = DESKTOP_WM.lock();
+        if !wm.windows.iter().any(|w| w.id == own.asker) { return; }
+        wm.focus(own.asker);
+    }
+    match own.want {
+        Want::PlayMusic => crate::userland::music_player::chosen(answer),
+        Want::OpenText => crate::gui::open_with::text_chosen(own.asker, answer),
+        Want::SaveText => {
+            let Some(slot) = crate::userland::apps::text_editor_slot_for_window(own.asker) else { return };
+            crate::userland::apps::TEXT_EDITOR_POOL[slot].lock().save_chosen(answer);
+        }
+    }
+}
+
+/// The user's answer to `ask`: a folder is gone into, a file that isn't there
+/// is said so, and one to be replaced is asked about first.
+fn answer_own(hwnd: u64, own: Own, fm: &mut FileManagerState, did: Did) {
+    let Some(pick) = fm.pick.as_mut() else { return };
+    if did == Did::Cancel { return finish(hwnd, own, Answer::Cancelled); }
+    // "Replace it?" was answered Replace.
+    if let Some(path) = pick.agreed.take() { return finish(hwnd, own, Answer::File(path)); }
+    let save = own.want == Want::SaveText;
+    let title = if save { "Save as" } else { "Open" };
+    let text = pick.name.text();
+    let typed = text.trim().trim_matches('"').trim();
+    if typed.is_empty() {
+        // The folder selected, if one is.
+        if fm.selected.and_then(|i| fm.entries.get(i)).is_some_and(|e| e.is_dir) { fm.open_selection(); }
+        return;
+    }
+    let typed = file_prefs::typed_path(typed);
+    // The kind shown says how a name without an ending ends.
+    let ending = pick.filters.get(pick.filter).and_then(|f| f.1.first()).and_then(|p| p.strip_prefix('*')).map(String::from);
+    let last = typed.rsplit('/').next().unwrap_or("");
+    let ended = ending.filter(|_| !last.is_empty() && !last.contains('.')).map(|e| alloc::format!("{}{}", typed, e));
+    let there = |typed: &str| crate::userland::apps::resolve_path(&fm.cwd, typed);
+    let mut found = there(&typed);
+    // Saving "notes" as a text file is saving notes.txt, whatever "notes" is
+    // (but for a folder); opening it is opening notes.txt if there's no notes.
+    if let Some(e) = &ended {
+        if found.is_none() || save && found.as_ref().is_some_and(|f| !f.1) { found = there(e); }
+    }
+    let op = if save { Op::Write } else { Op::Read };
+    match found {
+        Some((path, true)) => {
+            if !user_may(&path, Op::Read) { return; }
+            if let Some(k) = fm.pick.as_mut() { k.name = NameEdit::for_anything(""); }
+            fm.show_folder(&path);
+        }
+        Some((path, false)) => {
+            if !user_may(&path, op) { return; }
+            if save { fm.confirm_save = Some(path) } else { finish(hwnd, own, Answer::File(path)) }
+        }
+        None if save => {
+            let to = ended.unwrap_or(typed);
+            let (dir, name) = to.rsplit_once('/').map_or(("", to.as_str()), |(d, n)| (if d.is_empty() { "/" } else { d }, n));
+            if name.is_empty() || name.contains(|c: char| c.is_control() || "<>:\"|?*".contains(c)) {
+                notify(NotifCategory::Warning, title, &alloc::format!("A file can't be called \"{}\"", name));
+                return;
+            }
+            let Some((dir, true)) = there(dir) else {
+                notify(NotifCategory::Warning, title, &alloc::format!("There is no folder {}", file_prefs::show_path(dir)));
+                return;
+            };
+            let path = crate::userland::apps::join_in(&dir, name);
+            if user_may(&path, op) { finish(hwnd, own, Answer::File(path)); }
+        }
+        None => {
+            notify(NotifCategory::Warning, title, &alloc::format!("There is no {} here", last));
+        }
+    }
 }
 
 fn open(hwnd: u64, w: &Wanted) -> Option<u32> {
@@ -303,6 +519,7 @@ fn open(hwnd: u64, w: &Wanted) -> Option<u32> {
         name: name_box(&w.name, w.flags & picker::SAVE != 0),
         name_focus: true,
         opened: false,
+        agreed: None,
     };
     crate::userland::files_app::open_picker(hwnd, &w.title, pick, &w.folder).map(|m| m.0)
 }
@@ -365,6 +582,8 @@ fn quoted(names: &[String]) -> String {
 impl Face {
     /// The user did this: the dialog is told to take it.
     fn tell(&mut self, kind: u32, index: usize, text: String) {
+        // (An app of VEILOS's own is told only what comes of it.)
+        if self.own.is_some() { return; }
         self.seq = self.seq.wrapping_add(1);
         // Typing: only the last of it matters.
         if self.doing.back().is_some_and(|d| d.kind == kind && kind == picker::NAME) { self.doing.pop_back(); }
@@ -419,6 +638,8 @@ pub fn note(hwnd: u64, fm: &mut FileManagerState) {
 pub fn answer(hwnd: u64, fm: &mut FileManagerState, did: Did) {
     if did == Did::Ok && (busy(hwnd) || fm.in_bin()) { return; }
     note(hwnd, fm);
+    let own = FACES.lock().iter().find(|f| f.hwnd == hwnd).and_then(|f| f.own);
+    if let Some(own) = own { return answer_own(hwnd, own, fm, did); }
     let mut faces = FACES.lock();
     let Some(f) = faces.iter_mut().find(|f| f.hwnd == hwnd) else { return };
     match did {

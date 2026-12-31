@@ -198,6 +198,25 @@ async fn watch_cables() {
     }
 }
 
+/// For CPU WHY: what each card is doing about having no cable.
+pub fn about() -> Vec<String> {
+    let now = CARDS.lock();
+    now.iter().map(|c| {
+        let state = c.dev.power_state();
+        // SAFETY: the registers `probe` mapped; read only while it's on.
+        let cable = || unsafe { ((c.key + PHY_STATUS) as *const u8).read_volatile() } & 0x02 != 0;
+        let does = match c.watch.phase() {
+            Phase::Off => String::from("off, as it has no cable"),
+            Phase::Looking => String::from("on for a moment, to look for a cable"),
+            Phase::On if cable() => String::from("on, its cable is in"),
+            Phase::On if crate::net::network::nic_unused(c.key) => String::from("on, no cable, off soon"),
+            Phase::On => String::from("on, no cable, but counted as in use"),
+        };
+        format!("Cable card {:02x}:{:02x}.{}: {} (power state {})", c.dev.bus, c.dev.device, c.dev.function, does,
+            state.map_or_else(|| String::from("not known"), |s| format!("{:?}", s)))
+    }).collect()
+}
+
 impl Card {
     fn power(&self) -> Option<(crate::hal::pci::PciAddress, u8)> {
         self.dev.find_capability(crate::hal::pci::CAP_ID_POWER_MGMT).map(|c| (self.dev.address(), c + PM_CSR))

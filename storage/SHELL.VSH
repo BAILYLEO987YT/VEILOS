@@ -121,6 +121,8 @@ var PERFORMANCE_MODE: bool = false; // Security (false) or Performance Mode; the
 var KBD_SHORT:      string = "US";  // the keyboard layout in use; the kernel updates it
 var KBD_COUNT:      int   = 1;       // how many layouts the user has
 var BROWSER_LABEL:  string = "Get a browser";  // or the browser's name; the kernel updates it
+var BROWSER_PICTURE: string = "";    // the browser's program, once there is one: its icon is shown
+var SCREEN_WIDTH:   int   = 1024;    // the main display's, in the units sizes here are; the kernel updates it
 var BATTERY_PRESENT:  bool = false;  // a laptop's battery; the kernel updates these
 var BATTERY_LEVEL:    int  = 100;    // 0 - 100
 var BATTERY_CHARGING: bool = false;
@@ -148,6 +150,8 @@ var POWER_ASK:     string = "";      // what the question asks: "shutdown",
 var window_refs: list = [];
 // Each open window's title now: { id, title }.
 var window_titles: list = [];
+// How many have a button on the taskbar.
+var window_count:  int  = 0;
 
 
 // =============================================================
@@ -398,10 +402,10 @@ var WindowList: element.row = {
 var StartButton: element.button = {
     ...BarButton,
     size:       ("auto", 32),
-    padding:    (0, 12),
+    padding:    (0, if(bar_is_tight(), 9, 12)),
     icon:       ICONS[start],
     icon_color: if(MENU_OPEN, THEME[on_accent], THEME[accent_hover]),
-    label:      "Start",
+    label:      if(bar_is_tight(), "", "Start"),
     color:      if(MENU_OPEN, THEME[on_accent], THEME[foreground]),
     background: if(MENU_OPEN, THEME[accent], TRANSPARENT),
     on_click:   handle_start_click,
@@ -413,9 +417,9 @@ var StartButton: element.button = {
 var SearchButton: element.button = {
     ...BarButton,
     size:     ("auto", 32),
-    padding:  (0, 12),
+    padding:  (0, if(bar_is_tight(), 9, 12)),
     icon:     ICONS[search],
-    label:    "Search",
+    label:    if(bar_is_tight(), "", "Search"),
     on_click: handle_search_click,
 };
 
@@ -424,16 +428,18 @@ var SearchButton: element.button = {
 // `window_id`, `app` (one of VEILOS's own: "files") and `picture`
 // (a program's file, whose icon it shows) are given when it is
 // added - see Section 7. When there are many they get narrower,
-// down to their icons.
+// and before a title is too short to read, only the icons show
+// (bar_is_tight and bar_is_full, Section 7).
 var WindowButton: element.button = {
     ...BarButton,
     size:       ("auto", 32),
-    padding:    (0, 10),
+    padding:    (0, if(bar_is_tight(), 8, 10)),
     min_width:  38,
     max_width:  200,
     text_align: "left",
     icon:       app_icon(app),
-    label:      "{window_label(window_id)}",
+    icon_gap:   if(bar_is_tight(), 6, 8),
+    label:      if(bar_is_full(), "", window_label(window_id)),
     color:      if(FOCUSED_WINDOW == window_id, THEME[foreground], THEME[foreground_dim]),
     background: if(FOCUSED_WINDOW == window_id, THEME[surface_raised], TRANSPARENT),
     border:     if(FOCUSED_WINDOW == window_id, THEME[border], TRANSPARENT),
@@ -681,6 +687,18 @@ var PinPicture: element.icon = {
     icon_size: 32,
     color:     THEME[foreground],
     icon:      APP_ICONS[program][icon],
+};
+
+// The browser's tile, until there is one; then its own picture.
+var BrowserIcon: element.icon = {
+    ...TileIcon,
+    visible: BROWSER_PICTURE == "",
+};
+
+var BrowserPicture: element.icon = {
+    ...PinPicture,
+    picture: BROWSER_PICTURE,
+    visible: BROWSER_PICTURE != "",
 };
 
 var TileLabel: element.label = {
@@ -1188,6 +1206,23 @@ function window_label(id) {
     return "";
 }
 
+// The taskbar's room for window buttons is what Start, Search, the
+// tray and the clock leave. With too little for the titles, Start and
+// Search give up their words (tight); with too little even then, the
+// titles go, and the icons and the tips are left (full). Larger text
+// needs more, and what the tray shows only at times takes some.
+function bar_room() {
+    return SCREEN_WIDTH - if(NOTIFY_COUNT > 0, 45, 0) - if(BATTERY_PRESENT, 60, 0);
+}
+
+function bar_is_tight() {
+    return window_count * 10 * THEME[font_size] > bar_room() - 490;
+}
+
+function bar_is_full() {
+    return window_count * 15 * THEME[font_size] / 2 > bar_room() - 375;
+}
+
 // The titles without window `id`'s.
 function titles_but(id) {
     var rest = [];
@@ -1212,6 +1247,7 @@ on_event window_opened(id, title, app, program) {
         picture:     program,
     );
     window_refs.append(btn);
+    window_count = len(window_refs);
 }
 
 on_event window_title_changed(id, title) {
@@ -1234,6 +1270,7 @@ on_event window_closed(id) {
             break;
         }
     }
+    window_count = len(window_refs);
 }
 
 // -- Icons -----------------------------------------------------
@@ -1643,7 +1680,12 @@ function add_apps(menu_ref) {
             row = add element.row(TileRow, parent: menu_ref);
         }
         var tile: element_ref = add element.button(AppTile, parent: row, app: a.app);
-        add element.icon(TileIcon, parent: tile, icon: app_icon(a.app), tile_color: app_color(a.app));
+        if (a.app == "browser") {
+            add element.icon(BrowserIcon, parent: tile, icon: app_icon(a.app), tile_color: app_color(a.app));
+            add element.icon(BrowserPicture, parent: tile);
+        } else {
+            add element.icon(TileIcon, parent: tile, icon: app_icon(a.app), tile_color: app_color(a.app));
+        }
         add element.label(TileLabel, parent: tile, title: a.title);
         n = n + 1;
     }
@@ -1796,8 +1838,6 @@ on_event start {
     // The settings panel (SETTINGS.VSH): hidden until opened.
     settings_build(desktop_ref);
 
-    // 7. Optionally open one window on first boot so the user
-    //    lands somewhere useful. Comment out to start with an
-    //    empty desktop.
-    launch("files");
+    // To have a window open at each start, launch it here:
+    // launch("files");
 }

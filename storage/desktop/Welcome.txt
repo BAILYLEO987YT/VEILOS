@@ -1,11 +1,12 @@
 Welcome to VEILOS
 
 This is your desktop. Files you put here show up
-as icons.
+as icons. Each account has its own, in its home
+folder with Documents, Pictures, Music and more.
 
 - Double-click an icon to open it. Right-click it,
   or the desktop, for more.
-- Menu, at the bottom left, or the Windows key,
+- Start, at the bottom left, or the Windows key,
   opens your apps and settings.
 - Delete moves files to the Recycle Bin, where you
   can restore them. Shift+Delete deletes them for
@@ -23,7 +24,8 @@ as icons.
   missed. Click a notification to dismiss it.
 - In the Terminal, Up and Down bring back commands
   run before, and Tab completes a command or path.
-- In the Text Editor, Ctrl+Z undoes, Ctrl+F finds
-  and Ctrl+H replaces.
+- In the Text Editor, Ctrl+O opens a file, Ctrl+S
+  saves, Ctrl+Z undoes, Ctrl+F finds and Ctrl+H
+  replaces.
 
 You can delete this file.

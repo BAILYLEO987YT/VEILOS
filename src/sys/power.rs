@@ -411,6 +411,7 @@ fn fadt_reset_register() -> Option<ResetRegister> {
 /// keyboards VEILOS drives (usb::poll puts their keys in the same queue).
 /// Keys already held or queued when this starts don't count.
 pub fn wait_key_then_reset() -> ! {
+    crate::sys::watchdog::waiting_for_key();
     x86_64::instructions::interrupts::disable();
     // SAFETY: the 8042's status and data ports, read only.
     let mut status: Port<u8> = Port::new(0x64);

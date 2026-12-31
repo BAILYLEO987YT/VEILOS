@@ -8,7 +8,8 @@
 //! - a Windows program's password edit (user32's ES_PASSWORD edit control
 //!   reports its focus with VEIL_USER_SECURE: nt/user.rs `secure_focus`).
 //!   Every Windows program has this: it needs no grant.
-//! - the desktop's own box for a Wi-Fi password (gui/wifi_panel.rs): the
+//! - the desktop's own: the box for a Wi-Fi password (gui/wifi_panel.rs), or
+//!   a built-in window's `secure` field (Settings, for a new account's). The
 //!   owner is then DESKTOP, no process.
 //!
 //! The process whose field it is is the *owner*. While it's on:
@@ -37,7 +38,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use spin::Mutex;
 
 /// The owner while the desktop itself takes a password: no process's pid.
-const DESKTOP: u32 = u32::MAX;
+pub const DESKTOP: u32 = u32::MAX;
 
 /// The owner's pid (0: secure input is off).
 static OWNER: AtomicU32 = AtomicU32::new(0);

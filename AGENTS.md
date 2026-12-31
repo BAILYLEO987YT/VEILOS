@@ -55,6 +55,10 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   Settings), on a `power-test` build: `python3 tools/pointer_test/run.py KERNEL.img OUTDIR`.
   After changing Start, Search, the tray's panels or signing in:
   `python3 tools/desktop_test/run.py KERNEL.img OUTDIR` (about a minute).
+  After changing a home's folders (`userland/home_folders.rs`), the built-in
+  apps' Open and Save windows (`file_picker.rs`), the new account form or the
+  taskbar's buttons: `python3 tools/home_test/run.py KERNEL.img OUTDIR` (about
+  a minute).
   After changing the first-time setup (`gui/login/setup_steps.rs`) or how the
   clock is set (`sys/clock_sync.rs`, `timezone.rs`), with a second image built
   with `wifi-test`: `python3 tools/setup_test/run.py KERNEL.img OUTDIR WIFI.img`

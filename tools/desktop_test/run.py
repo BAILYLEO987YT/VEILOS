@@ -18,13 +18,13 @@ base, want, bad = wifi.base, wifi.want, wifi.bad
 FILL = bytes((20, 20, 35))
 WIDTH, HEIGHT = 1024, 768
 WORD = "bosspass77"
-# Boxes (x, y, width, height): Search's, the third window's button on the
+# Boxes (x, y, width, height): Search's, the second window's button on the
 # taskbar, where the tray's panels are, Start's, and the Terminal's first line. Points: the tray's icons, and the
 # bare desktop.
 SEARCH = (220, 80, 580, 60)
 START = (30, 420, 360, 280)
-PROMPT = (552, 122, 40, 20)
-THIRD_BUTTON = (480, 736, 100, 26)
+PROMPT = (40, 122, 40, 20)
+SECOND_BUTTON = (325, 736, 60, 26)
 PANEL = (704, 600, 300, 110)
 NETWORK, VOLUME, AWAY = (860, 748), (897, 748), (500, 650)
 
@@ -128,7 +128,7 @@ def main():
     pc.key("ret")
     time.sleep(2)
     now = pc.screen("logs")
-    want("Enter opens what was found", differs(now, quiet, *THIRD_BUTTON) > 0.05)
+    want("Enter opens what was found", differs(now, quiet, *SECOND_BUTTON) > 0.05)
     pc.key("alt-f4")
     time.sleep(1)
 

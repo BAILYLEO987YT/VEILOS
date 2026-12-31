@@ -10,6 +10,17 @@ use crate::fs::vfs::VFS;
 use crate::userland::apps::join_in;
 use crate::userland::recycle;
 
+/// What to call the volume mounted at `path`: "USB drive (32 GB)".
+pub fn volume_name(path: &str) -> String {
+    if path == "/" {
+        return String::from("System disk");
+    }
+    match crate::fs::block::volume_about(path) {
+        Some((what, bytes)) => alloc::format!("{} ({})", what, crate::vsh::system_api::size_text(bytes)),
+        None => alloc::format!("Disk {}", path.rsplit('/').next().unwrap_or("")),
+    }
+}
+
 /// What a place is (its icon, and its menu).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -156,8 +167,10 @@ pub fn places(desktop: &str) -> Vec<Place> {
     // The system disk first, then the others as they were mounted.
     let mut mounts = VFS.mount_points();
     mounts.sort_by_key(|m| m != "/");
-    for m in mounts {
-        let label = if m == "/" { String::from(if crate::userland::file_prefs::get().windows { "Local Disk (C:)" } else { "System disk" }) } else { alloc::format!("Disk {}", name_of(&m)) };
+    // (Not what the PC starts from: nothing there is the user's.)
+    for m in mounts.into_iter().filter(|m| !crate::fs::block::is_startup_volume(m)) {
+        let windows = m == "/" && crate::userland::file_prefs::get().windows;
+        let label = if windows { String::from("Local Disk (C:)") } else { volume_name(&m) };
         out.push(place(label, m, Kind::Disk));
     }
     out

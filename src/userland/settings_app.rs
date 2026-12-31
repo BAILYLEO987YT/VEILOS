@@ -4,8 +4,10 @@
 //!
 //! The scripts lay the pages out. This gives them what there is to show, and
 //! does what is clicked, through the same functions the terminal and the
-//! shell's scripts use: with the signed-in user's rights, and with passwords
-//! typed only into the kernel's hidden prompts. If its window can't be made
+//! shell's scripts use: with the signed-in user's rights. The user's own
+//! passwords are typed only into the kernel's hidden prompts; a new account's
+//! first one, in `secure` fields, whose text no script sees and no program can
+//! read the keys of (security/secure_input.rs). If its window can't be made
 //! (a broken script, safe mode), the shell shows its plain panel instead
 //! (/SETTINGS.VSH).
 //!
@@ -35,6 +37,7 @@ use spin::Mutex;
 use crate::gui::desktop::{notify, NotifCategory, DESKTOP_WM};
 use crate::gui::gui_toolkit::{ColorPalette, Rect};
 use crate::gui::personal;
+use crate::gui::ui_runtime::wipe_string;
 use crate::native::ui::builtin::{self, Def, Event, Program, Win};
 use crate::net::netconfig;
 use crate::security::users;
@@ -50,7 +53,9 @@ static DEF: Def = Def {
     views: &[],
     place: "settings",
     at: (130, 60),
-    size: (800, 580),
+    size: (820, 600),
+    // The list of pages whole, and a page beside it.
+    min: (NARROW as u32, 540),
     takes_tab: false,
 };
 
@@ -136,7 +141,7 @@ fn object(items: Vec<(&str, VValue)>) -> VValue {
 /// scripts): who goes online, and yes to a pairing code?
 fn users_alone(what: &str, value: &VValue) -> bool {
     match what {
-        "online_asks" | "online_allow" | "online_block" | "online_forget" => true,
+        "online_asks" | "online_allow" | "online_block" | "online_forget" | "account_create" => true,
         "bluetooth" => string(&field(value, "what")) == "yes",
         _ => false,
     }
@@ -246,6 +251,10 @@ struct Settings {
     slow_ms: u64,
     /// An account whose Delete was pressed once, or a program whose Remove was.
     deleting: String,
+    /// The form for a new account shows, in place of the Accounts page.
+    adding: bool,
+    /// It is to be an administrator's.
+    new_admin: bool,
     /// The registry as the Apps page last read it (registry::changed_at).
     registry_at: u64,
 }
@@ -262,6 +271,8 @@ impl Settings {
             read_ms: 0,
             slow_ms: 0,
             deleting: String::new(),
+            adding: false,
+            new_admin: false,
             registry_at: 0,
         }
     }
@@ -513,8 +524,8 @@ impl Settings {
     }
 
     fn read_storage(&mut self) {
-        let rows = crate::fs::vfs::VFS.volumes().iter().map(|v| {
-            let name = if v.path == "/" { String::from("System disk") } else { format!("Disk {}", v.path.rsplit('/').next().unwrap_or("")) };
+        let rows = crate::fs::vfs::VFS.volumes().iter().filter(|v| !crate::fs::block::is_startup_volume(&v.path)).map(|v| {
+            let name = crate::userland::quick_access::volume_name(&v.path);
             let kind = format!("{}{} at {}", v.fs, if v.read_only { ", read only" } else { "" }, v.path);
             let (space, used) = match (v.total, v.free) {
                 (Some(t), Some(f)) if t > 0 => (
@@ -558,6 +569,7 @@ impl Settings {
             ])
         }).collect();
         self.list("accounts", rows);
+        self.put("new_admin", VValue::Boolean(self.new_admin));
     }
 
     fn read_power(&mut self) {
@@ -618,6 +630,7 @@ impl Settings {
         if self.lists != before.1 || other_layout {
             win.set("lists", VValue::Object(self.lists.clone()));
             win.trigger("lists_changed", &[]);
+            self.fill_form(win);
         }
     }
 
@@ -636,7 +649,7 @@ impl Settings {
         self.read(true);
         self.read_ms = crate::arch::time::now_ms();
         self.slow_ms = self.read_ms;
-        win.set_text("page", if self.pick.is_some() { "pick" } else { self.page });
+        win.set_text("page", if self.pick.is_some() { "pick" } else if self.adding { "new_account" } else { self.page });
         win.set_text("page_from", self.page);
         win.set("narrow", VValue::Boolean(self.narrow));
         win.set("now", VValue::Object(self.now.clone()));
@@ -647,7 +660,8 @@ impl Settings {
         self.page = page;
         *LAST.lock() = String::from(page);
         self.pick = None;
-        self.typed.clear();
+        self.adding = false;
+        self.forget_typed();
         self.deleting.clear();
         self.write_all(win);
         win.trigger("show_page", &[]);
@@ -927,7 +941,27 @@ impl Settings {
                 let to = (from + int(&field(&value, "by"))).max(int(&field(&value, "lowest")));
                 call("policy_set", &[name, VValue::Integer(to)]);
             }
-            "account_new" => { call("user_create_dialog", &[]); }
+            "account_new" => {
+                self.pick = None;
+                self.adding = true;
+                self.new_admin = false;
+                self.forget_typed();
+                self.deleting.clear();
+                self.say("new_error", "");
+                self.write_all(win);
+                win.trigger("show_page", &[]);
+                return win.focus("new_name");
+            }
+            "new_role" => self.new_admin = name == "admin",
+            "account_create" if self.adding => {
+                match self.create_account() {
+                    Ok(said) => {
+                        notify(NotifCategory::Success, "Accounts", &said);
+                        return self.go(win, "admin");
+                    }
+                    Err(e) => self.say("new_error", e),
+                }
+            }
             "account_on" | "account_role" | "account_delete" => self.change_account(what, &name),
             _ => {
                 crate::serial_println!("[SETTINGS] nothing does \"{}\"", what);
@@ -953,6 +987,61 @@ impl Settings {
             }
             _ => self.deleting = String::from(name),
         }
+    }
+
+    /// What is typed, a new account's password with it, is gone.
+    fn forget_typed(&mut self) {
+        for s in self.typed.values_mut() {
+            wipe_string(s);
+        }
+        self.typed.clear();
+    }
+
+    /// The form was made again (its rows changed): what was typed is put
+    /// back.
+    fn fill_form(&self, win: &Win) {
+        if self.adding {
+            for name in ["new_name", "new_password", "new_again"] {
+                if let Some(s) = self.typed.get(name) {
+                    win.set_field(name, s);
+                }
+            }
+        }
+    }
+
+    /// The account the form describes: what to say of it, or why there is
+    /// none.
+    fn create_account(&mut self) -> Result<String, String> {
+        use crate::task::terminal::{account_create, account_prepare_create};
+        // They say it as the terminal's USERADD does.
+        let plain = |s: &str| {
+            let s = s.trim_start_matches("useradd: ");
+            let mut c = s.chars();
+            c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+        };
+        if self.typed("new_name").is_empty() {
+            return Err(String::from("Type a name for the account first"));
+        }
+        let role = if self.new_admin { "admin" } else { "standard" };
+        let (name, role) = account_prepare_create(self.typed("new_name"), Some(role)).map_err(|e| plain(&e))?;
+        // (As typed: a password can start or end with a space.)
+        let password = self.typed.get("new_password").map_or("", |s| s.as_str());
+        if password != self.typed.get("new_again").map_or("", |s| s.as_str()) {
+            return Err(String::from("The two passwords aren't the same. Type them again"));
+        }
+        if password.is_empty() && users::POLICY.lock().min_steps_for(role) > 0 {
+            return Err(String::from("This account needs a password (Rules for everyone)"));
+        }
+        let none = password.is_empty();
+        let said = account_create(&name, role, password);
+        if users::USER_DB.lock().find(&name).is_none() {
+            return Err(plain(said.first().map_or("The account couldn't be made", |s| s.as_str())));
+        }
+        Ok(if none {
+            format!("{} can sign in now, with no password", name)
+        } else {
+            format!("{} can sign in now, and then chooses a password of their own", name)
+        })
     }
 
     fn typed(&self, name: &str) -> &str {
@@ -1060,9 +1149,12 @@ impl Program for Settings {
                     "net_ip" | "net_gateway" => "net_save",
                     "net_dns" => "dns_save",
                     "date" | "time" => "set_time",
+                    "new_name" | "new_password" | "new_again" => "account_create",
                     _ => "",
                 };
-                self.typed.insert(name, text);
+                if let Some(mut old) = self.typed.insert(name, text) {
+                    wipe_string(&mut old);
+                }
                 if submitted && !save.is_empty() {
                     self.act(win, save, VValue::None);
                 }
@@ -1075,8 +1167,13 @@ impl Program for Settings {
             Event::Key(KeyCode::End) => win.scroll("content", 1000, 0),
             // Esc: out of a list.
             Event::Char('\u{1b}') if self.pick.is_some() => self.act(win, "back", VValue::None),
+            Event::Char('\u{1b}') if self.adding => self.go(win, "admin"),
             _ => {}
         }
+    }
+
+    fn closed(&mut self) {
+        self.forget_typed();
     }
 
     fn paint(&mut self, _: &Win, _: &str, _: Rect, _: &ColorPalette) {}
@@ -1090,10 +1187,13 @@ impl Program for Settings {
         if let Some(w) = win.width() {
             if (w < NARROW) != self.narrow {
                 self.narrow = w < NARROW;
-                // The page is made again, its fields empty.
-                self.typed.clear();
+                // The page is made again, its fields empty (but the form's).
+                if !self.adding {
+                    self.forget_typed();
+                }
                 win.set("narrow", VValue::Boolean(self.narrow));
                 win.trigger("lists_changed", &[]);
+                self.fill_form(win);
             }
             let every = if self.page == "bluetooth" && self.pick.is_none() { BLUETOOTH } else { SECOND };
             if ms.wrapping_sub(self.read_ms) >= every {

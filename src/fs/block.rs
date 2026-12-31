@@ -73,6 +73,11 @@ pub trait Transport: Send {
     /// to its medium. True only if that is so. No default: a transport that
     /// can't must say so where it is written.
     fn flush(&mut self) -> bool;
+    /// For CPU WHY: let the link to it rest when nothing is asked of it (or
+    /// as it was before). Not done unless it says how.
+    fn link_may_rest(&mut self, _rest: bool) -> Result<(), String> {
+        Err(String::from("it isn't on a SATA link"))
+    }
     /// It is memory itself: a copy of what is read from it saves nothing.
     fn in_memory(&self) -> bool {
         false
@@ -132,6 +137,10 @@ impl Transport for AhciTransport {
 
     fn flush(&mut self) -> bool {
         unsafe { &mut *self.port }.flush_cache(crate::mm::memory::get_phys_mem_offset())
+    }
+
+    fn link_may_rest(&mut self, rest: bool) -> Result<(), String> {
+        crate::drivers::storage::ahci::link_may_rest(unsafe { &mut *self.port }, rest)
     }
 }
 
@@ -727,6 +736,15 @@ impl Disk {
         d.forget_kept(start, sectors);
     }
 
+    /// `Transport::link_may_rest`, with everything written first.
+    pub fn link_may_rest(&self, rest: bool) -> Result<(), String> {
+        let mut d = self.inner.lock();
+        if rest && !d.sync() {
+            return Err(String::from("what is to be written to it can't be"));
+        }
+        d.transport.link_may_rest(rest)
+    }
+
     /// False once the device has been unplugged (true if it is busy now).
     pub fn present(&self) -> bool {
         self.inner.try_lock().is_none_or(|mut d| d.transport.present())
@@ -1114,10 +1132,55 @@ fn update_slot_running(fs: &dyn crate::fs::vfs::FileSystem, device: &Partition) 
     })
 }
 
+/// What people are shown of a mount other than `/`.
+struct Shown {
+    path: String,
+    disk: String,
+    /// An EFI System Partition, by its type.
+    esp: bool,
+    /// VEILOS's kernel is at its root: what a PC starts VEILOS from.
+    kernel: bool,
+    what: &'static str,
+    bytes: u64,
+}
+
+static SHOWN: Mutex<Vec<Shown>> = Mutex::new(Vec::new());
+
+/// Is the volume mounted at `path` what this PC starts VEILOS from? The
+/// partition with a VEILOS kernel in it, or the EFI System Partition of the
+/// disk `/` is on: nothing there is the user's.
+pub fn is_startup_volume(path: &str) -> bool {
+    let root = ROOT_AT.lock().as_ref().map(|(d, _, _)| d.name.clone());
+    SHOWN.lock().iter().find(|s| s.path == path).is_some_and(|s| s.kernel || s.esp && root.as_ref() == Some(&s.disk))
+}
+
+/// What the volume mounted at `path` is ("USB drive"), and its size in bytes.
+pub fn volume_about(path: &str) -> Option<(&'static str, u64)> {
+    SHOWN.lock().iter().find(|s| s.path == path).map(|s| (s.what, s.bytes))
+}
+
+fn note_shown(disk: &Disk, p: &PartitionInfo, fs: &dyn crate::fs::vfs::FileSystem, device: &Partition, path: &str, veilos: bool) {
+    let kernel = !veilos && fs.stat(device, KERNEL_FILE).is_some_and(|s| !s.is_dir);
+    let what = if kernel {
+        "VEILOS start-up"
+    } else if veilos {
+        "Another VEILOS"
+    } else if disk.name.starts_with("usb") {
+        "USB drive"
+    } else {
+        "Disk"
+    };
+    let mut shown = SHOWN.lock();
+    // (A drive unplugged and another plugged in can have the same path.)
+    shown.retain(|s| s.path != path);
+    shown.push(Shown { path: String::from(path), disk: disk.name.clone(), esp: p.esp, kernel, what, bytes: p.sectors * SECTOR as u64 });
+}
+
 /// Mount one filesystem (not `/`) read-only and note it.
 fn mount_other(disk: &Arc<Disk>, n: usize, p: &PartitionInfo, fs: Box<dyn crate::fs::vfs::FileSystem>, fs_name: &str, how: &str) {
     let device = Partition { disk: disk.clone(), start: p.start, sectors: p.sectors };
     let path = format!("/mnt/{}p{}", disk.name, n);
+    note_shown(disk, p, &*fs, &device, &path, is_veilos_volume(&*fs, &device));
     let line = format!("{} on disk {} partition {} ({} MiB) at {}, {}", fs_name, disk.name, n, p.sectors / 2048, path, how);
     crate::println!("  -> Mounted {}", line);
     crate::serial_println!("[BLOCK]   mounted {}", line);

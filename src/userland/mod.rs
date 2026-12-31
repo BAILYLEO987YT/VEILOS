@@ -12,6 +12,7 @@ pub mod installer;
 pub mod pdf;
 pub mod pdf_viewer;
 pub mod programs;
+pub mod home_folders;
 pub mod quick_access;
 pub mod log_viewer;
 pub mod mesh_manager;
