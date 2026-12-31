@@ -18,9 +18,10 @@ KEYS = {" ": "spc", ".": "dot", "/": "slash"}
 
 class Pc:
     """VEILOS from `disk`, where the kernel image finds its files. `unread`:
-    byte offsets of the disk whose sectors can't be read."""
+    byte offsets of the disk whose sectors can't be read. `extra`: more of
+    QEMU's arguments."""
 
-    def __init__(self, folder, kernel, disk, unread=()):
+    def __init__(self, folder, kernel, disk, unread=(), extra=()):
         self.log_path, sock = folder + "/serial.log", folder + "/qmp"
         for f in (self.log_path, sock):
             if os.path.exists(f):
@@ -34,7 +35,7 @@ class Pc:
         self.p = subprocess.Popen(
             ["qemu-system-x86_64", "-cpu", "qemu64", "-smp", "2", "-m", "1G", "-accel", "tcg,thread=multi", "-vga", "std", "-display", "none", "-nic", "none",
              "-drive", "format=raw,snapshot=on,file=" + kernel, "-drive", "id=disk,if=none,format=raw," + drive,
-             "-device", "ahci,id=ahci", "-device", "ide-hd,drive=disk,bus=ahci.0", "-qmp", "unix:%s,server=on,wait=off" % sock, "-serial", "file:" + self.log_path],
+             "-device", "ahci,id=ahci", "-device", "ide-hd,drive=disk,bus=ahci.0", "-qmp", "unix:%s,server=on,wait=off" % sock, "-serial", "file:" + self.log_path, *extra],
             stdin=subprocess.DEVNULL)
         end = time.monotonic() + 150
         while "gui_refresh_task started" not in self.log():
@@ -57,6 +58,7 @@ class Pc:
         while "event" in (a := json.loads(self.f.readline())):
             pass
         assert "error" not in a, a
+        return a["return"]
 
     def key(self, keys):
         self.tell("send-key", keys=[{"type": "qcode", "data": k} for k in keys.split("-")], **{"hold-time": 40})

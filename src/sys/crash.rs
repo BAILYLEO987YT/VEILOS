@@ -232,6 +232,7 @@ fn paint(headline: &[u8], notes: &[&[u8]], report: &[u8]) {
     const BG: u32 = 0x0010_2A43;
     const FG: u32 = 0x00FF_FFFF;
     const DIM: u32 = 0x00A8_C0D8;
+    crate::gfx::backlight::on_for_crash();
     let heads = match crate::gfx::graphics::HEADS.try_lock() {
         Some(h) => h,
         None => {

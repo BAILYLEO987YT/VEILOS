@@ -91,6 +91,8 @@ struct Pad {
     /// Says no to the first message after this: it was asleep.
     asleep: bool,
     on: bool,
+    /// Every read is of ones.
+    mute: bool,
     /// Bytes that came in this message, before a read.
     written: Vec<u8>,
     answer: VecDeque<u8>,
@@ -110,6 +112,10 @@ impl Pad {
     /// A read begins: what it will say.
     fn reading(&mut self) {
         let w = std::mem::take(&mut self.written);
+        if self.mute {
+            self.answer.clear();
+            return;
+        }
         self.answer = match w[..] {
             [] => self.reports.pop_front().unwrap_or(vec![0, 0]).into(),
             [a, b] => match u16::from_le_bytes([a, b]) {
@@ -174,6 +180,8 @@ impl Pad {
 struct Chip {
     now: u64,
     reset: bool,
+    /// Powered down: nothing answers until `power_up`.
+    off: bool,
     regs: [u32; 64],
     enabled: bool,
     tx: VecDeque<u32>,
@@ -196,7 +204,7 @@ impl Chip {
     fn new(hand: usize) -> Regs {
         let pad = Pad { hand, asleep: true, ..Default::default() };
         Regs(Rc::new(RefCell::new(Chip {
-            now: 0, reset: true, regs: [0; 64], enabled: false, tx: VecDeque::new(), rx: VecDeque::new(), abort: 0, raw: 0, open: None, at: 0x2C, pad,
+            now: 0, reset: true, off: true, regs: [0; 64], enabled: false, tx: VecDeque::new(), rx: VecDeque::new(), abort: 0, raw: 0, open: None, at: 0x2C, pad,
             transfers: 0, pause: 1,
         })))
     }
@@ -245,9 +253,13 @@ impl Chip {
 }
 
 impl Port for Regs {
+    fn power_up(&mut self) -> Result<(), &'static str> {
+        self.0.borrow_mut().off = false;
+        Ok(())
+    }
     fn read(&mut self, offset: u32) -> u32 {
         let mut c = self.0.borrow_mut();
-        if c.reset {
+        if c.off || c.reset {
             return u32::MAX;
         }
         match offset {
@@ -269,6 +281,9 @@ impl Port for Regs {
     }
     fn write(&mut self, offset: u32, v: u32) {
         let mut c = self.0.borrow_mut();
+        if c.off {
+            return;
+        }
         match offset {
             0x204 => {
                 c.reset = v & 3 != 3;
@@ -377,14 +392,19 @@ fn one_finger_in_a_report() {
 fn after_a_sleep_and_errors() {
     let (chip, mut d) = open(5);
     {
-        // Power was gone: the controller in reset, the touchpad a mouse.
+        // Power was gone: the controller off, the touchpad a mouse.
         let mut c = chip.0.borrow_mut();
-        (c.reset, c.regs, c.enabled) = (true, [0; 64], false);
+        (c.off, c.reset, c.regs, c.enabled) = (true, true, [0; 64], false);
         c.pad = Pad { hand: 5, asleep: true, ..Default::default() };
     }
     d.bus().set_up().unwrap();
     d.wake().unwrap();
     assert_eq!((chip.0.borrow().pad.mode, chip.0.borrow().pad.odd.len()), (3, 0));
+    // The bus answers, but not the touchpad: not taken for one that's back.
+    chip.0.borrow_mut().pad.mute = true;
+    assert!(d.wake().unwrap_err().contains("isn't one"));
+    chip.0.borrow_mut().pad.mute = false;
+    d.wake().unwrap();
     // It says no once: an error, and the next works.
     chip.0.borrow_mut().pad.asleep = true;
     assert!(d.poll(0).is_err());
@@ -418,6 +438,9 @@ fn a_cpu_that_others_keep_busy() {
 fn no_controller() {
     struct Nothing(u64);
     impl Port for Nothing {
+        fn power_up(&mut self) -> Result<(), &'static str> {
+            Ok(())
+        }
         fn read(&mut self, _: u32) -> u32 {
             u32::MAX
         }

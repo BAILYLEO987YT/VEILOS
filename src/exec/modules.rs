@@ -292,6 +292,37 @@ pub fn api_set_host(name: &str) -> Option<&'static str> {
     })
 }
 
+/// Libraries that are nothing without a part of Windows VEILOS doesn't have,
+/// and that programs do without if they can't load them; they don't find out
+/// once it's loaded. Microsoft's sign-in library (VS Code brings it, as do
+/// Python's and .NET's MSAL) says it's there to ask Windows' account service,
+/// WebAuthenticationCoreManager, then fails at each sign-in. When it can't be
+/// loaded, the same programs sign in with the browser.
+const WITHOUT_ITS_SERVICE: [&str; 1] = ["msalruntime.dll"];
+
+/// The names of the DLLs an image imports, from its file.
+fn imported_names(file: &SharedFile, pe: &PeFile) -> Vec<String> {
+    let at = |rva: u32| {
+        let s = pe.sections.iter().find(|s| rva >= s.virtual_address && rva - s.virtual_address < s.size_of_raw_data)?;
+        Some(s.pointer_to_raw_data as u64 + (rva - s.virtual_address) as u64)
+    };
+    let mut names = Vec::new();
+    for i in 0..if pe.import_dir != 0 { 256 } else { 0 } {
+        let mut entry = [0u8; 20];
+        let Some(from) = pe.import_dir.checked_add(i * 20).and_then(at) else { break };
+        if file.read_at(from, &mut entry) != Ok(20) {
+            break;
+        }
+        let name = u32::from_le_bytes(entry[12..16].try_into().unwrap());
+        let mut text = [0u8; 64];
+        let Some(from) = Some(name).filter(|&n| n != 0).and_then(at) else { break };
+        let n = file.read_at(from, &mut text).unwrap_or(0);
+        let end = text[..n].iter().position(|&c| c == 0).unwrap_or(n);
+        names.push(normalize(&String::from_utf8_lossy(&text[..end])));
+    }
+    names
+}
+
 /// The name behind an API-set ordinal: some contracts export functions by
 /// ordinal only, and the host DLL's ordinals are its own.
 fn api_set_ordinal(dll: &str, ordinal: u16) -> Option<&'static str> {
@@ -615,6 +646,15 @@ impl Linker {
         if let Err(s) = crate::security::mitigation::image_allowed(&path, stripped, vouched) {
             self.refused = Some(s);
             return Ok(None);
+        }
+        // As the program runs (at its start, the import's a stub like any other).
+        if self.ldr != 0 && !path.to_ascii_uppercase().starts_with("/SYSTEM/") {
+            let without = |n: &str| WITHOUT_ITS_SERVICE.contains(&n);
+            if without(name) || imported_names(&file, &pe).iter().any(|n| without(n)) {
+                crate::serial_println!("[MODULES] {} isn't loaded: VEILOS doesn't have the part of Windows it's for", path);
+                self.refused = Some(nt_abi::status::DLL_NOT_FOUND);
+                return Ok(None);
+            }
         }
         let mut vad = mem.vad.map(|v| v.lock());
         if let Some(v) = &vad {

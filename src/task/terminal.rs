@@ -926,8 +926,10 @@ pub fn execute_remote_command(cmd: &str, history: &mut Vec<String>) {
     crate::security::access::REMOTE.store(false, Ordering::Release);
 }
 
-/// Every command word execute_command knows, for Tab completion in the
-/// terminal (userland::apps). Keep it in step with the match below.
+/// Every command word execute_command knows. The Terminal goes by it
+/// (command_line::who_runs): a word that isn't here goes to Windows' command
+/// language, which doesn't know VEILOS's. A test keeps it in step with the
+/// match below (tools/hosttests, terminal_commands_are_listed).
 pub const COMMANDS: &[&str] = &[
     "HELP", "LS", "CAT", "HEAD", "PWD", "MKDIR", "RM", "PS", "KILL", "CAPS", "POLICY", "PKG",
     "TRACE", "PROFILE", "DBG", "SDK", "FUZZ", "AUDIT", "STRESS", "UPDATE", "BROWSER", "DOCS", "VSH",
@@ -938,6 +940,7 @@ pub const COMMANDS: &[&str] = &[
     "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "BATTERY", "TEMPS", "BRIGHTNESS", "CRASH", "SYSPROF",
     "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
     "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG", "APPUI", "MESH", "FIREWALL", "ZIP", "UNZIP", "VOLUME", "RECOVERY",
+    "CPU", "HW", "SLEEP", "SUSPEND", "BT", "BLUETOOTH",
 ];
 
 /// MESH: this node's identity, pairing, and the paired list
@@ -1007,7 +1010,7 @@ fn firewall_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
     match parts.get(1).copied() {
         None | Some("LIST") => {
             let rules = network::user_rules();
-            history.push(String::from("  In Security Mode, programs may connect out and may not listen on the network unless a rule says otherwise."));
+            history.push(String::from("  In Security Mode, programs ask you before they first go online (Settings, Apps has your answers), and may not listen on the network, unless a rule says otherwise."));
             history.push(String::from("  Programs in Performance Mode aren't checked. Later rules win."));
             if rules.is_empty() {
                 history.push(String::from("  No rules (/etc/firewall.txt)."));
@@ -2305,7 +2308,28 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             }
         }
         "CPU" => {
-            // Speed, idle state and temperatures (arch/cpupower.rs).
+            // Speed, idle state and temperatures (arch/cpupower.rs), power
+            // (arch/meter.rs). CPU MODE <name>: the power mode. CPU WHY:
+            // what keeps the PC from resting (arch/spent.rs).
+            use crate::arch::powermode::{self, Mode};
+            if parts.get(1).copied() == Some("MODE") {
+                match parts.get(2).map(|n| Mode::named(n)) {
+                    None => {}
+                    Some(Some(m)) => {
+                        if let Err(e) = powermode::set(m) {
+                            history.push(alloc::format!("  {}", e));
+                        }
+                    }
+                    Some(None) => history.push(String::from("  CPU MODE EFFICIENT, BALANCED or PERFORMANCE")),
+                }
+                history.push(alloc::format!("  Power mode {}: {}", powermode::mode().name(), powermode::describe()));
+                return;
+            }
+            if parts.get(1).copied() == Some("WHY") {
+                history.push(alloc::format!("  {}", crate::arch::spent::why()));
+                return;
+            }
+            history.push(alloc::format!("  power mode {} (CPU MODE changes it, CPU WHY finds what keeps it busy)", powermode::mode().name()));
             for part in crate::arch::cpupower::summary().split("; ") {
                 history.push(alloc::format!("  {}", part));
             }
@@ -2313,8 +2337,10 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 Some(t) => history.push(alloc::format!("  Package {} C", t)),
                 None => history.push(String::from("  No temperature sensor")),
             }
-            for (cpu, t, mhz, busy) in crate::arch::cpupower::cores() {
-                history.push(alloc::format!("  CPU {}: {} C, {}% busy, {} MHz while running", cpu, t, busy, mhz));
+            history.extend(crate::arch::meter::report().into_iter().map(|l| alloc::format!("  {}", l)));
+            for (cpu, t, mhz, busy, deep) in crate::arch::cpupower::cores() {
+                let deep = deep.map(|d| alloc::format!(", {}% in deep sleep", d)).unwrap_or_default();
+                history.push(alloc::format!("  CPU {}: {} C, {}% busy{}, {} MHz while running", cpu, t, busy, deep, mhz));
             }
         }
         "WORKERS" => {
@@ -3219,6 +3245,8 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             if parts.get(1).copied() == Some("STATUS") {
                 history.push(crate::sys::sleep::summary());
                 history.push(crate::sys::sleep::wake_input_line());
+                // When it sleeps by itself, and what is in the way.
+                history.extend(crate::sys::idle::report());
                 history.extend(crate::sys::sleeptest::lines());
             } else if parts.get(1).copied() == Some("TEST") {
                 // What wakes the PC when it shouldn't (sleeptest.rs).

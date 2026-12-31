@@ -402,12 +402,6 @@ pub extern "system" fn SetProcessShutdownParameters(_level: u32, _flags: u32) ->
     not_supported()
 }
 
-/// Memory priority, CPU priority, power throttling: none is kept.
-#[no_mangle]
-pub extern "system" fn SetThreadInformation(_thread: Handle, _class: u32, _info: *const u8, _size: u32) -> Bool {
-    not_supported()
-}
-
 /// There are no 32-bit programs.
 #[no_mangle]
 pub extern "system" fn Wow64GetThreadContext(_thread: Handle, _context: *mut u8) -> Bool {

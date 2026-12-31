@@ -194,6 +194,8 @@ def disk(home, site, key=None, role="Admin"):
         return "%s=%s" % (os.path.join(home, name), to)
     adds = [put("browser.conf", "server=https://10.0.2.2:%d/releases/\nca=/etc/browser-ca.der\n%s" % (site.port, "key=/etc/browser-key.txt\n" if key else ""), "/etc/browser.conf"),
             put("users2.vdb", "# VEILOS users v2 - do not edit by hand\n@setup=done\nuser=rig\trole=%s\tuid=1000\thome=/home/rig\tflags=eak\tsteps=\n" % role, "/etc/users2.vdb"),
+            # (The browser isn't asked about: test_rig.py's -online targets are for that.)
+            put("online.txt", "unasked 1000\n", "/etc/online.txt"),
             "%s=/etc/browser-ca.der" % os.path.join(home, "ca.der")]
     if key:
         adds.append(put("browser-key.txt", key.line(), "/etc/browser-key.txt"))
@@ -400,10 +402,20 @@ def get_and_update(person, site, signer, home):
     # It says there's a newer one, by itself: it knows from before.
     hands.wait(r"^\[BROWSER\] Brave 1\.0\.3 is out, and 1\.0\.2 is installed", 60)
     p.terminal()
+    # Links in other programs open in it, and nothing does without it.
+    link = "/tests/link1.exe -open https://example.com/?a=%3A%2F\n"
+    hands.type(link)
+    hands.wait(r"\[LOADER\] >>> LOADING EXECUTABLE: /Program Files/Brave/brave\.exe", 30)
+    time.sleep(3)
+    hands.picture("link")
+    hands.key("alt-f4")
+    time.sleep(2)
     p.say("remove")
     hands.wait(r"^\[BROWSER\] Brave was removed", 60)
     if (left := p.ended()) < free - (1 << 20):
         raise p.stuck("removed: %d bytes were free before it was got, and %d after" % (free, left))
+    hands.type(link)
+    hands.wait(r"link1: not opened, error 1155", 30)
 
 
 def may_not(person, site, signer, home):

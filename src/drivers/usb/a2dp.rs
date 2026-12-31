@@ -650,6 +650,9 @@ impl Adapter {
         if psm != PSM_AVDTP {
             return;
         }
+        if self.link.av.handle != handle {
+            self.stop_stream(); // another device's
+        }
         let av = &mut self.link.av;
         if av.sig.is_none() || av.handle != handle {
             *av = Av { handle, sig: Some(local), name: av.name.clone(), ..Av::default() };
@@ -894,6 +897,7 @@ impl Adapter {
             Err(why) => {
                 crate::serial_println!("[BT] audio: {}", why);
                 self.set_audio(&format!("{}: {}", name, why));
+                self.fault.get_or_insert(super::Fault::Sound);
             }
         }
     }
@@ -903,12 +907,20 @@ impl Adapter {
         if self.acl_out.is_none() {
             return Err(String::from("this adapter has no data endpoint"));
         }
-        if self.link.av.streaming {
-            self.stop_stream();
-        }
         self.step("BT PLAY: securing the link");
         let handle = self.secure_link(addr, name)?;
         crate::serial_println!("[BT] audio: link {:#x} secure; AVDTP channel {:?}, configured {}, media {:?}", handle, self.link.av.sig, self.link.av.config.is_some(), self.link.av.media);
+        // One stream at a time: other headphones let go now that these have
+        // answered, and one already on these starts again.
+        let old = self.link.av.handle;
+        if self.link.av.sig.is_some() && old != handle {
+            self.stop_audio_on(old);
+            self.wait_until(2_000, |s| s.link.av.handle != old || s.link.av.sig.is_none());
+        } else if self.link.av.streaming {
+            self.stop_stream();
+            let seid = self.link.av.remote_seid;
+            let _ = self.av_command(handle, AV_SUSPEND, &[seid << 2]);
+        }
         self.step("BT PLAY: setting up the stream");
         self.link.av.name = String::from(name);
         // The other side may have set the stream up already.
@@ -998,11 +1010,12 @@ impl Adapter {
         av.start_ms = crate::arch::time::now_ms();
         av.sent = 0;
         crate::drivers::audio::set_bluetooth(true);
+        info(|i| i.playing = i.connections.iter().find(|c| c.0 == handle).map(|c| c.1));
         antennas(true);
         let what = format!("playing on {} (SBC 48 kHz {}, bit pool {} of {}..{})", av.name, if c.joint { "joint stereo" } else { "stereo" }, bitpool, c.bytes[2], c.bytes[3]);
         crate::serial_println!("[BT] audio: {}", what);
         self.set_audio(&what);
-        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "Bluetooth audio", &format!("Sound now plays on {}", self.link.av.name));
+        super::tell(true, "Bluetooth audio", &format!("Sound now plays on {}", self.link.av.name));
     }
 
     pub(super) fn stop_stream(&mut self) {
@@ -1014,6 +1027,7 @@ impl Adapter {
             self.flush_timeout(handle, 0);
             antennas(false);
             crate::drivers::audio::set_bluetooth(false);
+            info(|i| i.playing = None);
             crate::serial_println!("[BT] audio: stopped after {} s", self.link.av.sent / 48_000);
             self.set_audio("stopped: sound plays on the PC again");
         }
@@ -1021,7 +1035,15 @@ impl Adapter {
 
     /// BT STOP: close the stream, and the connection.
     pub(super) fn stop_audio(&mut self) {
-        let handle = self.link.av.handle;
+        self.stop_audio_on(self.link.av.handle);
+    }
+
+    /// The same for the connection `handle`. False, and nothing is done, if
+    /// the stream isn't on it.
+    pub(super) fn stop_audio_on(&mut self, handle: u16) -> bool {
+        if self.link.av.handle != handle {
+            return false;
+        }
         let had = self.link.av.sig.is_some();
         self.stop_stream();
         if had {
@@ -1029,6 +1051,7 @@ impl Adapter {
             let _ = self.av_command(handle, AV_CLOSE, &[seid << 2]);
             let _ = self.command(super::OP_DISCONNECT, &[handle as u8, (handle >> 8) as u8, 0x13]);
         }
+        had
     }
 
     /// From the run loop and waits: send the media that's due.

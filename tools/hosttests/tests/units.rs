@@ -118,23 +118,27 @@ fn wifi_signal() {
 fn wifi_networks_kept() {
     use hosttests::drivers::net::wifi_saved::*;
     let all = vec![
-        Saved { ssid: b"Home network".to_vec(), key: Some([0xA5; 32]) },
-        Saved { ssid: vec![0, b'\n', b' ', 0xFF], key: None },
+        Saved { ssid: b"Home network".to_vec(), secret: Secret::Key([0xA5; 32]), hidden: false },
+        Saved { ssid: vec![0, b'\n', b' ', 0xFF], secret: Secret::Open, hidden: true },
+        Saved { ssid: b"New router".to_vec(), secret: Secret::Wpa3("pass w\u{f6}rd\n".as_bytes().to_vec()), hidden: true },
     ];
     let file = text(&all);
     assert_eq!(parse(file.as_bytes()), all);
     // Cut short anywhere: never a network with less security than it had.
     for n in 0..file.len() {
         for s in parse(&file.as_bytes()[..n]) {
-            assert!(all.contains(&s), "{n}: {s:?}");
+            assert!(all.iter().any(|a| a.ssid == s.ssid && a.secret == s.secret), "{n}: {s:?}");
         }
     }
     // Damaged lines are left out, and names of no or too many bytes.
-    for bad in ["net=41 ope", "net=4 open", "net= open", "net=41 a5", "net=zz open", "41 open"] {
-        assert_eq!(parse(format!("VWIFI1\n{bad}\nnet=42 open\n").as_bytes()), [Saved { ssid: b"B".to_vec(), key: None }], "{bad}");
+    for bad in ["net=41 ope", "net=4 open", "net= open", "net=41 a5", "net=zz open", "41 open", "sae=41 ", "sae=41 6", "sae=41 open", "sae=41"] {
+        assert_eq!(parse(format!("VWIFI1\n{bad}\nnet=42 open\n").as_bytes()), [Saved { ssid: b"B".to_vec(), secret: Secret::Open, hidden: false }], "{bad}");
     }
     assert!(parse(format!("VWIFI1\nnet={} open\n", "41".repeat(33)).as_bytes()).is_empty());
     assert!(parse(b"net=41 open\n").is_empty() && parse(&[0xFF; 40]).is_empty());
+    // A password as typed isn't kept, nor shown in a log.
+    let typed = Saved { ssid: b"A".to_vec(), secret: Secret::Password(b"horse".to_vec()), hidden: false };
+    assert!(parse(text(&[typed.clone()]).as_bytes()).is_empty() && !format!("{typed:?} {all:?}").contains("104"));
     // The key is the one the password makes.
     let k = hosttests::drivers::net::wpa::pmk(b"password", b"IEEE");
     assert_eq!(unhex_key(hex(&k).as_bytes()), Some(k));
@@ -150,8 +154,8 @@ fn wpa_group_key() {
 
 #[test]
 fn wpa_handshake() {
-    use hosttests::{drivers::net::wpa::mic_ok, targets::AccessPoint};
-    let mut ap = AccessPoint::new();
+    use hosttests::{drivers::net::wpa::{mic_ok, Akm}, targets::AccessPoint};
+    let mut ap = AccessPoint::new(Akm::Psk);
     let gtk = |k: u8| [&[0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, 1, 0][..], &[k; 16]].concat();
     // Message 3 before 1 is for nobody.
     let early = ap.frame(0x13CA, 1, &ap.wrap(&gtk(7)));
@@ -159,7 +163,7 @@ fn wpa_handshake() {
     // 1: answered with ours, signed.
     let m1 = ap.frame(0x008A, 1, &[]);
     let s = ap.station.handle(&m1).unwrap();
-    assert!(ap.station.begun() && mic_ok(&s.reply.unwrap(), &ap.keys.kck) && s.tk.is_none());
+    assert!(ap.station.begun() && mic_ok(Akm::Psk, &s.reply.unwrap(), &ap.keys.kck) && s.tk.is_none());
     // 3 from one without the password: refused, no keys.
     let mut forged = ap.frame(0x13CA, 2, &ap.wrap(&gtk(7)));
     forged[90] ^= 1;
@@ -168,13 +172,98 @@ fn wpa_handshake() {
     let m3 = ap.frame(0x13CA, 2, &ap.wrap(&gtk(7)));
     let s = ap.station.handle(&m3).unwrap();
     assert_eq!((s.tk, s.gtk), (Some(ap.keys.tk), Some((1, vec![7; 16]))));
-    assert!(mic_ok(&s.reply.unwrap(), &ap.keys.kck));
+    assert!(mic_ok(Akm::Psk, &s.reply.unwrap(), &ap.keys.kck));
     // Played again (the KRACK attack): nothing is installed a second time.
     assert!(ap.station.handle(&m3).is_none());
     // A new group key.
     let g = ap.frame(0x1382, 3, &ap.wrap(&gtk(9)));
     let s = ap.station.handle(&g).unwrap();
     assert_eq!((s.tk, s.gtk), (None, Some((1, vec![9; 16]))));
+}
+
+#[test]
+fn wpa3_published_vectors() {
+    use hosttests::drivers::net::{pmf::*, sae::*, wpa::cmac};
+    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    // RFC 4493 4, examples 1 to 4.
+    let k: [u8; 16] = hex("2b7e151628aed2a6abf7158809cf4f3c").try_into().unwrap();
+    let m = hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710");
+    for (n, tag) in [(0, "bb1d6929e95937287fa37d129b756746"), (16, "070a16b46b4d4144f79bdd9dd04a287c"), (40, "dfa66747de9ae63030ca32611497c827"), (64, "51f0bebf7e3b9d92fc49741779363cfe")] {
+        assert_eq!(cmac(&k, &m[..n])[..], hex(tag), "{n}");
+    }
+    // IEEE 802.11-2020 J.10: hunting and pecking, then both sides' keys.
+    let (a, b) = ([0x4d, 0x3f, 0x2f, 0xff, 0xe3, 0x87], [0xa5, 0xd8, 0xaa, 0x95, 0x8e, 0x3c]);
+    let mut random = [
+        hex("992465fd3daa3c60aa6565b7f62a2a7f2e12dd12f198faf4fbed89d7ff1ace94"),
+        hex("9507a90f777a044d6a0830b91ea3d5dd70bece44e1acffb86983b5e1bf9fb322"),
+    ].into_iter();
+    let mut sae = Sae::new(hunt(b"mekmitasdigoat", &a, &b).unwrap(), false, &mut |out| out.copy_from_slice(&random.next().unwrap()));
+    assert_eq!(sae.commit(None)[6..], hex("13002e2c0f0db52440ad146d967114ce005ce1eab0aa2c2e5c2871b774f6c2575c65d5ad9e00829707aa36ba8b859738fc961d08243505f47c035376d7ac4bc8d7b95083bf43827d0fc31ed778dd3671fd21a46d1091d64b6f9a1e1272621325dbe1"));
+    let theirs = hex("1300591b96f3397fb945100848e7b550543b6720d88337ee93fc49fd6df7e08b5223e71b9bb048d3873f20556953a96c91536fd8ee6ca9b4a68a148b056a909be03e83ae208f60f8ef55378580 74db06687032399862999b511e0a1552a5fea317c2".replace(' ', "").as_str());
+    sae.take_commit(&theirs).unwrap();
+    // Its confirm, made with the vector's key: ours must take it, and give
+    // the vector's key.
+    let kck = hex("1e733f6d9bd53256287304338831b09a39406d121017073a5c30db36f36cb81a");
+    let ours = sae.confirm().unwrap();
+    let commit = sae.commit(None);
+    let sign = |parts: &[&[u8]]| {
+        use hmac::Mac;
+        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&kck).unwrap();
+        for p in parts { m.update(p) }
+        m.finalize().into_bytes().to_vec()
+    };
+    assert_eq!(ours[8..], sign(&[&[1, 0], &commit[8..], &theirs[2..]]));
+    let mut confirm = [&[1, 0][..], &sign(&[&[1, 0], &theirs[2..], &commit[8..]])].concat();
+    assert_eq!(sae.take_confirm(&confirm).unwrap()[..], hex("4e4dfab1a2dd8ac1a91790f953faaa452ae5c6873ab75b63605ba663f8a7fe59"));
+    confirm[9] ^= 1;
+    assert_eq!(sae.take_confirm(&confirm), None);
+    // Ours sent back, a scalar of 1, a point that isn't on the curve.
+    for bad in [commit[6..].to_vec(), [&theirs[..2], &[0; 31], &[1], &theirs[34..]].concat(), [&theirs[..97], &[0]].concat()] {
+        assert_eq!(sae.take_commit(&bad), None);
+    }
+    // The same annex: hash to element (its password identifier goes after the
+    // password).
+    let pt = hash_to_element(b"mekmitasdigoatpsk4internet", b"byteme");
+    let p = for_addresses(&pt, &[0x00, 0x09, 0x5b, 0x66, 0xec, 0x1e], &[0x00, 0x0b, 0x6b, 0xd9, 0x02, 0x46]);
+    assert_eq!(p.to_affine().to_encoded_point(false).as_bytes()[1..], hex("c93049b9e64000f848201649e999f2b5c22dea69b5632c9df4d633b8aa1f6c1e73634e94b53d82e7383a8d258199d9dc1a5ee8269d060382ccbf33e614ff59a0"));
+    // Frames protected as sent, and back.
+    let f = [&[0xD0, 0][..], &[1; 22], &[8, 1, 5, 6]].concat();
+    let p = protect(&f, 0x0605_0403_0201);
+    assert_eq!((p[1], &p[24..32], body(&[&p[..], &[0; 8]].concat(), true)), (0x40, &[1, 2, 0, 0x20, 3, 4, 5, 6][..], &[8, 1, 5, 6][..]));
+}
+
+#[test]
+fn wpa3_sent_off() {
+    use hosttests::drivers::net::{pmf::*, wpa::cmac};
+    let key = [7; 16];
+    let mut g = Guard::default();
+    g.set((4, [0; 6], key));
+    let signed = |n: u8, key: &[u8; 16]| {
+        let mut f = [&[0xC0, 0, 0, 0][..], &[0xFF; 6], &[2; 12], &[0, 0, 2, 0, 76, 16, 4, 0, n, 0, 0, 0, 0, 0], &[0; 8]].concat();
+        let m = cmac(key, &[&f[..2], &f[4..22], &f[24..]].concat());
+        let at = f.len() - 8;
+        f[at..].copy_from_slice(&m[..8]);
+        f
+    };
+    // One from the access point; the same played again; one from someone else.
+    assert!(g.believe(&signed(1, &key), false, 100));
+    assert!(!g.believe(&signed(1, &key), false, 100));
+    // Now it is asked, and answers in time.
+    let Do::Send(q) = g.tick(100) else { panic!() };
+    assert_eq!((q[0], q[1], g.tick(150)), (8, 0, Do::Nothing));
+    assert!(matches!(g.tick(301), Do::Send(_)));
+    g.action(&[8, 1, q[2], q[3]], false); // not from the access point
+    assert!(matches!(g.tick(600), Do::Send(_)));
+    g.action(&[8, 1, q[2], q[3]], true);
+    assert_eq!(g.tick(5000), Do::Nothing);
+    // Unprotected, to us alone: asked, and no answer comes.
+    let plain = [&[0xC0, 0, 0, 0][..], &[4; 6], &[2; 12], &[0, 0, 6, 0]].concat();
+    assert!(!g.believe(&plain, false, 6000) && !g.believe(&signed(9, &[8; 16]), false, 6000));
+    assert!(matches!(g.tick(6000), Do::Send(_)));
+    assert_eq!((g.tick(7000), g.tick(7001)), (Do::Leave, Do::Nothing));
+    assert!(g.believe(&plain, true, 8000));
+    // It asks us.
+    assert_eq!((g.action(&[8, 0, 3, 4], true), g.action(&[8, 0, 3, 4], false)), (Some(vec![8, 1, 3, 4]), None));
 }
 
 // -----| USB mice |-----
@@ -666,6 +755,32 @@ fn vsh_language() {
     assert_eq!(vsh(&format!("print({}1);", "1 + ".repeat(200))).0, ["201"]);
 }
 
+/// Live properties are worked out again when `generation` moves. A function's
+/// own variables don't move it: one that a property calls would make each
+/// evaluation the reason for the next, and an idle desktop never rests.
+#[test]
+fn vsh_local_variables_are_no_change() {
+    use hosttests::vsh::vsh_lang::{Interp, VValue};
+    let mut i = Interp::new();
+    let mut d = Desk(Vec::new());
+    let text = "var names = [\"a\", \"b\"]; var count = 0;
+        function joined(l) { var s = \"\"; for n in l { var t = s; s = t + n; } var o = [1]; o[0] = 2; o.append(3); return s; }
+        on_event look() { print(joined(names)); }
+        on_event more() { count = count + 1; }
+        on_event grow() { names.append(\"c\"); }";
+    assert_eq!(i.load("t", text, &mut d), Vec::<String>::new());
+    let mut moved = |event: &str, d: &mut Desk| {
+        let before = i.generation;
+        assert_eq!(i.trigger(event, None, &Default::default(), d), Vec::<String>::new());
+        (i.generation != before, i.writes_since(before).is_none(), i.get_global("count") == Some(&VValue::Integer(1)))
+    };
+    assert_eq!(moved("look", &mut d), (false, false, false));
+    assert_eq!(moved("more", &mut d), (true, true, true));
+    assert_eq!(moved("grow", &mut d), (true, true, true));
+    assert_eq!(moved("look", &mut d), (false, false, true));
+    assert_eq!(d.0, ["ab", "abc"]);
+}
+
 #[test]
 fn vsh_limits_say_so() {
     for (text, why) in [
@@ -977,6 +1092,23 @@ fn who_runs_a_line() {
     }
 }
 
+/// COMMANDS has every command execute_command handles, and no other: what it
+/// lacks, the Terminal hands to cmd.exe, which doesn't know it.
+#[test]
+fn terminal_commands_are_listed() {
+    let source = include_str!("../../../src/task/terminal.rs").replace("\r\n", "\n");
+    let quoted = |s: &str| s.split('"').skip(1).step_by(2).map(String::from).collect::<std::collections::BTreeSet<_>>();
+    let list = source.split_once("pub const COMMANDS: &[&str] = &[").unwrap().1;
+    let listed = quoted(list.split_once("];").unwrap().0);
+    let body = source.split_once("\nfn execute_command(").unwrap().1.split_once("match parts[0] {").unwrap().1;
+    let body = body.split_once("\n    }\n").unwrap().0;
+    // Its arms: the lines this far in that start with a quoted word.
+    let handled = body.lines().filter(|l| l.starts_with("        \"")).flat_map(|l| quoted(l.split_once("=>").map_or(l, |a| a.0)))
+        .filter(|w| !w.is_empty()).collect::<std::collections::BTreeSet<_>>();
+    assert!(handled.len() > 90, "found only {}", handled.len());
+    assert_eq!(handled, listed);
+}
+
 #[test]
 fn help_fits_its_window() {
     use hosttests::userland::command_line::*;
@@ -1030,6 +1162,7 @@ fn icons_of_files_and_programs() {
     use hosttests::gfx::icon::*;
     let program = images::icon_program();
     let program = hosttests::targets::Bin(&program);
+    assert_eq!(description(&program).as_deref(), Some("Rig Browser"));
     // The size closest to what's wanted, not smaller if there's a choice.
     for (want, side) in [(1, 4), (4, 4), (5, 8), (64, 8)] {
         for icon in [from_ico(&images::ico(), want), from_program(&program, 0, want), from_program(&program, -7, want)] {
@@ -1151,4 +1284,74 @@ fn command_lines() {
     assert_eq!(calc("1/0"), None);
     assert_eq!(calc("1+"), None);
     assert_eq!(set, [("a".to_string(), 10), ("x".to_string(), 4)]);
+}
+
+/// The commands installers register to remove their programs.
+#[test]
+fn uninstall_lines() {
+    use hosttests::userland::uninstall_line::{is_uninstaller, split};
+    let there = [r"C:\Program Files\Foo Bar\uninst.exe", r"C:\Program.exe", r"C:\Old\setup.exe", "MsiExec.exe", r"C:\my.exe files\un.exe"];
+    let find = |p: &str| there.iter().find(|t| t.eq_ignore_ascii_case(p)).map(|t| t.to_string());
+    let is = |line: &str, program: &str, args: &str| assert_eq!(split(line, &find), Some((program.to_string(), args.to_string())), "{line}");
+    is(r#""C:\Program Files\Foo Bar\uninst.exe""#, there[0], "");
+    is(r#" "C:\Program Files\Foo Bar\uninst.exe" /S  /D=C:\a b "#, there[0], r"/S  /D=C:\a b");
+    // Without quotes, and never C:\Program.exe instead.
+    is(r"C:\Program Files\Foo Bar\uninst.exe", there[0], "");
+    is(r"c:\program files\foo bar\UNINST.EXE /S C:\Old\setup.exe", there[0], r"/S C:\Old\setup.exe");
+    is(r"C:\my.exe files\un.exe -x", there[4], "-x");
+    is(r"C:\Program Files\Foo Bar\uninst /S", there[0], "/S");
+    is(r"C:\Old\setup -remove", there[2], "-remove");
+    // Packages: /I asks what to change, /X removes.
+    is("MsiExec.exe /I{AB-1}", "MsiExec.exe", "/X{AB-1}");
+    is("msiexec /i {AB-1} /qb", "MsiExec.exe", "/X{AB-1} /qb");
+    is("MsiExec.exe /X{AB-1}", "MsiExec.exe", "/X{AB-1}");
+    is(r"C:\Old\setup.exe /i{AB-1}", there[2], "/i{AB-1}");
+    for gone in [r#""C:\Gone\u.exe" /S"#, r"C:\Gone\u.exe /S", r#""C:\Old\setup.exe"#, "", "\"\"", "語 語"] {
+        assert_eq!(split(gone, &find), None, "{gone}");
+    }
+    // "C:\Program Files\Gone\u.exe" isn't "C:\Program" with arguments.
+    assert_eq!(split(r"C:\Program Files\Gone\u.exe", &find), None);
+    for (name, yes) in [("Uninstall Foo.lnk", true), ("unins000.exe", true), ("uninst.exe", true), ("Foo uninstaller", true), ("Uninspired.exe", false), ("Reunion", false), ("unins", false)] {
+        assert_eq!(is_uninstaller(name), yes, "{name}");
+    }
+}
+
+// -----| the screen off, and sleep |-----
+
+#[test]
+fn idle_settings() {
+    use hosttests::sys::idle::*;
+    let mut s = Settings::default();
+    assert_eq!(write(&s), "VSL1\n");
+    s[0] = Chosen { screen: Some(120), sleep: None, lid: Some(Lid::Lock) };
+    s[1] = Chosen { screen: None, sleep: Some(0), lid: Some(Lid::Nothing) };
+    assert_eq!(read(&write(&s)), s);
+    // What isn't understood is left as at the start.
+    assert_eq!(read(""), Settings::default());
+    assert_eq!(read("VPW1\nmains.sleep=60\n"), Settings::default());
+    let odd = read("VSL1\nmains.sleep=soon\nmains.screen=99999999\nmains.lid=open\nroof.lid=sleep\nbattery.sleep=60\nx\n=\n");
+    assert_eq!(odd, [Chosen { sleep: Some(60), ..Default::default() }, Chosen::default()]);
+    // A PC that isn't a laptop doesn't sleep unless asked to.
+    assert_eq!(odd[1].plan(start(Source::Mains, false)).sleep, 0);
+    assert_eq!(odd[1].plan(start(Source::Mains, true)).sleep, 1800);
+    assert_eq!(odd[0].plan(start(Source::Battery, true)), Plan { screen: 300, sleep: 60, lid: Lid::Sleep });
+}
+
+#[test]
+fn idle_times() {
+    use hosttests::sys::idle::*;
+    let up: Vec<u32> = std::iter::successors(Some(60), |s| Some(next(*s, 1))).take(14).map(|s| s / 60).collect();
+    assert_eq!(up, [1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 120, 180, 0, 0]);
+    assert_eq!((next(0, -1), next(60, -1), next(0, -13)), (10_800, 60, 60));
+    // One only the file can say: its neighbours.
+    assert_eq!((next(90, 1), next(90, -1), next(20, -1), next(20, 1), next(80_000, 1)), (120, 60, 60, 60, 0));
+    assert_eq!((words(0), words(60), words(5400), words(7200), words(20)), ("Never".into(), "1 minute".into(), "90 minutes".into(), "2 hours".into(), "20 seconds".into()));
+    let p = Plan { screen: 60, sleep: 120, lid: Lid::Sleep };
+    assert_eq!(due(&p, 59_999, 0, 0, 0, 0), (false, false));
+    assert_eq!(due(&p, 120_000, 0, 0, 0, 0), (true, true));
+    // A film keeps both off; a download, sleep; so does work.
+    assert_eq!(due(&p, 500_000, 0, 500_000, 0, 0), (false, false));
+    assert_eq!(due(&p, 500_000, 0, 0, 500_000, 0), (true, false));
+    assert_eq!(due(&p, 500_000, 0, 0, 0, 400_000), (true, false));
+    assert_eq!(due(&Plan { screen: 0, sleep: 0, ..p }, u64::MAX, 0, 0, 0, 0), (false, false));
 }

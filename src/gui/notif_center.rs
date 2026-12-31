@@ -166,6 +166,8 @@ pub fn contains(x: i32, y: i32) -> bool {
 /// panel's). Away from it: closes it; false (the press goes on).
 pub fn pointer_press(x: i32, y: i32) -> bool {
     if !is_open() {
+        // A new press: it may open again.
+        CLOSED_BY_PRESS.store(0, Ordering::Relaxed);
         return false;
     }
     let l = layout();

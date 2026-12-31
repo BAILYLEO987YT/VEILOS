@@ -23,6 +23,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
 
@@ -48,7 +49,7 @@ pub const SNAPSHOT_KEYS: &[&str] = &[
     "size", "min_width", "max_width", "min_height", "max_height", "position", "anchor", "padding",
     "border_thickness", "shadow", "flow", "rotation", "text_align", "align",
     "cursor", "font_features", "z", "drag_window", "secure", "max_length", "private", "scroll", "wrap",
-    "icon_size", "icon_gap", "reserve",
+    "icon_size", "icon_gap", "reserve", "type_to_search", "over_full_screen",
 ];
 
 /// Re-evaluated when a variable they read is written.
@@ -500,6 +501,8 @@ pub struct Snap {
     pub size: (Dim, Dim),
     pub min: (i32, i32),
     pub max: (i32, i32),
+    /// `max_height` as a share of the parent's ("100% - 60"), else Auto.
+    pub max_height: Dim,
     pub position: Option<(Dim, Dim)>,
     pub z: i32,
     pub anchor: (HAnchor, VAnchor),
@@ -523,13 +526,17 @@ pub struct Snap {
     /// In an app window with sec.input in force: left out of screenshots
     /// (a secure field always is).
     pub private: bool,
-    /// In an app window: a column whose children keep their heights when
-    /// there are more than fit, and scroll (the wheel, its bar, the focus
+    /// A column whose children keep their heights when there are more than
+    /// fit, and scroll (the wheel, its bar, the focus
     /// moving). Its right padding is where the bar goes. Not for a built-in
     /// app's canvases, which are drawn past its edges.
     pub scroll: bool,
     /// A label's text goes on in more lines when it's wider than the label.
     pub wrap: bool,
+    /// On the desktop: while it shows, a character typed closes it (its
+    /// on_dismiss) and opens Search with that character in it, as in Windows'
+    /// Start menu.
+    pub type_to_search: bool,
     /// The side of the square its icon or picture is drawn in, and the space
     /// between that and the text.
     pub icon_size: i32,
@@ -537,6 +544,9 @@ pub struct Snap {
     /// On the desktop: a bar along this edge of the main display, which
     /// windows keep off (`Shell::reserved`).
     pub reserve: Option<VAnchor>,
+    /// On the desktop: shown while a window fills the main display (a film).
+    /// Not said: a bar (`reserve`) isn't, the rest is.
+    pub over_full_screen: Option<bool>,
 }
 
 /// The text size (accessibility), in percent: the shell is laid out and
@@ -587,6 +597,7 @@ impl Snap {
         self.min = (sc(self.min.0), sc(self.min.1));
         let big = |m: i32| if m == i32::MAX { m } else { sc(m) };
         self.max = (big(self.max.0), big(self.max.1));
+        self.max_height = sc_dim(self.max_height);
         self.position = self.position.map(|(x, y)| (sc_dim(x), sc_dim(y)));
         self.padding = self.padding.map(sc);
         self.border_thickness = self.border_thickness.map(sc);
@@ -614,6 +625,7 @@ impl Snap {
             size: (Dim::Auto, Dim::Auto),
             min: (0, 0),
             max: (i32::MAX, i32::MAX),
+            max_height: Dim::Auto,
             position: None,
             z: 0,
             anchor: (HAnchor::Left, VAnchor::Top),
@@ -631,9 +643,11 @@ impl Snap {
             private: false,
             scroll: false,
             wrap: false,
+            type_to_search: false,
             icon_size: 18,
             icon_gap: 8,
             reserve: None,
+            over_full_screen: None,
         }
     }
 
@@ -649,7 +663,10 @@ impl Snap {
             "min_width" => self.min.0 = val_px(v, 0, 1 << 20)?,
             "min_height" => self.min.1 = val_px(v, 0, 1 << 20)?,
             "max_width" => self.max.0 = val_px(v, 0, 1 << 20)?,
-            "max_height" => self.max.1 = val_px(v, 0, 1 << 20)?,
+            "max_height" => match v {
+                VValue::String(_) => self.max_height = val_dim(v)?,
+                _ => self.max.1 = val_px(v, 0, 1 << 20)?,
+            },
             "position" => {
                 let l = list_of(v);
                 if l.len() != 2 && l.len() != 3 {
@@ -667,8 +684,10 @@ impl Snap {
             "private" => self.private = val_bool(v)?,
             "scroll" => self.scroll = val_bool(v)?,
             "wrap" => self.wrap = val_bool(v)?,
+            "type_to_search" => self.type_to_search = val_bool(v)?,
             "icon_size" => self.icon_size = val_px(v, 1, vecicon::MAX_PX as i64)?,
             "icon_gap" => self.icon_gap = val_px(v, 0, 256)?,
+            "over_full_screen" => self.over_full_screen = Some(val_bool(v)?),
             "reserve" => {
                 self.reserve = match val_str(v)?.as_str() {
                     "none" => None,
@@ -875,6 +894,9 @@ pub enum EventKind {
     RightClick,
 }
 
+/// An element's `scope`: made with it and never changed, so it can be shared.
+pub type Scope = Arc<BTreeMap<String, VValue>>;
+
 pub struct Elem {
     pub id: u32,
     pub kind: Kind,
@@ -882,7 +904,7 @@ pub struct Elem {
     pub children: Vec<u32>,
     seq: u64,
     /// The element's named `add` arguments (plus `self`), visible to its expressions.
-    pub scope: BTreeMap<String, VValue>,
+    pub scope: Scope,
     live_exprs: Vec<(String, Expr)>,
     hover_exprs: Vec<(String, Expr)>,
     pressed_exprs: Vec<(String, Expr)>,
@@ -1205,6 +1227,9 @@ pub struct Shell {
     pub state_changed: bool,
     structure_changed: bool,
     screen: (i32, i32),
+    /// A window fills the main display: what gives way to one isn't shown
+    /// (`gives_way`). Set before `layout`.
+    pub full_screen: bool,
     /// Keyboard focus (accessibility): the element Tab, the arrows, Enter
     /// and Space act on. Only while `kb_engaged`: the shell has the
     /// keyboard then (the Start menu opened, a shell element clicked, a
@@ -1285,6 +1310,7 @@ impl Shell {
             state_changed: false,
             structure_changed: false,
             screen: (1024, 768),
+            full_screen: false,
             focus: None,
             focus_visible: false,
             kb_engaged: false,
@@ -1496,7 +1522,7 @@ impl Shell {
             parent,
             children: Vec::new(),
             seq: self.seq,
-            scope,
+            scope: Arc::new(scope),
             live_exprs,
             hover_exprs,
             pressed_exprs,
@@ -1612,10 +1638,16 @@ impl Shell {
         }
     }
 
-    /// A copy of every element's scope, so live expressions can read `ref[...]`
-    /// of other elements while the tree is borrowed.
-    pub fn scopes(&self) -> BTreeMap<u32, BTreeMap<String, VValue>> {
+    /// Every element's scope, so live expressions can read `ref[...]` of other
+    /// elements while the tree is borrowed.
+    pub fn scopes(&self) -> BTreeMap<u32, Scope> {
         self.elems.iter().map(|(k, e)| (*k, e.scope.clone())).collect()
+    }
+
+    /// Whether `refresh` has anything to do: a variable was written, a second
+    /// went by, or the elements changed since it last ran.
+    pub fn needs_refresh(&self, generation: u64, now_sec: u64) -> bool {
+        self.structure_changed || generation != self.gen_seen || now_sec != self.time_seen
     }
 
     // ---------------- live evaluation ----------------
@@ -1627,7 +1659,7 @@ impl Shell {
         let generation = ev.generation();
         let all = generation != self.gen_seen;
         let tick = now_sec != self.time_seen;
-        if !all && !tick && !self.structure_changed {
+        if !self.needs_refresh(generation, now_sec) {
             return false;
         }
         // Only the kernel's variables changed (CPU_USAGE each second, the
@@ -1866,7 +1898,7 @@ impl Shell {
             }
         }
         let w = w.max(e.snap.min.0).min(e.snap.max.0).max(0);
-        let h = h.max(e.snap.min.1).min(e.snap.max.1).max(0);
+        let h = h.max(e.snap.min.1).min(e.snap.max.1).min(e.snap.max_height.resolve(avail.1, i32::MAX)).max(0);
         (w, h)
     }
 
@@ -1949,6 +1981,10 @@ impl Shell {
         }
         let pad = Self::content_pad(e);
         let pad_main = if horizontal { pad[1] + pad[3] } else { pad[0] + pad[2] };
+        // What scrolls gives way before what doesn't.
+        if !horizontal && self.scrolls(e) {
+            return pad_main.max(floor).min(full);
+        }
         let mins = kids.iter().map(|&c| self.min_main(c, horizontal, avail, fonts, depth + 1));
         let inner = match &e.snap.flow {
             Some(f) if f.horizontal == horizontal => mins.sum::<i32>() + f.gap * (kids.len() as i32 - 1),
@@ -1975,7 +2011,7 @@ impl Shell {
     }
 
     fn scrolls(&self, e: &Elem) -> bool {
-        self.in_window && e.snap.scroll && e.snap.flow.as_ref().is_some_and(|f| !f.horizontal)
+        e.snap.scroll && e.snap.flow.as_ref().is_some_and(|f| !f.horizontal)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1999,7 +2035,7 @@ impl Shell {
                 Some(x) => x,
                 None => continue,
             };
-            if !ce.live.visible {
+            if !ce.live.visible || self.gives_way(ce) {
                 continue;
             }
             if !Self::in_flow(ce) {
@@ -2154,6 +2190,16 @@ impl Shell {
         moved
     }
 
+    /// Is it out of the way of a window that fills the main display?
+    fn gives_way(&self, e: &Elem) -> bool {
+        self.full_screen && !e.snap.over_full_screen.unwrap_or(e.snap.reserve.is_none())
+    }
+
+    /// Is something open that a press elsewhere closes (the Start menu)?
+    pub fn menu_open(&self) -> bool {
+        self.elems.values().any(|e| e.on_dismiss.is_some() && e.live.visible && !e.rect.is_empty())
+    }
+
     /// Work out every element's box. True if one moved or resized.
     fn place(&mut self, screen_rect: IRect, fonts: Option<&FontLibrary>) -> bool {
         let screen = (screen_rect.w, screen_rect.h);
@@ -2175,6 +2221,10 @@ impl Shell {
         for (id, e) in self.elems.iter_mut() {
             // Elements not placed (hidden, or under a hidden parent) get an empty box.
             let (r, c) = placed.get(id).copied().unwrap_or((IRect::EMPTY, EVERYWHERE));
+            // A menu that's shown again starts at its top.
+            if r.is_empty() && !self.in_window {
+                e.scrolled.set(0);
+            }
             if r != e.rect || c != e.clip {
                 moved = true;
                 e.rect = r;
@@ -2311,7 +2361,7 @@ impl Shell {
             Some(e) => e,
             None => return,
         };
-        if !e.live.visible || depth > 64 {
+        if !e.live.visible || self.gives_way(e) || depth > 64 {
             return;
         }
         let kids = self.sorted_children(id);
@@ -2412,7 +2462,7 @@ impl Shell {
     /// transitions. Returns true if the shell took the press (so it must not
     /// reach the windows underneath). Allocation-free.
     pub fn pointer(&mut self, x: i32, y: i32, down_edge: bool, up_edge: bool) -> bool {
-        if self.in_window && self.bar_pointer(x, y, down_edge, up_edge) {
+        if self.bar_pointer(x, y, down_edge, up_edge) {
             return true;
         }
         let hit = self.hit(x, y);
@@ -2625,6 +2675,16 @@ impl Shell {
     /// Esc: every showing element with on_dismiss is told. True if any was.
     pub fn dismiss(&mut self) -> bool {
         self.dismiss_outside(None)
+    }
+
+    /// The element typing in opens Search (`type_to_search`), and whether it
+    /// shows. None: the script has none.
+    pub fn typing_searches(&self) -> Option<bool> {
+        let mut shows = None;
+        for e in self.elems.values().filter(|e| e.snap.type_to_search) {
+            shows = Some(shows == Some(true) || (e.live.visible && e.rect.w > 0 && e.rect.h > 0));
+        }
+        shows
     }
 
     /// Queue on_dismiss for the showing elements with one that `at` is
@@ -2887,6 +2947,11 @@ impl Shell {
             }
         }
         None
+    }
+
+    /// Is `id` on the screen, and does a click on it do something?
+    pub fn can_click(&self, id: u32) -> bool {
+        self.focusable(id) && self.elems.get(&id).is_some_and(|e| e.on_click.is_some())
     }
 
     /// Can the keyboard stop on `id`: shown, laid out, and it takes a click
@@ -3505,6 +3570,7 @@ impl Shell {
         for id in order {
             self.paint_one(id, c, cache, fonts, glyphs, fonts_ver);
         }
+        self.paint_scroll_bars(c, cache);
         self.paint_focus_ring(c, cache);
     }
 
@@ -3537,6 +3603,12 @@ impl Shell {
             h.u32(e.snap.rotation as u32);
             h.u32(e.rect.x as u32);
             h.u32(e.rect.y as u32);
+            // Its scroll bar.
+            if self.scrolls(e) {
+                h.u32(e.scrolled.get() as u32);
+                h.u32(e.scroll_max.get() as u32);
+                h.u32(self.bar_held.is_some_and(|b| b.0 == e.id) as u32);
+            }
             let r = Self::draw_bounds(e);
             // A field's text and a canvas's picture aren't compared: drawn
             // again each time.
@@ -3606,7 +3678,7 @@ pub const ACTION_FUNCTIONS: &[&str] = &["launch", "focus_window", "toggle_window
 
 /// Host used while evaluating live properties: reads only.
 pub struct ReadOnlyHost<'a> {
-    pub scopes: &'a BTreeMap<u32, BTreeMap<String, VValue>>,
+    pub scopes: &'a BTreeMap<u32, Scope>,
     pub now: DateTime,
     /// time() was called.
     pub called_time: bool,
@@ -3656,7 +3728,7 @@ pub fn time_call(args: &[CallArg], now: &DateTime) -> Result<VValue, String> {
 /// The interpreter as an `Evaluator` for `Shell::refresh`.
 pub struct Eval<'a> {
     pub interp: &'a mut Interp,
-    pub scopes: BTreeMap<u32, BTreeMap<String, VValue>>,
+    pub scopes: BTreeMap<u32, Scope>,
     pub now: DateTime,
     /// Since `begin_reads`: time() called, another element's property read.
     called_time: bool,
@@ -3664,7 +3736,7 @@ pub struct Eval<'a> {
 }
 
 impl<'a> Eval<'a> {
-    pub fn new(interp: &'a mut Interp, scopes: BTreeMap<u32, BTreeMap<String, VValue>>, now: DateTime) -> Self {
+    pub fn new(interp: &'a mut Interp, scopes: BTreeMap<u32, Scope>, now: DateTime) -> Self {
         Eval { interp, scopes, now, called_time: false, read_element: false }
     }
 }

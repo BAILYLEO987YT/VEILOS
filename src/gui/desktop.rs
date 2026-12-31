@@ -1083,6 +1083,31 @@ impl DesktopWindowManager {
         }
     }
 
+    /// The window that fills the main display edge to edge, if the one in
+    /// front there does: a film or a game in full screen. Not a maximized
+    /// window, which stops at the taskbar, nor one with a title bar.
+    pub fn full_screen(&self) -> Option<u32> {
+        let (x, w, h) = main_display();
+        let (right, bottom) = (x + w as i32, h as i32);
+        let mut shown: Vec<&DesktopWindow> = self.windows.iter()
+            .filter(|w| w.state != WindowState::Minimized && w.rect.x < right && w.rect.x + w.rect.w as i32 > x && w.rect.y < bottom && w.rect.y + w.rect.h as i32 > 0)
+            .collect();
+        shown.sort_by_key(|w| core::cmp::Reverse(w.z_order));
+        for w in shown {
+            let r = w.content_rect();
+            let fills = r.x <= x && r.y <= 0 && r.x + r.w as i32 >= right && r.y + r.h as i32 >= bottom;
+            if fills && !(w.frameless && crate::nt::user::see_through(w.id)) {
+                return Some(w.id);
+            }
+            // A menu, a hint or a question of the window under it doesn't
+            // count; another window in front does.
+            if !w.frameless && w.taskbar {
+                return None;
+            }
+        }
+        None
+    }
+
     /// Whether any part of a window (frame, title bar, content) is at (x, y).
     pub fn window_at(&self, x: i32, y: i32) -> bool {
         self.windows.iter().any(|w| w.hit_test(x, y) != WindowHit::None)
@@ -2464,6 +2489,8 @@ pub enum ContextAction {
     AddToDesktop(alloc::string::String),
     AddAppToDesktop(&'static str),
     OpenLocation(alloc::string::String),
+    /// Settings' list of installed programs, where they're removed.
+    RemovePrograms,
     AddApps,
     /// Open an app of VEILOS's (its Start menu entry's menu).
     OpenApp(&'static str),
@@ -3342,6 +3369,7 @@ fn run_context_action(action: ContextAction, source: Option<u32>) {
         ContextAction::AddAppToDesktop(name) => return crate::gui::shortcuts::add_app(name),
         ContextAction::OpenLocation(path) => return crate::gui::shortcuts::open_location(path),
         ContextAction::OpenApp(name) => return crate::gui::shortcuts::open_app(name),
+        ContextAction::RemovePrograms => return crate::vsh::shell::open_settings_page("apps"),
         _ => {}
     }
     // The desktop's own menus.
@@ -3414,10 +3442,12 @@ pub fn poll_input() {
     }
     // Windows programs' windows follow the pointer themselves.
     // The notification centre's list, or the volume flyout, if the pointer
-    // is over it.
+    // is over it. Then the shell's own menus, over the windows.
     let (wheel, scroll) = if crate::gui::notif_center::wheel(mx as i32, my as i32, wheel)
         || crate::gui::flyout::wheel(mx as i32, my as i32, wheel) {
         if wheel != 0 { crate::gui::damage::all(); }
+        (0, 0)
+    } else if crate::vsh::shell::wheel(mx as i32, my as i32, wheel) {
         (0, 0)
     } else { (wheel, scroll) };
     crate::nt::user::mouse_tick(mx as i32, my as i32, mb, rmb, wheel, scroll);
@@ -3557,6 +3587,10 @@ pub fn poll_input() {
             }
             // So does "Get a browser".
             if crate::gui::browser_dialog::handle_click(mx as i32, my as i32) {
+                return;
+            }
+            // So does the plain question about a program going online.
+            if crate::gui::online_dialog::handle_click(mx as i32, my as i32) {
                 return;
             }
             // So does the follow-or-stay popup after a mode switch.
@@ -4545,6 +4579,8 @@ pub fn paint_all(ms: u64) {
     crate::gui::install_dialog::paint();
     // "Get a browser" (gui::browser_dialog).
     crate::gui::browser_dialog::paint();
+    // A program that wants to go online, when the shell doesn't ask.
+    crate::gui::online_dialog::paint();
     // The follow-or-stay popup after a mode switch.
     crate::gui::mode_dialog::paint();
 

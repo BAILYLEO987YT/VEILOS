@@ -6,6 +6,9 @@ use super::Bus;
 
 /// The controller's registers, and time.
 pub trait Port {
+    /// Make the registers reachable: after a sleep the controller may be
+    /// powered down, and its registers at no address.
+    fn power_up(&mut self) -> Result<(), &'static str>;
     fn read(&mut self, offset: u32) -> u32;
     fn write(&mut self, offset: u32, value: u32);
     /// Let others run for about a millisecond.
@@ -121,6 +124,7 @@ impl<P: Port> Master<P> {
 
     /// From nothing, as after a sleep.
     pub fn set_up(&mut self) -> Result<(), &'static str> {
+        self.port.power_up()?;
         self.port.write(RESETS, 0);
         self.port.write(RESETS, 7);
         self.port.pause();

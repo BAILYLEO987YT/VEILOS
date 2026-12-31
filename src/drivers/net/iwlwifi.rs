@@ -46,9 +46,13 @@
 // log with DMESG WIFI.
 
 use super::ampdu::{self, Reorder};
+pub use super::bss::*;
 use super::ht;
 use super::rates::{self, Kind, Rate, Rates};
-use super::wifi_saved::Band;
+use super::pmf::{self, Guard};
+use super::sae;
+use super::wifi_saved::Saved;
+use super::wpa::{Akm, Handshake};
 use super::signal::Level;
 use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
 use spin::Mutex;
@@ -181,6 +185,7 @@ const UCODE_ALIVE_NTFY: u8 = 0x01;
 const REPLY_ERROR: u8 = 0x02;
 const INIT_COMPLETE_NOTIF: u8 = 0x04;
 const ADD_STA: u8 = 0x18;
+const MGMT_MCAST_KEY: u8 = 0x1F;
 const SCD_QUEUE_CFG: u8 = 0x1D;
 const MAC_CONTEXT_CMD: u8 = 0x28;
 const SCAN_OFFLOAD_REQUEST_CMD: u8 = 0x51;
@@ -248,7 +253,7 @@ pub const DRIVER: crate::hal::Driver = crate::hal::Driver {
     probe,
     remove: None,
     suspend: Some(suspend),
-    resume: None,
+    resume: Some(resume),
 };
 
 /// The one card, once probed.
@@ -430,97 +435,6 @@ impl Packet {
     }
 }
 
-/// A network heard while scanning.
-#[derive(Clone)]
-pub struct Bss {
-    pub bssid: [u8; 6],
-    pub ssid: Vec<u8>,
-    pub channel: u8,
-    pub signal: i8,
-    pub privacy: bool,
-    pub rsn: Option<Vec<u8>>,
-    pub wpa: bool,
-    pub beacon_int: u16,
-    pub capability: u16,
-    pub rates: Vec<u8>,
-    /// 802.11n and ac, as it announces them.
-    pub newer: super::ht::Elements,
-    pub last_seen: u64,
-}
-
-impl Bss {
-    /// From a beacon or probe response (at least 36 bytes) heard on `phy_ch`.
-    pub fn from_frame(frame: &[u8], signal: i8, phy_ch: u8) -> Self {
-        let mut bssid = [0u8; 6];
-        bssid.copy_from_slice(&frame[16..22]);
-        let beacon_int = le16(frame, 32);
-        let capability = le16(frame, 34);
-        let mut bss = Bss {
-            bssid, ssid: Vec::new(), channel: phy_ch, signal, privacy: capability & 0x10 != 0,
-            rsn: None, wpa: false, beacon_int, capability, rates: Vec::new(), newer: Default::default(), last_seen: crate::arch::time::now_ms(),
-        };
-        let mut o = 36;
-        while o + 2 <= frame.len() {
-            let (id, l) = (frame[o], frame[o + 1] as usize);
-            let Some(v) = frame.get(o + 2..o + 2 + l) else { break };
-            match id {
-                0 => bss.ssid = v.to_vec(),
-                1 | 50 => bss.rates.extend_from_slice(v),
-                3 if l >= 1 => bss.channel = v[0],
-                48 => bss.rsn = Some(v.to_vec()),
-                221 if v.starts_with(&[0x00, 0x50, 0xF2, 0x01]) => bss.wpa = true,
-                _ => bss.newer.note(id, v),
-            }
-            o += 2 + l;
-        }
-        bss
-    }
-
-    pub fn security(&self) -> &'static str {
-        match (&self.rsn, self.wpa, self.privacy) {
-            (Some(rsn), _, _) if rsn_has_akm(rsn, 2) => "WPA2-PSK",
-            (Some(rsn), _, _) if rsn_has_akm(rsn, 8) => "WPA3-SAE",
-            (Some(_), _, _) => "WPA2-EAP",
-            (None, true, _) => "WPA1",
-            (None, false, true) => "WEP",
-            _ => "open",
-        }
-    }
-
-    pub fn ssid_text(&self) -> String {
-        if self.ssid.is_empty() || self.ssid.iter().all(|&c| c == 0) {
-            return String::from("(hidden)");
-        }
-        self.ssid.iter().map(|&c| if (0x20..0x7F).contains(&c) { c as char } else { '?' }).collect()
-    }
-}
-
-/// Add a network to scan results, or bring what is known of it up to date.
-pub fn note_bss(results: &mut Vec<Bss>, bss: Bss) {
-    if let Some(old) = results.iter_mut().find(|b| b.bssid == bss.bssid) {
-        if old.ssid.is_empty() || !bss.ssid.is_empty() {
-            *old = Bss { signal: old.signal.max(bss.signal), ..bss };
-        }
-    } else if results.len() < 128 {
-        results.push(bss);
-    }
-}
-
-/// An RSN element's AKM suite list contains 00-0F-AC:`akm`.
-pub fn rsn_has_akm(rsn: &[u8], akm: u8) -> bool {
-    // version(2) group(4) pairwise count(2) + 4n, AKM count(2) + 4m
-    if rsn.len() < 8 {
-        return false;
-    }
-    let np = le16(rsn, 6) as usize;
-    let at = 8 + 4 * np;
-    if rsn.len() < at + 2 {
-        return false;
-    }
-    let na = le16(rsn, at) as usize;
-    (0..na).any(|i| rsn.get(at + 2 + 4 * i..at + 6 + 4 * i) == Some(&[0x00, 0x0F, 0xAC, akm][..]))
-}
-
 // ---- The card ---------------------------------------------------------------------
 
 struct TxQueue {
@@ -598,6 +512,9 @@ pub struct Iwl {
     agg_rate: u32,
     /// Networks (BSSID) that only the old way of joining worked with.
     old_only: Vec<[u8; 6]>,
+    /// The time the card stays on the channel while joining: its number in
+    /// the firmware, and when it began.
+    held: Option<(u32, u64)>,
 }
 
 // MMIO and DMA owned by the driver, used under WIFI's lock.
@@ -651,6 +568,7 @@ impl Iwl {
             rx_dropped: 0,
             agg_rate: 0,
             old_only: Vec::new(),
+            held: None,
         };
         iwl.hw_rev = iwl.r32(CSR_HW_REV);
         if iwl.hw_rev == 0xFFFF_FFFF {
@@ -840,6 +758,7 @@ impl Iwl {
 
     fn stop_device(&mut self) {
         self.running = false;
+        self.held = None;
         self.disable_interrupts();
         // TX: FIFOs and DMA channels off.
         self.write_prph(SCD_TXFACT, 0);
@@ -2008,11 +1927,20 @@ impl Iwl {
             let phy_ch = if self.last_phy.len() >= 24 { le16(&self.last_phy, 22) as u8 } else { 0 };
             self.add_bss(frame, signal, phy_ch);
         } else if ty == 0 && frame[4..10] == self.mac && matches!(sub, 1 | 3 | 10 | 11 | 12 | 13) {
+            // The card has decrypted it, and its MIC was right.
+            let decrypted = fc & 0x4000 != 0 && status & 0x700 == 0x200 && status & 1 << 6 != 0;
+            if fc & 0x4000 != 0 && !decrypted {
+                return;
+            }
             if sub == 10 || sub == 12 {
-                self.lost_link(frame);
+                self.lost_link(frame, decrypted);
+            } else if sub == 13 && self.link.as_ref().is_some_and(|l| l.guarded()) {
+                self.guarded_action(frame, decrypted);
             } else if self.mgmt_rx.len() < 16 {
                 self.mgmt_rx.push_back(frame.to_vec());
             }
+        } else if ty == 0 && matches!(sub, 10 | 12) && frame[4] & 1 != 0 && self.link.as_ref().is_some_and(|l| l.guarded()) {
+            self.lost_link(frame, false);
         } else if ty == 2 {
             self.rx_data_frame(frame, status);
         }
@@ -2046,7 +1974,7 @@ impl Iwl {
         }
         if let Some(l) = &self.link {
             v.push(format!("  network '{}' {} ch {}, {}, {}", l.bss.ssid_text(), mac_text(&l.bss.bssid), l.bss.channel,
-                if l.wpa { "WPA2" } else { "open" }, if l.authorized { "link UP" } else if l.associated { "associated, keys pending" } else { "joining" }));
+                l.akm.map_or("open", Akm::name), if l.authorized { "link UP" } else if l.associated { "associated, keys pending" } else { "joining" }));
             v.push(format!("  {}, {}; TX ok {} failed {}; RX {} dropped {}", l.mode(), l.speed(),
                 self.tx_ok, self.tx_failed, self.rx_data, self.rx_dropped));
         }
@@ -2061,9 +1989,15 @@ pub struct Link {
     pub bss: Bss,
     pub aid: u16,
     pub associated: bool,
-    /// Data may flow: open network associated, or WPA2 keys installed.
+    /// Data may flow: open network associated, or the keys installed.
     pub authorized: bool,
-    pub wpa: bool,
+    /// None: open.
+    akm: Option<Akm>,
+    keys: Handshake,
+    /// WPA3's protected management frames, from when the keys are in.
+    guard: Guard,
+    /// How it is joined again.
+    again: Saved,
     /// The data rates, and the one in use.
     rates: Rates,
     /// 802.11n or ac; None: joined the old way.
@@ -2090,15 +2024,7 @@ pub struct Link {
     open_ms: u64,
     /// How strong its frames come in.
     signal: Level,
-    pmk: [u8; 32],
-    ptk: Option<crate::drivers::net::wpa::Ptk>,
-    anonce: [u8; 32],
-    snonce: [u8; 32],
-    replay: Option<u64>,
-    /// Our RSN element as sent in the association request.
-    rsn_ie: Vec<u8>,
     tx_pn: u64,
-    gtk_id: u8,
     /// By traffic class; the last: frames without one.
     last_rx_seq: [u16; 9],
     pub since_ms: u64,
@@ -2129,6 +2055,11 @@ impl Link {
 
     fn holding(&self) -> bool {
         matches!(self.tx_blocks, Blocks::Drain | Blocks::Asked(..))
+    }
+
+    /// Management frames are protected (WPA3, once the keys are in).
+    fn guarded(&self) -> bool {
+        self.authorized && self.akm == Some(Akm::Sae)
     }
 
     /// Data may flow from now on.
@@ -2491,64 +2422,48 @@ impl Iwl {
         }
     }
 
-    /// Join `ssid`: open, or WPA2-PSK with `pass`. Blocks until the link is
-    /// up (keys installed) or it fails.
-    pub fn connect(&mut self, ssid: &[u8], pass: Option<&[u8]>) -> Result<(), String> {
-        if !self.running {
-            return Err(format!("card not up ({})", self.state));
+    /// Join the network of the access point `bss`, or if it doesn't say its
+    /// name and has another than `to`'s, fail with `OTHER_NAME`. Blocks until
+    /// the link is up (keys installed) or it fails.
+    fn connect_to(&mut self, mut bss: Bss, to: &Saved) -> Result<(), String> {
+        let ask_name = bss.hidden();
+        if ask_name {
+            bss.ssid = to.ssid.clone();
         }
-        if self.link.is_some() {
-            self.disconnect("joining another network");
-        }
-        let band = super::wifi::band_of(ssid);
-        let mut ways = ways_in(&self.scan_results, ssid, band, &self.old_only);
-        if ways.is_empty() {
-            self.scan()?;
-            ways = ways_in(&self.scan_results, ssid, band, &self.old_only);
-        }
-        let mut r = Err(format!("no network '{}' found by the scan", String::from_utf8_lossy(ssid)));
-        for bss in ways {
-            let faint = bss.clone();
-            r = self.connect_to(bss, pass);
-            if !self.running || r.as_ref().err().is_none_or(|e| !try_next(&faint, e)) {
-                break;
-            }
-        }
-        r
-    }
-
-    fn connect_to(&mut self, bss: Bss, pass: Option<&[u8]>) -> Result<(), String> {
-        let (wpa, pmk, rsn_ie) = security_for(&bss, pass)?;
+        let access = security_for(&bss, &to.secret)?;
         let wanted = ht::plan(&bss.newer, bss.channel, &self.ours());
         let mut plan = wanted.filter(|_| !self.old_only.contains(&bss.bssid));
         let r = loop {
             let mut snonce = [0u8; 32];
             crate::security::entropy::fill(&mut snonce);
             wlog!("joining '{}' {} ch {} {} dBm, {}, as {}", bss.ssid_text(), mac_text(&bss.bssid),
-                bss.channel, bss.signal, if wpa { "WPA2-PSK" } else { "open" }, ht::name(plan.as_ref()));
+                bss.channel, bss.signal, access.akm.map_or("open", Akm::name), ht::name(plan.as_ref()));
             let now = crate::arch::time::now_ms();
             self.eapol_rx.clear();
+            self.mgmt_rx.clear();
             self.link = Some(Link {
                 rates: Self::data_rates(&bss, None, now), plan, short_gi: false,
                 data_seq: 0, key_seq: 0, tx_blocks: Blocks::Off(u64::MAX), token: 0, tx_window: 64, gave_up: None,
                 rx_blocks: Default::default(), moved_ms: now, sent: 0, heard: 0, open_ms: now,
                 signal: Level::new(bss.signal),
-                bss: bss.clone(), aid: 0, associated: false, authorized: false, wpa,
-                pmk, ptk: None, anonce: [0; 32], snonce,
-                replay: None, rsn_ie: rsn_ie.clone(), tx_pn: 1, gtk_id: 0, last_rx_seq: [0xFFFF; 9], since_ms: now,
+                bss: bss.clone(), aid: 0, associated: false, authorized: false, akm: access.akm,
+                keys: Handshake::new(access.akm.unwrap_or(Akm::Psk), access.pmk, bss.bssid, self.mac, snonce, access.ours.clone(), access.theirs.clone()),
+                guard: Guard::default(),
+                again: Saved { ssid: bss.ssid.clone(), secret: access.keep.clone(), hidden: to.hidden },
+                tx_pn: 1, last_rx_seq: [0xFFFF; 9], since_ms: now,
             });
             self.state = format!("joining {}", bss.ssid_text());
-            let r = self.join(&bss);
+            let r = self.join(&bss, &access, ask_name);
             let Err(e) = &r else {
                 if plan.is_none() && wanted.is_some() && !self.old_only.contains(&bss.bssid) {
                     self.old_only.push(bss.bssid);
                 }
                 break r;
             };
-            // Once the access point's first key message is answered, frames
-            // pass both ways: what went wrong then isn't the mode, unless the
-            // card's firmware crashed.
-            if plan.is_none() || self.running && self.link.as_ref().is_none_or(|l| l.ptk.is_some()) {
+            // Once the access point's first key message is answered, or WPA3
+            // has come to the password, frames pass both ways: what went
+            // wrong then isn't the mode, unless the card's firmware crashed.
+            if plan.is_none() || self.running && (e == OTHER_NAME || e.contains("password") || self.link.as_ref().is_none_or(|l| l.keys.begun())) {
                 break r;
             }
             wlog!("join failed: {}; trying the old way", e);
@@ -2585,7 +2500,7 @@ impl Iwl {
         ht::Ours { ht_cap, ampdu: (3, 5), streams, vht_cap: Some(vht_cap) }
     }
 
-    fn join(&mut self, bss: &Bss) -> Result<(), String> {
+    fn join(&mut self, bss: &Bss, access: &Access, ask_name: bool) -> Result<(), String> {
         let plan = self.link.as_ref().and_then(|l| l.plan);
         // Firmware side: the channel (PHY context), the MAC bound to it, the
         // BSSID, the AP as station 1 with queue 4, time on the channel.
@@ -2615,61 +2530,74 @@ impl Iwl {
         self.add_ap_sta(&bss.bssid, false, 0, None)?;
 
         // Stay on the channel through authentication and association.
-        let mut te = [0u8; 36];
-        te[0..4].copy_from_slice(&MAC_ID.to_le_bytes());
-        te[4..8].copy_from_slice(&1u32.to_le_bytes()); // add
-        te[8..12].copy_from_slice(&0u32.to_le_bytes()); // TE_BSS_STA_AGGRESSIVE_ASSOC
-        te[16..20].copy_from_slice(&500u32.to_le_bytes()); // max delay (TU)
-        te[24..28].copy_from_slice(&1u32.to_le_bytes()); // interval
-        te[28..32].copy_from_slice(&1500u32.to_le_bytes()); // duration (TU)
-        te[32] = 1; // repeat
-        te[34..36].copy_from_slice(&(1u16 | 2 | 1 << 11).to_le_bytes()); // notify start/end, start now
-        let r = self.send_cmd(TIME_EVENT_CMD, 0, &te)?;
-        if r.len() >= 4 && le32(&r, 0) != 0 {
-            wlog!("time event refused (status {:#x})", le32(&r, 0));
+        self.hold_channel()?;
+        if ask_name {
+            self.check_name(bss)?;
         }
-        match self.wait_for(&[TIME_EVENT_NOTIFICATION], 700_000) {
-            Some(n) if n.data.len() >= 24 => wlog!("on channel {}: time event action {:#x} status {}", bss.channel,
-                le32(&n.data, 16), le32(&n.data, 20)),
-            _ => wlog!("no time event start; trying anyway"),
-        }
-
-        // 802.11 open-system authentication.
         let mgmt_rate = self.mgmt_rate(bss.channel);
-        let mut auth = None;
-        for attempt in 1..=3 {
-            let mut f = self.mgmt_header(11, &bss.bssid);
-            f.extend_from_slice(&[0, 0, 1, 0, 0, 0]); // algorithm 0, transaction 1, status 0
-            self.tx_frame(&f, 24, mgmt_rate, 8, 2, None)?;
-            if let Some(r) = self.wait_mgmt(11, &bss.bssid, 400_000) {
-                auth = Some(r);
-                break;
+        if access.akm == Some(Akm::Sae) {
+            let pwe = if access.h2e {
+                sae::for_addresses(&sae::hash_to_element(&access.password, &bss.ssid), &self.mac, &bss.bssid)
+            } else {
+                sae::hunt(&access.password, &self.mac, &bss.bssid).ok_or("no point for this password")?
+            };
+            let pmk = sae::authenticate(&mut Authentication { iwl: self, bssid: bss.bssid }, pwe, access.h2e, &mut crate::security::entropy::fill)?;
+            if let Some(l) = self.link.as_mut() {
+                l.keys.set_pmk(pmk);
             }
-            wlog!("no authentication reply (try {}, TX ok {} failed {})", attempt, self.tx_ok, self.tx_failed);
-        }
-        let auth = auth.ok_or("the AP didn't answer authentication")?;
-        let status = if auth.len() >= 30 { le16(&auth, 28) } else { 0xFFFF };
-        if status != 0 {
-            return Err(format!("authentication refused (status {})", status));
+        } else {
+            // 802.11 open-system authentication.
+            let mut auth = None;
+            for attempt in 1..=3 {
+                let mut f = self.mgmt_header(11, &bss.bssid);
+                f.extend_from_slice(&[0, 0, 1, 0, 0, 0]); // algorithm 0, transaction 1, status 0
+                self.tx_frame(&f, 24, mgmt_rate, 8, 2, None)?;
+                if let Some(r) = self.wait_mgmt(11, &bss.bssid, 400_000) {
+                    auth = Some(r);
+                    break;
+                }
+                wlog!("no authentication reply (try {}, TX ok {} failed {})", attempt, self.tx_ok, self.tx_failed);
+            }
+            let auth = auth.ok_or("the AP didn't answer authentication")?;
+            let status = if auth.len() >= 30 { le16(&auth, 28) } else { 0xFFFF };
+            if status != 0 {
+                return Err(format!("authentication refused (status {})", status));
+            }
         }
         wlog!("authenticated");
 
-        // Association: RSN if WPA2, 802.11n and ac if planned.
+        // Association: RSN if secured, 802.11n and ac if planned.
         let mut f = self.mgmt_header(0, &bss.bssid);
-        let rsn_ie = self.link.as_ref().map(|l| l.rsn_ie.clone()).unwrap_or_default();
-        f.extend_from_slice(&assoc_request(bss, &rsn_ie));
+        f.extend_from_slice(&assoc_request(bss, &access.ours));
         let ours = self.ours();
         if let Some(p) = &plan {
             f.extend_from_slice(&ht::request(&ours, p));
         }
         let mut assoc = None;
-        for attempt in 1..=3 {
+        let (mut attempt, mut waits) = (0, 0);
+        while attempt < 3 {
+            attempt += 1;
+            self.hold_channel()?;
             self.tx_frame(&f, 24, mgmt_rate, 8, 3, None)?;
-            if let Some(r) = self.wait_mgmt(1, &bss.bssid, 600_000) {
-                assoc = Some(r);
-                break;
+            let Some(r) = self.wait_mgmt(1, &bss.bssid, 600_000) else {
+                wlog!("no association reply (try {})", attempt);
+                continue;
+            };
+            if r.len() >= 30 && le16(&r, 26) == 30 && waits < 3 {
+                let ms = try_again_after(&r[30..]);
+                wlog!("asked to come back in {} ms", ms);
+                (attempt, waits) = (0, waits + 1);
+                let until = crate::arch::time::now_ms() + ms;
+                while crate::arch::time::now_ms() < until && self.running {
+                    for p in self.rx_poll() {
+                        self.note(p);
+                    }
+                    core::hint::spin_loop();
+                }
+                continue;
             }
-            wlog!("no association reply (try {})", attempt);
+            assoc = Some(r);
+            break;
         }
         let assoc = assoc.ok_or("the AP didn't answer association")?;
         if assoc.len() < 30 {
@@ -2678,7 +2606,7 @@ impl Iwl {
         let status = le16(&assoc, 26);
         if status != 0 {
             return Err(format!("association refused (status {}{})", status,
-                match status { 17 => ": AP full", 18 => ": rates", 27 | 45 => ": needs HT/VHT", 40 | 41 | 42 => ": RSN/cipher", 43 => ": AKM", _ => "" }));
+                match status { 17 => ": AP full", 18 => ": rates", 27 | 45 => ": needs HT/VHT", 31 => ": management frame protection", 40 | 41 | 42 => ": RSN/cipher", 43 => ": AKM", _ => "" }));
         }
         let aid = le16(&assoc, 28) & 0x3FFF;
         wlog!("associated, AID {}", aid);
@@ -2732,8 +2660,7 @@ impl Iwl {
             l.associated = true;
         }
 
-        let wpa = self.link.as_ref().is_some_and(|l| l.wpa);
-        if !wpa {
+        if access.akm.is_none() {
             if let Some(l) = self.link.as_mut() {
                 l.open(crate::arch::time::now_ms());
             }
@@ -2755,15 +2682,102 @@ impl Iwl {
                 return Err(String::from("the AP dropped us during the handshake (wrong password?)"));
             }
             if deadline.expired() {
-                let got = self.link.as_ref().map_or(0, |l| if l.ptk.is_some() { 1 } else { 0 });
-                return Err(if got == 0 {
-                    String::from("no WPA handshake from the AP")
+                return Err(String::from(if self.link.as_ref().is_some_and(|l| l.keys.begun()) && access.akm == Some(Akm::Psk) {
+                    "handshake not finished (wrong password?)"
                 } else {
-                    String::from("handshake not finished (wrong password?)")
-                });
+                    "no key handshake from the AP, or it wasn't finished"
+                }));
             }
             core::hint::spin_loop();
         }
+    }
+
+    /// Time on the network's channel to join it in: once more if what is left
+    /// may be too short (Linux: iwl_mvm_protect_session).
+    fn hold_channel(&mut self) -> Result<(), String> {
+        const TIME: u32 = 1500; // of 1024 us
+        let now = crate::arch::time::now_ms();
+        if self.held.is_some_and(|(_, since)| now - since < TIME as u64 - 700) {
+            return Ok(());
+        }
+        self.release_channel()?;
+        let mut te = [0u8; 36];
+        te[0..4].copy_from_slice(&MAC_ID.to_le_bytes());
+        te[4..8].copy_from_slice(&1u32.to_le_bytes()); // add
+        // te[8..12]: TE_BSS_STA_AGGRESSIVE_ASSOC, 0
+        te[16..20].copy_from_slice(&500u32.to_le_bytes()); // max delay (TU)
+        te[24..28].copy_from_slice(&1u32.to_le_bytes()); // interval
+        te[28..32].copy_from_slice(&TIME.to_le_bytes()); // duration (TU)
+        te[32] = 1; // repeat
+        te[34..36].copy_from_slice(&(1u16 | 2 | 1 << 11).to_le_bytes()); // notify start/end, start now
+        // What is still said of the one before isn't about this one.
+        self.pending.retain(|p| p.cmd != TIME_EVENT_NOTIFICATION);
+        let r = self.send_cmd(TIME_EVENT_CMD, 0, &te)?;
+        if r.len() >= 12 {
+            // As Linux, whatever the status (its bit 0 is said to mean success).
+            wlog!("time event {:#x}, status {:#x}", le32(&r, 8), le32(&r, 0));
+            self.held = Some((le32(&r, 8), now));
+        }
+        // The one that says this one has begun (action 1).
+        let end = crate::arch::time::now_ms() + 700;
+        loop {
+            let left = end.saturating_sub(crate::arch::time::now_ms());
+            match self.wait_for(&[TIME_EVENT_NOTIFICATION], left * 1000) {
+                Some(n) if n.data.len() >= 24 => {
+                    wlog!("on the channel: time event action {:#x} status {}", le32(&n.data, 16), le32(&n.data, 20));
+                    if le32(&n.data, 16) & 1 != 0 {
+                        return Ok(());
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    wlog!("no time event start; trying anyway");
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    /// Give back what is left of that time, unless it has ended by itself:
+    /// the firmware must not be told of one it has forgotten.
+    fn release_channel(&mut self) -> Result<(), String> {
+        for p in self.rx_poll() {
+            self.note(p);
+        }
+        let Some((number, since)) = self.held.take() else { return Ok(()) };
+        let ended = self.pending.iter().any(|p| p.group <= 1 && p.cmd == TIME_EVENT_NOTIFICATION && p.data.len() >= 24
+            && le32(&p.data, 8) == number && le32(&p.data, 16) & 2 != 0);
+        // It may begin 500 units late, and lasts 1500.
+        if ended || crate::arch::time::now_ms() - since > 2100 {
+            return Ok(());
+        }
+        let mut te = [0u8; 36];
+        te[0..4].copy_from_slice(&MAC_ID.to_le_bytes());
+        te[4..8].copy_from_slice(&3u32.to_le_bytes()); // remove
+        te[8..12].copy_from_slice(&number.to_le_bytes());
+        self.send_cmd(TIME_EVENT_CMD, 0, &te).map(|_| ())
+    }
+
+    /// Ask an access point that hides its name if it is the one we want: it
+    /// answers only then.
+    fn check_name(&mut self, bss: &Bss) -> Result<(), String> {
+        let mut f = self.mgmt_header(4, &bss.bssid);
+        f.extend_from_slice(&probe_request(&bss.ssid, bss.channel));
+        let rate = self.mgmt_rate(bss.channel);
+        for _ in 0..3 {
+            self.tx_frame(&f, 24, rate, 8, 2, None)?;
+            let end = crate::arch::time::now_ms() + 100;
+            while crate::arch::time::now_ms() < end && self.running {
+                for p in self.rx_poll() {
+                    self.note(p);
+                }
+                if self.scan_results.iter().any(|b| b.bssid == bss.bssid && b.ssid == bss.ssid) {
+                    return Ok(());
+                }
+                core::hint::spin_loop();
+            }
+        }
+        Err(String::from(OTHER_NAME))
     }
 
     fn add_ap_sta(&mut self, bssid: &[u8; 6], modify: bool, aid: u16, newer: Option<(&ht::Plan, &ht::Peer)>) -> Result<(), String> {
@@ -2818,7 +2832,31 @@ impl Iwl {
         let (bssid, rate) = (bss.bssid, self.mgmt_rate(bss.channel));
         let mut f = self.mgmt_header(13, &bssid);
         f.extend_from_slice(body);
-        self.tx_frame(&f, 24, rate, 8, 0, None)
+        self.send_mgmt(&f, rate, 0)
+    }
+
+    /// A management frame, protected if the network protects them.
+    fn send_mgmt(&mut self, f: &[u8], rate: u32, pm_timeout: u16) -> Result<(), String> {
+        let Some((l, tk)) = self.link.as_mut().filter(|l| l.guarded()).and_then(|l| l.keys.tk().map(|tk| (l, tk))) else {
+            return self.tx_frame(f, 24, rate, 8, pm_timeout, None);
+        };
+        let n = l.tx_pn;
+        l.tx_pn += 1;
+        self.tx_frame(&pmf::protect(f, n), 24, rate, 8, pm_timeout, Some(tk))
+    }
+
+    /// An action frame on a network that protects them: about SA Query, or
+    /// one for `action`, as if it had come unprotected.
+    fn guarded_action(&mut self, frame: &[u8], decrypted: bool) {
+        let Some(l) = self.link.as_mut().filter(|l| decrypted && frame[10..16] == l.bss.bssid) else { return };
+        let body = pmf::body(frame, decrypted);
+        if let Some(answer) = l.guard.action(body, decrypted) {
+            if let Err(e) = self.send_action(&answer) {
+                wlog!("SA Query: {}", e);
+            }
+        } else if self.mgmt_rx.len() < 16 {
+            self.mgmt_rx.push_back([&frame[..24], body].concat());
+        }
     }
 
     /// Get the access point to take aggregates (service calls this).
@@ -2964,141 +3002,93 @@ impl Iwl {
         super::wifi::rejoin();
     }
 
-    /// An EAPOL-Key frame from the AP (4-way and group key handshakes).
+    /// An EAPOL-Key frame from the AP (4-way and group key handshakes): its
+    /// answer, and the keys that come of it.
     fn handle_eapol(&mut self, e: &[u8]) {
-        if e.len() < 99 || e[1] != 3 || e[4] != 2 {
-            return;
-        }
-        let info = u16::from_be_bytes([e[5], e[6]]);
-        let replay = u64::from_be_bytes(e[9..17].try_into().unwrap());
-        let data_len = u16::from_be_bytes([e[97], e[98]]) as usize;
-        let Some(key_data) = e.get(99..99 + data_len) else { return };
-        let Some(link) = self.link.as_ref() else { return };
-        if info & 7 != 2 {
-            wlog!("EAPOL: key descriptor version {} not supported", info & 7);
-            return;
-        }
-        if link.replay.is_some_and(|r| replay < r) {
-            return; // old
-        }
-        let pairwise = info & 0x08 != 0;
-        let has_mic = info & 0x100 != 0;
-        let ack = info & 0x80 != 0;
-        if pairwise && ack && !has_mic {
-            // Message 1: our nonce, the PTK, message 2.
-            let mut anonce = [0u8; 32];
-            anonce.copy_from_slice(&e[17..49]);
-            let ptk = crate::drivers::net::wpa::ptk(&link.pmk, &link.bss.bssid, &self.mac, &anonce, &link.snonce);
-            let kck = ptk.kck;
-            let rsn = link.rsn_ie.clone();
-            let snonce = link.snonce;
-            let l = self.link.as_mut().unwrap();
-            l.anonce = anonce;
-            l.ptk = Some(ptk);
-            l.replay = Some(replay);
-            let msg2 = super::wpa::eapol_key(0x010A, replay, &snonce, &rsn, &kck);
-            wlog!("EAPOL 1/4 received; sending 2/4");
-            let _ = self.send_eapol(&msg2, false);
-        } else if pairwise && ack && has_mic {
-            // Message 3: check the MIC, unwrap the GTK, message 4, keys.
-            let Some(ptk) = link.ptk.as_ref() else { return };
-            if !super::wpa::mic_ok(e, &ptk.kck) {
-                wlog!("EAPOL 3/4: bad MIC (wrong password?)");
-                return;
+        let Some(link) = self.link.as_mut().filter(|l| l.akm.is_some()) else { return };
+        let old = link.keys.tk();
+        let Some(step) = link.keys.handle(e) else { return };
+        let sae = link.akm == Some(Akm::Sae);
+        wlog!("{}: {}", link.akm.map_or("", Akm::name), step.what);
+        if let Some(reply) = &step.reply {
+            // With the old key, if this handshake makes a new one.
+            if let Err(err) = self.send_eapol(reply, old.filter(|_| step.encrypt)) {
+                wlog!("answering failed: {}", err);
             }
-            if e[17..49] != link.anonce {
-                wlog!("EAPOL 3/4: ANonce differs from 1/4");
-                return;
-            }
-            let (kek, kck, tk) = (ptk.kek, ptk.kck, ptk.tk);
-            let gtk = if info & 0x1000 != 0 {
-                crate::drivers::net::wpa::aes_unwrap(&kek, key_data).and_then(|d| crate::drivers::net::wpa::find_gtk(&d))
-            } else {
-                crate::drivers::net::wpa::find_gtk(key_data)
-            };
-            self.link.as_mut().unwrap().replay = Some(replay);
-            let msg4 = super::wpa::eapol_key(0x030A, replay, &[0; 32], &[], &kck);
-            wlog!("EAPOL 3/4 ok (GTK {}); sending 4/4", if gtk.is_some() { "found" } else { "MISSING" });
-            let _ = self.send_eapol(&msg4, false);
-            // Let 4/4 leave unencrypted before the pairwise key is in.
+        }
+        if let Some(tk) = step.tk {
+            // Let the answer leave before the pairwise key is in.
             crate::arch::time::delay_ms(5);
             for p in self.rx_poll() {
                 self.note(p);
             }
-            if let Err(err) = self.install_key(0, 0, &tk, false) {
+            if let Err(err) = self.install_key(0, 0, &tk, false, sae) {
                 wlog!("installing the pairwise key failed: {}", err);
                 return;
             }
-            if let Some((id, key)) = gtk {
-                if let Err(err) = self.install_gtk(id, &key, &e[65..73]) {
-                    wlog!("installing the group key failed: {}", err);
-                }
-            }
             if let Some(l) = self.link.as_mut() {
-                if !l.authorized {
-                    l.open(crate::arch::time::now_ms());
-                }
-                wlog!("WPA2 keys installed: link up");
+                l.tx_pn = 1;
             }
-        } else if !pairwise && ack && has_mic {
-            // Group key handshake (the router changing its group key).
-            let Some(ptk) = link.ptk.as_ref() else { return };
-            if !super::wpa::mic_ok(e, &ptk.kck) {
-                wlog!("EAPOL group 1/2: bad MIC");
-                return;
-            }
-            let (kek, kck) = (ptk.kek, ptk.kck);
-            let gtk = crate::drivers::net::wpa::aes_unwrap(&kek, key_data).and_then(|d| crate::drivers::net::wpa::find_gtk(&d));
-            self.link.as_mut().unwrap().replay = Some(replay);
-            let msg = super::wpa::eapol_key(0x0302, replay, &[0; 32], &[], &kck);
-            let _ = self.send_eapol(&msg, true);
-            if let Some((id, key)) = gtk {
-                match self.install_gtk(id, &key, &e[65..73]) {
-                    Ok(()) => wlog!("new group key {} installed", id),
-                    Err(err) => wlog!("installing the new group key failed: {}", err),
+        }
+        if let Some((id, key)) = step.gtk {
+            let r = match <[u8; 16]>::try_from(&key[..]) {
+                Ok(k) => self.install_key(4 + id, id, &k, true, false),
+                Err(_) => Err(format!("{} bytes, not CCMP's 16", key.len())),
+            };
+            match r {
+                Ok(()) => wlog!("group key {} installed", id),
+                Err(err) => {
+                    wlog!("installing the group key failed: {}", err);
+                    return;
                 }
             }
+        }
+        if let Some(k) = step.igtk {
+            if let Some(l) = self.link.as_mut() {
+                l.guard.set(k);
+            }
+            if let Err(err) = self.install_igtk(&k) {
+                wlog!("installing the management key failed: {}", err);
+            }
+        }
+        if let Some(l) = self.link.as_mut().filter(|l| !l.authorized && l.keys.done()) {
+            l.open(crate::arch::time::now_ms());
+            wlog!("keys installed: link up");
         }
     }
 
-    fn install_gtk(&mut self, id: u8, key: &[u8], rsc: &[u8]) -> Result<(), String> {
-        if key.len() != 16 {
-            return Err(format!("group key of {} bytes (not CCMP)", key.len()));
-        }
-        let mut k = [0u8; 16];
-        k.copy_from_slice(key);
-        let mut seq = [0u8; 6];
-        seq.copy_from_slice(&rsc[..6]);
-        self.install_key(4 + id, id, &k, true)?;
-        let _ = seq;
-        if let Some(l) = self.link.as_mut() {
-            l.gtk_id = id;
-        }
-        Ok(())
+    /// The group's management key (MGMT_MCAST_KEY, version 1).
+    fn install_igtk(&mut self, (id, last, key): &pmf::Igtk) -> Result<(), String> {
+        let mut c = [0u8; 68];
+        c[0..4].copy_from_slice(&2u32.to_le_bytes()); // CCM
+        c[4..20].copy_from_slice(key);
+        c[52..56].copy_from_slice(&(*id as u32).to_le_bytes());
+        c[56..60].copy_from_slice(&(AP_STA_ID as u32).to_le_bytes());
+        c[60..66].copy_from_slice(last);
+        self.send_cmd(MGMT_MCAST_KEY, 0, &c).map(|_| ())
     }
 
     /// ADD_STA_KEY (version 1): a CCMP key for the AP's station.
-    fn install_key(&mut self, offset: u8, id: u8, key: &[u8; 16], group: bool) -> Result<(), String> {
+    fn install_key(&mut self, offset: u8, id: u8, key: &[u8; 16], group: bool, management: bool) -> Result<(), String> {
         let mut c = [0u8; 64];
         c[0] = AP_STA_ID;
         c[1] = offset;
-        let flags: u16 = 2 | 1 << 3 | (id as u16 & 3) << 8 | if group { 1 << 14 } else { 0 };
+        let flags: u16 = 2 | 1 << 3 | (id as u16 & 3) << 8 | if group { 1 << 14 } else { 0 } | if management { 1 << 15 } else { 0 };
         c[2..4].copy_from_slice(&flags.to_le_bytes());
         c[4..20].copy_from_slice(key);
         self.send_cmd_status(ADD_STA_KEY, &c, 1)
     }
 
-    /// Send an EAPOL frame to the AP (encrypted once the PTK is in).
-    fn send_eapol(&mut self, eapol: &[u8], encrypt: bool) -> Result<(), String> {
+    /// Send an EAPOL frame to the AP, encrypted with the key `tk`.
+    fn send_eapol(&mut self, eapol: &[u8], tk: Option<[u8; 16]>) -> Result<(), String> {
         let bssid = self.link.as_ref().ok_or("no link")?.bss.bssid;
-        self.send_data(&bssid, 0x888E, eapol, encrypt, 2)
+        self.send_data(&bssid, 0x888E, eapol, tk, 2)
     }
 
     /// An Ethernet payload to `dst` through the AP: 802.11 data header
     /// (to DS), CCMP header if encrypting, LLC/SNAP, payload.
-    fn send_data(&mut self, dst: &[u8; 6], ethertype: u16, payload: &[u8], encrypt: bool, pm_timeout: u16) -> Result<(), String> {
+    fn send_data(&mut self, dst: &[u8; 6], ethertype: u16, payload: &[u8], tk: Option<[u8; 16]>, pm_timeout: u16) -> Result<(), String> {
         let link = self.link.as_mut().ok_or("no link")?;
-        let tk = if encrypt { link.ptk.as_ref().map(|p| p.tk) } else { None };
         // 802.11n and ac need traffic classes: 7 for the keys, 0 for the rest.
         let class = link.plan.is_some().then_some(if ethertype == 0x888E { 7u8 } else { 0 });
         if class == Some(0) && link.holding() {
@@ -3219,7 +3209,7 @@ impl Iwl {
             return;
         }
         // Until the keys are in, only EAPOL; after, nothing unencrypted.
-        if !link.authorized || (link.wpa && fc & 0x4000 == 0) {
+        if !link.authorized || (link.akm.is_some() && fc & 0x4000 == 0) {
             self.rx_dropped += 1;
             return;
         }
@@ -3242,12 +3232,17 @@ impl Iwl {
     }
 
     /// Deauthentication or disassociation from the AP.
-    fn lost_link(&mut self, frame: &[u8]) {
-        let Some(link) = self.link.as_ref() else { return };
+    fn lost_link(&mut self, frame: &[u8], decrypted: bool) {
+        let Some(link) = self.link.as_mut() else { return };
         if frame[10..16] != link.bss.bssid {
             return;
         }
-        let reason = if frame.len() >= 26 { le16(frame, 24) } else { 0 };
+        if link.guarded() && !link.guard.believe(frame, decrypted, crate::arch::time::now_ms()) {
+            wlog!("sent off the network by someone who may not be the AP: asking it");
+            return;
+        }
+        let body = pmf::body(frame, decrypted);
+        let reason = if body.len() >= 2 { le16(body, 0) } else { 0 };
         wlog!("{} by the AP, reason {}{}", if le16(frame, 0) >> 4 & 0xF == 12 { "deauthenticated" } else { "disassociated" },
             reason, match reason { 2 | 15 => " (handshake timeout: wrong password?)", 14 => " (MIC failure)", 23 => " (802.1X failed)", _ => "" });
         self.drop_link();
@@ -3261,7 +3256,7 @@ impl Iwl {
             let mut f = self.mgmt_header(12, &link.bss.bssid);
             f.extend_from_slice(&3u16.to_le_bytes()); // leaving
             let rate = self.mgmt_rate(link.bss.channel);
-            let _ = self.tx_frame(&f, 24, rate, 8, 2, None);
+            let _ = self.send_mgmt(&f, rate, 2);
             crate::arch::time::delay_ms(20);
         }
         wlog!("leaving the network ({})", why);
@@ -3275,6 +3270,9 @@ impl Iwl {
         self.eapol_rx.clear();
         if !self.running {
             return;
+        }
+        if let Err(e) = self.release_channel() {
+            wlog!("leaving the channel: {}", e);
         }
         // Undo in reverse: quota, station, MAC back to unassociated, binding.
         let mut q = [0u8; 48];
@@ -3342,6 +3340,20 @@ impl Iwl {
         for tid in 0..8 {
             self.reorder(tid, |r, now, out| r.tick(now, out));
         }
+        match self.link.as_mut().filter(|l| l.guarded()).map(|l| l.guard.tick(now)) {
+            Some(pmf::Do::Send(body)) => {
+                if let Err(e) = self.send_action(&body) {
+                    wlog!("SA Query: {}", e);
+                }
+            }
+            Some(pmf::Do::Leave) => {
+                wlog!("the AP doesn't know us any more");
+                self.drop_link();
+                self.state = String::from("disconnected: the AP started again");
+                super::wifi::rejoin();
+            }
+            _ => {}
+        }
         while let Some(i) = self.mgmt_rx.iter().position(|f| le16(f, 0) >> 4 & 0xF == 13) {
             let Some(f) = self.mgmt_rx.remove(i) else { break };
             if let Err(e) = self.action(&f) {
@@ -3396,8 +3408,8 @@ impl Iwl {
         let mut dst = [0u8; 6];
         dst.copy_from_slice(&eth[0..6]);
         let ethertype = u16::from_be_bytes([eth[12], eth[13]]);
-        let encrypt = self.link.as_ref().is_some_and(|l| l.wpa);
-        match self.send_data(&dst, ethertype, &eth[14..], encrypt, 0) {
+        let tk = self.link.as_ref().and_then(|l| l.keys.tk());
+        match self.send_data(&dst, ethertype, &eth[14..], tk, 0) {
             Ok(()) => if let Some(l) = self.link.as_mut() { l.sent += 1 },
             Err(_) => self.tx_failed += 1,
         }
@@ -3406,119 +3418,6 @@ impl Iwl {
     pub fn link_up(&self) -> bool {
         self.running && self.link.as_ref().is_some_and(|l| l.authorized)
     }
-}
-
-/// What joining `bss` takes: (WPA2, its PMK, our RSN element). Err if it
-/// uses something other than open or WPA2-Personal with AES.
-pub fn security_for(bss: &Bss, pass: Option<&[u8]>) -> Result<(bool, [u8; 32], Vec<u8>), String> {
-    let wpa = match bss.security() {
-        "open" => false,
-        "WPA2-PSK" => true,
-        other => return Err(format!("'{}' uses {}; only open and WPA2-Personal are supported", bss.ssid_text(), other)),
-    };
-    let mut rsn_ie = Vec::new();
-    let mut pmk = [0u8; 32];
-    if wpa {
-        let rsn = bss.rsn.clone().unwrap_or_default();
-        let group = rsn.get(2..6).map(|g| g.to_vec()).unwrap_or_default();
-        if group != [0x00, 0x0F, 0xAC, 0x04] {
-            return Err(format!("the network's group cipher is {:02x?}, not AES-CCMP (set the router to WPA2-AES)", group));
-        }
-        if !rsn_pairwise_has(&rsn, 4) {
-            return Err(String::from("the network doesn't offer AES-CCMP (set the router to WPA2-AES)"));
-        }
-        let pass = pass.ok_or("this network needs a password: WIFI CONNECT <ssid> <password>")?;
-        if pass.len() == 64 && pass.iter().all(|c| c.is_ascii_hexdigit()) {
-            for i in 0..32 {
-                let h = core::str::from_utf8(&pass[2 * i..2 * i + 2]).unwrap_or("00");
-                pmk[i] = u8::from_str_radix(h, 16).unwrap_or(0);
-            }
-        } else if (8..=63).contains(&pass.len()) {
-            pmk = crate::drivers::net::wpa::pmk(pass, &bss.ssid);
-        } else {
-            return Err(String::from("a WPA2 password is 8 to 63 characters"));
-        }
-        // version 1, group CCMP, 1 pairwise CCMP, 1 AKM PSK, capabilities 0
-        rsn_ie = vec![48, 20, 1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC, 2, 0, 0];
-    }
-    Ok((wpa, pmk, rsn_ie))
-}
-
-/// The best access point called `ssid` among scan results: one on the band
-/// chosen, if any is heard there, then the likely fastest (ht::speed), then
-/// the loudest.
-pub fn best_bss(results: &[Bss], ssid: &[u8], band: Band) -> Option<Bss> {
-    // The exact name first; else one that differs only in case (the
-    // terminal shows everything in capitals).
-    let good = |b: &&Bss| (Band::of(b.channel) == band, ht::speed(&b.newer, b.channel, b.signal), b.signal);
-    results.iter().filter(|b| b.ssid == ssid).max_by_key(good)
-        .or_else(|| results.iter().filter(|b| b.ssid.eq_ignore_ascii_case(ssid)).max_by_key(good))
-        .cloned()
-}
-
-/// Those to try for `ssid`, one after the other: the best, then up to two
-/// more of the same name and security, should it be too far off after all.
-/// One in `old_only` counts for what it does in the old mode.
-pub fn ways_in(results: &[Bss], ssid: &[u8], band: Band, old_only: &[[u8; 6]]) -> Vec<Bss> {
-    let Some(best) = best_bss(results, ssid, band) else { return Vec::new() };
-    let mut ways: Vec<Bss> = results.iter()
-        .filter(|b| b.ssid == best.ssid && b.security() == best.security()).cloned().collect();
-    ways.sort_by_key(|b| {
-        let old = old_only.contains(&b.bssid);
-        let speed = if old { ht::speed(&Default::default(), b.channel, b.signal) } else { ht::speed(&b.newer, b.channel, b.signal) };
-        core::cmp::Reverse((Band::of(b.channel) == band, speed, b.signal))
-    });
-    ways.truncate(3);
-    ways
-}
-
-/// After `e` from the access point `bss`: is another one worth trying? Not
-/// for a wrong password, unless it was so faint that the keys may have been
-/// lost on the way.
-pub fn try_next(bss: &Bss, e: &str) -> bool {
-    !e.contains("password") || bss.signal < -70
-}
-
-/// The body of an association request, but for 802.11n and ac (ht::request).
-pub fn assoc_request(bss: &Bss, rsn_ie: &[u8]) -> Vec<u8> {
-    let mut f = Vec::new();
-    let mut cap: u16 = 0x0001 | 0x0020; // ESS, short preamble
-    if bss.channel <= 14 {
-        cap |= 0x0400; // short slot time
-    }
-    if bss.privacy {
-        cap |= 0x0010;
-    }
-    f.extend_from_slice(&cap.to_le_bytes());
-    f.extend_from_slice(&10u16.to_le_bytes()); // listen interval
-    f.push(0);
-    f.push(bss.ssid.len() as u8);
-    f.extend_from_slice(&bss.ssid);
-    let rates: Vec<u8> = if bss.rates.is_empty() {
-        if bss.channel <= 14 { vec![0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6C] }
-        else { vec![0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C] }
-    } else {
-        bss.rates.clone()
-    };
-    f.push(1);
-    f.push(rates.len().min(8) as u8);
-    f.extend_from_slice(&rates[..rates.len().min(8)]);
-    if rates.len() > 8 {
-        f.push(50);
-        f.push((rates.len() - 8) as u8);
-        f.extend_from_slice(&rates[8..]);
-    }
-    f.extend_from_slice(rsn_ie);
-    f
-}
-
-/// An RSN element's pairwise cipher list contains 00-0F-AC:`suite`.
-fn rsn_pairwise_has(rsn: &[u8], suite: u8) -> bool {
-    if rsn.len() < 8 {
-        return false;
-    }
-    let n = le16(rsn, 6) as usize;
-    (0..n).any(|i| rsn.get(8 + 4 * i..12 + 4 * i) == Some(&[0x00, 0x0F, 0xAC, suite][..]))
 }
 
 /// The scheduler's note of how long the frame at `idx` of queue `q` is.
@@ -3662,11 +3561,20 @@ impl super::wifi::Card for Iwl {
     fn signal(&self) -> Option<i8> {
         self.link.as_ref().filter(|l| l.authorized && self.running).map(|l| l.signal.dbm())
     }
-    fn connect(&mut self, ssid: &[u8], pass: Option<&[u8]>) -> Result<(), String> {
-        Iwl::connect(self, ssid, pass)
+    fn old_only(&self) -> &[[u8; 6]] {
+        &self.old_only
     }
-    fn leave(&mut self) {
-        self.disconnect("by request");
+    fn try_one(&mut self, bss: Bss, to: &Saved) -> Result<(), String> {
+        self.connect_to(bss, to)
+    }
+    fn joined(&self) -> Option<Saved> {
+        self.link.as_ref().filter(|_| self.link_up()).map(|l| l.again.clone())
+    }
+    fn disconnect(&mut self, why: &str) {
+        Iwl::disconnect(self, why)
+    }
+    fn forget_heard(&mut self) {
+        self.scan_results.clear();
     }
     fn identity(&self) -> ([u8; 6], u64) {
         (self.mac, self.base)
@@ -3679,15 +3587,56 @@ pub fn mac_text(m: &[u8; 6]) -> String {
 
 // ---- terminal ---------------------------------------------------------------------
 
-/// Before S3: the firmware dies with the power; the card is down until
-/// WIFI UP starts it again.
-fn suspend(_dev: &crate::hal::pci::PciDevice) {
+/// Before S3: leave the network, which wifi.rs remembers, and quiet the card.
+/// The firmware dies with the power.
+fn suspend(dev: &crate::hal::pci::PciDevice) {
+    let mut guard = WIFI.lock();
+    let Some(iwl) = guard.as_mut() else { return };
+    super::wifi::before_sleep(super::wifi::Card::joined(iwl));
+    if iwl.running {
+        iwl.disconnect("the PC is going to sleep");
+        iwl.stop_device();
+    }
+    dev.clear_command_bits(1 << 2); // no DMA
+    iwl.link = None;
+    iwl.state = String::from("asleep");
+}
+
+/// After S3: the card reachable as `probe` left it. Loading its firmware and
+/// joining the network take seconds: wifi.rs does that (`after_sleep`).
+fn resume(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
+    dev.enable_for_driver();
+    dev.address().write_u8(0x41, 0);
     if let Some(iwl) = WIFI.lock().as_mut() {
-        if iwl.running {
-            iwl.disconnect("the PC is going to sleep");
-            iwl.running = false;
-            iwl.state = String::from("off since the PC slept (WIFI UP starts it)");
+        iwl.state = String::from("starting again after sleep");
+    }
+    Ok(())
+}
+
+/// Authentication frames of the network being joined (WPA3).
+struct Authentication<'a> {
+    iwl: &'a mut Iwl,
+    bssid: [u8; 6],
+}
+
+impl sae::Air for Authentication<'_> {
+    fn send(&mut self, body: &[u8]) -> Result<(), String> {
+        self.iwl.hold_channel()?;
+        let mut f = self.iwl.mgmt_header(11, &self.bssid);
+        f.extend_from_slice(body);
+        let channel = self.iwl.link.as_ref().ok_or("no link")?.bss.channel;
+        self.iwl.tx_frame(&f, 24, self.iwl.mgmt_rate(channel), 8, 2, None)
+    }
+
+    fn next(&mut self, ms: u64) -> Result<Option<Vec<u8>>, String> {
+        let f = self.iwl.wait_mgmt(11, &self.bssid, ms * 1000);
+        if self.iwl.link.is_none() {
+            return Err(String::from("the AP sent us off while authenticating"));
         }
+        if !self.iwl.running {
+            return Err(String::from("the card's firmware crashed"));
+        }
+        Ok(f.map(|f| f[24..].to_vec()))
     }
 }
 
@@ -3751,22 +3700,12 @@ pub fn command(args: &[&str]) -> Vec<String> {
             Ok(_) => list_networks(&iwl.scan_results, &mut out),
             Err(e) => out.push(format!("  Scan failed: {}", e)),
         },
-        "CONNECT" => {
-            let words = quoted_words(&args[1..].join(" "));
-            let Some(ssid) = words.first() else {
-                out.push(String::from("Usage: WIFI CONNECT <ssid> [password]   (\"quotes\" around an SSID with spaces)"));
-                return out;
-            };
-            let pass = words.get(1);
-            match iwl.connect(ssid.as_bytes(), pass.map(|p| p.as_bytes())) {
-                Ok(()) => {
-                    out.push(format!("  Connected to {}. Getting an address (DHCP): see NET STATUS.", ssid));
-                    let mac = iwl.mac;
-                    let base = iwl.base;
-                    drop(guard);
-                    attach_to_network(mac, base);
-                }
-                Err(e) => out.push(format!("  Connect failed: {}", e)),
+        "CONNECT" | "HIDDEN" => {
+            let (lines, joined) = super::wifi::from_terminal(iwl, sub == "HIDDEN", &args[1..]);
+            out.extend(lines);
+            if let Some((mac, base)) = joined {
+                drop(guard);
+                attach_to_network(mac, base);
             }
         }
         "COEX" => {
@@ -3785,10 +3724,10 @@ pub fn command(args: &[&str]) -> Vec<String> {
             }
         }
         "DISCONNECT" => {
-            iwl.disconnect("by request");
+            super::wifi::leave_now(iwl);
             out.push(String::from("  Disconnected."));
         }
-        _ => out.push(String::from("Usage: WIFI [STATUS|UP|SCAN|CONNECT <ssid> [password]|DISCONNECT]")),
+        _ => out.push(String::from("Usage: WIFI [STATUS|UP|SCAN|CONNECT <ssid> [password]|HIDDEN <ssid> [password]|DISCONNECT]")),
     }
     out
 }

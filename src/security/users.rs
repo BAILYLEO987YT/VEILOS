@@ -76,7 +76,7 @@ const SALT_LEN: usize = 16;
 
 /// The first uid given to a person's account (root is 0, guest 999).
 const FIRST_UID: u32 = 1000;
-const GUEST_UID: u32 = 999;
+pub const GUEST_UID: u32 = 999;
 
 // =====================================================================
 // -----| User Role |-----
@@ -1327,7 +1327,8 @@ impl UserDatabase {
             _ => {}
         }
         let name = self.users[pos].username.clone();
-        self.users.remove(pos);
+        let gone = self.users.remove(pos);
+        crate::net::online::forget_user(gone.uid);
         self.save();
         println!("[USERS] Deleted account '{}'", name);
         Ok(())
@@ -1638,7 +1639,8 @@ impl Session {
         // and LAST_INPUT_MS (every key event and mouse movement or click,
         // from the drivers). It used to be keyboard characters only, so
         // using just the mouse locked the screen after the timeout.
-        let last = self.last_active.max(LAST_INPUT_MS.load(Ordering::Relaxed));
+        // A film being watched counts too (sys/awake.rs).
+        let last = self.last_active.max(LAST_INPUT_MS.load(Ordering::Relaxed)).max(crate::sys::awake::display_until());
         let idle_ms = now.saturating_sub(last);
         if self.idle_timeout_ms > 0 && idle_ms >= self.idle_timeout_ms {
             self.lock();
@@ -1698,6 +1700,8 @@ impl Session {
     pub fn logout(&mut self) {
         println!("[SESSION] '{}' logged out.", self.username);
         crate::security::encryption::cen_lock_user();
+        // What a guest answered isn't kept for the next one.
+        crate::net::online::forget_user(GUEST_UID);
         self.username   = String::new();
         self.logged_in  = false;
         self.locked     = false;
@@ -1706,7 +1710,7 @@ impl Session {
     pub fn lock(&mut self) {
         if self.logged_in && !self.locked {
             self.locked = true;
-            println!("[SESSION] Screen locked.");
+            crate::serial_println!("[SESSION] Screen locked.");
         }
     }
 
@@ -1729,7 +1733,7 @@ impl Session {
     pub fn complete_unlock(&mut self) {
         self.locked = false;
         self.touch();
-        println!("[SESSION] Screen unlocked.");
+        crate::serial_println!("[SESSION] Screen unlocked.");
     }
 
     pub fn duration_secs(&self) -> u64 {

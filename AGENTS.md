@@ -39,7 +39,23 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   `src/fs`. After changing how accounts or owners are loaded or saved:
   `python3 tools/accounts_test/run.py KERNEL.img OUTDIR`. After changing the
   Wi-Fi panel (`gui/wifi_panel.rs`, `drivers/net/wifi.rs`), on a `wifi-test`
-  build: `python3 tools/wifi_test/run.py KERNEL.img OUTDIR`.
+  build: `python3 tools/wifi_test/run.py KERNEL.img OUTDIR`. After changing the
+  power modes or meter (`arch/powermode.rs`, `cpupower.rs`, `meter.rs`), on a
+  `power-test` build: `python3 tools/power_test/run.py KERNEL.img OUTDIR`; the
+  brightness (`gfx/backlight.rs`): `tools/power_test/brightness.py`, the same way.
+  After changing when the screen goes off, sleep or the lid (`sys/idle`,
+  `sys/awake.rs`, `net/mesh_sleep.rs`): `python3 tools/idle_test/run.py --boot
+  KERNEL.img` (about 4 minutes).
+  After changing Start, Search, the tray's panels or signing in:
+  `python3 tools/desktop_test/run.py KERNEL.img OUTDIR` (about a minute).
+  After changing Bluetooth (`drivers/usb/bt.rs`, `a2dp.rs`, its page or panel),
+  on a normal release build:
+  `python3 tools/bluetooth_test/run.py KERNEL.img OUTDIR`.
+  After changing how a network is joined (`bss.rs`, `sae.rs`, `wpa.rs`, `pmf.rs`):
+  `bash tools/wpa_test/run.sh` joins a real access point's software, hostapd.
+  After changing the list of installed programs or how they're removed
+  (`userland/programs.rs`): `python3 tools/programs_test/run.py KERNEL.img OUTDIR`
+  (about two minutes).
   `cargo test` doesn't apply to the kernel itself.
 - Runtime verification is a QEMU boot to the desktop:
   `bash tools/boot_test.sh DIR tcg` (CI does this after
@@ -53,6 +69,10 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   something shown must say so there. After changing that, build with
   `sh tools/build.sh --features damage-check`, use what you changed in QEMU, and
   look in the serial log for `[DAMAGE] STALE` (a part that wasn't redrawn).
+- After changing the question about programs going online (`src/net/online.rs`,
+  its card in `SHELL.VSH`) or how sockets wait for it:
+  `python3 tools/test_rig.py online chrome-sandbox-online`. Other targets
+  aren't asked.
 - Building boot images (`sh tools/build.sh`) also needs `nightly-2026-11-01`
   for `tools/mkimage`. See README.md.
 - `sh win32/build.sh` builds the DLLs into `storage/system/`, where the

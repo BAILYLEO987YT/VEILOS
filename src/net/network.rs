@@ -796,6 +796,16 @@ pub struct NetworkStack {
 
 /// IANA dynamic/ephemeral port range.
 const EPHEMERAL_PORTS: core::ops::RangeInclusive<u16> = 49152..=65535;
+
+/// A port of that range to count on from. Another at every start: where the
+/// last one's connections went may still have them open, and takes a new one
+/// from the same port for part of the old.
+pub fn some_ephemeral_port() -> u16 {
+    let mut r = [0u8; 2];
+    crate::security::entropy::fill(&mut r);
+    EPHEMERAL_PORTS.start() + u16::from_le_bytes(r) % (EPHEMERAL_PORTS.end() - EPHEMERAL_PORTS.start())
+}
+
 /// How long a closed UDP socket may keep its queued datagrams (ms).
 const UDP_CLOSE_LINGER_MS: u64 = 2000;
 /// How long a closed TCP connection of the kernel's may take to end.
@@ -804,7 +814,12 @@ const TCP_CLOSE_LINGER_MS: u64 = 2000;
 impl NetworkStack {
     fn new(device: LogicalNic) -> Self {
         let mac = device.mac;
-        let config = Config::new(smoltcp::wire::HardwareAddress::Ethernet(mac));
+        let mut config = Config::new(smoltcp::wire::HardwareAddress::Ethernet(mac));
+        // Where TCP's sequence numbers come from: not to be guessed, nor the
+        // same at every start (`some_ephemeral_port`).
+        let mut seed = [0u8; 8];
+        crate::security::entropy::fill(&mut seed);
+        config.random_seed = u64::from_le_bytes(seed);
 
         let now = Instant::from_millis(
             crate::arch::interrupts::TICKS.load(Ordering::Relaxed) as i64
@@ -823,7 +838,7 @@ impl NetworkStack {
             dns_handle:  None,
             dns_query:       None,
             dhcp_dns:        Vec::new(),
-            next_ephemeral: *EPHEMERAL_PORTS.start(),
+            next_ephemeral: some_ephemeral_port(),
             closing: Vec::new(),
             tcp_closing: Vec::new(),
         }
@@ -1488,6 +1503,17 @@ impl Firewall {
     pub fn evaluate_rules(
         &self, pid: u32, program: &str, dir: Direction, proto: SocketProto, port: u16,
     ) -> FirewallAction {
+        self.rule_for(pid, program, dir, proto, port).unwrap_or(match dir {
+            Direction::Inbound  => self.default_inbound,
+            Direction::Outbound => self.default_outbound,
+            Direction::Both     => self.default_inbound,
+        })
+    }
+
+    /// What a rule says, if one speaks of it.
+    pub fn rule_for(
+        &self, pid: u32, program: &str, dir: Direction, proto: SocketProto, port: u16,
+    ) -> Option<FirewallAction> {
         // Walk rules in reverse so last-added wins.
         for rule in self.rules.iter().rev() {
             if let Some(rpid) = rule.pid {
@@ -1504,15 +1530,9 @@ impl Firewall {
             if !dir_match { continue; }
             if let Some(rp) = rule.proto { if rp != proto { continue; } }
             if rule.port != 0 && rule.port != port { continue; }
-            return rule.action;
+            return Some(rule.action);
         }
-
-        // Default policy.
-        match dir {
-            Direction::Inbound  => self.default_inbound,
-            Direction::Outbound => self.default_outbound,
-            Direction::Both     => self.default_inbound,
-        }
+        None
     }
 }
 
@@ -1532,8 +1552,9 @@ fn check_net_cap(pid: u32, cap: Capability) -> NetResult<()> {
 // connecting and sending out (outbound, the remote port), listening on the
 // network and binding a UDP socket to a fixed port there (inbound, the local
 // port; a UDP bind to port 0 is a client's, answered by whoever it sends to).
-// Loopback is never asked. In Security Mode the defaults are: out allowed,
-// in denied, unless a rule (FIREWALL, /etc/firewall.txt) says otherwise; in
+// Loopback is never asked. In Security Mode, unless a rule (FIREWALL,
+// /etc/firewall.txt) says otherwise, a program goes out if its user lets it,
+// who is asked the first time (net/online.rs), and in is denied; in
 // Performance Mode (the program's own) nothing is checked.
 
 /// The user's rules: read from /etc/firewall.txt once, before the first
@@ -1576,8 +1597,8 @@ pub fn set_user_rules(rules: Vec<FirewallRule>) -> Result<(), &'static str> {
     load_user_rules();
     let mut text = alloc::string::String::from(
         "# The firewall's rules (FIREWALL in the terminal). In Security Mode a\n\
-         # program's connections out are allowed and listening on the network is\n\
-         # denied unless a rule here says otherwise; later rules win.\n");
+         # program's user is asked before it goes out, and listening on the\n\
+         # network is denied, unless a rule here says otherwise; later rules win.\n");
     for r in &rules {
         text.push_str(&r.to_line());
         text.push('\n');
@@ -1602,12 +1623,38 @@ pub fn program_allowed(pid: u32, program: &str, dir: Direction, proto: SocketPro
 /// blanket bypass: its declared endpoints skip the firewall instead
 /// (native/net.rs), and everything else it does is checked here.
 pub fn program_allowed_by_rules(pid: u32, program: &str, dir: Direction, proto: SocketProto, port: u16, bypass: bool) -> bool {
+    ruling(pid, program, dir, proto, port, bypass) != Ruling::Deny
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ruling {
+    Allow,
+    /// (Logged, audited and shown.)
+    Deny,
+    /// No rule speaks of it, and it goes out: its user says (net/online.rs).
+    Open,
+}
+
+/// Is there a rule of the user's by which `program` may go out somewhere?
+pub fn may_go_out_somewhere(program: &str) -> bool {
+    load_user_rules();
+    FIREWALL.lock().rules.iter().any(|r| r.user && r.action == FirewallAction::Allow && r.direction != Direction::Inbound
+        && r.program.as_ref().is_none_or(|p| p.eq_ignore_ascii_case(program)))
+}
+
+/// `program_allowed_by_rules`, and whether a rule said so.
+pub fn ruling(pid: u32, program: &str, dir: Direction, proto: SocketProto, port: u16, bypass: bool) -> Ruling {
     if bypass {
-        return true;
+        return Ruling::Allow;
     }
     load_user_rules();
-    if FIREWALL.lock().evaluate_rules(pid, program, dir, proto, port) == FirewallAction::Allow {
-        return true;
+    {
+        let fw = FIREWALL.lock();
+        match fw.rule_for(pid, program, dir, proto, port) {
+            Some(FirewallAction::Allow) => return Ruling::Allow,
+            None if fw.evaluate_rules(pid, program, dir, proto, port) == FirewallAction::Allow => return Ruling::Open,
+            _ => {}
+        }
     }
     static SHOWN: Mutex<alloc::collections::BTreeSet<(u32, bool, u16)>> = Mutex::new(alloc::collections::BTreeSet::new());
     let inbound = dir == Direction::Inbound;
@@ -1633,7 +1680,7 @@ pub fn program_allowed_by_rules(pid: u32, program: &str, dir: Direction, proto: 
             &alloc::format!("{} was denied {}. FIREWALL in the terminal can allow it", program, what),
         );
     }
-    false
+    Ruling::Deny
 }
 
 /// Firewall check helper.

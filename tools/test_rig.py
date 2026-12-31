@@ -124,15 +124,25 @@ class Target:
     # With a USB keyboard and a USB mouse (tools/rig/usb_mouse.py: its wheel
     # isn't in the boot protocol, as many real ones' isn't).
     usb: bool = False
+    # Its user is asked before it goes online, and `drive` answers.
+    asks: bool = False
+    # `drive` starts the PC again, which starts the program again, and says
+    # when it's over.
+    restarts: bool = False
     # Instead of a program: what's done on the desktop, as rig_getbrowser.py
     # has it (a function of its `Person`, the server, its key and the run's
     # folder), by an account of this role. It gets a disk of its own.
     desktop: object = None
     network: bool = True  # there's a network card
+    # The screen locks after this many seconds without a key or the mouse.
+    idle: int = None
     role: str = "Admin"
     # Its user is an administrator, as with --admin: installers want one.
     admin: bool = False
 
+
+# How soon the screen locks for the -video targets, in seconds.
+IDLE = 40
 
 # The account the programs run as: an ordinary user with no password, signed in
 # by itself (UserDatabase::auto_login_user), so the first-boot setup isn't in
@@ -281,6 +291,12 @@ TARGETS = {
     "beside1": Target(
         "a DLL that needs the one beside it, loaded by its full path (win32/tests/w85)",
         "/tests/beside1.exe", expect=(r"beside1: all passed",)),
+    "link1": Target(
+        "\"scheme:\" links between programs, and signing in without Windows' account service (win32/tests/w86)",
+        "/tests/link1.exe", expect=(r"link1: all passed",)),
+    "awake1": Target(
+        "what a program can do to hold off the idle lock (win32/tests/w88)",
+        "/tests/awake1.exe", idle=12, expect=(r"awake1: all passed",), check=lambda home: locked_after(home, "awake1: over")),
     "node": Target(
         "Node 26: V8, workers, sockets, pipes and child processes, without a browser",
         "/rig/node/node.exe", "C:\\rig\\node.js", needs="node",
@@ -298,6 +314,9 @@ TARGETS = {
     "tsf1": Target(
         "the Text Services Framework, and keys typed through it (win32/tests/w61)",
         "/tests/tsf1.exe", "keys", drive=lambda hands: use_tsf1(hands), expect=(r"tsf1: ok",)),
+    "online": Target(
+        "a program going online for the first time: it waits until its user allows or blocks it, which is remembered, and Settings changes (win32/tests/w87)",
+        "/tests/online1.exe", args="{port}", drive=lambda hands: use_online(hands), asks=True, restarts=True, timeout=700),
     "keys1": Target(
         "each key's character comes with it, however late a program looks",
         "/tests/keys1.exe", drive=lambda hands: use_keys1(hands), expect=(r"keys1: ok",)),
@@ -357,6 +376,12 @@ TARGETS = {
         needs="chrome", stdout=True, expect=(r"RIG went to #there", r"RIG hidden"), timeout=400, drive=lambda hands: use_chrome(hands),
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"RIG ready"), ("typing", r"RIG entered"),
                ("clicking", r"RIG went to"), ("scrolling", r"RIG scrolled to 0"), ("minimizing", r"RIG hidden"))),
+    "chrome-sandbox-online": Target(
+        "Chromium in a window, with its sandbox, going online for the first time: its page over HTTPS waits until its user allows it",
+        "/rig/chrome/chrome.exe", SANDBOX_FLAGS + SITE + "/window.html",
+        **CONTAINED, needs="chrome", stdout=True, expect=(r"RIG went to #there", r"RIG hidden"), timeout=500, asks=True,
+        drive=lambda hands: (allow_online(hands), use_chrome(hands)),
+        steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("asking", r"asking the user"), ("the page loaded", r"RIG ready"))),
     "chrome-hold": Target(
         "Chromium with a USB keyboard and mouse: Backspace held in a text box, and the wheel",
         "/rig/chrome/chrome.exe", CHROME_FLAGS + " file:///C:/rig/hold.html", needs="chrome", stdout=True, usb=True,
@@ -374,6 +399,11 @@ TARGETS = {
         logged=CONTAINED["logged"], unwanted=(*CONTAINED["unwanted"], r"refused sound", r"RIG no sound"),
         needs="chrome", stdout=True, expect=(r"RIG played a stream",), stays=True, timeout=400, check=lambda home: heard(home),
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("a tone", r"RIG played a tone"), ("a stream", r"RIG played a stream"))),
+    "chrome-sandbox-video": Target(
+        "Chromium with its sandbox: a video fills the whole screen, taskbar included, and the PC locks only once it has stopped",
+        "/rig/chrome/chrome.exe", SANDBOX_FLAGS + " file:///C:/rig/video.html",
+        **CONTAINED, needs="chrome", stdout=True, expect=(r"RIG paused",), stays=True, idle=IDLE, timeout=500, drive=lambda hands: use_video(hands),
+        steps=(("the page loaded", r"RIG ready"), ("a video playing", r"RIG playing"), ("full screen", r"RIG full"), ("back", r"RIG not full"))),
     "chrome-daily": Target(
         "Chromium as people use it: sound, opening, saving and downloading files, tabs, and what's kept for the next time",
         "/rig/chrome/chrome.exe", CHROME_FLAGS + SITE + "/daily.html", then=(CHROME_FLAGS + SITE + "/daily.html",),
@@ -1217,6 +1247,103 @@ def use_lock1(hands):
         raise Stuck("; ".join(wrong))
 
 
+def allow_online(hands):
+    """The question about a browser: nothing loads until it's allowed."""
+    hands.wait(r"asking the user", 200)
+    seen = hands.seen
+    time.sleep(20)
+    hands.picture("asked")
+    if "RIG ready" in hands.log():
+        raise Stuck("the page loaded before anyone allowed it")
+    hands.click(646, 259)
+    hands.seen = seen
+
+
+def use_online(hands):
+    BLOCK, ALLOW = (526, 259), (646, 259)  # in the question (SHELL.VSH: OnlineQuestion)
+    ASKING = r"\[ONLINE\] pid \d+ \(/tests/online1\.exe\): asking the user"
+
+    def says(what, number, seconds=30):
+        if (m := hands.wait(r"online1: %s (-?\d+)" % what, seconds))[1] != str(number):
+            raise Stuck("%s %s, not %d" % (what, m[1], number))
+
+    def went(first, udp, connect):
+        """How what waited for the answer went on."""
+        says("the thread's connection:", connect)
+        says("the one nobody waited for:", first)
+        says("its error:", connect)
+        says("ConnectEx's:", connect)
+        says("a datagram now:", udp)
+
+    def not_asked_again():
+        """Started again, after a restart of the PC."""
+        time.sleep(4)  # (it's saved)
+        before = len(re.findall(ASKING, hands.log()))
+        hands.reset()
+        hands.wait(r"gui_refresh_task started", 180)
+        hands.wait(r"online1: held: 0", 60)
+        if len(re.findall(ASKING, hands.log())) != before:
+            raise Stuck("it asked again after a restart")
+
+    def becomes(number):
+        hands.wait(r"online1: going online: %d\b" % number, 30)
+
+    def settings(large):
+        """Settings, Apps, as large as the screen. (`large`: it's remembered to be.)"""
+        hands.key("meta_l-s")
+        time.sleep(2)
+        hands.type("settings")
+        time.sleep(2)
+        hands.key("ret")
+        time.sleep(6)
+        if not large:
+            hands.click(980, 16)
+            time.sleep(3)
+        hands.click(60, 334)  # Apps, the ninth page
+        time.sleep(3)
+
+    hands.wait(ASKING, 100)
+    says("held:", 1)
+    hands.picture("asked")
+    hands.click(*ALLOW)
+    went(1, 0, 0)
+    says("going online:", 0)
+    not_asked_again()
+    went(1, 0, 0)
+    # The program's row there: Block or Allow, then Ask again.
+    CHANGE, AGAIN, SWITCH = (848, 556), (935, 556), (960, 497)
+    settings(False)
+    hands.picture("settings-allowed")
+    hands.click(*CHANGE)
+    becomes(10013)
+    time.sleep(2)
+    hands.picture("settings-blocked")
+    hands.click(*CHANGE)
+    becomes(0)
+    # To be asked about again; and it waits to be, for as long as that takes.
+    hands.click(*AGAIN)
+    hands.wait(ASKING)
+    time.sleep(12)
+    hands.picture("asked-again")
+    hands.reset()
+    hands.wait(ASKING, 200)
+    says("held:", 1)
+    hands.click(*BLOCK)
+    went(2, 10013, 10013)
+    says("going online:", 10013)
+    not_asked_again()
+    says("going online:", 10013, 60)
+    # No longer asking: what waits goes on.
+    settings(True)
+    hands.click(*AGAIN)
+    hands.wait(ASKING)
+    time.sleep(2)
+    hands.click(*SWITCH)
+    becomes(0)
+    time.sleep(2)
+    hands.picture("settings-off")
+
+
 def use_desk1(hands):
     """desk1.exe: K is pressed while each of its three programs looks for it."""
     for _ in range(3):
@@ -1273,6 +1400,103 @@ def use_chrome(hands):
     hands.wait(r"RIG visible")
     hands.click(buttons()[0] - 23, buttons()[1])
     hands.wait(r"^\[AUTORUN\] exit 0x0", 60)
+
+
+LOCKED = r"^\[SESSION\] Screen locked"
+
+
+def locked_after(home, sign):
+    """What's wrong with when the screen locked: it should have once, after
+    the program wrote `sign`."""
+    with open(os.path.join(home, "serial.log"), encoding="utf-8", errors="replace") as f:
+        before, _, after = f.read().partition(sign)
+    if re.search(LOCKED, before, re.M):
+        return ["it locked too early"]
+    return [] if re.search(LOCKED, after, re.M) else ["it never locked"]
+
+
+def use_video(hands):
+    """video.html: full screen and back, and what holds off the lock."""
+    # It mustn't lock while the browser starts: someone moves the mouse.
+    for left in range(20, -1, -1):
+        try:
+            hands.wait(r"RIG ready", 10)
+            break
+        except Stuck:
+            if not left:
+                raise
+            hands.by(20, 0)
+            hands.by(-20, 0)
+    hands.by(20, 0)
+    page = Page(hands)
+    rows = lambda name: hands.picture(name)[728:]  # where the taskbar is
+    before = rows("window")
+    # (Its clock, buttons and figures change.)
+    has_bar = lambda now: sum(a == b for x, y in zip(before, now) for a, b in zip(x, y)) > 0.6 * len(before) * 1024
+    wrong = []
+
+    def look(name, bar, why):
+        if has_bar(rows(name)) != bar:
+            wrong.append("%s.png: %s" % (name, why))
+
+    hands.click(page.x + 600, page.y + 300)  # the page has the keys
+    hands.key("p")
+    hands.wait(r"RIG playing", 60)
+    # Chromium leaves full screen by itself when its "press Esc" hint isn't
+    # drawn within 1.5 s of the window (ExclusiveAccessBubbleViews'
+    # OnPresentationTimeout), which a busy machine that emulates the CPU can
+    # miss, mostly the first time. A person would press F again.
+    for left in range(2, -1, -1):
+        hands.key("f")
+        hands.wait(r"RIG full", 60)
+        time.sleep(6)
+        if not has_bar(rows("full")):
+            break
+        # The taskbar is there: over the video, or has the browser left? (The
+        # page says so late on a busy machine.)
+        try:
+            hands.wait(r"RIG not full", 30)
+        except Stuck:
+            break
+        if not left:
+            raise Stuck("the browser left full screen by itself, three times")
+        say("the browser left full screen by itself: once more")
+        time.sleep(4)
+    look("full", False, "the taskbar is over the video")
+    # The Windows key brings the taskbar back over it, with Start.
+    hands.key("meta_l")
+    time.sleep(4)
+    look("start", True, "no taskbar with Start open")
+    hands.key("esc")
+    time.sleep(4)
+    look("start-closed", False, "the taskbar stayed after Start closed")
+    # Another window in front does too, until the video is back.
+    hands.key("alt-tab")
+    time.sleep(4)
+    look("another", True, "no taskbar with another window in front")
+    hands.key("alt-tab")
+    time.sleep(4)
+    look("full-again", False, "the taskbar stayed when the video was in front again")
+    # Nobody touches anything for longer than it takes to lock.
+    time.sleep(IDLE + 15)
+    if re.search(LOCKED, hands.log(), re.M):
+        raise Stuck("; ".join(wrong + ["it locked in the middle of the video"]))
+    hands.key("f")
+    hands.wait(r"RIG not full", 60)
+    time.sleep(4)
+    look("window-again", True, "no taskbar after full screen")
+    # Not full screen, it holds off the lock as well.
+    time.sleep(IDLE + 15)
+    if re.search(LOCKED, hands.log(), re.M):
+        raise Stuck("; ".join(wrong + ["it locked while the video played in the page"]))
+    hands.key("p")
+    hands.wait(r"RIG paused", 60)
+    try:
+        hands.wait(LOCKED, IDLE + 40)
+    except Stuck:
+        wrong.append("it didn't lock once the video had stopped")
+    if wrong:
+        raise Stuck("; ".join(wrong))
 
 
 def dialog(hands):
@@ -1438,8 +1662,12 @@ def boot(name, target, disk, options):
         request.append("beside=%s %s" % (target.beside[0], fill(target.beside[1])))
     if target.stdout:
         request.append("stdout=log")
+    if target.asks:
+        request.append("online=ask")
     if options.trace:
         request.append("env=VEILOS_TRACE_SYSCALLS=1")
+    if target.idle:
+        request.append("idle=%d" % target.idle)
     if options.performance:
         request.append("mode=performance")
     if options.zero:
@@ -1458,7 +1686,7 @@ def boot(name, target, disk, options):
     mouse = usb_mouse.Mouse(os.path.relpath(os.path.join(home, "mouse"))) if target.usb else None
     qemu = subprocess.Popen(
         ["qemu-system-x86_64", "-cpu", "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+rdrand,+arat", "-smp", str(options.cpus), "-m", options.memory,
-         "-accel", "tcg,thread=multi", "-vga", "std", "-display", "none", *([] if target.desktop else ["-no-reboot"]),
+         "-accel", "tcg,thread=multi", "-vga", "std", "-display", "none", *([] if target.desktop or target.restarts else ["-no-reboot"]),
          # Snapshots: the images are shared, and every run starts from them.
          "-drive", "format=raw,snapshot=on,file=" + kernel_image(),
          "-drive", "id=disk,if=none,format=raw,snapshot=on,file=" + disk,
@@ -1494,13 +1722,13 @@ def boot(name, target, disk, options):
             time.sleep(1)
             with open(serial, encoding="utf-8", errors="replace") as f:
                 text = f.read()
-            if target.desktop:
+            if target.desktop or target.restarts:
                 if not driver.is_alive() or "KERNEL PANIC" in text:
                     break
             elif re.search(r"^\[AUTORUN\] (exit|failed|nothing)|KERNEL PANIC", text, re.M):
                 time.sleep(1)  # the rest of a panic's report
                 break
-            if target.stays and all(re.search(e, text) for e in target.expect):
+            if target.stays and all(re.search(e, text) for e in target.expect) and not (driver and driver.is_alive()):
                 break
             if qemu.poll() is not None:
                 if qemu.returncode < 0:
@@ -1604,7 +1832,7 @@ def judge(name, target, text, timed_out, stuck):
     met = [e for e in target.expect if re.search(e, said)]
     panicked = "KERNEL PANIC" in text
     ok = bool(target.expect) and len(met) == len(target.expect) and not panicked
-    if target.desktop:
+    if target.desktop or target.restarts:
         ok = not panicked and not timed_out
     elif not target.expect:
         ok = "[AUTORUN] exit 0x0" in text and not panicked

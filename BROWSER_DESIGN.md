@@ -148,6 +148,8 @@ What happens, in order:
 
 If it fails or is cancelled, the download and what was unpacked are deleted and the dialog says why. VEILOS starts Brave without any option of its own: its sandbox is as its maker set it.
 
+**Links.** While it's installed, `http:` and `https:` links in other programs open in it (`sys/browser/links.rs` writes `HKCR\http` and `HKCR\https`, as a browser's own installer would), unless another browser is registered for them. VS Code needs that to sign in to Microsoft or GitHub.
+
 **Updates.** Once there's a browser, VEILOS asks for the newest version once a day and says when there's one; it's downloaded only when an administrator says so. If it couldn't find out for 14 days, it says that too. The version alone comes from GitHub unsigned, so someone who controls that answer could hide an update, but not put in another program. Brave's own updater isn't in the zip.
 
 **What it needs:** about 880 MB of free disk during an install and 550 MB after, and 4 GB of memory. The release's disk image is 2 GB for that, and its scripts start QEMU with 4 GB.
@@ -243,6 +245,7 @@ It downloads the pinned builds the first time, about 1.3 GB. On 2026-12-22:
 | `chrome-sandbox` | (2026-12-25) `chrome` without `--no-sandbox`: the same, from sandboxed renderers. See "The sandbox" for what isn't yet |
 | `chrome-sandbox-window` | (2026-12-25) `chrome-window` with the sandbox: all of it |
 | `chrome-sandbox-sound`, `brave-sandbox-sound` | (2026-12-29) With the sandbox: a tone, then Opus through Media Source Extensions, as video sites play, both checked in what the sound card got: passes in both. Silent before #63 |
+| `chrome-sandbox-video`, `brave-sandbox-video` | (2026-12-30) With the sandbox: a video in full screen is over the taskbar, which comes back with Start or another window in front, and the screen locks only once the video has stopped |
 | `desk1` | (2026-12-25) What a low program may do on the user's desktop, and (2026-12-29) that it may play sound and an untrusted one may not: passes |
 | `chrome-sandbox-https` | (2026-12-25) `chrome-https` with the sandbox: the network process fetches the page from its AppContainer |
 | `google-window` | (2026-12-26) `chrome-sandbox-window` in Google's own build, over HTTPS and without `--disable-gpu`: all of it. It isn't downloaded: `--from google=DIR` |

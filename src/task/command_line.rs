@@ -169,6 +169,8 @@ pub const HELP: &[(&str, &[&str])] = &[
         "SOUND [volume|TEST|OUTPUT]",
         "BT [SCAN|PAIR|PLAY|STOP]",
         "CPU",
+        "CPU MODE EFFICIENT|BALANCED|PERFORMANCE",
+        "CPU WHY",
     ]),
     ("Apps", &[
         "PKG [LIST]",
@@ -255,6 +257,9 @@ pub const HELP: &[(&str, &[&str])] = &[
     ]),
     ("Wi-Fi", &[
         "WIFI [STATUS|UP|SCAN]",
+        "WIFI CONNECT <ssid> [password]",
+        "WIFI HIDDEN <ssid> [password] (one that doesn't say its name)",
+        "WIFI DISCONNECT",
     ]),
     ("Power", &[
         "REBOOT",

@@ -128,7 +128,18 @@ var NET_ADDRESS:   string = "";      // the PC's address; the kernel updates the
 var NET_WIRED:     bool   = false;   // by cable, not Wi-Fi
 var WIFI_PRESENT:  bool   = false;   // it has a Wi-Fi card
 var WIFI_SIGNAL:   int    = 0;       // 1 (weak) to 4 (strong); 0: on no Wi-Fi
+var BT = { present: false, ready: false, state: "", searching: false, busy: false, trouble: "",
+           code: "", code_name: "", paired: [], near: [] };  // Bluetooth, as bluetooth() has it
+var BT_OPEN:       bool   = false;   // its panel shows
 var FOCUSED_WINDOW: int   = 0;       // the active window's id
+var ONLINE_ASK:    int    = 0;       // the question about a program going online:
+                                     // its number, 0 when there's none
+var ONLINE_NAME:   string = "";      // the program,
+var ONLINE_PATH:   string = "";      // where it is,
+var ONLINE_PLACE:  string = "";      // what it wants to reach,
+var ONLINE_MORE:   int    = 0;       // and how many questions come after
+var online_block_ref: element_ref;   // its buttons
+var online_allow_ref: element_ref;
 var POWER_ASK:     string = "";      // what the question asks: "shutdown",
                                      // "restart", "sign_out"; "" for hidden
 
@@ -331,6 +342,10 @@ var Taskbar: element.row = {
     border_thickness: (1, 0, 0, 0),   // top edge only
     border_radius:    0,
     reserve:          "bottom",       // windows keep off it
+    // A bar (`reserve`) is hidden while a window fills the whole screen (a
+    // film, a game), except while Start or a tray panel is open. To keep it:
+    //     over_full_screen: true,
+    // Other elements stay; `over_full_screen: false` hides one as well.
     flow: {
         axis:    "horizontal",
         justify: "space_between",
@@ -467,6 +482,17 @@ var WifiSignal: element.icon = {
     icon:      wifi_icon(WIFI_SIGNAL),
 };
 
+// -- Tray: Bluetooth -------------------------------------------
+// On a PC that has it; lit while something is connected. Clicking
+// opens its panel (BluetoothPanel).
+var BluetoothButton: element.button = {
+    ...TrayButton,
+    icon:       ICONS[bluetooth],
+    icon_color: if(bluetooth_on(BT) == "", THEME[foreground], THEME[accent_hover]),
+    visible:    BT[present],
+    on_click:   { hide_tip(); toggle_bluetooth(); },
+};
+
 // -- Tray: battery ---------------------------------------------
 // Only on a laptop with its battery in. Clicking opens its flyout,
 // with the brightness slider.
@@ -550,9 +576,14 @@ var StartMenu: element.menu = {
     visible:          MENU_OPEN,        // live expression
     position:         (8, TASKBAR_HEIGHT + 8, 0),   // from the left and the bottom
     anchor:           ("left", "bottom"),
-    size:             (408, "auto"),    // as tall as what's in it
+    // As tall as what's in it, up to the top of the screen. Then the
+    // apps scroll (StartList).
+    size:             (408, "auto"),
+    max_height:       "100% - {format(int, TASKBAR_HEIGHT + 16)}",
     // A click outside the menu, or Esc, closes it.
     on_dismiss:       handle_menu_dismiss,
+    // Typing while it's open searches, from the first letter.
+    type_to_search:   true,
     background:       THEME[surface_raised],
     border_thickness: 1,
     border_radius:    10,
@@ -562,7 +593,23 @@ var StartMenu: element.menu = {
         justify: "start",
         align:   "stretch",
         gap:     4,
-        padding: 12,
+        padding: (12, 8),
+    },
+};
+
+// The apps, the programs you installed and what you pinned, over the
+// power buttons: this part scrolls when there are more than fit.
+// Its bar goes in its right padding, at the menu's edge; the rest of
+// the padding is room for the focus ring, which is cut off at its edge.
+var StartList: element.column = {
+    size:   (400, "auto"),
+    scroll: true,
+    flow: {
+        axis:    "vertical",
+        justify: "start",
+        align:   "stretch",
+        gap:     4,
+        padding: (0, 12, 4, 4),
     },
 };
 
@@ -680,6 +727,26 @@ var PinTile: element.button = {
     on_right_click: handle_pin_menu,
 };
 
+// -- Menu: installed --------------------------------------------
+// The programs you installed, by name: programs() lists the
+// shortcuts their installers made, and VEILOS packages. The list is
+// rebuilt on `programs_changed` (Section 7). A click opens one; a
+// right click has Remove, which goes to Settings.
+var program_count: int = 0;
+var program_refs:  list = [];
+var program_list_ref: element_ref;
+
+var ProgramHeading: element.label = {
+    ...MenuHeading,
+    visible: program_count > 0,
+    text:    "Installed",
+};
+
+var ProgramList: element.column = {
+    ...PinList,
+    visible: program_count > 0,
+};
+
 var MenuDivider: element.divider = {
     size:       ("100%", 1),
     background: THEME[border],
@@ -692,7 +759,7 @@ var MenuDivider: element.divider = {
 // session ask first (PowerQuestion).
 var PowerRow: element.row = {
     size: ("100%", "auto"),
-    flow: { axis: "horizontal", justify: "space_between", align: "center" },
+    flow: { axis: "horizontal", justify: "space_between", align: "center", padding: (0, 4) },
 };
 
 var PowerButton: element.button = {
@@ -774,6 +841,242 @@ var QuestionGo: element.button = {
     color:      THEME[on_accent],
     label:      "{power_name(POWER_ASK)}",
     on_click:   handle_power_go,
+};
+
+// -- The question before a program goes online ------------------
+// Near the top of the screen, until it's answered: the program
+// waits, and everything else goes on. The answer is kept, and
+// Settings, Apps changes it. Only a click here can give it (see
+// on_event ask_online).
+var OnlineQuestion: element.menu = {
+    ...Surface,
+    visible:          ONLINE_ASK != 0,
+    position:         (0, 72, 0),
+    anchor:           ("center", "top"),
+    size:             (420, "auto"),
+    background:       THEME[surface_raised],
+    border_thickness: 1,
+    border_radius:    10,
+    shadow:           (0, 8, 24, #00000088),
+    flow: {
+        axis:    "vertical",
+        justify: "start",
+        align:   "stretch",
+        gap:     10,
+        padding: 20,
+    },
+};
+
+var OnlineHead: element.row = {
+    size: ("100%", "auto"),
+    flow: { axis: "horizontal", justify: "start", align: "center", gap: 12 },
+};
+
+// The program's own icon, or a plain one if it has none.
+var OnlinePicture: element.icon = {
+    size:      (40, 40),
+    icon_size: 32,
+    color:     THEME[foreground],
+    icon:      APP_ICONS[program][icon],
+    picture:   ONLINE_PATH,
+};
+
+var OnlineTitle: element.label = {
+    ...Surface,
+    background: TRANSPARENT,
+    size:       ("100% - 52", "auto"),
+    wrap:       true,
+    font_size:  THEME[font_size] + 4,
+    text:       "Let {ONLINE_NAME} go online?",
+};
+
+var OnlineText: element.label = {
+    ...QuestionText,
+    size:  ("100%", "auto"),
+    color: THEME[foreground],
+    text:  "It wants to reach {ONLINE_PLACE}. Your answer is remembered, and you can change it in Settings, Apps.",
+};
+
+var OnlinePath: element.label = {
+    ...QuestionText,
+    size: ("100%", "auto"),
+    text: "{ONLINE_PATH}",
+};
+
+var OnlineMore: element.label = {
+    ...QuestionText,
+    size:    ("100%", "auto"),
+    visible: ONLINE_MORE > 0,
+    text:    if(ONLINE_MORE == 1, "1 more program is waiting to ask.", "{ONLINE_MORE} more programs are waiting to ask."),
+};
+
+var OnlineBlock: element.button = {
+    ...QuestionCancel,
+    label:    "Block",
+    on_click: handle_online_block,
+};
+
+var OnlineAllow: element.button = {
+    ...QuestionGo,
+    size:       (110, 34),
+    background: THEME[accent],
+    label:      "Allow",
+    on_click:   handle_online_allow,
+};
+
+// -- Bluetooth's panel ------------------------------------------
+// Above the tray: the devices paired with this PC, to connect or
+// disconnect, and those around to pair with. Settings, Bluetooth
+// has the same, and forgets them. What's in it is added by
+// fill_bluetooth() (Section 7).
+var BluetoothPanel: element.menu = {
+    ...Surface,
+    visible:          BT_OPEN,
+    position:         (8, TASKBAR_HEIGHT + 8, 0),
+    anchor:           ("right", "bottom"),
+    size:             (360, "auto"),
+    on_dismiss:       close_bluetooth,
+    background:       THEME[surface_raised],
+    border_thickness: 1,
+    border_radius:    10,
+    shadow:           (0, 8, 24, #00000088),
+    flow: { axis: "vertical", justify: "start", align: "stretch", gap: 8, padding: 14 },
+};
+
+var BluetoothList: element.column = {
+    size: ("100%", "auto"),
+    flow: { axis: "vertical", justify: "start", align: "stretch", gap: 6 },
+};
+
+var BluetoothHead: element.row = {
+    size: ("100%", "auto"),
+    flow: { axis: "horizontal", justify: "space_between", align: "center", gap: 8 },
+};
+
+var BluetoothTitle: element.label = {
+    ...Surface,
+    background: TRANSPARENT,
+    font_size:  THEME[font_size] + 3,
+    text:       "Bluetooth",
+};
+
+// A device: its icon, its name over how it is, and a button.
+var DeviceRow: element.row = {
+    size:       ("100%", "auto"),
+    min_height: 46,
+    flow:       { axis: "horizontal", justify: "start", align: "center", gap: 10 },
+};
+
+var DeviceIcon: element.icon = {
+    size:      (24, 24),
+    icon_size: 22,
+    color:     if(lit, THEME[accent_hover], THEME[foreground_dim]),
+};
+
+var DeviceWords: element.column = {
+    size: ("100% - 148", "auto"),
+    flow: { axis: "vertical", justify: "start", align: "stretch", gap: 1 },
+};
+
+var DeviceName: element.label = {
+    ...Surface,
+    background: TRANSPARENT,
+    size:       ("100%", "auto"),
+    wrap:       true,
+    text:       title,
+};
+
+var DeviceState: element.label = {
+    ...DeviceName,
+    font_size: THEME[font_size] - 2,
+    color:     THEME[foreground_dim],
+};
+
+// `what` and `address` are given too: see bluetooth_do().
+var DeviceButton: element.button = {
+    ...Button,
+    size:       (104, 30),
+    padding:    0,
+    font_size:  THEME[font_size] - 1,
+    border:     if(THEME[high_contrast] == true, THEME[foreground], THEME[border]),
+    background: THEME[background],
+    on_click:   handle_device,
+};
+
+var DeviceButtonMain: element.button = {
+    ...DeviceButton,
+    background: THEME[accent],
+    color:      THEME[on_accent],
+};
+
+var BluetoothWords: element.label = {
+    ...Surface,
+    background: TRANSPARENT,
+    size:       ("100%", "auto"),
+    wrap:       true,
+    font_size:  THEME[font_size] - 1,
+    color:      THEME[foreground_dim],
+    text:       title,
+};
+
+// What went wrong.
+var BluetoothTrouble: element.label = {
+    ...BluetoothWords,
+    color: THEME[foreground],
+    padding: (8, 10),
+    background: THEME[surface_sunken],
+};
+
+// -- The question while pairing ---------------------------------
+// Some devices show six digits, and so does the PC: the same on
+// both says that it's that device, and nobody between. Shown until
+// it's answered, or a minute has gone.
+var CodeQuestion: element.menu = {
+    ...Surface,
+    visible:          BT[code] != "",
+    position:         (0, 72, 0),
+    anchor:           ("center", "top"),
+    size:             (380, "auto"),
+    background:       THEME[surface_raised],
+    border_thickness: 1,
+    border_radius:    10,
+    shadow:           (0, 8, 24, #00000088),
+    flow: { axis: "vertical", justify: "start", align: "stretch", gap: 10, padding: 20 },
+};
+
+var CodeTitle: element.label = {
+    ...QuestionTitle,
+    icon: ICONS[bluetooth],
+    text: "Pair with {BT[code_name]}?",
+};
+
+var CodeDigits: element.label = {
+    ...Surface,
+    background:    TRANSPARENT,
+    size:          ("100%", "auto"),
+    align:         "center",
+    font_size:     THEME[font_size] + 16,
+    font_features: "tnum",
+    text:          "{BT[code]}",
+};
+
+var CodeText: element.label = {
+    ...QuestionText,
+    size: ("100%", "auto"),
+    text: "Pair only if it shows the same number.",
+};
+
+var CodeNo: element.button = {
+    ...QuestionCancel,
+    label:    "Don't pair",
+    on_click: { bluetooth_do("no", ""); },
+};
+
+var CodeYes: element.button = {
+    ...QuestionGo,
+    background: THEME[accent],
+    label:      "It's the same",
+    on_click:   { bluetooth_do("yes", ""); },
 };
 
 
@@ -988,6 +1291,10 @@ function tip_text(tip) {
         if (NET_WIRED) { return "Connected by cable: {NET_ADDRESS}"; }
         return "Connected by Wi-Fi, {wifi_words(WIFI_SIGNAL)}: {NET_ADDRESS}";
     }
+    if (tip == "bluetooth") {
+        var on = bluetooth_on(BT);
+        return if(on == "", "Bluetooth: nothing connected", "Bluetooth: {on}");
+    }
     if (tip == "battery") {
         return "Battery: {BATTERY_LEVEL}%{if(BATTERY_CHARGING, \", charging\", \"\")}";
     }
@@ -1032,6 +1339,127 @@ function open_tray(name) {
 function handle_clock_click() {
     // The notification centre, with the date at its top.
     launch("notifications");
+}
+
+// -- Bluetooth -------------------------------------------------
+
+// The connected devices' names, or "".
+function bluetooth_on(b) {
+    var names: string = "";
+    for d in b.paired {
+        if (d.connected) {
+            names = names + if(names == "", "", ", ") + d.name;
+        }
+    }
+    return names;
+}
+
+var bt_panel_ref: element_ref;
+var bt_list_ref:  element_ref;
+var bt_filled:    bool = false;
+
+function open_bluetooth() {
+    MENU_OPEN = false;
+    fill_bluetooth();
+    BT_OPEN = true;
+}
+
+function close_bluetooth() {
+    BT_OPEN = false;
+}
+
+function toggle_bluetooth() {
+    if (BT_OPEN) {
+        close_bluetooth();
+    } else {
+        open_bluetooth();
+    }
+}
+
+// How a paired device is, in words.
+function device_state(d) {
+    if (d.doing == "pairing")    { return "Pairing..."; }
+    if (d.doing == "connecting") { return "Connecting..."; }
+    if (d.playing)   { return "Connected. Sound plays on it"; }
+    if (d.connected) { return "Connected, no sound on it"; }
+    return "Not connected";
+}
+
+function device_row(title, words, lit) {
+    var row: element_ref = add element.row(DeviceRow, parent: bt_list_ref);
+    add element.icon(DeviceIcon, parent: row, icon: ICONS[headphones], lit: lit);
+    var w: element_ref = add element.column(DeviceWords, parent: row);
+    add element.label(DeviceName, parent: w, title: title);
+    add element.label(DeviceState, parent: w, title: words);
+    return row;
+}
+
+// The panel's content, in place of what's there.
+function fill_bluetooth() {
+    if (bt_filled) {
+        destroy(bt_list_ref);
+    }
+    bt_filled = true;
+    bt_list_ref = add element.column(BluetoothList, parent: bt_panel_ref);
+    var head: element_ref = add element.row(BluetoothHead, parent: bt_list_ref);
+    add element.label(BluetoothTitle, parent: head);
+    add element.button(DeviceButton, parent: head, label: "Settings", what: "settings", address: "");
+    if (not BT.ready) {
+        add element.label(BluetoothWords, parent: bt_list_ref, title: BT.state + ".");
+        return;
+    }
+    if (BT.trouble != "") {
+        add element.label(BluetoothTrouble, parent: bt_list_ref, title: BT.trouble);
+    }
+    for d in BT.paired {
+        var row = device_row(d.name, device_state(d), d.connected);
+        if (not BT.busy) {
+            if (d.playing) {
+                add element.button(DeviceButton, parent: row, label: "Disconnect", what: "disconnect", address: d.address);
+            } else {
+                add element.button(DeviceButtonMain, parent: row, label: "Connect", what: "connect", address: d.address);
+            }
+        }
+    }
+    add element.divider(MenuDivider, parent: bt_list_ref);
+    var find: element_ref = add element.row(BluetoothHead, parent: bt_list_ref);
+    add element.label(BluetoothWords, parent: find, size: ("100% - 112", "auto"),
+        title: if(BT.searching, "Looking for headphones and speakers...", "New headphones? Put them in pairing mode, then search."));
+    if (not BT.searching and not BT.busy) {
+        add element.button(DeviceButton, parent: find, label: "Search", what: "search", address: "");
+    }
+    // A few, those that can be used; Settings has them all.
+    var n: int = 0;
+    for d in BT.near {
+        if (d.usable and n < 5) {
+            n = n + 1;
+            var row = device_row(d.name, if(d.doing == "", d.kind, device_state({ doing: d.doing, playing: false, connected: false })), false);
+            if (not BT.busy) {
+                add element.button(DeviceButton, parent: row, label: "Pair", what: "pair", address: d.address);
+            }
+        }
+    }
+}
+
+function handle_device(self) {
+    if (self[what] == "settings") {
+        close_bluetooth();
+        handle_settings_page("bluetooth");
+    } else {
+        bluetooth_do(self[what], self[address]);
+    }
+}
+
+// An adapter came or went, a device connected, a search found one.
+on_event bluetooth_changed {
+    BT = bluetooth();
+    if (BT_OPEN) {
+        if (BT.present) {
+            fill_bluetooth();
+        } else {
+            close_bluetooth();
+        }
+    }
 }
 
 // -- App launching ---------------------------------------------
@@ -1100,6 +1528,34 @@ function handle_power_cancel() {
     POWER_ASK = "";
 }
 
+// -- A program going online ------------------------------------
+
+// A program wants to go online and you haven't said whether it may.
+// It comes again when `more`, how many are after it, changes.
+// online_shown() says which elements answer it: VEILOS asks by
+// itself, plainly, if they aren't on the screen.
+on_event ask_online(id, name, path, place, more) {
+    online_shown(online_block_ref, online_allow_ref);
+    ONLINE_NAME  = name;
+    ONLINE_PATH  = path;
+    ONLINE_PLACE = place;
+    ONLINE_MORE  = more;
+    ONLINE_ASK   = id;
+}
+
+// Answered, or nothing is left that asks.
+on_event ask_online_over {
+    ONLINE_ASK = 0;
+}
+
+function handle_online_allow() {
+    online_answer(ONLINE_ASK, true);
+}
+
+function handle_online_block() {
+    online_answer(ONLINE_ASK, false);
+}
+
 function handle_power_go() {
     var what = POWER_ASK;
     POWER_ASK = "";
@@ -1115,6 +1571,7 @@ function handle_power_go() {
 
 on_event session_locked(user) {
     MENU_OPEN = false;
+    BT_OPEN = false;
     POWER_ASK = "";
 }
 
@@ -1135,18 +1592,15 @@ function handle_pin_menu(self) {
     pin_menu(self[pin_target]);
 }
 
-// The pinned list: destroy and add again (structural change).
-function refresh_pins() {
-    for ref in pin_refs {
-        destroy(ref);
-    }
-    pin_refs = [];
+// Tiles for what pins() or programs() gave, in rows: the rows.
+function add_tiles(list, parent_ref) {
+    var rows: list = [];
     var n: int = 0;
     var row: element_ref;
-    for p in pins() {
+    for p in list {
         if (n % START_COLUMNS == 0) {
-            row = add element.row(TileRow, parent: pin_list_ref);
-            pin_refs.append(row);
+            row = add element.row(TileRow, parent: parent_ref);
+            rows.append(row);
         }
         var tile: element_ref = add element.button(PinTile, parent: row, pin_target: p.target);
         if (p.picture != "") {
@@ -1157,7 +1611,27 @@ function refresh_pins() {
         add element.label(TileLabel, parent: tile, title: p.title);
         n = n + 1;
     }
-    pin_count = n;
+    return rows;
+}
+
+// The pinned list: destroy and add again (structural change).
+function refresh_pins() {
+    for ref in pin_refs {
+        destroy(ref);
+    }
+    var list = pins();
+    pin_refs = add_tiles(list, pin_list_ref);
+    pin_count = len(list);
+}
+
+// The installed programs: the same.
+function refresh_programs() {
+    for ref in program_refs {
+        destroy(ref);
+    }
+    var list = programs();
+    program_refs = add_tiles(list, program_list_ref);
+    program_count = len(list);
 }
 
 // The apps: once, as the shell starts.
@@ -1184,6 +1658,11 @@ function add_power(row, what, icon_path, title) {
 // Pinned or unpinned, or someone signed in.
 on_event pins_changed {
     refresh_pins();
+}
+
+// Installed or removed, or someone signed in.
+on_event programs_changed {
+    refresh_programs();
 }
 
 // -- Notifications ---------------------------------------------
@@ -1252,6 +1731,7 @@ on_event start {
     add element.button(ModeButton,     parent: taskbar_right_ref, tip: "mode");
     var network_ref: element_ref = add element.button(NetworkButton, parent: taskbar_right_ref, tip: "network");
     add element.icon(WifiSignal, parent: network_ref);
+    add element.button(BluetoothButton, parent: taskbar_right_ref, tip: "bluetooth");
     add element.button(VolumeButton,   parent: taskbar_right_ref, tip: "volume");
     add element.button(BatteryButton,  parent: taskbar_right_ref, tip: "battery");
     add element.divider(TrayDivider,   parent: taskbar_right_ref);
@@ -1264,11 +1744,15 @@ on_event start {
     //    so the menu's flow engine stacks them vertically.
     var menu_ref: element_ref = add element.menu(StartMenu, parent: desktop_ref);
 
-    add element.label(MenuHeading,  parent: menu_ref, text: "Apps");
-    add_apps(menu_ref);
-    add element.label(PinHeading,   parent: menu_ref);
-    pin_list_ref = add element.column(PinList, parent: menu_ref);
+    var list_ref: element_ref = add element.column(StartList, parent: menu_ref);
+    add element.label(MenuHeading,  parent: list_ref, text: "Apps");
+    add_apps(list_ref);
+    add element.label(PinHeading,   parent: list_ref);
+    pin_list_ref = add element.column(PinList, parent: list_ref);
     refresh_pins();
+    add element.label(ProgramHeading, parent: list_ref);
+    program_list_ref = add element.column(ProgramList, parent: list_ref);
+    refresh_programs();
     add element.divider(MenuDivider, parent: menu_ref);
     var power_ref: element_ref = add element.row(PowerRow, parent: menu_ref);
     add_power(power_ref, "lock",     ICONS[lock],      "Lock");
@@ -1285,6 +1769,29 @@ on_event start {
     var answers: element_ref = add element.row(QuestionButtons, parent: ask_ref);
     add element.button(QuestionCancel, parent: answers);
     add element.button(QuestionGo,     parent: answers);
+
+    // The question before a program goes online, likewise.
+    var online_ref: element_ref = add element.menu(OnlineQuestion, parent: desktop_ref);
+    var head: element_ref = add element.row(OnlineHead, parent: online_ref);
+    add element.icon(OnlinePicture, parent: head);
+    add element.label(OnlineTitle,  parent: head);
+    add element.label(OnlineText,   parent: online_ref);
+    add element.label(OnlinePath,   parent: online_ref);
+    add element.label(OnlineMore,   parent: online_ref);
+    var choice: element_ref = add element.row(QuestionButtons, parent: online_ref);
+    online_block_ref = add element.button(OnlineBlock, parent: choice);
+    online_allow_ref = add element.button(OnlineAllow, parent: choice);
+
+    // Bluetooth's panel, and its question about a code.
+    bt_filled = false;
+    bt_panel_ref = add element.menu(BluetoothPanel, parent: desktop_ref);
+    var code_ref: element_ref = add element.menu(CodeQuestion, parent: desktop_ref);
+    add element.label(CodeTitle,  parent: code_ref);
+    add element.label(CodeDigits, parent: code_ref);
+    add element.label(CodeText,   parent: code_ref);
+    var same: element_ref = add element.row(QuestionButtons, parent: code_ref);
+    add element.button(CodeNo,  parent: same);
+    add element.button(CodeYes, parent: same);
 
     // The settings panel (SETTINGS.VSH): hidden until opened.
     settings_build(desktop_ref);

@@ -94,11 +94,15 @@ be tried there against a PC's saved tables. `sys/acpi.rs` is the kernel's side, 
 
 `gfx/backlight.rs` sets the panel's light through the Intel graphics card's PWM registers (Cannon
 Point chipsets, 8th to 10th generation Core), if the firmware left it on. Elsewhere the brightness
-slider still dims the picture.
+slider still dims the picture. The firmware lights the panel its own way at every start, so the
+brightness is kept in `/etc/brightness.cfg` (one for the PC, a second after it last changed, and
+before a power-off or sleep) and set as soon as the volume can be read, before the first picture;
+not in safe mode. After sleep, `intel_wake.rs` sets the level before it turns the panel's light on.
+`tools/power_test/brightness.py` tests what is kept, in QEMU with a made-up backlight.
 
 The tray shows the charge (a click: time left, charger, brightness), `BATTERY` and `BRIGHTNESS`
 work in the terminal, 10% left gives a warning, and `GetSystemPowerStatus` tells Windows programs.
-Closing the lid locks the desktop and turns the light off; it doesn't sleep.
+What closing the lid does is a setting: *Screen off, and sleep by itself*, below.
 
 Not done: `Load`/`LoadTable`, and the ACPI interrupt.
 
@@ -163,6 +167,40 @@ the GTX 745 reads 24 C at start and 44 to 49 C after; its two zones are placehol
 behind them, so `_TMP` gives a constant 27.8 and 29.8 C, and `_ON` of their fans reaches nothing). No AMD
 processor has been read yet.
 
+### Power modes and the power meter
+
+Processors with Intel's hardware P-states choose their own speed; the OS gives each CPU a hint
+(`IA32_HWP_REQUEST`): a range of speeds, and a preference from 0 (speed) to 0xFF (saving). `arch/powermode.rs`
+decides the hint and `arch/cpupower.rs` gives it, on the CPU itself, when it changes.
+
+| Mode | Ordinary work | Background work |
+|---|---|---|
+| Efficient | 0xC0, up to the base speed | 0xFF, up to the base speed |
+| Balanced (the start) | 0x80; 0xC0 on battery | 0xFF, up to the base speed |
+| Performance | 0 | 0x80 |
+
+- Background work is a thread at a low priority, or one whose Windows program asked to run
+  efficiently (EcoQoS: `ThreadPowerThrottling`, `ProcessPowerThrottling`; `nt/priority.rs`). A minimised
+  window alone doesn't count. The scheduler gives the hint when it switches threads.
+- The mode is one for the PC, in `/etc/power.cfg`: Settings, System; the battery's flyout; `CPU MODE`.
+  On a processor without these hints the flyout leaves it out, and Settings says it changes nothing.
+- `arch/meter.rs` reads the processor's own energy counters and how long the whole of it, and
+  built-in graphics of the ninth generation, slept, every 2 s; `CPU` shows them. A register
+  a processor lacks faults, and that is caught, so there is no list of models.
+
+`tools/power_test/run.py` tests this in QEMU on a `power-test` build, which makes up the processor and a battery:
+no emulator can show whether a real one uses less.
+
+On the test PC (i7-6700, 2026-12-31, Efficient, only a Terminal open) the processor used about 8 W, 1.6 W of it
+the cores'. It was asleep as a whole 71% of the time, never deeper than C2, with the first CPU 29% busy and the
+others 1%. `CPU WHY` (`arch/spent.rs`) measures what such a PC is doing: what the first CPU spends its time on
+(`spent::on`), the same with the sound card's stream stopped, the firmware's limit on the whole processor's
+sleep (MSR 0xE2), and the PCI Express links that may not rest (L1). It hasn't been run on a real PC yet.
+One cause was found in QEMU and is gone: a live property that called a function with variables of its own
+made the shell work out all its properties at every pass (`Interp::bump` is for global variables only).
+
+Not done: AMD's equivalent (CPPC), and anything for graphics cards.
+
 ### Sleep, network cards and Wake-on-LAN
 
 `sys/sleep.rs` puts the PC in S3. The firmware's `_PTS(3)` runs once the devices have stopped and
@@ -213,8 +251,48 @@ Qualcomm Wi-Fi (`ath10k.rs`) leaves its network before sleeping and resets the c
 background thread loads its firmware and joins the network again (up to five tries), with the key
 kept in memory, never the password; one that had a password isn't joined by itself if it is open now.
 
-Not done: `_DSW`/`_PSW` and power resources, and Intel Wi-Fi, which is off after sleep until `WIFI UP` or the network flyout is opened.
-When a PC sleeps by itself, and what wakes it, is the mesh's: NATIVE_ABI_DESIGN.md, *Sleep*.
+A laptop's touchpad (`drivers/touchpad/`) hangs on an I2C controller that its firmware may leave
+powered down and without an address, after a sleep as at the start. `Port::power_up` puts both right
+each time the controller is set up, power first: leaving D3hot can clear an address written before.
+On the Inspiron 3583 the touchpad stayed dead after every sleep without it (2026-12-31).
+
+A sleep that comes before Wi-Fi has joined a kept network is made up for after waking (`wifi.rs`,
+`CUT_SHORT`): the search starts again.
+
+Not done: `_DSW`/`_PSW` (but for the lid) and power resources, and Intel Wi-Fi, which is off after sleep until `WIFI UP` or the network flyout is opened.
+A PC can also sleep until the mesh has work for it: NATIVE_ABI_DESIGN.md, *Sleep*.
+
+### Screen off, and sleep by itself
+
+`sys/idle/`, from the desktop's loop. With nobody at the PC the screen goes off, later the PC
+sleeps, and closing the lid sleeps at once, locks, or does nothing. Each is set for battery and for
+mains, on Settings' Power page, and kept for the whole PC in `/etc/sleep.cfg` (only what was
+changed: `battery.screen=300`, seconds, 0 for never). Until then (`rules.rs`):
+
+| | Screen | Sleep | Lid |
+|---|---|---|---|
+| Laptop, on battery | 5 minutes | 15 minutes | sleeps |
+| Laptop, on mains | 10 minutes | 30 minutes | sleeps |
+| Other PCs | 10 minutes | never | |
+
+- **What holds it off.** Both timers start at the last key or mouse move, or at the end of what a
+  program asked to keep up (`sys/awake.rs`). Sleep also waits for sound, copying, a busy processor
+  and the mesh's work (`mesh_sleep::look`). The lid waits for none of these. `SLEEP STATUS` says
+  what is set and what is in the way.
+- **Screen off** is a black picture with nothing drawn, and the backlight off where VEILOS drives it.
+  A monitor on a cable isn't told to turn off. The key or click that brings it back does nothing else.
+  A crash turns the light on again.
+- **Sleep locks first**, from Start's Sleep too, so whoever wakes the PC finds the lock screen.
+- **The lid wakes it** if its device has a `_PRW` that reaches S3: `_DSW` or `_PSW` is run and its event
+  armed (`hal/wake.rs`). Woken with the lid still closed and nobody there, it sleeps again after
+  30 s, this time with the lid not armed. Used with the lid closed, it stays on.
+- **When it can't**: refused, it tries again after 10 minutes; awake again within 20 s twice in a
+  row, it stays up until someone unlocks it.
+- **Several graphics cards**: such a PC, unless it's a laptop, never sleeps by itself, as only the
+  first card is started again on waking.
+
+`tools/idle_test/run.py` tests this in QEMU with a made-up laptop. QEMU is woken from outside there,
+so that opening a real lid wakes the PC is untried, as is all of this on a real PC.
 
 ## Decisions (agreed 2026-10-28)
 

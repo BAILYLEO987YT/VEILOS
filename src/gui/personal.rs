@@ -205,7 +205,7 @@ fn rgba((r, g, b): (u8, u8, u8)) -> VValue {
 }
 
 /// Black or white, whichever reads on `c` (Gold wants black).
-fn text_on(c: (u8, u8, u8)) -> (u8, u8, u8) {
+pub(super) fn text_on(c: (u8, u8, u8)) -> (u8, u8, u8) {
     let luma = (c.0 as u32 * 299 + c.1 as u32 * 587 + c.2 as u32 * 114) / 1000;
     if luma > 160 { (0, 0, 0) } else { (255, 255, 255) }
 }

@@ -376,6 +376,20 @@ fn user_alias(path: &mut Vec<Vec<u16>>) {
     }
 }
 
+/// HKEY_CLASSES_ROOT is the user's classes over the machine's: a key opened
+/// under it is the user's if they have one of that name. Programs installed
+/// for one user register there (VS Code its "vscode:" links).
+fn user_class(root: &Key, call: &RegCall, path: &mut Vec<Vec<u16>>) {
+    const MACHINE: usize = 3; // HKLM, SOFTWARE, Classes
+    if call.op != reg::OPEN || call.key as u32 != 0x8000_0000 || path.len() <= MACHINE {
+        return;
+    }
+    let users: Vec<Vec<u16>> = split(&w(r"HKU\.DEFAULT\Software\Classes")).into_iter().chain(path[MACHINE..].iter().cloned()).collect();
+    if root.walk(&users).is_some() {
+        *path = users;
+    }
+}
+
 /// Is `handle` in the range key handles are given from?
 pub fn is_key_handle(handle: u64) -> bool {
     u32::try_from(handle).is_ok_and(|h| HANDLES.contains(&h))
@@ -494,6 +508,7 @@ fn run(pid: u32, c: &mut RegCall, allowed: Allowed) -> i32 {
             path.extend(split(&name));
         }
         user_alias(&mut path);
+        user_class(&r.root, c, &mut path);
         let own = path.first().is_some_and(|hive| same(hive, &w("HKU")));
         let write = match c.op {
             reg::CREATE => r.root.walk(&path).is_none(),
@@ -509,6 +524,7 @@ fn run(pid: u32, c: &mut RegCall, allowed: Allowed) -> i32 {
             let mut path = base;
             path.extend(split(&name));
             user_alias(&mut path);
+            user_class(&r.root, c, &mut path);
             if path.len() > MAX_DEPTH {
                 return ERROR_INVALID_PARAMETER;
             }
@@ -755,6 +771,27 @@ pub fn kernel_delete(path: &str, name: Option<&str>) -> bool {
         changed();
     }
     ok
+}
+
+/// Delete a key and everything under it (not a hive).
+pub fn kernel_delete_tree(path: &str) -> bool {
+    let mut pieces = split(&w(path));
+    let ok = kernel_tree(|root| {
+        let Some(last) = pieces.pop().filter(|_| pieces.len() > 1) else { return false };
+        let Some(parent) = root.walk_mut(&pieces) else { return false };
+        let before = parent.subkeys.len();
+        parent.subkeys.retain(|k| !same(&k.name, &last));
+        parent.subkeys.len() != before
+    });
+    if ok {
+        changed();
+    }
+    ok
+}
+
+/// When anything in it was last changed.
+pub fn changed_at() -> u64 {
+    CHANGED_AT.load(Ordering::Relaxed)
 }
 
 /// A key's values, in order: (name, type, data).

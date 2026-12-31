@@ -20,6 +20,7 @@ pub mod browser_dialog;
 pub mod install_dialog;
 pub mod pair_dialog;
 pub mod mode_dialog;
+pub mod online_dialog;
 pub mod wifi_panel;
 pub mod screenshot;
 pub mod shape;

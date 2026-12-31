@@ -545,8 +545,14 @@ A lock-free `LAST_INPUT_MS` (an atomic, because the mouse path runs in an
 interrupt and must not take the `SESSION` lock) is updated on any key event
 (including modifiers) and any mouse movement or button change;
 `Session::tick` reads it. Settings: `LOCK_IDLE_TIMEOUT` (seconds, 0 =
-never). A way for programs to keep the session awake
-(`SetThreadExecutionState`) can follow.
+never).
+
+Programs can hold it off (`sys/awake.rs`, 2026-12-30), as browsers do while a
+video plays: `SetThreadExecutionState` with `ES_DISPLAY_REQUIRED`, or a power
+request (`PowerSetRequest`, `PowerRequestDisplayRequired`). The time starts
+again once the last one lets go, by itself or because its program ended.
+Asking only for the system to stay up holds off sleep, not the lock. The
+serial log says who holds it (`[AWAKE]`), and locking by hand always works.
 
 ### 9. VSH interface
 

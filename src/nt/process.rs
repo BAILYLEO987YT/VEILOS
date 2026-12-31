@@ -189,6 +189,7 @@ fn thread_stopped(process: &Arc<Process>, thread: &Arc<ThreadObj>) {
     thread.cycles.store(crate::sched::kthread::thread_time(crate::sched::kthread::current_id()), Ordering::Release);
     thread.exited.store(crate::nt::kusd::system_time(), Ordering::Release);
     crate::nt::user::thread_exited(thread.tid);
+    crate::sys::awake::thread_exited(thread.tid);
     process.io.thread_stopped(thread.tid);
     *thread.desktop.lock() = None;
     *thread.token.lock() = None;
@@ -1369,7 +1370,8 @@ fn create(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus {
 }
 
 /// NtQueryVolumeInformationFile(handle, iosb*, info*, length, class):
-/// FileFsDeviceInformation (the device type GetFileType reports).
+/// FileFsDeviceInformation (the device type GetFileType reports), and of a
+/// file's or folder's volume its name, kind, size and free space.
 pub fn query_volume(proc: &Arc<Process>, h: u64, iosb: u64, out: u64, length: u64) -> NtStatus {
     const VOLUME: u32 = 1;
     const SIZE: u32 = 3;
@@ -1388,9 +1390,14 @@ pub fn query_volume(proc: &Arc<Process>, h: u64, iosb: u64, out: u64, length: u6
         None => return status::INVALID_HANDLE,
     };
     let is_file = matches!(obj, Some(KernelObjectRef::File(_)));
+    // The volume's size and free space, in the 4 KiB units given below.
+    let space = match &obj {
+        Some(KernelObjectRef::File(f)) if matches!(class, SIZE | FULL_SIZE) => {
+            crate::fs::vfs::VFS.space(&f.current_path()).map(|(total, free)| (total / 4096, free / 4096))
+        }
+        _ => None,
+    };
     let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect() };
-    // The disk's figures: 4 KiB units, 4 GiB of them, half free.
-    let (units, free) = (0x10_0000u64, 0x8_0000u64);
     let mut info: Vec<u8> = Vec::new();
     match class {
         DEVICE => {
@@ -1415,13 +1422,15 @@ pub fn query_volume(proc: &Arc<Process>, h: u64, iosb: u64, out: u64, length: u6
             info.extend_from_slice(&(name.len() as u32).to_le_bytes());
             info.extend_from_slice(&name);
         }
-        SIZE if is_file => {
+        SIZE if space.is_some() => {
+            let (units, free) = space.unwrap_or_default();
             info.extend_from_slice(&units.to_le_bytes());
             info.extend_from_slice(&free.to_le_bytes());
             info.extend_from_slice(&8u32.to_le_bytes());
             info.extend_from_slice(&512u32.to_le_bytes());
         }
-        FULL_SIZE if is_file => {
+        FULL_SIZE if space.is_some() => {
+            let (units, free) = space.unwrap_or_default();
             info.extend_from_slice(&units.to_le_bytes());
             info.extend_from_slice(&free.to_le_bytes());
             info.extend_from_slice(&free.to_le_bytes());

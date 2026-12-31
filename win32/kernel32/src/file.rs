@@ -331,6 +331,15 @@ pub extern "system" fn GetFileType(h: Handle) -> u32 {
     }
 }
 
+/// The volume an open file or folder is on (FileFsSizeInformation): its
+/// units, how many are free, the sectors in one and the bytes in a sector.
+pub(crate) fn volume_size(h: Handle) -> Result<(u64, u64, u32, u32), NtStatus> {
+    let mut info = [0u64; 3];
+    let mut iosb = IoStatusBlock::default();
+    let s = unsafe { NtQueryVolumeInformationFile(h, &mut iosb, info.as_mut_ptr() as *mut u8, 24, 3) };
+    if status::is_success(s) { Ok((info[0], info[1], info[2] as u32, (info[2] >> 32) as u32)) } else { Err(s) }
+}
+
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
     fn NtQueryVolumeInformationFile(h: Handle, iosb: *mut IoStatusBlock, info: *mut u8, length: u32, class: u32) -> NtStatus;

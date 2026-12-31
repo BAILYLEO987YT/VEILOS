@@ -56,7 +56,9 @@ fn class_value(key: &[u16]) -> Option<Vec<u16>> {
 /// The command that opens a kind of file (or a "scheme:"), with `file` where it
 /// says "%1".
 fn command_for(kind: &[u16], verb: &[u16], file: &[u16], params: &[u16]) -> Option<Vec<u16>> {
-    let class = class_value(kind).unwrap_or_else(|| kind.to_vec());
+    // A ".txt" says which class it is; a scheme is one (its value is only what
+    // it's called: "URL:Visual Studio Code").
+    let class = Some(kind).filter(|k| k.first() == Some(&(b'.' as u16))).and_then(class_value).unwrap_or_else(|| kind.to_vec());
     let verb = if verb.is_empty() { "open".encode_utf16().collect() } else { lower(verb) };
     let key: Vec<u16> = class.iter().copied().chain("\\shell\\".encode_utf16()).chain(verb).chain("\\command".encode_utf16()).collect();
     let command = class_value(&key)?;

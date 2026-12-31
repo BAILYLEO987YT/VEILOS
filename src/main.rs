@@ -536,11 +536,16 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Counts this start, and shows the recovery screen if the last ones
     // failed or F8 was pressed. Before anything is read from the volume.
     crate::sys::recovery::started();
+    // The screen's brightness kept: before anything bright is drawn, and
+    // after the count, in case the display's registers stop this start.
+    crate::gfx::backlight::start();
     crate::fs::vfs::ensure_standard_dirs();
     crate::sched::scheduler::load_profiles();
     crate::sys::crash::prepare();
     // The time zone kept (local time, and what Windows programs are told).
     crate::sys::timezone::load();
+    crate::arch::powermode::load();
+    crate::sys::idle::load();
     // The volume, mute and output kept (audio.rs).
     crate::drivers::audio::load_settings();
     // The network's settings kept: DHCP or an address given, DNS.
@@ -616,6 +621,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::sys::debugger::init();
     serial_println!("[BOOT] >> security::users::init ...");
     crate::security::users::init();
+    crate::net::online::init();
     // Installed sign-in methods, before the login screen needs them.
     crate::security::signin::load_installed();
     crate::sys::recovery::step("the desktop's parts");
@@ -660,7 +666,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     
     crate::mm::address_space::log_kernel_layout();
 
-    // A laptop's battery, lid and embedded controller, and its backlight.
+    // A laptop's battery, lid and embedded controller, and its brightness keys.
     // It runs the firmware's own code: not in safe mode.
     crate::sys::recovery::step("the firmware's ACPI code");
     if !crate::sys::recovery::safe_mode() {
@@ -670,16 +676,17 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // The Wi-Fi networks kept: on one, if it's around.
     crate::drivers::net::wifi::start();
 
+    use crate::arch::spent::{counted, Part};
     let mut executor = task::executor::Executor::new();
     
     // Spawn core kernel tasks
     executor.spawn(task::Task::new(task::mouse::mouse_tick()));
-    executor.spawn(task::Task::new(gui_refresh_task()));
+    executor.spawn(task::Task::new(counted(Part::Desktop, gui_refresh_task())));
     #[cfg(feature = "autorun")]
     executor.spawn(task::Task::new(crate::sys::autorun::task()));
     executor.spawn(task::Task::new(crate::sched::scheduler::reaper_task()));
-    executor.spawn(task::Task::new(crate::drivers::usb::hotplug_task()));
-    executor.spawn(task::Task::new(crate::sys::cooling::watch_task()));
+    executor.spawn(task::Task::new(counted(Part::Usb, crate::drivers::usb::hotplug_task())));
+    executor.spawn(task::Task::new(counted(Part::Heat, crate::sys::cooling::watch_task())));
     executor.spawn(task::Task::new(crate::hal::vtd::watch_task()));
     
     // (All non-blocking system apps are initialized in userland::apps::init())
@@ -739,6 +746,24 @@ fn magnifier_key(code: u16) -> bool {
         _ => return false,
     }
     true
+}
+
+/// Does the key `code` (a make code, 0xE0xx when extended) type a character?
+/// Not Space, Enter and Tab, which work what has the keyboard, and the
+/// numeric keypad's digits only with Num Lock on.
+fn types_character(code: u16) -> bool {
+    match code {
+        // The number row, the letters and signs, and the key ISO, Brazilian
+        // and Japanese keyboards have more of.
+        0x02..=0x0D | 0x10..=0x1B | 0x1E..=0x29 | 0x2B..=0x35 | 0x56 | 0x73 | 0x7D => true,
+        // The keypad's * - + and /.
+        0x37 | 0x4A | 0x4E | 0xE035 => true,
+        0x47..=0x53 => {
+            use crate::drivers::usb::hid;
+            hid::LOCK_LIGHTS.load(core::sync::atomic::Ordering::Relaxed) & hid::NUM_LOCK != 0
+        }
+        _ => false,
+    }
 }
 
 /// Run the Win+key shortcut for `code` (a make code, 0xE0xx when extended).
@@ -848,10 +873,8 @@ async fn gui_refresh_task() {
             crate::serial_println!("[POWER] power button pressed");
             crate::gui::session_end::request(crate::gui::session_end::Action::Shutdown);
         }
-        // The lid closed: locked, with the light off (acpi.rs).
-        if crate::sys::acpi::take_lid_closed() {
-            crate::gui::desktop::lock_desktop();
-        }
+        // A power mode chosen in the battery's flyout.
+        crate::gui::flyout::work();
         if let Some(pct) = crate::sys::acpi::take_low_battery() {
             crate::gui::desktop::notify(
                 crate::gui::desktop::NotifCategory::Warning,
@@ -919,6 +942,11 @@ async fn gui_refresh_task() {
                 // Every key event (PS/2 and USB, presses, releases and
                 // modifiers alone) is activity for the idle lock.
                 crate::security::users::note_input();
+                // With the screen off it only brings that back.
+                if crate::sys::idle::swallows() {
+                    EXTENDED_PREFIX.store(false, core::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
                 // Detect extended prefix (0xE0) for Super/arrow keys. The
                 // decoder needs it too, or End, the arrows and the other
                 // grey keys decode as their numeric-keypad twins.
@@ -1112,6 +1140,16 @@ async fn gui_refresh_task() {
                         crate::vsh::shell::start_key();
                         SHORTCUT_KEY.store(code, Relaxed);
                         true
+                    } else if !ctrl && !alt && !WIN_HELD.load(Relaxed) && types_character(code)
+                        && !crate::gui::desktop::dialog_has_keys() && !crate::gui::search::is_open()
+                        && crate::vsh::shell::type_to_search()
+                    {
+                        // Typing with Start open: Search opens, and the key
+                        // goes on to be decoded and typed into it (whatever
+                        // the layout makes of it, dead keys too).
+                        crate::gui::search::open();
+                        ui_dirty = true;
+                        false
                     } else {
                         false
                     };
@@ -1300,10 +1338,17 @@ async fn gui_refresh_task() {
             }
         }
 
+        // The screen off, sleep, and the lid: before anything is drawn.
+        crate::sys::idle::tick();
+        let dark = crate::sys::idle::screen_off();
+
         // Tick always-on subsystems.
         // Drive the smoltcp network stack — processes incoming Ethernet
         // frames, runs DHCP/DNS, and delivers UDP/TCP data to sockets.
-        crate::net::network::poll();
+        {
+            let _t = crate::arch::spent::on(crate::arch::spent::Part::Network);
+            crate::net::network::poll();
+        }
         // Performance Mode's lazy writer (block.rs).
         crate::fs::block::tick(crate::arch::time::now_ms());
         // Memory the heap has and nobody wants, given back.
@@ -1318,7 +1363,10 @@ async fn gui_refresh_task() {
         // Drive the distributed mesh layer — sends LAN announcements,
         // polls the discovery UDP socket, and processes incoming packets.
         let tick_ms = ms / 1000;
-        crate::net::distributed::tick();
+        {
+            let _t = crate::arch::spent::on(crate::arch::spent::Part::Network);
+            crate::net::distributed::tick();
+        }
         crate::net::mesh_sleep::sleep_if_idle();
         crate::sys::sleeptest::service();
         // The mesh's peer count, logged when it changes (checked every
@@ -1387,6 +1435,9 @@ async fn gui_refresh_task() {
             if crate::gui::login::needs_repaint(ms) {
                 ui_dirty = true;
             }
+            if dark {
+                (ui_dirty, key_typed) = (false, false);
+            }
             // The arrow here (gui::pointer).
             let cursor_moved = (mx != last_mx || my != last_my) | crate::gui::pointer::update(mx as i32, my as i32);
             // The magnifier's view follows the pointer (gui::magnifier):
@@ -1440,6 +1491,7 @@ async fn gui_refresh_task() {
         crate::gui::desktop::drain_deferred_clicks();
 
         // VSH shell: handlers, window events, live values, layout, OS actions.
+        let scripts = crate::arch::spent::on(crate::arch::spent::Part::Scripts);
         if crate::vsh::shell::pump(ms) {
             ui_dirty = true;
         }
@@ -1449,6 +1501,7 @@ async fn gui_refresh_task() {
         }
         // Native apps' windows: their handlers, live values and layout.
         crate::native::ui::pump(ms);
+        drop(scripts);
         // Who has secure input (sec.input), as the frame leaves things: a
         // click may have moved the focus.
         crate::security::secure_input::refresh();
@@ -1467,7 +1520,12 @@ async fn gui_refresh_task() {
         crate::userland::apps::release_closed_tick(ms);
         // Sound: headphones plugged in or out, the test tone, the settings
         // kept.
-        crate::drivers::audio::poll(ms);
+        {
+            let _t = crate::arch::spent::on(crate::arch::spent::Part::Sound);
+            crate::drivers::audio::poll(ms);
+        }
+        // The brightness kept.
+        crate::gfx::backlight::poll(ms);
 
         // Repaint if anything changed. Plain pointer motion only moves the hardware cursor:
         // it must NOT force a full clear + paint_desktop + flush, otherwise the cursor can only
@@ -1504,6 +1562,11 @@ async fn gui_refresh_task() {
         if crate::gui::browser_dialog::changed() {
             ui_dirty = true;
         }
+        // A program that wants to go online (net::online).
+        crate::net::online::tick(ms);
+        if crate::gui::online_dialog::changed() {
+            ui_dirty = true;
+        }
         // The follow-or-stay popup after a mode switch (gui::mode_dialog).
         if crate::gui::mode_dialog::changed() {
             ui_dirty = true;
@@ -1524,6 +1587,7 @@ async fn gui_refresh_task() {
         // What to draw: everything, or the parts that changed.
         let screen = crate::gui::damage::screen();
         let parts = match crate::gui::damage::take() {
+            _ if dark => alloc::vec::Vec::new(),
             crate::gui::damage::Frame::Nothing => alloc::vec::Vec::new(),
             crate::gui::damage::Frame::All => alloc::vec![screen],
             crate::gui::damage::Frame::Parts(p) => p,
@@ -1548,6 +1612,7 @@ async fn gui_refresh_task() {
         // Whether the pointer has to be put back on the screen.
         let mut pointer_gone = cursor_moved;
         if drawn {
+            let _t = crate::arch::spent::on(crate::arch::spent::Part::Drawing);
             // A moved pointer's old place, unless all of it is drawn anyway.
             if cursor_moved && !view_moved && !whole {
                 crate::gui::pointer::erase();

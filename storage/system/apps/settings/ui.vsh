@@ -404,6 +404,69 @@ function page_network() {
     }
 }
 
+function bluetooth_button(p, base, label, what, address) {
+    add element.button(base, parent: p, label: label, act: "bluetooth", arg: { what: what, address: address });
+}
+
+function page_bluetooth() {
+    if (not now[bt_ready]) {
+        var n = card("");
+        setting(n, if(now[bt_present], "Bluetooth can't be used", "No Bluetooth"), now[bt_state] + ".");
+        return;
+    }
+    if (now[bt_code] != "") {
+        first = true;
+        var q: element_ref = add element.column(Notice, parent: body);
+        var a = setting(q, "Does " + now[bt_code_name] + " show " + now[bt_code] + "?", "Pair only if the number is the same.");
+        bluetooth_button(a, Btn, "No", "no", "");
+        bluetooth_button(a, BtnMain, "It's the same", "yes", "");
+    }
+    if (now[bt_trouble] != "") {
+        first = true;
+        var t: element_ref = add element.column(Notice, parent: body);
+        part(t);
+        var f: element_ref = add element.column(Fact, parent: t);
+        add element.label(Name, parent: f, title: now[bt_trouble]);
+    }
+
+    var c = card("Your devices");
+    if (len(lists.bt_paired) == 0) {
+        setting(c, "Nothing is paired yet", "Search for your headphones below.");
+    }
+    for d in lists.bt_paired {
+        var s: string = if(d.connected, "Connected, no sound on it", "Not connected");
+        if (d.playing) { s = "Connected. Sound plays on it"; }
+        if (d.doing == "connecting") { s = "Connecting..."; }
+        if (d.doing == "pairing") { s = "Pairing..."; }
+        var p = setting(c, d.name, s);
+        if (not now[bt_busy]) {
+            if (d.playing) {
+                bluetooth_button(p, Btn, "Disconnect", "disconnect", d.address);
+            } else {
+                bluetooth_button(p, BtnMain, "Connect", "connect", d.address);
+            }
+            bluetooth_button(p, Btn, "Forget", "forget", d.address);
+        }
+    }
+
+    c = card("Add headphones or a speaker");
+    var l = setting(c, if(now[bt_searching], "Searching...", "Put them in pairing mode first"),
+        "On most, hold the power or Bluetooth button until a light blinks.");
+    if (not now[bt_searching] and not now[bt_busy]) {
+        bluetooth_button(l, BtnMain, "Search", "search", "");
+    }
+    for d in lists.bt_near {
+        var s: string = if(d.usable, d.kind, d.kind + ". VEILOS can't use these yet");
+        if (d.doing == "connecting") { s = "Connecting..."; }
+        if (d.doing == "pairing") { s = "Pairing..."; }
+        var p = setting(c, d.name, s);
+        if (d.usable and not now[bt_busy]) {
+            bluetooth_button(p, Btn, "Pair", "pair", d.address);
+        }
+    }
+    note("Bluetooth plays sound on headphones and speakers. Keyboards, mice, phones and microphones don't work with it yet.");
+}
+
 function page_display() {
     for d in lists.displays {
         var c = card(if(now[many_displays], d.name, ""));
@@ -563,6 +626,18 @@ function page_apps() {
     var b = valued(c, "Browser", "browser");
     button(b, "Open...", "browser", "");
 
+    c = card("Installed programs");
+    if (len(lists.programs) == 0) {
+        setting(c, "You haven't installed any programs yet", "Open an installer you downloaded, and its program shows here and in Start.");
+    }
+    for i in lists.programs {
+        var r = setting(c, i.name, program_help(i));
+        if (i.can != "") {
+            add element.button(BtnDanger, parent: r, label: if(i.sure, "Sure?", if(i.can == "forget", "Take off the list", "Remove")),
+                act: "program_remove", arg: i.id);
+        }
+    }
+
     c = card("What opens your files");
     if (len(lists.apps) == 0) {
         setting(c, "You haven't chosen any apps yet", "Right-click a file, then Open with..., and pick Always.");
@@ -572,6 +647,40 @@ function page_apps() {
         button(p, "Forget it", "app_reset", a.ext);
     }
     note("Text files open in the Text Editor and pictures in Pictures, unless you choose something else.");
+
+    c = card("Going online");
+    var s = setting(c, "Ask before a program goes online", "The first time each one does. It waits for your answer.");
+    switch(s, "online_asks", "online_asks", "");
+    for o in lists.online {
+        var l = line(c);
+        var t: element_ref = add element.column(LineTextWide, parent: l, size: if(narrow, ("100%", "auto"), ("100% - 230", "auto")));
+        add element.label(Name, parent: t, title: o.name);
+        add element.label(Help, parent: t, help: online_state(o.state) + "  (" + o.path + ")");
+        var b: element_ref = add element.row(ControlsNarrow, parent: l, size: ("auto", "auto"));
+        if (o.state != "allowed") {
+            button(b, "Allow", "online_allow", o.path);
+        }
+        if (o.state != "blocked") {
+            button(b, "Block", "online_block", o.path);
+        }
+        if (o.state != "waiting") {
+            button(b, "Ask again", "online_forget", o.path);
+        }
+    }
+    note("What a blocked program was already connected to stays connected until it closes. Programs in Performance Mode aren't asked about or blocked, and an administrator's rules (FIREWALL in the Terminal) come first.");
+}
+
+function online_state(state) {
+    if (state == "allowed") { return "Allowed"; }
+    if (state == "blocked") { return "Blocked"; }
+    return "Waiting for your answer";
+}
+
+function program_help(i) {
+    if (i.can == "")       { return i.about + if(i.about == "", "", ". ") + "It can't be removed"; }
+    if (i.can == "forget") { return "Its own uninstaller is gone, so only this entry is left"; }
+    if (i.sure)            { return "Press again to remove it"; }
+    return i.about;
 }
 
 function page_storage() {
@@ -629,6 +738,47 @@ function page_admin() {
     policy(c, "Shortest password", "", "password_length", "PASSWORD_MIN_LENGTH", 1, 4);
     policy(c, "Wrong passwords before a wait", "", "tries", "LOGIN_BACKOFF_AFTER", 1, 1);
     policy(c, "Longest wait", "It starts short and grows", "wait", "LOGIN_BACKOFF_MAX", 30, 1);
+}
+
+// What an unused PC does. `on`: "battery" or "mains", each with its own.
+function page_power_unused(title, on) {
+    var c = card(title);
+    var s = setting(c, "Turn the screen off after", "");
+    steps(s, "screen_" + on, "idle", { on: on, what: "screen", by: -1 }, { on: on, what: "screen", by: 1 });
+    var z = setting(c, "Sleep after", "");
+    steps(z, "sleep_" + on, "idle", { on: on, what: "sleep", by: -1 }, { on: on, what: "sleep", by: 1 });
+    if (now[lid]) {
+        var l = valued(c, "When the lid closes", "lid_" + on);
+        button(l, "Change...", "pick", "lid_" + on);
+    }
+}
+
+function page_power() {
+    if (now[laptop]) {
+        page_power_battery();
+    }
+    var c = card("Power mode");
+    part(c);
+    var w: element_ref = add element.column(Pad, parent: c);
+    var modes: element_ref = add element.row(Row, parent: w);
+    for m in ["Efficient", "Balanced", "Performance"] {
+        add element.button(Chip, parent: modes, label: m, chosen: now[power] == m, act: "power", arg: m);
+    }
+    add element.label(HelpOf, parent: w, key: "power_help");
+
+    if (now[laptop]) {
+        page_power_unused("When you're away, on battery", "battery");
+        page_power_unused("When you're away, plugged in", "mains");
+    } else {
+        page_power_unused("When you're away", "mains");
+    }
+    add element.label(HelpOf, parent: body, key: "sleep_note", padding: (0, 2));
+    note("Video, sound, copying and other work keep the PC awake. When it wakes, it asks for your password.");
+}
+
+function page_power_battery() {
+    var c = card("");
+    fact(c, "Battery", "battery");
 }
 
 function page_system() {
@@ -690,9 +840,9 @@ function page_pick() {
 }
 
 var titles = {
-    network: "Network", display: "Display", sound: "Sound", personalise: "Personalise",
+    network: "Network", bluetooth: "Bluetooth", display: "Display", sound: "Sound", personalise: "Personalise",
     accessibility: "Accessibility", account: "My account", time: "Time and keyboard",
-    apps: "Apps", storage: "Storage", admin: "Accounts", system: "System",
+    apps: "Apps", storage: "Storage", admin: "Accounts", power: "Power", system: "System",
 };
 
 // The page's content, in place of what's there.
@@ -704,6 +854,7 @@ function fill() {
     body = add element.column(Options, parent: content, flow: { axis: "vertical", justify: "start", align: "stretch", gap: 8 });
     add element.label(PageTitle, parent: body, title: if(page == "pick", now[pick_title], titles[page]));
     if (page == "network")       { page_network(); }
+    if (page == "bluetooth")     { page_bluetooth(); }
     if (page == "display")       { page_display(); }
     if (page == "sound")         { page_sound(); }
     if (page == "personalise")   { page_personalise(); }
@@ -713,6 +864,7 @@ function fill() {
     if (page == "apps")          { page_apps(); }
     if (page == "storage")       { page_storage(); }
     if (page == "admin")         { page_admin(); }
+    if (page == "power")         { page_power(); }
     if (page == "system")        { page_system(); }
     if (page == "pick")          { page_pick(); }
 }
@@ -744,6 +896,7 @@ function show_all() {
     has_sidebar = true;
     sidebar = add element.column(if(narrow, SidebarNarrow, Sidebar), parent: root, id: "sidebar");
     entry("Network", "network");
+    entry("Bluetooth", "bluetooth");
     entry("Display", "display");
     entry("Sound", "sound");
     entry("Personalise", "personalise");
@@ -753,6 +906,7 @@ function show_all() {
     entry("Apps", "apps");
     entry("Storage", "storage");
     add element.button(EntryAdmin, parent: sidebar, label: "Accounts", act: "page", arg: "admin");
+    entry("Power", "power");
     entry("System", "system");
     show_page();
 }

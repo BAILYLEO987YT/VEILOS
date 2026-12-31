@@ -13,9 +13,27 @@
 //!   browser_dialog()           "Get a browser": what there is, and a newer version
 //!   update_step(what)          online updates: "check", "download", "install", "cancel",
 //!                              "test-on", "test-off" (test builds), "back" (to the build before one)
+//!   power_mode_next()          the next power mode (Efficient, Balanced, Performance)
+//!   idle_next(what)            the next choice of "battery screen", "mains sleep", "battery lid"...
 //!   default_apps()             [{ ext, app }] the user's choices
 //!   default_app_reset(ext)     forget one: what opens it otherwise does again
 //!   default_app_text(ext)      what opens .ext without a choice
+//!   online_answer(id, allow)   what the user says to on_event ask_online
+//!   online_shown(block, allow) the elements that question is answered with:
+//!                              they must be on the screen, or a plain one is
+//!   online_programs()          [{ name, path, state }] who may go online:
+//!                              "allowed", "blocked" or "waiting"
+//!   online_set(path, what)     "allow", "block" or "forget" one
+//!   online_asks()              is the user asked about new ones?
+//!   online_ask(on)             ask, or not
+//!                              (those that change something: from a click)
+//!   bluetooth()                { present, ready, state, searching, busy, trouble, code, code_name,
+//!                              paired: [{ address, name, connected, playing, doing }],
+//!                              near: [{ address, name, kind, usable, doing }] }; `doing` is
+//!                              "pairing", "connecting" or ""; on_event bluetooth_changed
+//!                              when any of it does
+//!   bluetooth_do(what, address) "search", "pair", "connect", "disconnect", "forget"; "yes" or
+//!                              "no" to a pairing code (those three need no address: "")
 //!   display_mode(n, delta)     display n's (1 the left) next or previous mode
 //!   display_main(n)            display n becomes the main one
 //!   display_move(n, delta)     display n moves left (-1) or right (1)
@@ -29,7 +47,7 @@
 //! DISPLAY_CONFIRM (seconds until an unkept change is undone; 0: none) are
 //! kept current by the kernel (`display_globals`), as are UPDATE_1 to
 //! UPDATE_3 (what online updates have to say, in lines) and UPDATE_NEXT (what the button does next),
-//! UPDATE_TEST (test builds are on) and UPDATE_BACK (the build that can be gone
+//! POWER_MODE (arch/powermode.rs), IDLE_... (sys/idle.rs), UPDATE_TEST (test builds are on) and UPDATE_BACK (the build that can be gone
 //! back to, or "").
 
 use alloc::collections::BTreeMap;
@@ -41,6 +59,58 @@ use crate::vsh::vsh_lang::{CallArg, VValue};
 
 fn s(v: &str) -> VValue {
     VValue::String(String::from(v))
+}
+
+/// Bluetooth as scripts see it (drivers/usb/bt.rs).
+pub fn bluetooth() -> BTreeMap<String, VValue> {
+    use crate::drivers::usb::bt::{self, Doing};
+    fn object(items: Vec<(&str, VValue)>) -> VValue {
+        VValue::Object(items.into_iter().map(|(k, v)| (String::from(k), v)).collect())
+    }
+    let doing = |d: Option<Doing>| s(match d {
+        Some(Doing::Pairing) => "pairing",
+        Some(Doing::Connecting) => "connecting",
+        None => "",
+    });
+    let view = bt::view();
+    let mut o = BTreeMap::new();
+    let mut put = |k: &str, v: VValue| {
+        o.insert(String::from(k), v);
+    };
+    put("present", VValue::Boolean(view.is_some()));
+    let v = view.unwrap_or(bt::View {
+        ready: false,
+        state: String::from("VEILOS found no Bluetooth adapter in this PC"),
+        searching: false,
+        busy: false,
+        trouble: String::new(),
+        code: None,
+        paired: Vec::new(),
+        near: Vec::new(),
+    });
+    put("ready", VValue::Boolean(v.ready));
+    put("state", VValue::String(v.state));
+    put("searching", VValue::Boolean(v.searching));
+    put("busy", VValue::Boolean(v.busy));
+    put("trouble", VValue::String(v.trouble));
+    let (name, code) = v.code.unwrap_or_default();
+    put("code_name", VValue::String(name));
+    put("code", VValue::String(code));
+    put("paired", VValue::Array(v.paired.into_iter().map(|d| object(alloc::vec![
+        ("address", VValue::String(d.addr)),
+        ("name", VValue::String(d.name)),
+        ("connected", VValue::Boolean(d.connected)),
+        ("playing", VValue::Boolean(d.playing)),
+        ("doing", doing(d.doing)),
+    ])).collect()));
+    put("near", VValue::Array(v.near.into_iter().map(|d| object(alloc::vec![
+        ("address", VValue::String(d.addr)),
+        ("name", VValue::String(d.name)),
+        ("kind", s(d.kind)),
+        ("usable", VValue::Boolean(d.usable)),
+        ("doing", doing(d.doing)),
+    ])).collect()));
+    o
 }
 
 /// 1.5 GB, 512 MB, 12 KB, as Windows writes sizes (1024s).
@@ -182,6 +252,25 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             crate::userland::apps::toggle_policy_mode();
             Ok(VValue::Boolean(mode() != before))
         }
+        "power_mode_next" => {
+            use crate::arch::powermode::{mode, set, MODES};
+            Ok(match set(MODES[(mode() as usize + 1) % MODES.len()]) {
+                Ok(()) => VValue::Boolean(true),
+                Err(e) => warn("Power", e),
+            })
+        }
+        "idle_next" => one_str("idle_next").map(|what| {
+            use crate::sys::idle::{plan, rules, set, step, Source, LIDS};
+            let (on, what) = what.split_once(' ').unwrap_or(("mains", &what));
+            let source = if on == "battery" { Source::Battery } else { Source::Mains };
+            let now = plan(source);
+            let done = match what {
+                "lid" => set(source, |c| c.lid = Some(LIDS[(now.lid as usize + 1) % LIDS.len()])),
+                // Past never, round to the shortest.
+                _ => step(source, what == "screen", if (if what == "screen" { now.screen } else { now.sleep }) == 0 { -(rules::MINUTES.len() as i64) } else { 1 }),
+            };
+            done.map_or_else(|e| warn("Power", e), |()| VValue::Boolean(true))
+        }),
         "about" => Ok(about()),
         "storage" => Ok(storage()),
         "update_step" => one_str("update_step").map(|what| match crate::sys::update::step(&what) {
@@ -243,6 +332,54 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             crate::gfx::graphics::revert();
             Ok(VValue::Boolean(true))
         }
+        "online_programs" => {
+            use crate::net::online;
+            Ok(VValue::Array(online::programs().into_iter().map(|k| {
+                let mut o = BTreeMap::new();
+                let state = match k.allow { Some(true) => "allowed", Some(false) => "blocked", None => "waiting" };
+                for (key, v) in [("name", k.name), ("path", k.path), ("state", String::from(state))] {
+                    o.insert(String::from(key), VValue::String(v));
+                }
+                VValue::Object(o)
+            }).collect()))
+        }
+        "online_asks" => Ok(VValue::Boolean(crate::net::online::asks())),
+        "online_answer" | "online_set" | "online_ask" if !crate::vsh::shell::user_clicked() => {
+            Err(format!("{}(): only from what a click runs", name))
+        }
+        "online_answer" => match args {
+            [CallArg { value: VValue::Integer(id), .. }, CallArg { value: VValue::Boolean(allow), .. }] => {
+                crate::net::online::answer(*id as u32, *allow);
+                Ok(VValue::None)
+            }
+            _ => Err(String::from("online_answer(id, allow): expected a number and true or false")),
+        },
+        "online_set" => match args {
+            [CallArg { value: VValue::String(path), .. }, CallArg { value: VValue::String(what), .. }] => {
+                let allow = match what.as_str() { "allow" => Some(true), "block" => Some(false), _ => None };
+                crate::net::online::set(path, allow);
+                Ok(VValue::None)
+            }
+            _ => Err(String::from("online_set(path, what): expected two strings")),
+        },
+        "online_ask" => match args {
+            [CallArg { value: VValue::Boolean(on), .. }] => {
+                crate::net::online::set_asks(*on);
+                Ok(VValue::None)
+            }
+            _ => Err(String::from("online_ask(on): expected true or false")),
+        },
+        "bluetooth" => Ok(VValue::Object(bluetooth())),
+        "bluetooth_do" => match args {
+            [CallArg { value: VValue::String(what), .. }, CallArg { value: VValue::String(address), .. }] => {
+                let done = crate::drivers::usb::bt::act(what, address);
+                if let Err(e) = &done {
+                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Bluetooth", e);
+                }
+                Ok(VValue::Boolean(done.is_ok()))
+            }
+            _ => Err(String::from("bluetooth_do(what, address): expected two strings")),
+        },
         "default_app_reset" => one_str("default_app_reset").map(|ext| VValue::Boolean(crate::gui::open_with::forget_choice(&ext))),
         "default_app_text" => one_str("default_app_text").map(|ext| {
             VValue::String(crate::gui::open_with::default_for(&ext).unwrap_or_else(|| String::from("asks")))
@@ -321,6 +458,17 @@ pub fn display_globals(eng: &mut crate::vsh::vscript::VScriptEngine, now_ms: u64
     // Asked for already: the button is Restart now.
     let back = if next == "restart" { None } else { crate::sys::update::previous() };
     eng.set_global("UPDATE_BACK", VValue::String(back.unwrap_or_default()));
+    eng.set_global("POWER_MODE", s(crate::arch::powermode::mode().name()));
+    {
+        use crate::sys::idle::{self, rules::words, Source};
+        eng.set_global("IDLE_LAPTOP", VValue::Boolean(idle::laptop()));
+        for (source, screen, sleep, lid) in [(Source::Battery, "IDLE_SCREEN_B", "IDLE_SLEEP_B", "IDLE_LID_B"), (Source::Mains, "IDLE_SCREEN", "IDLE_SLEEP", "IDLE_LID")] {
+            let p = idle::plan(source);
+            eng.set_global(screen, VValue::String(words(p.screen)));
+            eng.set_global(sleep, VValue::String(words(p.sleep)));
+            eng.set_global(lid, s(p.lid.name()));
+        }
+    }
     eng.set_global("BROWSER_LABEL", s(crate::sys::browser::label()));
     let mut lines = lines_of(&crate::sys::browser::summary(), 62).into_iter();
     for name in ["BROWSER_1", "BROWSER_2"] {

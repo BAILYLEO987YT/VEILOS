@@ -24,6 +24,10 @@ update-test-stall = []
 # A made-up Wi-Fi card, for the desktop's Wi-Fi panel in QEMU
 # (src/drivers/net/wifi_test.rs, tools/wifi_test). Never shipped.
 wifi-test = []
+# A made-up Intel processor's speed hints and power meter, which QEMU has none
+# of (src/arch/cpupower.rs, meter.rs, tools/power_test), and a laptop's
+# backlight (src/gfx/backlight.rs). Never shipped.
+power-test = []
 
 # -----| dependencies |-----
 [dependencies]
@@ -83,10 +87,10 @@ rustls = { version = "0.23", default-features = false }
 webpki-roots = "1"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["alloc"] }
 veil-revocation = { path = "win32/secur32/revocation" }
-p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa", "expose-field", "hash2curve"] }
 p384 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 rsa = { version = "0.9", default-features = false, features = ["sha2"] }
-# Wi-Fi WPA2 (wpa.rs): HMAC-SHA1 for the PMK, PTK and EAPOL MICs; AES for key unwrap.
+# Wi-Fi (wpa.rs, sae.rs; WPA3's curve is p256 above): HMAC-SHA1 for the PMK, PTK and EAPOL MICs; AES for key unwrap.
 sha1 = { version = "0.10", default-features = false, features = ["force-soft"] }
 aes = { version = "0.8", default-features = false }
 tinybmp = { version = "0.7.0", default-features = false }

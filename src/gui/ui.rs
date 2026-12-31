@@ -516,7 +516,9 @@ pub fn shown_at(x: i32, y: i32, w: i32, h: i32) -> Option<alloc::vec::Vec<u32>> 
 /// split into bands and copied on every CPU (lgpu, HAL step 7C).
 fn commit_from(bb_ptr: *mut u32, x: usize, y: usize, w: usize, h: usize) {
     // A real backlight does the dimming where there is one.
-    let bright = if crate::gfx::backlight::present() { 100 } else { crate::gui::desktop::BRIGHTNESS.load(AtomicOrd::Relaxed).clamp(10, 100) as u32 };
+    // Off, for want of anyone there (sys/idle.rs): black once, then nothing.
+    let Some(black) = crate::sys::idle::drawing() else { return };
+    let bright = if black { 0 } else if crate::gfx::backlight::present() { 100 } else { crate::gui::desktop::BRIGHTNESS.load(AtomicOrd::Relaxed).clamp(10, 100) as u32 };
     let k = bright * 256 / 100;
     let (sw, sh) = (screen_w(), screen_h());
     let src = crate::gfx::lgpu::Surface { ptr: bb_ptr, width: sw, height: sh, stride: sw };

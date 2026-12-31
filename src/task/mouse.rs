@@ -137,6 +137,20 @@ static BUTTONS: AtomicU8 = AtomicU8::new(0);
 static LEFT_PRESSES: AtomicU32 = AtomicU32::new(0);
 static RIGHT_PRESSES: AtomicU32 = AtomicU32::new(0);
 
+/// A press only brought the screen back (sys/idle.rs): not there for anyone
+/// until every button is up again.
+static SWALLOWED: AtomicBool = AtomicBool::new(false);
+
+/// The buttons as they count, ISR-safe.
+fn counted(left: bool, right: bool) -> (bool, bool) {
+    if !left && !right {
+        SWALLOWED.store(false, Ordering::Relaxed);
+    } else if BUTTONS.load(Ordering::Relaxed) == 0 && crate::sys::idle::swallows() {
+        SWALLOWED.store(true, Ordering::Relaxed);
+    }
+    if SWALLOWED.load(Ordering::Relaxed) { (false, false) } else { (left, right) }
+}
+
 /// A report's buttons: count the presses. ISR-safe (atomics only).
 pub fn note_buttons(left: bool, right: bool) {
     let now = left as u8 | (right as u8) << 1;
@@ -293,7 +307,7 @@ pub fn add_byte_and_process(byte: u8) {
         } else {
             buttons = crate::nt::raw_input::visible_buttons(buttons);
         }
-        let (left, right) = ((buttons & 0x01) != 0, (buttons & 0x02) != 0);
+        let (left, right) = counted((buttons & 0x01) != 0, (buttons & 0x02) != 0);
         note_buttons(left, right);
 
         report(dx, -dy, left, right, wheel); // PS/2 Y is inverted
@@ -309,6 +323,7 @@ pub fn add_motion(dx: i32, dy: i32, left: bool, right: bool, wheel: i32) {
     if dx != 0 || dy != 0 || wheel != 0 || left || right {
         crate::security::users::note_input();
     }
+    let (left, right) = counted(left, right);
     note_buttons(left, right);
     report(dx, dy, left, right, wheel);
 }

@@ -443,6 +443,7 @@ fn overlay_open() -> bool {
         || crate::gui::pair_dialog::visible()
         || crate::gui::install_dialog::visible()
         || crate::sys::browser::visible()
+        || crate::gui::online_dialog::visible()
         || crate::gui::mode_dialog::visible()
         || crate::gfx::render2d_kernel::test_card_active()
 }

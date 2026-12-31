@@ -99,6 +99,8 @@ pub struct Process {
     pub placed_cpus: core::sync::atomic::AtomicU64,
     /// Its priority class (nt_abi::priority, nt/priority.rs).
     pub priority_class: core::sync::atomic::AtomicU8,
+    /// Whether it asked to run slowly, to save power (nt/priority.rs).
+    pub speed: crate::nt::priority::Speed,
     /// kernel32's CtrlRoutine: where a console control event (Ctrl+C,
     /// Ctrl+Break) starts a thread in this process, as on Windows.
     pub ctrl_routine: core::sync::atomic::AtomicU64,
@@ -128,6 +130,8 @@ pub struct Process {
     pub confined: core::sync::atomic::AtomicBool,
     /// What it has given up (security/mitigation.rs).
     pub mitigations: crate::security::mitigation::Policies,
+    /// Whether its user lets it go online, as last looked up (net/online.rs).
+    pub online: AtomicU64,
     /// Who may open it, and its threads.
     pub security: Mutex<crate::security::token::Descriptor>,
 
@@ -203,6 +207,7 @@ impl Process {
             missing_calls_return_zero: core::sync::atomic::AtomicBool::new(false),
             trace_syscalls: core::sync::atomic::AtomicBool::new(false),
             raw_input_start: AtomicU64::new(0),
+            online: AtomicU64::new(0),
             trace_net: core::sync::atomic::AtomicBool::new(false),
             console:     None,
             linker:      crate::sched::kthread::TurnLock::new(None),
@@ -210,6 +215,7 @@ impl Process {
             thread_entry: core::sync::atomic::AtomicU64::new(0),
             placed_cpus: core::sync::atomic::AtomicU64::new(0),
             priority_class: core::sync::atomic::AtomicU8::new(nt_abi::priority::NORMAL),
+            speed: crate::nt::priority::Speed::new(),
             ctrl_routine: core::sync::atomic::AtomicU64::new(0),
             console_now: Mutex::new(None),
             threads: Mutex::new(alloc::vec::Vec::new()),
@@ -325,6 +331,7 @@ impl ProcessManager {
             missing_calls_return_zero: core::sync::atomic::AtomicBool::new(false),
             trace_syscalls: core::sync::atomic::AtomicBool::new(false),
             raw_input_start: AtomicU64::new(0),
+            online: AtomicU64::new(0),
             trace_net: core::sync::atomic::AtomicBool::new(false),
             console: None,
             linker: crate::sched::kthread::TurnLock::new(None),
@@ -332,6 +339,7 @@ impl ProcessManager {
             thread_entry: core::sync::atomic::AtomicU64::new(0),
             placed_cpus: core::sync::atomic::AtomicU64::new(0),
             priority_class: core::sync::atomic::AtomicU8::new(nt_abi::priority::NORMAL),
+            speed: crate::nt::priority::Speed::new(),
             ctrl_routine: core::sync::atomic::AtomicU64::new(0),
             console_now: Mutex::new(None),
             threads: Mutex::new(alloc::vec::Vec::new()),

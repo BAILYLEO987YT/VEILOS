@@ -11,6 +11,7 @@
 //     and cleared but those the firmware names for the armed devices
 //     (`_PRW`, read by sys/acpi.rs), and PCI Express's own wake (PM1, bit
 //     14) isn't held off;
+//     The lid's too, which has no PCI device (`acpi::lid_wake`);
 //   - `woke_by`, the first thing after waking: what the chipset says woke
 //     the PC, for the log, and the events as they were;
 //   - `awake`, before a device's configuration goes back: D0 and PME off.
@@ -298,7 +299,8 @@ pub fn arm_events() -> String {
         gpes.clear(n);
     }
     let list = ARMED.lock();
-    if list.is_empty() {
+    let lid = crate::sys::acpi::lid_wake();
+    if list.is_empty() && lid.is_none() {
         crate::sys::power::pcie_wake(false);
         return String::from("only the power button");
     }
@@ -306,8 +308,9 @@ pub fn arm_events() -> String {
     let allow = crate::sys::sleeptest::round();
     let mut done: Vec<u32> = Vec::new();
     let mut said = Vec::new();
-    for d in list.iter().filter(|_| allow.map_or(true, |a| a.event)) {
-        for n in crate::sys::acpi::wake_events(&path(d)) {
+    let events = list.iter().filter(|_| allow.map_or(true, |a| a.event)).map(|d| crate::sys::acpi::wake_events(&path(d)));
+    for events in events.chain(lid.map(|n| alloc::vec![n])) {
+        for n in events {
             if done.contains(&n) {
                 continue;
             }
@@ -328,7 +331,10 @@ pub fn arm_events() -> String {
             }
         }
     }
-    let line = allow.map_or(true, |a| a.line);
+    if let Some(n) = lid.filter(|n| said.contains(&format!("event {:#x}", n))) {
+        said.push(format!("the lid (event {:#x})", n));
+    }
+    let line = !list.is_empty() && allow.map_or(true, |a| a.line);
     if crate::sys::power::pcie_wake(line) && line {
         said.push(String::from("PCI Express wake"));
     }

@@ -64,6 +64,9 @@ var ICONS = {
     cable:       "M5 4h14v10h-3v3H8v-3H5zM12 17v4M9 7v3M12 7v3M15 7v3",
     offline:     "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0zM5.6 5.6L18.4 18.4",
 
+    bluetooth:   "M7 7.5L17 16.5L12 21V3L17 7.5L7 16.5",
+    headphones:  "M4 15v-3a8 8 0 0 1 16 0v3M4 14h3v6H4zM17 14h3v6h-3z",
+
     battery_0:   "M3 8h15v8H3zM21 11v2",
     battery_1:   "M3 8h15v8H3zM21 11v2M6 11v2",
     battery_2:   "M3 8h15v8H3zM21 11v2M6 11v2M9 11v2",

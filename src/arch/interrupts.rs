@@ -900,9 +900,17 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
 
 // Catches privilege violations (like executing data or invalid segments)
 pub(crate) extern "x86-interrupt" fn general_protection_fault_handler(
-    stack_frame: InterruptStackFrame, error_code: u64)
+    mut stack_frame: InterruptStackFrame, error_code: u64)
 {
     let in_user_mode = (stack_frame.code_segment & 0x3) == 3;
+    // A register this processor doesn't have (arch/meter.rs): said to whoever
+    // asked for it.
+    if !in_user_mode {
+        if let Some(fixup) = crate::arch::meter::fixup_for(stack_frame.instruction_pointer.as_u64()) {
+            unsafe { stack_frame.as_mut().update(|f| f.instruction_pointer = x86_64::VirtAddr::new(fixup)) };
+            return;
+        }
+    }
     let recoverable = in_user_mode || crate::exec::loader::has_exec_context();
 
     crate::serial_println!("EXCEPTION: GENERAL PROTECTION FAULT");
@@ -1163,6 +1171,7 @@ extern "x86-interrupt" fn spurious_interrupt_handler(_stack_frame: InterruptStac
 extern "x86-interrupt" fn usb_interrupt_handler(_stack_frame: InterruptStackFrame) {
     crate::arch::smp::lapic_eoi();
     crate::arch::rest::keep_clocks();
+    let _t = crate::arch::spent::on(crate::arch::spent::Part::UsbInterrupt);
     crate::drivers::usb::xhci::interrupt();
 }
 
@@ -1209,6 +1218,7 @@ pub extern "x86-interrupt" fn timer_interrupt_handler(stack_frame: InterruptStac
 
 /// The first CPU's tick, which interrupted the code at `rip`.
 pub fn timer_tick(rip: u64, from_program: bool) {
+    let part = crate::arch::spent::on(crate::arch::spent::Part::Timer);
     TIMER_IRQS.fetch_add(1, Ordering::Relaxed);
     crate::serial_tick();
     crate::sys::sampler::sample(rip);
@@ -1268,6 +1278,7 @@ pub fn timer_tick(rip: u64, from_program: bool) {
     // Kernel threads switch cooperatively (see kthread). The switch happens
     // last, after EOI, with nothing held: the interrupted thread resumes here
     // when it is switched back in and returns through this frame's iretq.
+    drop(part);
     if from_program {
         LAST_USER_MODE_TICK.store(tick, Ordering::Relaxed);
         crate::exec::loader::kill_if_requested();

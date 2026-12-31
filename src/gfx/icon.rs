@@ -1,11 +1,12 @@
 //! The icons in .ico files and in programs (.exe, .dll: RT_GROUP_ICON and
-//! RT_ICON resources), as pixels.
+//! RT_ICON resources), as pixels; and what a program calls itself.
 //!
 //! Only the parts of a program that lead to one icon are read, so a browser
 //! of hundreds of megabytes costs a few small reads. The file is anybody's:
 //! nothing in it is trusted, and what's read is bounded. No kernel state
 //! here: it is tested and fuzzed on the host (tools/hosttests).
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::exec::image::ImageFile;
@@ -102,9 +103,8 @@ impl<F: ImageFile> Resources<'_, F> {
     }
 }
 
-/// A program's icon for a square of `want` pixels. `index`: which, from 0;
-/// or if it's negative, the one whose number it is without the minus.
-pub fn from_program(file: &impl ImageFile, index: i32, want: u32) -> Option<Icon> {
+/// The resources of a program.
+fn resources<F: ImageFile>(file: &F) -> Option<Resources<'_, F>> {
     // The headers: the sections' are in the first page or two.
     let mut head = alloc::vec![0u8; 8192];
     let n = file.read_at(0, &mut head)?;
@@ -126,8 +126,35 @@ pub fn from_program(file: &impl ImageFile, index: i32, want: u32) -> Option<Icon
             Some((u32_at(head, s + 12)?, u32_at(head, s + 16)?, u32_at(head, s + 20)?))
         })
         .collect();
-    let r = Resources { file, sections, root };
+    Some(Resources { file, sections, root })
+}
 
+/// What a program says it is, for people (the FileDescription in its version:
+/// "Brave Browser"): one line of at most 60 characters.
+pub fn description(file: &impl ImageFile) -> Option<String> {
+    const RT_VERSION: u32 = 16;
+    let r = resources(file)?;
+    let kind = r.entries(0)?.into_iter().find(|e| e.0 == RT_VERSION)?;
+    let version = r.data(r.below(kind.1)?.first()?.1)?;
+    let units: Vec<u16> = version.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    // The name, a zero, zeros up to a multiple of 4 bytes, the text, a zero.
+    let name: Vec<u16> = "FileDescription\0".encode_utf16().collect();
+    let at = units.windows(name.len()).position(|w| w == name)? + name.len();
+    let text = units.get(at.next_multiple_of(2)..)?.split(|&u| u == 0).next()?;
+    let text: String = char::decode_utf16(text.iter().copied()).filter_map(|c| c.ok()).filter(|c| shown(*c)).take(60).collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| String::from(text))
+}
+
+/// Not a character that changes how others look (a program could seem another).
+fn shown(c: char) -> bool {
+    !c.is_control() && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+}
+
+/// A program's icon for a square of `want` pixels. `index`: which, from 0;
+/// or if it's negative, the one whose number it is without the minus.
+pub fn from_program(file: &impl ImageFile, index: i32, want: u32) -> Option<Icon> {
+    let r = resources(file)?;
     const RT_ICON: u32 = 3;
     const RT_GROUP_ICON: u32 = 14;
     let kinds = r.entries(0)?;

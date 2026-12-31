@@ -349,6 +349,7 @@ kernel32 GetCurrentThread
 kernel32 GetCurrentThreadId
 kernel32 GetDateFormatW 6
 kernel32 GetDiskFreeSpaceA 5
+kernel32 GetDiskFreeSpaceExA 4
 kernel32 GetDiskFreeSpaceExW 4
 kernel32 GetDiskFreeSpaceW 5
 kernel32 GetDriveTypeW 1

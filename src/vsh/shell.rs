@@ -254,6 +254,30 @@ pub fn escape() -> bool {
     took
 }
 
+/// A character is about to be typed: with Start open (the element with
+/// `type_to_search`) it closes, and the character is Search's. True if so.
+/// Start may only have been asked for (`start_key`, which pump() has yet to
+/// run) when someone types fast: then it isn't opened at all.
+pub fn type_to_search() -> bool {
+    if !is_active() {
+        return false;
+    }
+    let mut sh = SHELL.lock();
+    let Some(shows) = sh.typing_searches() else { return false };
+    let asked = START_KEY.load(Ordering::Acquire);
+    if shows == asked {
+        return false; // Closed, or about to be.
+    }
+    if asked {
+        START_KEY.store(false, Ordering::Release);
+        KB_ENGAGE.store(false, Ordering::Release);
+    } else {
+        sh.dismiss();
+    }
+    DIRTY.store(true, Ordering::Release);
+    true
+}
+
 /// The shell's elements without a mouse (accessibility): while the shell
 /// has the keyboard (Start opened, a shell element clicked, Settings
 /// opened from Search), Tab / Shift+Tab and the arrows move the focus ring,
@@ -397,8 +421,10 @@ pub fn drain_session_events() {
                 fire("login", &user);
                 // Their Start pins (the shell lists them).
                 crate::userland::start_pins::mark_changed();
+                crate::userland::programs::mark_changed();
             }
             SessionEvent::Logout(user) => {
+                crate::userland::programs::mark_changed();
                 fire("logout", &user);
                 let had = USER_SCRIPT.lock().take();
                 if let Some(path) = had {
@@ -424,6 +450,95 @@ pub fn drain_session_events() {
             SessionEvent::Unlocked(user) => fire("session_unlocked", &user),
         }
     }
+}
+
+/// Running what an element does when it's clicked.
+static IN_HANDLER: AtomicBool = AtomicBool::new(false);
+
+/// May a script answer for the user what they alone may (whether a program
+/// goes online)? Only when they've clicked something, not as it loads.
+pub fn user_clicked() -> bool {
+    IN_HANDLER.load(Ordering::Acquire)
+}
+
+/// The question about going online the shell was last given (online::VIEWS).
+static ONLINE_SEEN: AtomicU64 = AtomicU64::new(0);
+/// It has no question of its own, or that failed: gui::online_dialog's shows.
+static ONLINE_PLAIN: AtomicBool = AtomicBool::new(false);
+
+/// Does the shell show the question about going online?
+pub fn asks_online() -> bool {
+    is_active() && !ONLINE_PLAIN.load(Ordering::Acquire)
+}
+
+fn show_online(eng: &mut crate::vsh::vscript::VScriptEngine) -> Vec<String> {
+    let views = crate::net::online::VIEWS.load(Ordering::Acquire) as u64;
+    if ONLINE_SEEN.swap(views, Ordering::AcqRel) == views {
+        return Vec::new();
+    }
+    let mut p = BTreeMap::new();
+    let Some(q) = crate::net::online::current() else {
+        return eng.trigger_event_with("ask_online_over", None, &p);
+    };
+    p.insert(String::from("id"), VValue::Integer(q.id as i64));
+    p.insert(String::from("more"), VValue::Integer(q.more as i64));
+    for (k, v) in [("name", q.name), ("path", q.path), ("place", q.place)] {
+        p.insert(String::from(k), VValue::String(v));
+    }
+    // It says with online_shown() where the answers are; `online_missing`
+    // sees whether they are.
+    ONLINE_BUTTONS.lock().clear();
+    ONLINE_PLAIN.store(false, Ordering::Release);
+    eng.trigger_event_with("ask_online", None, &p)
+}
+
+/// The elements the user answers the question with, as the script has it.
+static ONLINE_BUTTONS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// After a layout: is there a question that the shell doesn't show, so that
+/// nobody could answer? (Its script has none, or failed before it had made it.)
+fn online_missing(sh: &Shell) -> bool {
+    if ONLINE_PLAIN.load(Ordering::Acquire) || crate::net::online::current().is_none() {
+        return false;
+    }
+    let buttons = ONLINE_BUTTONS.lock();
+    buttons.is_empty() || !buttons.iter().all(|&b| sh.can_click(b))
+}
+
+/// The Bluetooth the shell was last given (bt::View), and when it was looked
+/// at.
+static BLUETOOTH_SEEN: Mutex<Option<crate::drivers::usb::bt::View>> = Mutex::new(None);
+static LAST_BLUETOOTH: AtomicU64 = AtomicU64::new(0);
+static ASKS_BLUETOOTH: AtomicBool = AtomicBool::new(false);
+const BLUETOOTH_MS: u64 = 250;
+
+/// Does the shell ask whether a pairing code is the same on both? (It has
+/// `on_event bluetooth_changed`.)
+pub fn asks_bluetooth() -> bool {
+    is_active() && ASKS_BLUETOOTH.load(Ordering::Acquire)
+}
+
+/// Tell the script when anything of Bluetooth changed. (It shows its panel by
+/// the variable BT_OPEN.)
+fn show_bluetooth(eng: &mut crate::vsh::vscript::VScriptEngine, ms: u64) -> Vec<String> {
+    let has = eng.has_event("bluetooth_changed");
+    ASKS_BLUETOOTH.store(has, Ordering::Release);
+    if !has || ms.wrapping_sub(LAST_BLUETOOTH.load(Ordering::Relaxed)) < BLUETOOTH_MS {
+        return Vec::new();
+    }
+    LAST_BLUETOOTH.store(ms, Ordering::Relaxed);
+    if matches!(eng.get_global("BT_OPEN"), Some(VValue::Boolean(true))) {
+        crate::drivers::usb::bt::watched();
+    }
+    let view = crate::drivers::usb::bt::view();
+    {
+        let mut seen = BLUETOOTH_SEEN.lock();
+        if *seen == view {
+            return Vec::new();
+        }
+        *seen = view;
+    }
+    eng.trigger_event_with("bluetooth_changed", None, &BTreeMap::new())
 }
 
 /// App names `launch()` understands.
@@ -511,6 +626,10 @@ pub fn start(path: &str) -> Result<String, String> {
         }
         SHELL.lock().clear();
         KNOWN_WINDOWS.lock().clear();
+        // (No VIEWS is this: it's given the question again.)
+        ONLINE_SEEN.store(u64::MAX, Ordering::Release);
+        // (It's told of Bluetooth again.)
+        *BLUETOOTH_SEEN.lock() = None;
         let start_errs = eng.trigger_source(path, "start");
         let mut all = load_errs;
         all.extend(start_errs);
@@ -615,6 +734,14 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             Ok(other) => Err(format!("destroy(ref): expected an element_ref, got {}", other.type_name())),
             Err(e) => Err(e),
         },
+        "online_shown" => {
+            let refs: Vec<u32> = args.iter().filter_map(|a| match a.value { VValue::Ref(id) => Some(id), _ => None }).collect();
+            if refs.len() < 2 || refs.len() != args.len() {
+                return Some(Err(String::from("online_shown(block, allow): expected the elements the question is answered with")));
+            }
+            *ONLINE_BUTTONS.lock() = refs;
+            Ok(VValue::None)
+        }
         "launch" => match one("launch") {
             Ok(VValue::String(app)) => {
                 let a = app.to_ascii_lowercase();
@@ -845,6 +972,23 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
                 VValue::Object(o)
             }).collect();
             Ok(VValue::Array(list))
+        }
+        // programs(): what the user installed, each { "title", "target",
+        // "kind", "picture" } as pins() has them, by name
+        // (userland::programs).
+        "programs" => {
+            if !args.is_empty() {
+                return Some(Err(String::from("programs() takes no arguments")));
+            }
+            Ok(VValue::Array(crate::userland::programs::list().into_iter().map(|p| {
+                let (kind, picture) = crate::gui::shortcuts::pin_look(&p.path);
+                let mut o = BTreeMap::new();
+                o.insert(String::from("title"), VValue::String(p.title));
+                o.insert(String::from("kind"), VValue::String(String::from(kind)));
+                o.insert(String::from("picture"), VValue::String(if picture { p.path.clone() } else { String::new() }));
+                o.insert(String::from("target"), VValue::String(p.path));
+                VValue::Object(o)
+            }).collect()))
         }
         "focus_window" | "toggle_window" => match one(name) {
             Ok(VValue::Integer(id)) if *id >= 0 && *id <= u32::MAX as i64 => {
@@ -1077,9 +1221,12 @@ pub fn pump(ms: u64) -> bool {
     let mut retitled: Vec<(u32, String)> = Vec::new();
     let mut focused: i64 = 0;
     let mut focus_read = false;
+    // (The window manager is busy: as it was.)
+    let mut full_screen = FULL_SCREEN.load(Ordering::Relaxed);
     if let Some(wm) = crate::gui::desktop::DESKTOP_WM.try_lock() {
         focused = wm.focused_id.map(|f| f as i64).unwrap_or(0);
         focus_read = true;
+        full_screen = wm.full_screen().is_some();
         let mut known = KNOWN_WINDOWS.lock();
         for w in wm.windows.iter().filter(|w| !w.frameless && w.taskbar) {
             // A program in another mode than the system's says so on its
@@ -1124,6 +1271,7 @@ pub fn pump(ms: u64) -> bool {
     if KB_ENGAGE.swap(false, Ordering::AcqRel) {
         SHELL.lock().engage();
     }
+    let programs = crate::userland::programs::refresh();
     let handlers = SHELL.lock().take_handlers();
     let mut errs: Vec<String> = Vec::new();
     let mut changed;
@@ -1132,15 +1280,24 @@ pub fn pump(ms: u64) -> bool {
     {
         let mut eng = crate::vsh::vscript::GLOBAL_ENGINE.lock();
         // 1. Element handlers queued by the pointer hook.
+        IN_HANDLER.store(true, Ordering::Release);
         for (h, me) in handlers {
             if let Err(e) = eng.run_handler(&h, alloc::vec![me]) {
                 errs.push(format!("handler: {}", e));
             }
         }
+        IN_HANDLER.store(false, Ordering::Release);
+        // A program that wants to go online (net::online): the shell asks.
+        errs.extend(show_online(&mut eng));
+        errs.extend(show_bluetooth(&mut eng, ms));
         // Pinned to Start, or unpinned, or someone else signed in: the
         // shell rebuilds its list.
         if crate::userland::start_pins::take_changed() {
             errs.extend(eng.trigger_event_with("pins_changed", None, &BTreeMap::new()));
+        }
+        // A program was installed or removed.
+        if programs {
+            errs.extend(eng.trigger_event_with("programs_changed", None, &BTreeMap::new()));
         }
         // The theme or accent chosen in Settings.
         if LOOK_CHANGED.swap(false, Ordering::AcqRel) {
@@ -1276,18 +1433,33 @@ pub fn pump(ms: u64) -> bool {
         let fonts_guard = crate::gfx::render2d_kernel::FONTS.lock();
         let fonts = if fonts_guard.is_empty() { None } else { Some(&*fonts_guard) };
         let mut sh = SHELL.lock();
-        let scopes = sh.scopes();
-        let mut ev = Eval::new(&mut **eng, scopes, now);
-        changed = sh.refresh(&mut ev, now_sec);
+        changed = sh.needs_refresh(eng.generation, now_sec) && {
+            let scopes = sh.scopes();
+            sh.refresh(&mut Eval::new(&mut **eng, scopes, now), now_sec)
+        };
+        // The taskbar gives way to a film that fills the screen, unless the
+        // user is doing something with it: Start, or one of its panels.
+        sh.full_screen = full_screen && !sh.menu_open() && !crate::gui::flyout::is_open() && !crate::gui::notif_center::is_open();
         // On the main display: the taskbar, Start and the panels go there.
         let (mx, mw, mh) = crate::gui::desktop::main_display();
         changed |= sh.layout((mx, 0, mw as i32, mh as i32), fonts);
         changed |= core::mem::replace(&mut sh.state_changed, false);
         errs.extend(sh.take_errors());
-        bars = sh.reserved();
+        bars = (!sh.full_screen).then(|| sh.reserved());
         wanted = sh.pictures_wanted();
+        let missing = online_missing(&sh);
+        drop(sh);
+        if missing {
+            crate::serial_println!("[SHELL] it doesn't show the question about going online: the plain one does");
+            ONLINE_PLAIN.store(true, Ordering::Release);
+            errs.extend(eng.trigger_event_with("ask_online_over", None, &BTreeMap::new()));
+        }
     }
-    keep_off(bars);
+    FULL_SCREEN.store(full_screen, Ordering::Relaxed);
+    // (While the bars give way, the other windows stay where they are.)
+    if let Some(bars) = bars {
+        keep_off(bars);
+    }
     changed |= find_pictures(wanted, ms);
     if !errs.is_empty() {
         log_errors(&errs);
@@ -1337,6 +1509,9 @@ fn program_of(pid: u32) -> Option<String> {
 /// The rows at the main display's top and bottom the shell's bars take:
 /// what its script says (`reserve`), as they are laid out.
 static BARS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Whether a window filled the main display at the last `pump`.
+static FULL_SCREEN: AtomicBool = AtomicBool::new(false);
 
 pub fn bars() -> (i32, i32) {
     match BARS.load(Ordering::Relaxed) {
@@ -1549,11 +1724,7 @@ fn run_action(a: OsAction) {
         OsAction::Terminal(line, run) => crate::userland::apps::open_terminal_with(&line, run),
         OsAction::Shutdown => crate::gui::session_end::request(crate::gui::session_end::Action::Shutdown),
         OsAction::Restart => crate::gui::session_end::request(crate::gui::session_end::Action::Restart),
-        OsAction::Sleep => {
-            if let Err(e) = crate::sys::sleep::suspend() {
-                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Power", &format!("Can't sleep: {}", e));
-            }
-        }
+        OsAction::Sleep => crate::sys::idle::sleep_now(),
     }
 }
 
@@ -1561,6 +1732,7 @@ fn run_action(a: OsAction) {
 /// profiles, the audit and app activity logs, and the disk cache last. Also before a restart.
 pub fn save_for_power_off() {
     crate::sys::recovery::closing();
+    crate::gfx::backlight::keep();
     crate::security::users::USER_DB.lock().save();
     crate::sched::scheduler::SCHEDULER.lock().flush_profiles();
     crate::security::mode::flush_audit(0);
@@ -1625,6 +1797,23 @@ pub fn right_pointer_hook(mx: i32, my: i32) -> bool {
         DIRTY.store(true, Ordering::Release);
     }
     took
+}
+
+/// The wheel over one of the shell's elements, `by` notches down: what
+/// scrolls there does (the Start menu), and it isn't for the window behind.
+pub fn wheel(x: i32, y: i32, by: i32) -> bool {
+    if by == 0 || !is_active() {
+        return false;
+    }
+    let Some(mut s) = SHELL.try_lock() else { return false };
+    if !s.over(x, y) {
+        return false;
+    }
+    let step = crate::gui::ui_runtime::SCROLL_STEP * crate::gui::ui_runtime::scale() as i32 / 100;
+    if s.scroll_at(x, y, by.saturating_mul(step)) {
+        DIRTY.store(true, Ordering::Release);
+    }
+    true
 }
 
 /// Is the shell's taskbar, menu or another of its elements at (x, y)? None

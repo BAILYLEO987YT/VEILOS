@@ -73,6 +73,15 @@ static LOW_BATTERY: AtomicU8 = AtomicU8::new(0);
 static BRIGHTNESS_KEYS: AtomicI32 = AtomicI32::new(0);
 
 pub fn status() -> Status {
+    // The power test's laptop: unplugged after a minute and a half.
+    #[cfg(feature = "power-test")]
+    return Status {
+        ac: Some(crate::arch::time::now_ms() < 90_000),
+        has_battery: true,
+        battery: Some(Battery { percent: 64, minutes: Some(190), ..Default::default() }),
+        ..Default::default()
+    };
+    #[cfg(not(feature = "power-test"))]
     without_interrupts(|| STATUS.lock().clone()).unwrap_or_default()
 }
 
@@ -80,7 +89,7 @@ fn update(f: impl FnOnce(&mut Status)) {
     without_interrupts(|| f(STATUS.lock().get_or_insert_with(Status::default)));
 }
 
-/// Did the lid close since the last call? (GUI loop: it locks the desktop.)
+/// Did the lid close since the last call? (sys/idle.rs: what that does.)
 pub fn take_lid_closed() -> bool {
     LID_CLOSED.swap(false, Ordering::AcqRel)
 }
@@ -160,6 +169,11 @@ static ALONE: AtomicUsize = AtomicUsize::new(usize::MAX);
 fn sleep_ms(ms: u64) {
     if ALONE.load(Ordering::Acquire) == crate::arch::smp::cpu_index() {
         crate::arch::time::delay_ms(ms);
+        return;
+    }
+    // Blocked, so that its CPU can stop its tick and sleep deeply meanwhile.
+    if crate::sched::kthread::current_id() != 0 {
+        crate::sched::kthread::sleep_for(ms);
         return;
     }
     let end = crate::arch::time::now_ms() + ms;
@@ -582,6 +596,13 @@ fn u64_at(t: &[u8], at: usize) -> u64 {
     u32_at(t, at) as u64 | (u32_at(t, at + 4) as u64) << 32
 }
 
+/// The event that opening the lid wakes the PC by, during a sleep it may.
+static LID_WAKES: Mutex<Option<u32>> = Mutex::new(None);
+
+pub fn lid_wake() -> Option<u32> {
+    *LID_WAKES.lock()
+}
+
 /// Start the thread (once, when the desktop starts).
 pub fn start() {
     let online = crate::arch::smp::CPU_ONLINE.load(Ordering::Acquire);
@@ -595,7 +616,6 @@ pub fn start() {
 
 /// Everything the thread does. Returns why it ended.
 fn run() -> String {
-    crate::gfx::backlight::init();
     let Some(fadt) = crate::arch::smp::acpi_table(b"FACP").map(table) else { return String::from("no ACPI") };
     let dsdt = match u64_at(fadt, 140) {
         0 => u32_at(fadt, 40) as u64,
@@ -709,6 +729,7 @@ impl ForSleep {
     /// Tell the firmware the PC goes to sleep: `_PTS(3)`, once the devices
     /// have stopped.
     pub fn going(&mut self) {
+        self.lid_wakes(true);
         self.run(PTS);
     }
 
@@ -716,9 +737,48 @@ impl ForSleep {
     /// before the devices start.
     pub fn awake(&mut self) {
         self.run(WAK);
+        self.lid_wakes(false);
         if let Some(Held(p)) = self.0.as_mut() {
+            // Closed or open meanwhile, and the charger.
+            p.next_lid = 0;
+            p.next_charger = 0;
             p.zones.slept();
             p.next_zones = 0;
+        }
+    }
+
+    /// Let opening the lid wake the PC, where the firmware has an event for
+    /// that (`_PRW`), or no longer. `_DSW`, or before it `_PSW`, tells the
+    /// embedded controller.
+    fn lid_wakes(&mut self, on: bool) {
+        let was = LID_WAKES.lock().take();
+        let Some(Held(p)) = self.0.as_mut() else { return };
+        let Some(lid) = p.lid else { return };
+        if on && !(crate::sys::idle::lid_may_wake() && crate::sys::sleeptest::round().is_none()) || !on && was.is_none() {
+            return;
+        }
+        p.i.host.stack = this_stack();
+        let event = match p.i.call(lid, "_PRW", &[]) {
+            Some(Ok(Object::Pkg(v))) => match v.borrow()[..] {
+                [Object::Int(event), Object::Int(deepest), ..] if deepest >= 3 => event as u32,
+                _ => return,
+            },
+            _ => return,
+        };
+        if on {
+            // What the controller still has to say would wake it at once.
+            p.poll_ec();
+        }
+        let told = p
+            .i
+            .call(lid, "_DSW", &[Object::Int(on as u64), Object::Int(0), Object::Int(if on { 3 } else { 0 })])
+            .or_else(|| p.i.call(lid, "_PSW", &[Object::Int(on as u64)]));
+        if let Some(Err(e)) = told {
+            crate::serial_println!("[ACPI] the lid can't wake the PC: {}", e.0);
+            return;
+        }
+        if on {
+            *LID_WAKES.lock() = Some(event);
         }
     }
 
@@ -993,6 +1053,8 @@ impl Pc {
             LID_CLOSED.store(true, Ordering::Release);
             crate::gfx::backlight::set_off(true);
         } else {
+            // Opened: someone is there.
+            crate::security::users::note_input();
             crate::gfx::backlight::set_off(false);
         }
     }

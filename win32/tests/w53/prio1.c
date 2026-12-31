@@ -27,6 +27,8 @@ IMP int SetThreadPriority(H, int);
 IMP int GetThreadPriority(H);
 IMP int SetPriorityClass(H, U32);
 IMP U32 GetPriorityClass(H);
+IMP int SetThreadInformation(H, int, void *, U32);
+IMP int SetProcessInformation(H, int, void *, U32);
 IMP int QueryPerformanceCounter(I64 *);
 IMP int QueryPerformanceFrequency(I64 *);
 IMP void Sleep(U32);
@@ -226,6 +228,17 @@ void start(void) {
         check("a thread's own is as it was", GetThreadPriority(me) == 0, GetThreadPriority(me));
     }
     check("not every number is a class", !SetPriorityClass(process, 3) && GetLastError() == 87, GetLastError());
+    // Power throttling ("EcoQoS"): a version, which bits it's about, and
+    // those that are on.
+    U32 eco[3] = {1, 1, 1}, own[3] = {1, 1, 0}, none[3] = {1, 0, 0}, odd[3] = {1, 0, 1}, old[3] = {0, 1, 1};
+    check("a thread that may run slowly", SetThreadInformation(me, 3, eco, 12), GetLastError());
+    check("... that may not", SetThreadInformation(me, 3, own, 12), GetLastError());
+    check("... that doesn't say", SetThreadInformation(me, 3, none, 12), GetLastError());
+    check("on, but not about it", !SetThreadInformation(me, 3, odd, 12) && GetLastError() == 87, GetLastError());
+    check("no such version", !SetThreadInformation(me, 3, old, 12) && GetLastError() == 87, GetLastError());
+    check("a process that may run slowly", SetProcessInformation(process, 4, eco, 12), GetLastError());
+    check("... that doesn't say", SetProcessInformation(process, 4, none, 12), GetLastError());
+    check("... priorities are as they were", GetThreadPriority(me) == 0 && GetPriorityClass(process) == 0x20, GetPriorityClass(process));
     U32 task = 0;
     H av = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
     check("Pro Audio", av && task, GetLastError());

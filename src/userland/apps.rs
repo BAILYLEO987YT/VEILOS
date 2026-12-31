@@ -668,6 +668,10 @@ pub fn tick_animations(ms: u64, half: bool) {
             && damage::window_shown(mv.window_id) && mv.advance(ms)
         {
             damage::window(mv.window_id);
+            // A film (not a moving picture) being watched: no lock.
+            if mv.gif_frames.is_none() {
+                crate::sys::awake::touch_display();
+            }
         }
     }
 }
@@ -1731,6 +1735,7 @@ pub fn refresh_changed(button_down: bool) -> bool {
     LAST.store(now, Ordering::Relaxed);
     let mut stale = STALE.lock();
     let (new, more) = crate::fs::vfs::take_changed();
+    crate::userland::programs::folders_changed(&new, more);
     // (How files are listed changed: every window's are.)
     stale.1 |= more | crate::userland::file_prefs::take_changed();
     for d in new {

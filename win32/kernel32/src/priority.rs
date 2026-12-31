@@ -11,6 +11,7 @@ type Handle = u64;
 
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INVALID_TASK_NAME: u32 = 1550;
 /// GetCurrentThread's handle.
 const CURRENT_THREAD: Handle = -2i64 as u64;
@@ -64,7 +65,28 @@ pub extern "system" fn GetThreadPriority(thread: Handle) -> i32 {
     ((info[5] >> 32) as i32).clamp(-END, END)
 }
 
+/// ThreadPowerThrottling is kept (the kernel runs it slowly, to save power).
+/// Memory and CPU priorities aren't.
+#[no_mangle]
+pub extern "system" fn SetThreadInformation(thread: Handle, class: u32, info: *const u8, size: u32) -> Bool {
+    const THREAD_POWER_THROTTLING: u32 = 3;
+    if class != THREAD_POWER_THROTTLING {
+        return error(ERROR_NOT_SUPPORTED);
+    }
+    done(unsafe { NtSetInformationThread(thread, priority::THREAD_POWER_THROTTLING, info, size) })
+}
+
 // -----| processes |-----
+
+/// The same for a process: ProcessPowerThrottling.
+#[no_mangle]
+pub extern "system" fn SetProcessInformation(process: Handle, class: u32, info: *const u8, size: u32) -> Bool {
+    const PROCESS_POWER_THROTTLING: u32 = 4;
+    if class != PROCESS_POWER_THROTTLING {
+        return error(ERROR_NOT_SUPPORTED);
+    }
+    done(unsafe { NtSetInformationProcess(process, priority::PROCESS_POWER_THROTTLING, info, size) })
+}
 
 #[no_mangle]
 pub extern "system" fn SetPriorityClass(process: Handle, wanted: u32) -> Bool {

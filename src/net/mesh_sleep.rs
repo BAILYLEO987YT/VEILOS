@@ -347,6 +347,11 @@ pub fn setting_changed() {
     touch();
 }
 
+/// When something last went on here (TICKS), as `look` sees it.
+pub fn touched() -> u64 {
+    TOUCHED.load(Ordering::Relaxed)
+}
+
 fn paired_up() -> bool {
     let t = now();
     NODE_MESH.lock().peers.values().any(|p| p.paired && p.via.is_none() && p.is_alive(t))
@@ -369,11 +374,21 @@ fn blocked() -> Option<String> {
     if !paired_up() {
         return Some(String::from("no paired PC is up to wake it"));
     }
+    if let holders @ [_, ..] = &crate::sys::awake::holders()[..] {
+        return Some(format!("{} asked it to stay up", holders.join(", ")));
+    }
     None
 }
 
-/// Keep the idle time from running while something is going on.
-fn look() {
+/// Keep the idle time from running while something is going on. For this and
+/// sys/idle.rs: looks every 5 s, however often it's called.
+pub fn look() {
+    static LOOKED: AtomicU64 = AtomicU64::new(0);
+    let t = now();
+    if t.saturating_sub(LOOKED.load(Ordering::Relaxed)) < LOOK_MS {
+        return;
+    }
+    LOOKED.store(t, Ordering::Relaxed);
     static LAST: Mutex<(u64, u64)> = Mutex::new((0, 0));
     let (tsc, idle) = (crate::arch::time::rdtsc(), crate::sched::kthread::idle_time());
     let cpus = crate::arch::smp::CPU_ONLINE.load(Ordering::Acquire).count_ones() as u64;
@@ -384,7 +399,7 @@ fn look() {
     drop(l);
     let busy = (dt.saturating_mul(cpus).saturating_sub(di) / (dt / 100).max(1)) as u32;
     BUSY.store(busy, Ordering::Relaxed);
-    if first || busy > BUSY_MAX || crate::net::mesh_kernel::working() || crate::drivers::audio::playing() || crate::sys::install::busy() {
+    if first || busy > BUSY_MAX || crate::net::mesh_kernel::working() || crate::drivers::audio::playing() || crate::sys::install::busy() || crate::gui::file_ops::busy() {
         touch();
     }
 }
@@ -403,7 +418,7 @@ pub fn sleep_if_idle() {
     }
     look();
     let input = crate::security::users::LAST_INPUT_MS.load(Ordering::Relaxed);
-    let idle = t.saturating_sub(input.max(TOUCHED.load(Ordering::Relaxed)));
+    let idle = t.saturating_sub(input.max(TOUCHED.load(Ordering::Relaxed)).max(crate::sys::awake::system_until()));
     if idle + WARN_MS < after || blocked().is_some() {
         WARNED.store(false, Ordering::Relaxed);
         return;
@@ -438,7 +453,7 @@ pub fn status_lines() -> Vec<String> {
         0 => out.push(String::from("  This PC doesn't sleep by itself.")),
         m => {
             out.push(format!("  This PC sleeps after {} minute(s) with nobody using it and no work; work for it wakes it.", m));
-            let idle = now().saturating_sub(crate::security::users::LAST_INPUT_MS.load(Ordering::Relaxed).max(TOUCHED.load(Ordering::Relaxed)));
+            let idle = now().saturating_sub(crate::security::users::LAST_INPUT_MS.load(Ordering::Relaxed).max(TOUCHED.load(Ordering::Relaxed)).max(crate::sys::awake::system_until()));
             match blocked() {
                 Some(why) => out.push(format!("  It won't for now: {}.", why)),
                 None => out.push(format!("  Idle for {} s; CPUs busy {}% (of one).", idle / 1000, BUSY.load(Ordering::Relaxed))),

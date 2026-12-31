@@ -108,6 +108,9 @@ pub fn erase() {
 /// displays: as big as the rest there (the scale, the magnifier: each
 /// picture pixel `z` x `z` of the display's).
 pub fn draw(x: usize, y: usize) {
+    if crate::sys::idle::screen_off() {
+        return;
+    }
     let look = LOOK.lock().clone();
     let ((w, h), hot) = look.size();
     // Where it covers, on the desktop: what `erase` puts back.

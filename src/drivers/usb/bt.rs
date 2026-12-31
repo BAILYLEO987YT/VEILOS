@@ -21,8 +21,10 @@
 // a notification, and BT YES / BT NO answers within 30 s. A device with
 // neither (headphones) pairs "just works", which VEILOS accepts only when
 // the user started the pairing (BT PAIR) or made it visible (BT VISIBLE,
-// 2 minutes): nothing pairs without being asked. Link keys are kept in
-// /etc/bluetooth.keys and given back when a paired device reconnects
+// 2 minutes): nothing pairs without being asked. Settings' Bluetooth page and
+// the taskbar's panel (SHELL.VSH) do the same as those commands: `view` is
+// what they show, `act` what their buttons do. Link keys are kept in
+// /etc/keys/bluetooth.keys and given back when a paired device reconnects
 // (page scan stays on, so headphones can). BT PLAY sends the PC's sound to
 // paired headphones (A2DP, a2dp.rs); other profiles (HID, phones' own)
 // aren't there yet, so a phone finds nothing to talk to and leaves.
@@ -40,7 +42,7 @@
 // download (fw variant 0x06) are reported, not driven.
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 
 use super::xhci::{BtFound, Controller};
@@ -60,6 +62,7 @@ const OP_LINK_KEY_NEGATIVE: u16 = 0x040C;
 const OP_AUTH_REQUESTED: u16 = 0x0411;
 const OP_SET_ENCRYPTION: u16 = 0x0413;
 const OP_REMOTE_NAME: u16 = 0x0419;
+const OP_REMOTE_NAME_CANCEL: u16 = 0x041A;
 const OP_IO_CAPABILITY_REPLY: u16 = 0x042B;
 const OP_USER_CONFIRM_REPLY: u16 = 0x042C;
 const OP_USER_CONFIRM_NEGATIVE: u16 = 0x042D;
@@ -105,10 +108,15 @@ const LE_ADVERTISING_REPORT: u8 = 0x02;
 
 /// How long a classic inquiry runs, in 1.28 s units (8: 10.24 s).
 const INQUIRY_LENGTH: u8 = 8;
-const KEYS_FILE: &str = "/etc/bluetooth.keys";
+/// Where only VEILOS and administrators can read them, as Wi-Fi's.
+const KEYS_FILE: &str = "/etc/keys/bluetooth.keys";
+/// Where they were before 2026-12-30, for any program to read.
+const OLD_KEYS_FILE: &str = "/etc/bluetooth.keys";
 /// How long a code waits for BT YES / BT NO, and BT VISIBLE lasts.
 const CONFIRM_MS: u64 = 60_000;
 const VISIBLE_MS: u64 = 120_000;
+/// How long Settings and the taskbar say what went wrong.
+const TROUBLE_MS: u64 = 60_000;
 /// Scan enable: page scan (connectable by paired devices), plus inquiry
 /// scan (discoverable) while visible.
 const SCAN_PAGE: u8 = 2;
@@ -198,10 +206,40 @@ struct Info {
     visible: bool,
     /// What the audio stream is doing (BT PLAY).
     audio: Option<String>,
+    /// The device sound plays on.
+    playing: Option<[u8; 6]>,
+    /// The device being paired or connected (`view`), from when it is asked
+    /// for until it has worked or not.
+    doing: Option<([u8; 6], Doing)>,
+    /// Why the last of those didn't work, for the user ("": it did), and
+    /// since when.
+    trouble: String,
+    trouble_ms: u64,
     /// What the adapter's thread is doing, and since when (to see a stuck
     /// one).
     step: &'static str,
     step_ms: u64,
+}
+
+/// What a device is in the middle of.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Doing {
+    Pairing,
+    Connecting,
+}
+
+/// Why pairing or connecting didn't work, as far as the user can do something
+/// about it (the log has the rest).
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    /// It didn't answer.
+    Reach,
+    /// Its key isn't ours any more.
+    Key,
+    /// The user said the codes differ, or didn't answer.
+    Code,
+    /// It doesn't take the sound VEILOS sends.
+    Sound,
 }
 
 /// What the terminal asks the adapter's thread to do.
@@ -211,6 +249,8 @@ enum Req {
     Answer(bool),
     Visible,
     Disconnect,
+    /// Drop one device's connection.
+    Drop([u8; 6]),
     Forget([u8; 6]),
     /// A paired device, and the SBC bit pool to aim for.
     Play([u8; 6], u8),
@@ -246,6 +286,10 @@ pub fn attach(ctrl: Arc<Mutex<Controller>>, found: BtFound) {
             pairing: None,
             visible: false,
             audio: None,
+            playing: None,
+            doing: None,
+            trouble: String::new(),
+            trouble_ms: 0,
             step: "starting",
             step_ms: crate::arch::time::now_ms(),
         });
@@ -278,6 +322,9 @@ pub fn start_pending() {
             remote_io: Vec::new(),
             auth_done: None,
             conn_failed: None,
+            inquiry_done: false,
+            named: None,
+            fault: None,
             encrypted: None,
             acl_out: found.acl_out,
             link: a2dp::Link::new(),
@@ -290,7 +337,7 @@ pub fn start_pending() {
 
 fn request(r: Req) -> Result<(), String> {
     if !info(|i| i.state == "ready").unwrap_or(false) {
-        return Err(String::from("No Bluetooth adapter ready"));
+        return Err(String::from(NOT_READY));
     }
     x86_64::instructions::interrupts::without_interrupts(|| REQUESTS.lock().push(r));
     Ok(())
@@ -298,7 +345,34 @@ fn request(r: Req) -> Result<(), String> {
 
 /// Start a scan (the terminal's BT SCAN).
 pub fn scan() -> Result<(), String> {
-    request(Req::Scan)
+    if info(|i| i.scanning).unwrap_or(false) {
+        return Ok(());
+    }
+    not_busy()?;
+    // Shown at once, though the thread may take a moment to start it.
+    let ready = info(|i| {
+        if i.state == "ready" {
+            i.scanning = true;
+            i.trouble.clear();
+            i.found.clear();
+        }
+    });
+    ready.map_or(Err(String::from(NOT_READY)), |_| request(Req::Scan))
+}
+
+const NOT_READY: &str = "No Bluetooth adapter ready";
+
+/// One device at a time is paired or connected.
+fn not_busy() -> Result<(), String> {
+    match info(|i| i.doing.is_some()) {
+        Some(true) => Err(String::from("Bluetooth is busy with a device: try again in a moment")),
+        _ => Ok(()),
+    }
+}
+
+/// Something else waits for the adapter's thread.
+fn wanted() -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| !REQUESTS.lock().is_empty())
 }
 
 /// A device from the last scan by its number in BT's list, or an address.
@@ -324,7 +398,20 @@ pub fn pair(arg: &str) -> Result<(), String> {
     if info(|i| i.found.iter().any(|d| d.addr == addr && d.le) && !i.found.iter().any(|d| d.addr == addr && !d.le)).unwrap_or(false) {
         return Err(String::from("That's a Bluetooth LE device: VEILOS pairs classic devices only so far"));
     }
-    request(Req::Pair(addr))
+    start(Req::Pair(addr), addr, Doing::Pairing)
+}
+
+/// Ask for something that takes a while, and show it as being done.
+fn start(r: Req, addr: [u8; 6], what: Doing) -> Result<(), String> {
+    not_busy()?;
+    // (Before it's asked for: `finished` may be quick.)
+    let ready = info(|i| {
+        if i.state == "ready" {
+            i.doing = Some((addr, what));
+            i.trouble.clear();
+        }
+    });
+    ready.map_or(Err(String::from(NOT_READY)), |_| request(r))
 }
 
 /// BT YES / BT NO: the answer to a pairing code.
@@ -349,7 +436,8 @@ pub fn disconnect() -> Result<(), String> {
 /// the paired list).
 pub fn play(arg: &str, bitpool: &str) -> Result<(), String> {
     let bp = if bitpool.is_empty() { a2dp::DEFAULT_BITPOOL } else { bitpool.parse::<u8>().ok().filter(|b| (2..=53).contains(b)).ok_or("the bit pool is 2 to 53")? };
-    request(Req::Play(pick(arg, true)?, bp))
+    let addr = pick(arg, true)?;
+    start(Req::Play(addr, bp), addr, Doing::Connecting)
 }
 
 /// BT STOP: sound back to the PC.
@@ -360,6 +448,154 @@ pub fn stop() -> Result<(), String> {
 /// BT FORGET <n|address>: unpair (n: number in the paired list).
 pub fn forget(arg: &str) -> Result<(), String> {
     request(Req::Forget(pick(arg, true)?))
+}
+
+// -----| for Settings and the taskbar |-----
+
+/// A paired device, as they show it.
+#[derive(Clone, PartialEq)]
+pub struct Paired {
+    pub addr: String,
+    pub name: String,
+    pub connected: bool,
+    pub playing: bool,
+    pub doing: Option<Doing>,
+}
+
+/// A device around that isn't paired.
+#[derive(Clone, PartialEq)]
+pub struct Near {
+    pub addr: String,
+    /// Its name, or what it is until that's known.
+    pub name: String,
+    pub kind: &'static str,
+    /// Something VEILOS can play sound on, as far as it says.
+    pub usable: bool,
+    pub doing: Option<Doing>,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct View {
+    pub ready: bool,
+    /// Not ready: why, in words.
+    pub state: String,
+    pub searching: bool,
+    /// Pairing or connecting: nothing else can be started.
+    pub busy: bool,
+    /// Why the last thing asked for didn't work, or "".
+    pub trouble: String,
+    /// A code to compare: whose, and its six digits.
+    pub code: Option<(String, String)>,
+    pub paired: Vec<Paired>,
+    pub near: Vec<Near>,
+}
+
+/// What there is to show; None with no adapter.
+pub fn view() -> Option<View> {
+    info(|i| {
+        let doing = |a: &[u8; 6]| i.doing.filter(|d| d.0 == *a).map(|d| d.1);
+        let called = |a: &[u8; 6]| {
+            let known = i.paired.iter().find(|p| p.0 == *a).map(|p| p.1.clone()).filter(|n| !n.is_empty());
+            known.or_else(|| i.found.iter().find(|d| d.addr == *a && !d.le).and_then(|d| d.name.clone())).unwrap_or_else(|| fmt_addr(a))
+        };
+        let mut near: Vec<Found> = i.found.iter().filter(|d| !d.le && !i.paired.iter().any(|p| p.0 == d.addr)).cloned().collect();
+        // Those that can be used first; otherwise as they were found, so
+        // that none moves away from under the pointer.
+        near.sort_by_key(|d| !usable(d.class));
+        View {
+            ready: i.state == "ready",
+            state: match i.state.as_str() {
+                "ready" => String::new(),
+                "starting" => String::from("Bluetooth is starting"),
+                why => format!("VEILOS can't use this Bluetooth adapter ({})", why.trim_start_matches("not working: ")),
+            },
+            searching: i.scanning,
+            busy: i.doing.is_some(),
+            trouble: i.trouble.clone(),
+            code: i.confirm.map(|(a, code)| (called(&a), format!("{:06}", code))),
+            paired: i.paired.iter().map(|(a, _)| Paired {
+                addr: fmt_addr(a),
+                name: called(a),
+                connected: i.connections.iter().any(|c| c.1 == *a),
+                playing: i.playing == Some(*a),
+                doing: doing(a),
+            }).collect(),
+            near: near.iter().map(|d| Near {
+                addr: fmt_addr(&d.addr),
+                name: d.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| String::from(kind_name(d.class))),
+                kind: if d.name.is_some() { kind_name(d.class) } else if i.scanning { "Asking its name" } else { "It gives no name" },
+                usable: usable(d.class),
+                doing: doing(&d.addr),
+            }).collect(),
+        }
+    })
+}
+
+/// When Settings' page or the taskbar's panel was last seen to show.
+static WATCHED: AtomicU64 = AtomicU64::new(0);
+const WATCHED_MS: u64 = 1500;
+
+/// They show `view` just now (called as long as they do).
+pub fn watched() {
+    WATCHED.store(crate::arch::time::now_ms(), Ordering::Relaxed);
+}
+
+/// A notification, unless the user sees it happen there.
+fn tell(good: bool, title: &str, text: &str) {
+    use crate::gui::desktop::{notify, NotifCategory};
+    if crate::arch::time::now_ms() > WATCHED.load(Ordering::Relaxed) + WATCHED_MS {
+        notify(if good { NotifCategory::Success } else { NotifCategory::Warning }, title, text);
+    }
+}
+
+/// The name of what Bluetooth plays sound on, while it does.
+pub fn playing_on() -> Option<String> {
+    let addr = info(|i| i.playing).flatten()?;
+    view()?.paired.into_iter().find(|p| p.addr == fmt_addr(&addr)).map(|p| p.name)
+}
+
+/// What a button of theirs does, to the device at `addr` ("" for those that
+/// need none).
+pub fn act(what: &str, addr: &str) -> Result<(), String> {
+    match what {
+        "search" => scan(),
+        "pair" => pair(addr),
+        "connect" => play(addr, ""),
+        "disconnect" => request(Req::Drop(pick(addr, true)?)),
+        "forget" => forget(addr),
+        "yes" => answer(true),
+        "no" => answer(false),
+        _ => Err(format!("Bluetooth does nothing called \"{}\"", what)),
+    }
+}
+
+/// Is a device of this class one to play sound on? Audio/video, or one that
+/// doesn't say what it is.
+fn usable(class: u32) -> bool {
+    matches!((class >> 8) & 0x1F, 0 | 4 | 0x1F)
+}
+
+/// What a classic device is, in words (Class of Device: major class, and for
+/// audio/video the minor one, bits 7:2).
+fn kind_name(class: u32) -> &'static str {
+    match (class >> 8) & 0x1F {
+        1 => "Computer",
+        2 => "Phone",
+        3 => "Network access point",
+        4 => match (class >> 2) & 0x3F {
+            1 | 2 => "Headset",
+            5 => "Speaker",
+            6 => "Headphones",
+            8 => "Car stereo",
+            _ => "Sound or video device",
+        },
+        5 => "Keyboard or mouse",
+        6 => "Printer or camera",
+        7 => "Watch or other wearable",
+        8 => "Toy",
+        9 => "Health device",
+        _ => "Bluetooth device",
+    }
 }
 
 /// Whether the last BT listing included LE devices with no name (BT ALL),
@@ -548,6 +784,12 @@ struct Adapter {
     auth_done: Option<(u16, u8)>,
     /// A connection attempt that failed: address, status.
     conn_failed: Option<([u8; 6], u8)>,
+    /// The inquiry a scan started has ended.
+    inquiry_done: bool,
+    /// The last device to answer a Remote Name Request, or fail to.
+    named: Option<[u8; 6]>,
+    /// Why what's being done failed, once that's known.
+    fault: Option<Fault>,
     /// The last Encryption Change: handle, status.
     encrypted: Option<(u16, u8)>,
     /// The bulk-OUT endpoint for ACL data.
@@ -650,7 +892,19 @@ impl Adapter {
                     }
                     Req::Pair(addr) => {
                         self.step("BT PAIR");
-                        self.pair(addr);
+                        self.fault = None;
+                        let paired = self.pair(addr);
+                        // Headphones are paired to be listened to.
+                        let class = info(|i| i.found.iter().find(|d| d.addr == addr && !d.le).map(|d| d.class)).flatten();
+                        if paired && class.is_some_and(usable) {
+                            info(|i| i.doing = Some((addr, Doing::Connecting)));
+                            // Some set the stream up themselves: let them.
+                            let plays = |_: &Self| info(|i| i.playing == Some(addr)).unwrap_or(false);
+                            if !self.wait_until(2_000, plays) {
+                                self.play(addr, a2dp::DEFAULT_BITPOOL);
+                            }
+                        }
+                        self.finished(addr, paired);
                         self.step("BT PAIR done");
                     }
                     Req::Answer(yes) => self.answer(yes),
@@ -667,13 +921,18 @@ impl Adapter {
                             let _ = self.command(OP_DISCONNECT, &[h as u8, (h >> 8) as u8, 0x13]);
                         }
                     }
+                    Req::Drop(addr) => self.drop_device(addr),
                     Req::Forget(addr) => {
+                        self.drop_device(addr);
+                        crate::serial_println!("[BT] forgot {}", self.name_of(&addr));
                         self.keys.retain(|k| k.0 != addr);
                         self.save_keys();
                     }
                     Req::Play(addr, bitpool) => {
                         self.step("BT PLAY");
-                        self.play(addr, bitpool)
+                        self.fault = None;
+                        self.play(addr, bitpool);
+                        self.finished(addr, true);
                     }
                     Req::Stop => self.stop_audio(),
                 }
@@ -779,7 +1038,9 @@ impl Adapter {
     // -----| pairing |-----
 
     fn load_keys(&mut self) {
-        let Ok(text) = crate::fs::vfs::VFS.read_file(KEYS_FILE) else { return };
+        let vfs = &crate::fs::vfs::VFS;
+        let old = vfs.read_file(OLD_KEYS_FILE).ok();
+        let Some(text) = vfs.read_file(KEYS_FILE).ok().or_else(|| old.clone()) else { return };
         // One line per device: address, key (32 hex digits), key type, name.
         for line in String::from_utf8_lossy(&text).lines() {
             let mut f = line.splitn(4, ' ');
@@ -788,19 +1049,28 @@ impl Adapter {
             self.keys.push((addr, key, kind, String::from(f.next().unwrap_or(""))));
         }
         crate::serial_println!("[BT] {} paired device(s)", self.keys.len());
-        self.publish_paired();
+        if old.is_none() {
+            self.publish_paired();
+        } else if self.save_keys() {
+            let _ = vfs.delete_file(OLD_KEYS_FILE);
+        }
     }
 
-    fn save_keys(&mut self) {
+    /// False if they couldn't be written.
+    fn save_keys(&mut self) -> bool {
         let mut text = String::new();
         for (addr, key, kind, name) in &self.keys {
             let hex: String = key.iter().map(|b| format!("{:02x}", b)).collect();
             text += &format!("{} {} {} {}\n", fmt_addr(addr), hex, kind, name);
         }
-        if let Err(e) = crate::fs::vfs::VFS.write_file(KEYS_FILE, text.as_bytes()) {
+        let vfs = &crate::fs::vfs::VFS;
+        let _ = vfs.create_dir("/etc/keys");
+        let saved = vfs.write_file(KEYS_FILE, text.as_bytes());
+        if let Err(e) = &saved {
             crate::serial_println!("[BT] couldn't save {}: {:?}", KEYS_FILE, e);
         }
         self.publish_paired();
+        saved.is_ok()
     }
 
     fn publish_paired(&self) {
@@ -850,9 +1120,14 @@ impl Adapter {
         done(self)
     }
 
-    /// Time-outs: an unanswered code, the end of BT VISIBLE.
+    /// Time-outs: an unanswered code, the end of BT VISIBLE, old news.
     fn tick(&mut self) {
         let now = crate::arch::time::now_ms();
+        info(|i| {
+            if !i.trouble.is_empty() && now > i.trouble_ms + TROUBLE_MS {
+                i.trouble.clear();
+            }
+        });
         if self.confirm_since != 0 && now > self.confirm_since + CONFIRM_MS {
             self.answer(false);
         }
@@ -869,12 +1144,47 @@ impl Adapter {
         let r = self.command(if yes { OP_USER_CONFIRM_REPLY } else { OP_USER_CONFIRM_NEGATIVE }, &addr);
         crate::serial_println!("[BT] answered the code: {} ({:?})", if yes { "yes" } else { "no" }, r.as_ref().map(|r| r.first().copied()));
         if !yes {
+            self.fault = Some(Fault::Code);
             self.set_pairing("refused");
         }
     }
 
     fn handle_of(addr: &[u8; 6]) -> Option<u16> {
         info(|i| i.connections.iter().find(|c| c.1 == *addr).map(|c| c.0)).flatten()
+    }
+
+    /// Pairing or connecting is over: say why if it didn't work. `paired`:
+    /// it got as far as being paired.
+    fn finished(&mut self, addr: [u8; 6], paired: bool) {
+        let name = self.name_of(&addr);
+        let trouble = match self.fault.take() {
+            None if paired => String::new(),
+            None => format!("{} couldn't be paired. Put it in pairing mode again, then try once more.", name),
+            Some(Fault::Reach) if paired => format!("{} didn't answer. Is it on, near this PC, and not connected to a phone?", name),
+            Some(Fault::Reach) => format!("{} didn't answer. Is it in pairing mode, and near this PC?", name),
+            Some(Fault::Key) => format!("{} no longer knows this PC. Forget it here, then pair it again.", name),
+            Some(Fault::Code) => format!("{} wasn't paired: nobody said that the codes match.", name),
+            Some(Fault::Sound) => format!("{} is paired, but it didn't take sound from VEILOS.", name),
+        };
+        if !trouble.is_empty() {
+            crate::serial_println!("[BT] said: {}", trouble);
+            tell(false, "Bluetooth", &trouble);
+        }
+        info(|i| {
+            i.doing = None;
+            i.trouble = trouble;
+            i.trouble_ms = crate::arch::time::now_ms();
+        });
+    }
+
+    /// End one device's connection, its sound first.
+    fn drop_device(&mut self, addr: [u8; 6]) {
+        let Some(h) = Self::handle_of(&addr) else { return };
+        if !self.stop_audio_on(h) {
+            // Reason: remote user terminated connection.
+            let _ = self.command(OP_DISCONNECT, &[h as u8, (h >> 8) as u8, 0x13]);
+        }
+        self.wait_until(2_000, |_| Self::handle_of(&addr).is_none());
     }
 
     /// A connection to `addr` (the one there is, or a new one): its handle.
@@ -911,7 +1221,11 @@ impl Adapter {
             self.set_pairing(&format!("connecting to {} (try {} failed: {})", name, attempt, why));
             self.wait_until(1_000, |_| Self::handle_of(&addr).is_some());
         }
-        Self::handle_of(&addr).ok_or_else(|| format!("couldn't connect to {} ({})", name, why))
+        let handle = Self::handle_of(&addr);
+        if handle.is_none() {
+            self.fault = Some(Fault::Reach);
+        }
+        handle.ok_or_else(|| format!("couldn't connect to {} ({})", name, why))
     }
 
     /// A connection to a paired device, authenticated (with its key) and
@@ -926,8 +1240,15 @@ impl Adapter {
         self.wait_until(CONFIRM_MS, |s| s.auth_done.is_some_and(|a| a.0 == handle) || Self::handle_of(&addr).is_none());
         match self.auth_done {
             Some((h, 0)) if h == handle => {}
-            Some((_, st)) => return Err(format!("authentication failed (status {:#04x} {}): pair it again?", st, hci_status(st))),
-            None => return Err(String::from("authentication: no answer")),
+            Some((_, st)) => {
+                // 0x05, 0x06: it refused the key, or has none.
+                self.fault = Some(if matches!(st, 0x05 | 0x06) { Fault::Key } else { Fault::Reach });
+                return Err(format!("authentication failed (status {:#04x} {}): pair it again?", st, hci_status(st)));
+            }
+            None => {
+                self.fault = Some(Fault::Reach);
+                return Err(String::from("authentication: no answer"));
+            }
         }
         self.encrypted = None;
         let mut p = Vec::from(handle.to_le_bytes());
@@ -938,26 +1259,33 @@ impl Adapter {
     }
 
     /// BT PAIR: connect, authenticate (pairing if there's no key), encrypt.
-    fn pair(&mut self, addr: [u8; 6]) {
+    /// True if it's paired then.
+    fn pair(&mut self, addr: [u8; 6]) -> bool {
         let name = self.name_of(&addr);
         self.pairing_with = Some(addr);
         self.set_pairing(&format!("connecting to {}", name));
         if let Err(why) = self.connect(addr, &name) {
             self.set_pairing(&format!("{}: is it in pairing mode (and not connected to a phone)?", why));
             self.pairing_with = None;
-            return;
+            return false;
         }
         let Some(handle) = Self::handle_of(&addr) else {
             self.set_pairing(&format!("{} disconnected", name));
             self.pairing_with = None;
-            return;
+            return false;
         };
+        // Found by a search that ended before it was asked its name.
+        let mut name = name;
+        if info(|i| i.found.iter().any(|d| d.addr == addr && !d.le && d.name.is_none())).unwrap_or(false) {
+            self.ask_name(addr, |_| false);
+            name = self.name_of(&addr);
+        }
         self.set_pairing(&format!("pairing with {}", name));
         self.auth_done = None;
         if let Err(why) = self.command(OP_AUTH_REQUESTED, &handle.to_le_bytes()) {
             self.set_pairing(&format!("{}: {}", name, why));
             self.pairing_with = None;
-            return;
+            return false;
         }
         // Long enough for a code to be read and answered.
         self.wait_until(CONFIRM_MS + 15_000, |s| s.auth_done.is_some_and(|a| a.0 == handle) || Self::handle_of(&addr).is_none());
@@ -971,13 +1299,14 @@ impl Adapter {
                 }
                 self.set_pairing(&format!("paired with {}", name));
                 self.step("BT PAIR: notification");
-                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "Bluetooth", &format!("Paired with {}", name));
+                tell(true, "Bluetooth", &format!("Paired with {}", name));
                 self.step("BT PAIR: finishing");
             }
             Some((h, st)) if h == handle => self.set_pairing(&format!("{} failed (status {:#04x}: {})", name, st, hci_status(st))),
             _ => self.set_pairing(&format!("{}: no answer (disconnected or timed out)", name)),
         }
-        if !matches!(self.auth_done, Some((h, 0)) if h == handle) {
+        let paired = matches!(self.auth_done, Some((h, 0)) if h == handle);
+        if !paired {
             // Start the next try from nothing: drop the link and what this
             // attempt left behind.
             info(|i| i.confirm = None);
@@ -988,6 +1317,7 @@ impl Adapter {
             }
         }
         self.pairing_with = None;
+        paired
     }
 
     fn scan(&mut self) -> Result<(), String> {
@@ -998,19 +1328,14 @@ impl Adapter {
         if !le {
             crate::serial_println!("[BT] no LE scan");
         }
-        // Classic: the general inquiry access code, 10.24 s, no limit.
+        // Classic: the general inquiry access code, 10.24 s, no limit. What's
+        // asked for meanwhile (pairing with one just found) ends it early,
+        // and sound goes on playing.
+        self.inquiry_done = false;
         self.command(OP_INQUIRY, &[0x33, 0x8B, 0x9E, INQUIRY_LENGTH, 0])?;
-        let end = crate::arch::time::now_ms() + INQUIRY_LENGTH as u64 * 1280 + 3000;
-        loop {
-            match self.next_event(100) {
-                Some(ev) if ev[0] == EV_INQUIRY_COMPLETE => break,
-                Some(ev) => self.note(&ev),
-                None => {}
-            }
-            if crate::arch::time::now_ms() > end || !self.alive() {
-                let _ = self.command(OP_INQUIRY_CANCEL, &[]);
-                break;
-            }
+        self.wait_until(INQUIRY_LENGTH as u64 * 1280 + 3000, |s| s.inquiry_done || wanted());
+        if !self.inquiry_done {
+            let _ = self.command(OP_INQUIRY_CANCEL, &[]);
         }
         if le {
             let _ = self.command(OP_LE_SET_SCAN_ENABLE, &[0, 0]);
@@ -1019,24 +1344,28 @@ impl Adapter {
         // up to 5 s each).
         let nameless: Vec<[u8; 6]> = info(|i| i.found.iter().filter(|d| !d.le && d.name.is_none()).map(|d| d.addr).collect()).unwrap_or_default();
         for addr in nameless {
-            let mut p = Vec::from(addr);
-            p.extend_from_slice(&[1, 0, 0, 0]); // page scan R1, reserved, no clock offset
-            if self.command(OP_REMOTE_NAME, &p).is_err() {
-                continue;
+            if wanted() {
+                break;
             }
-            let end = crate::arch::time::now_ms() + 5000;
-            while crate::arch::time::now_ms() < end {
-                match self.next_event(100) {
-                    Some(ev) if ev[0] == EV_REMOTE_NAME && ev.len() >= 9 && ev[3..9] == addr => {
-                        self.note(&ev);
-                        break;
-                    }
-                    Some(ev) => self.note(&ev),
-                    None => {}
-                }
-            }
+            self.ask_name(addr, |_| wanted());
         }
         Ok(())
+    }
+
+    /// Ask a device its name (`note` keeps it), for 5 s or until `stop`.
+    fn ask_name(&mut self, addr: [u8; 6], stop: impl Fn(&Self) -> bool) {
+        let mut p = Vec::from(addr);
+        p.extend_from_slice(&[1, 0, 0, 0]); // page scan R1, reserved, no clock offset
+        self.named = None;
+        if self.command(OP_REMOTE_NAME, &p).is_err() {
+            return;
+        }
+        self.wait_until(5000, |s| s.named == Some(addr) || stop(s));
+        if self.named != Some(addr) {
+            // The adapter looks for one device at a time: a connection can't
+            // be made while it still asks this one.
+            let _ = self.command(OP_REMOTE_NAME_CANCEL, &addr);
+        }
     }
 
     /// Record what an event says about devices around.
@@ -1045,7 +1374,11 @@ impl Adapter {
         if !matches!(ev[0], EV_INQUIRY_RESULT | EV_INQUIRY_RESULT_RSSI | EV_EXTENDED_INQUIRY_RESULT | EV_LE_META | EV_NUM_COMPLETED_PACKETS | EV_REMOTE_NAME) {
             self.log_dirty = true;
         }
+        if ev[0] == EV_REMOTE_NAME && p.len() >= 7 {
+            self.named = p[1..7].try_into().ok();
+        }
         match ev[0] {
+            EV_INQUIRY_COMPLETE => self.inquiry_done = true,
             EV_INQUIRY_RESULT | EV_INQUIRY_RESULT_RSSI | EV_EXTENDED_INQUIRY_RESULT => {
                 let n = *p.first().unwrap_or(&0) as usize;
                 // n devices of 14 bytes each, one after another (as
@@ -1175,11 +1508,14 @@ impl Adapter {
                     info(|i| i.confirm = Some((addr, code)));
                     self.confirm_since = crate::arch::time::now_ms();
                     self.set_pairing(&format!("code {:06} for {}: BT YES or BT NO", code, name));
-                    crate::gui::desktop::notify(
-                        crate::gui::desktop::NotifCategory::Info,
-                        "Bluetooth pairing",
-                        &format!("Does {} show {:06}? Type BT YES in a terminal to pair, BT NO if not.", name, code),
-                    );
+                    // The shell asks (SHELL.VSH), if its script can.
+                    if !crate::vsh::shell::asks_bluetooth() {
+                        crate::gui::desktop::notify(
+                            crate::gui::desktop::NotifCategory::Info,
+                            "Bluetooth pairing",
+                            &format!("Does {} show {:06}? Type BT YES in a terminal to pair, BT NO if not.", name, code),
+                        );
+                    }
                 }
             }
             // Simple Pairing Complete: status, address.
@@ -1207,7 +1543,7 @@ impl Adapter {
                 if self.pairing_with != Some(addr) {
                     // It paired with us (BT VISIBLE).
                     let n = self.name_of(&addr);
-                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "Bluetooth", &format!("Paired with {}", n));
+                    tell(true, "Bluetooth", &format!("Paired with {}", n));
                     self.set_pairing(&format!("paired with {}", n));
                 }
             }
@@ -1350,6 +1686,11 @@ impl Adapter {
 
 /// Give the CPU up for about `ms` (sleeping when nothing else wants it).
 fn sleep_ms(ms: u64) {
+    // Blocked, so that its CPU can stop its tick and sleep deeply meanwhile.
+    if crate::sched::kthread::current_id() != 0 {
+        crate::sched::kthread::sleep_for(ms);
+        return;
+    }
     let end = crate::arch::time::now_ms() + ms;
     while crate::arch::time::now_ms() < end {
         if !crate::sched::kthread::idle_yield() {

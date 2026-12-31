@@ -5,6 +5,7 @@ pub mod aml;
 pub mod archive;
 #[cfg(feature = "autorun")]
 pub mod autorun;
+pub mod awake;
 pub mod browser;
 pub mod compression;
 pub mod cooling;
@@ -15,6 +16,7 @@ pub mod keyboard_layout;
 pub mod debugger;
 pub mod heat;
 pub mod hypervisor;
+pub mod idle;
 pub mod disk_info;
 pub mod install;
 pub mod klog;

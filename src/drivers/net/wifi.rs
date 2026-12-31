@@ -8,22 +8,32 @@
 //!
 //! Networks kept (wifi_saved.rs) are in /etc/keys, which only the kernel
 //! writes and only administrators read. For a WPA2 network that is the key
-//! made from its password, not the password.
+//! made from its password, not the password; for a WPA3 one it has to be the
+//! password, from which each joining makes a new key.
+//!
+//! A hidden network doesn't say its name: access points without one are
+//! asked, one after the other, if they are it (`connect`).
 //!
 //! The terminal's WIFI command goes to the drivers directly, and keeps
 //! nothing.
+//!
+//! After sleep the card is started again and the PC goes back to the network
+//! it was on (`before_sleep`, `after_sleep`).
 
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use spin::Mutex;
 
-use super::iwlwifi::{best_bss, Bss};
-use super::wifi_saved::{self, Saved};
+use super::bss::{best_bss, hidden_ways, security_for, try_next, ways_in, Bss, CHANGED, OTHER_NAME};
+use super::wifi_saved::{self, Saved, Secret};
 pub use super::wifi_saved::Band;
 
 const SAVED_PATH: &str = "/etc/keys/wifi.cfg";
 /// Tries at the networks kept, when the PC starts.
 const START_TRIES: u64 = 4;
+
+/// Tries at the network the PC was on, after sleep.
+const WAKE_TRIES: u64 = 5;
 
 /// What a card's driver does for this.
 pub trait Card {
@@ -41,9 +51,18 @@ pub trait Card {
     fn channel(&self) -> Option<u8>;
     /// How strong that network is now, in dBm.
     fn signal(&self) -> Option<i8>;
-    fn connect(&mut self, ssid: &[u8], pass: Option<&[u8]>) -> Result<(), String>;
-    /// Leave the network, and don't go back to it after sleep.
-    fn leave(&mut self);
+    /// Access points (BSSID) that only the old way of joining worked with.
+    fn old_only(&self) -> &[[u8; 6]] {
+        &[]
+    }
+    /// Join by this access point. One that doesn't say its name is asked if
+    /// it is `to`'s: Err(`OTHER_NAME`) if not.
+    fn try_one(&mut self, bss: Bss, to: &Saved) -> Result<(), String>;
+    /// The network it is on, as joining it again takes.
+    fn joined(&self) -> Option<Saved>;
+    fn disconnect(&mut self, why: &str);
+    /// The PC may be somewhere else now.
+    fn forget_heard(&mut self);
     /// (MAC, registers): for `attach`.
     fn identity(&self) -> ([u8; 6], u64);
 }
@@ -52,6 +71,7 @@ pub trait Card {
 pub enum Security {
     Open,
     Wpa2,
+    Wpa3,
     /// One the drivers can't join yet.
     Other(&'static str),
 }
@@ -63,6 +83,8 @@ pub struct Network {
     pub security: Security,
     /// Heard on both 2.4 and 5 GHz.
     pub both_bands: bool,
+    /// One kept that may be around: it doesn't say its name.
+    pub hidden: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -102,12 +124,14 @@ enum Job {
     Look,
     /// Only what the driver knows already.
     Refresh,
-    Join { ssid: Vec<u8>, pass: Option<Vec<u8>>, keep: bool },
+    Join { ssid: Vec<u8>, pass: Option<Vec<u8>>, keep: bool, hidden: bool },
     Leave,
     /// The network the PC is on, again: on the band chosen for it.
     Again(Vec<u8>),
     /// When the PC starts: a network kept, if one is around.
     Saved,
+    /// After sleep: the network the PC was on.
+    Wake,
 }
 
 struct Queue {
@@ -121,8 +145,16 @@ static QUEUE: Mutex<Queue> = Mutex::new(Queue { jobs: VecDeque::new(), running: 
 static SAVED: Mutex<Vec<Saved>> = Mutex::new(Vec::new());
 /// The bands chosen, by network name; not here: automatic.
 static BANDS: Mutex<Vec<(Vec<u8>, Band)>> = Mutex::new(Vec::new());
-/// The network joined last, kept or not: for `Job::Again`.
-static JOINED: Mutex<Option<Saved>> = Mutex::new(None);
+/// The network the PC was on when it went to sleep, until it is back on it,
+/// joins another, or leaves.
+static BEFORE_SLEEP: Mutex<Option<Saved>> = Mutex::new(None);
+/// The PC is going to sleep, or was asleep: the card stays off.
+static ASLEEP: AtomicBool = AtomicBool::new(false);
+/// Sleeps so far.
+static SLEEPS: AtomicU32 = AtomicU32::new(0);
+/// A sleep came while a kept network was still being looked for, as after a
+/// start: to be done on waking.
+static CUT_SHORT: AtomicBool = AtomicBool::new(false);
 
 /// A driver has a card (its `probe`).
 pub fn found() {
@@ -197,6 +229,15 @@ pub fn refresh() {
 /// Join a network; without a password, an open one or with the key kept.
 /// `keep`: and by itself from now on.
 pub fn join(ssid: &[u8], pass: Option<&str>, keep: bool) {
+    ask_join(ssid, pass, keep, false);
+}
+
+/// Join a network that may not say its name.
+pub fn join_hidden(ssid: &[u8], pass: Option<&str>, keep: bool) {
+    ask_join(ssid, pass, keep, true);
+}
+
+fn ask_join(ssid: &[u8], pass: Option<&str>, keep: bool, hidden: bool) {
     // Said at once: until the thread gets to it, the panel would show what
     // went wrong the last time.
     {
@@ -204,7 +245,7 @@ pub fn join(ssid: &[u8], pass: Option<&str>, keep: bool) {
         v.problem = None;
         v.busy = Busy::Joining(ssid.to_vec());
     }
-    ask(Job::Join { ssid: ssid.to_vec(), pass: pass.map(|p| p.as_bytes().to_vec()), keep });
+    ask(Job::Join { ssid: ssid.to_vec(), pass: pass.map(|p| p.as_bytes().to_vec()), keep, hidden });
 }
 
 /// A driver lost its network and thinks joining it again will work: does so
@@ -314,24 +355,31 @@ fn work() {
             Job::Look => {
                 let _ = do_look();
             }
-            Job::Join { ssid, pass, keep } => {
-                let _ = do_join(&ssid, pass, keep);
+            Job::Join { ssid, pass, keep, hidden } => {
+                let kept = SAVED.lock().iter().find(|s| s.ssid == ssid).cloned();
+                let hidden = hidden || kept.as_ref().is_some_and(|s| s.hidden);
+                let secret = match (pass, kept) {
+                    (Some(p), _) => Secret::Password(p),
+                    (None, Some(s)) => s.secret,
+                    (None, None) => Secret::Open,
+                };
+                let _ = do_join(&Saved { ssid, secret, hidden }, keep, false);
             }
             Job::Refresh => {}
             Job::Leave => {
                 set(Busy::Leaving);
-                card(|c| c.leave());
-                *JOINED.lock() = None;
+                card(leave_now);
             }
             // Not if it was left meanwhile, or is on the right band already.
             Job::Again(ssid) => {
-                let change = card(|c| c.on().as_ref() == Some(&ssid)
-                    && best_bss(c.heard(), &ssid, band_of(&ssid)).map(|b| Band::of(b.channel)) != c.channel().map(Band::of));
-                if change == Some(true) {
-                    let _ = do_join(&ssid, None, false);
+                let to = card(|c| c.joined().filter(|to| to.ssid == ssid
+                    && best_bss(c.heard(), &ssid, band_of(&ssid)).map(|b| Band::of(b.channel)) != c.channel().map(Band::of))).flatten();
+                if let Some(to) = to {
+                    let _ = do_join(&to, false, false);
                 }
             }
             Job::Saved => join_saved(),
+            Job::Wake => wake(),
         }
         finish();
     }
@@ -349,14 +397,17 @@ fn set(busy: Busy) {
 
 /// What the card has now, for `view`.
 fn finish() {
-    if let Some((on, networks)) = card(|c| (c.on(), networks(c.heard()))) {
+    if let Some((on, networks)) = card(|c| (c.joined(), around(c.heard()))) {
         let mut v = VIEW.lock();
         v.networks = networks;
-        // Not heard just now, but the PC is on it.
-        if let Some(on) = on.as_ref().filter(|on| !v.networks.iter().any(|n| n.ssid == **on)) {
-            v.networks.push(Network { ssid: on.clone(), signal: -100, security: Security::Wpa2, both_bands: false });
+        // Not heard just now, or not by name, but the PC is on it.
+        if let Some(on) = &on {
+            v.networks.retain(|n| n.ssid != on.ssid || !n.hidden);
+            if !v.networks.iter().any(|n| n.ssid == on.ssid) {
+                v.networks.push(unheard(on, false));
+            }
         }
-        v.on = on;
+        v.on = on.map(|on| on.ssid);
     }
     set(Busy::No);
 }
@@ -366,19 +417,43 @@ fn problem(ssid: &[u8], text: String, password: bool) {
     VIEW.lock().problem = Some(Problem { ssid: ssid.to_vec(), text, password });
 }
 
+/// A network kept, or one the PC is on, that isn't heard by its name.
+fn unheard(s: &Saved, hidden: bool) -> Network {
+    let security = match s.secret {
+        Secret::Open => Security::Open,
+        Secret::Wpa3(_) => Security::Wpa3,
+        Secret::Key(_) | Secret::Password(_) => Security::Wpa2,
+    };
+    Network { ssid: s.ssid.clone(), signal: -100, security, both_bands: false, hidden }
+}
+
+/// `networks`, and if some don't say their name, the hidden ones kept, any of
+/// which may be there.
+fn around(heard: &[Bss]) -> Vec<Network> {
+    let mut out = networks(heard);
+    if heard.iter().any(Bss::hidden) {
+        for s in SAVED.lock().iter().filter(|s| s.hidden) {
+            if !out.iter().any(|n| n.ssid == s.ssid) {
+                out.push(unheard(s, true));
+            }
+        }
+    }
+    out
+}
+
 /// One line for each name: its best access point, whose security counts
-/// (`connect` joins that one).
+/// (`connect` tries that one first).
 fn networks(heard: &[Bss]) -> Vec<Network> {
     let mut out: Vec<Network> = Vec::new();
     for b in heard {
-        if b.ssid.iter().all(|&c| c == 0) || out.iter().any(|n| n.ssid == b.ssid) {
+        if b.hidden() || out.iter().any(|n| n.ssid == b.ssid) {
             continue;
         }
         let b = best_bss(heard, &b.ssid, band_of(&b.ssid)).unwrap_or_else(|| b.clone());
         let security = match b.security() {
             "open" => Security::Open,
             "WPA2-PSK" => Security::Wpa2,
-            "WPA3-SAE" => Security::Other("WPA3"),
+            "WPA3-SAE" => Security::Wpa3,
             "WPA2-EAP" => Security::Other("work or school sign-in"),
             other => Security::Other(other),
         };
@@ -386,7 +461,7 @@ fn networks(heard: &[Bss]) -> Vec<Network> {
         let both_bands = on(Band::Low) && on(Band::High);
         // The loudest it is heard, though it may be joined on a fainter band.
         let signal = heard.iter().filter(|h| h.ssid == b.ssid).map(|h| h.signal).max().unwrap_or(b.signal);
-        out.push(Network { ssid: b.ssid, signal, security, both_bands });
+        out.push(Network { ssid: b.ssid, signal, security, both_bands, hidden: false });
     }
     out.sort_by_key(|n| core::cmp::Reverse(n.signal));
     out
@@ -401,7 +476,8 @@ fn do_look() -> bool {
     let running = card(|c| c.running()).unwrap_or(false);
     if !running {
         set(Busy::Starting);
-        let up = card(|c| c.up());
+        // The sleep holds the driver's lock while it notes that it is on.
+        let up = card(|c| if ASLEEP.load(Ordering::Acquire) { Err(String::from("the PC is going to sleep")) } else { c.up() });
         if let Some(Err(e)) = up.filter(|_| !switched_off()) {
             problem(&[], format!("Wi-Fi didn't start: {}", e), false);
             return false;
@@ -425,84 +501,163 @@ fn do_look() -> bool {
     }
 }
 
-fn do_join(ssid: &[u8], pass: Option<Vec<u8>>, keep: bool) -> bool {
+/// Join a network. `fresh`: the card has just looked for those around.
+fn do_join(to: &Saved, keep: bool, mut fresh: bool) -> bool {
     // After sleep, or a start that failed.
-    if !card(|c| c.running()).unwrap_or(false) && !do_look() {
-        return false;
+    if !card(|c| c.running()).unwrap_or(false) {
+        if !do_look() {
+            return false;
+        }
+        fresh = true;
     }
-    set(Busy::Joining(ssid.to_vec()));
-    let saved = SAVED.lock().iter().find(|s| s.ssid == ssid).cloned()
-        .or_else(|| JOINED.lock().clone().filter(|s| s.ssid == ssid));
-    let band = band_of(ssid);
-    let mut bss = card(|c| best_bss(c.heard(), ssid, band)).flatten();
-    if bss.is_none() {
-        let _ = card(|c| c.scan());
-        bss = card(|c| best_bss(c.heard(), ssid, band)).flatten();
-    }
-    let Some(bss) = bss.filter(|b| b.ssid == ssid) else {
-        problem(ssid, format!("{} isn't in range any more.", name(ssid)), false);
-        return false;
-    };
-    let secured = bss.security() == "WPA2-PSK";
-    // The key, made here once: it's what is kept.
-    let key = match (&pass, &saved) {
-        (Some(p), _) if secured && (8..=63).contains(&p.len()) => Some(super::wpa::pmk(p, ssid)),
-        (None, Some(s)) => s.key,
-        _ => None,
-    };
-    // It had a password, and anyone can give a network this name.
-    if pass.is_none() && key.is_some() && !secured {
-        problem(ssid, format!("{} had a password before and doesn't now, so it wasn't joined.", name(ssid)), false);
-        return false;
-    }
-    let with = key.as_ref().map(|k| wifi_saved::hex(k).into_bytes()).or(pass);
-    let done = card(|c| c.connect(ssid, with.as_deref()).map(|()| c.identity()));
+    set(Busy::Joining(to.ssid.clone()));
+    let done = card(|c| connect(c, to, fresh).map(|()| (c.identity(), c.joined())));
     match done {
-        Some(Ok((mac, base))) => {
+        Some(Ok(((mac, base), joined))) => {
             attach(mac, base);
-            // 64 hex digits typed are the key itself.
-            let key = key.or_else(|| with.as_deref().and_then(wifi_saved::unhex_key));
-            let joined = Saved { ssid: ssid.to_vec(), key: key.filter(|_| secured) };
-            *JOINED.lock() = Some(joined.clone());
-            if keep {
+            if let Some(joined) = joined.filter(|_| keep) {
                 keep_network(joined);
             }
             true
         }
         Some(Err(e)) => {
-            let password = e.contains("password");
-            let who = name(ssid);
-            let text = if password {
-                format!("That password didn't work for {}.", who)
-            } else if e.contains("answer") {
-                format!("{} didn't answer. Try again, or move closer to it.", who)
-            } else {
-                format!("Couldn't join {}: {}", who, e)
-            };
             crate::serial_println!("[WIFI] join: {}", e);
-            problem(ssid, text, password);
+            let who = name(&to.ssid);
+            let (text, password) = match e.as_str() {
+                NOT_HEARD if !to.hidden => (format!("{} isn't in range any more.", who), false),
+                NOT_HEARD if to.secret == Secret::Open => (format!("No hidden {} without a password here.", who), false),
+                NOT_HEARD => (format!("No hidden network called {} here.", who), false),
+                CHANGED => (format!("{} has changed: type its password.", who), true),
+                e if e.contains("needs a password") => (format!("{} needs a password.", who), true),
+                e if e.contains("characters") => (String::from("A WPA2 password has 8 to 63 characters."), true),
+                e if e.contains("password") => (format!("That password didn't work for {}.", who), true),
+                e if e.contains("answer") => (format!("{} didn't answer. Try again, or move closer to it.", who), false),
+                e => (format!("Couldn't join {}: {}", who, e), false),
+            };
+            problem(&to.ssid, text, password);
             false
         }
         None => false,
     }
 }
 
+/// `connect`'s error if no access point has the name.
+const NOT_HEARD: &str = "no network found by the scan has that name";
+
+/// Join `to` by the best access point of its name, or the next should that
+/// one be too far off after all; and if it hides its name, by asking those
+/// that don't say theirs. `fresh`: no need to look around first if none is
+/// known.
+fn connect(c: &mut dyn Card, to: &Saved, mut fresh: bool) -> Result<(), String> {
+    if !c.running() {
+        return Err(String::from("the card is off"));
+    }
+    c.disconnect("joining another network");
+    let band = band_of(&to.ssid);
+    loop {
+        let mut ways = ways_in(c.heard(), &to.ssid, band, c.old_only());
+        ways.retain(|b| b.ssid == to.ssid);
+        let mut failed = None;
+        if to.hidden {
+            for b in hidden_ways(c.heard(), band, c.old_only()) {
+                // One secured in another way isn't it.
+                match security_for(&Bss { ssid: to.ssid.clone(), ..b.clone() }, &to.secret) {
+                    Ok(_) => ways.push(b),
+                    Err(e) if e.contains("characters") => failed = Some(e),
+                    Err(_) => {}
+                }
+            }
+        }
+        for b in ways {
+            let e = match c.try_one(b.clone(), to) {
+                Ok(()) => {
+                    *BEFORE_SLEEP.lock() = None;
+                    return Ok(());
+                }
+                Err(e) => e,
+            };
+            if !c.running() {
+                return Err(e);
+            }
+            if e != OTHER_NAME {
+                let more = try_next(&b, &e);
+                failed = Some(e);
+                if !more {
+                    break;
+                }
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        if core::mem::replace(&mut fresh, true) {
+            return Err(String::from(NOT_HEARD));
+        }
+        c.scan()?;
+    }
+}
+
+/// Leave the network, and don't go back to it after sleep.
+pub fn leave_now(c: &mut dyn Card) {
+    c.disconnect("by request");
+    *BEFORE_SLEEP.lock() = None;
+    CUT_SHORT.store(false, Ordering::Release);
+}
+
+/// The terminal's WIFI CONNECT and WIFI HIDDEN: what to say, and what
+/// `attach` takes if a network was joined.
+pub fn from_terminal(c: &mut dyn Card, hidden: bool, args: &[&str]) -> (Vec<String>, Option<([u8; 6], u64)>) {
+    let words = super::iwlwifi::quoted_words(&args.join(" "));
+    let Some(typed) = words.first().filter(|w| (1..=32).contains(&w.len())) else {
+        return (alloc::vec![format!("Usage: WIFI {} <ssid> [password]   (\"quotes\" around an SSID with spaces)", if hidden { "HIDDEN" } else { "CONNECT" })], None);
+    };
+    // The terminal shows everything in capitals: a name heard may differ in
+    // case. A hidden one has to be typed exactly.
+    let mut ssid = typed.as_bytes().to_vec();
+    let mut fresh = false;
+    if !hidden {
+        let like = |c: &dyn Card| best_bss(c.heard(), typed.as_bytes(), Band::Any).map(|b| b.ssid);
+        if like(c).is_none() && c.running() {
+            fresh = c.scan().is_ok();
+        }
+        ssid = like(c).unwrap_or(ssid);
+    }
+    let secret = words.get(1).map_or(Secret::Open, |p| Secret::Password(p.as_bytes().to_vec()));
+    match connect(c, &Saved { ssid, secret, hidden }, fresh) {
+        Ok(()) => (alloc::vec![format!("  Connected to {}. Getting an address (DHCP): see NET STATUS.", typed)], Some(c.identity())),
+        Err(e) => (alloc::vec![format!("  Connect failed: {}", e)], None),
+    }
+}
+
+/// Let go of the desktop for a while. False: the user asked for something
+/// meanwhile, or the PC is going to sleep.
+fn pause(ms: u64) -> bool {
+    finish();
+    VIEW.lock().problem = None;
+    let now = || crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+    let until = now() + ms;
+    while now() < until {
+        if !QUEUE.lock().jobs.is_empty() || ASLEEP.load(Ordering::Acquire) {
+            return false;
+        }
+        crate::sched::kthread::block(Some((now() + 200).min(until)));
+    }
+    true
+}
+
+fn join_saved() {
+    let sleeps = SLEEPS.load(Ordering::Acquire);
+    look_for_saved();
+    let slept = SLEEPS.load(Ordering::Acquire) != sleeps && !card(|c| c.on().is_some()).unwrap_or(true);
+    CUT_SHORT.store(slept, Ordering::Release);
+}
+
 /// The networks kept that are around, the loudest first, a few times over:
 /// a router may start with the PC. Stops for whatever the user asks for.
-fn join_saved() {
+fn look_for_saved() {
     for attempt in 0..START_TRIES {
-        if attempt > 0 {
-            // The desktop may be used while this waits.
-            finish();
-            VIEW.lock().problem = None;
-            let until = crate::arch::interrupts::TICKS.load(Ordering::Relaxed) + 5000 * attempt;
-            while crate::arch::interrupts::TICKS.load(Ordering::Relaxed) < until {
-                if !QUEUE.lock().jobs.is_empty() {
-                    return;
-                }
-                let step = crate::arch::interrupts::TICKS.load(Ordering::Relaxed) + 200;
-                crate::sched::kthread::block(Some(step.min(until)));
-            }
+        if attempt > 0 && !pause(5000 * attempt) {
+            return;
         }
         // Joined from the terminal meanwhile.
         if card(|c| c.on().is_some()).unwrap_or(true) {
@@ -511,14 +666,64 @@ fn join_saved() {
         if !do_look() {
             continue;
         }
-        let around = card(|c| networks(c.heard())).unwrap_or_default();
-        for n in around.iter().filter(|n| kept(&n.ssid)) {
+        let around = card(|c| around(c.heard())).unwrap_or_default();
+        for n in &around {
+            let Some(to) = SAVED.lock().iter().find(|s| s.ssid == n.ssid).cloned() else { continue };
             if !QUEUE.lock().jobs.is_empty() {
                 return;
             }
-            if do_join(&n.ssid, None, false) {
+            if do_join(&to, false, true) {
                 return;
             }
+            if n.hidden {
+                // It was only a guess that it's here.
+                VIEW.lock().problem = None;
+            }
+        }
+    }
+}
+
+// -----| sleep |-----
+
+/// A driver, as the PC goes to sleep, with its lock held: `on` is the
+/// network it is on, and it is about to leave it and stop.
+pub fn before_sleep(on: Option<Saved>) {
+    if on.is_some() {
+        *BEFORE_SLEEP.lock() = on;
+    }
+    SLEEPS.fetch_add(1, Ordering::AcqRel);
+    ASLEEP.store(true, Ordering::Release);
+}
+
+/// Once the PC is awake with its CPUs, or didn't sleep after all: start the
+/// card and go back to the network, in the background.
+pub fn after_sleep() {
+    if ASLEEP.swap(false, Ordering::AcqRel) {
+        ask(Job::Wake);
+    }
+}
+
+/// Several tries: the access point may take a moment to be heard.
+fn wake() {
+    let begun = crate::arch::time::now_ms();
+    if CUT_SHORT.swap(false, Ordering::AcqRel) && BEFORE_SLEEP.lock().is_none() {
+        crate::serial_println!("[WIFI] the sleep came before a network was joined: looking for one again");
+        return join_saved();
+    }
+    for attempt in 0..WAKE_TRIES {
+        if attempt > 0 && !pause(3000 * attempt) {
+            return;
+        }
+        // Joined or left from the terminal meanwhile, or on none before.
+        let to = BEFORE_SLEEP.lock().clone();
+        if card(|c| c.on().is_some()).unwrap_or(true) || to.is_none() && card(|c| c.running()) == Some(true) {
+            return;
+        }
+        // The PC may be somewhere else now.
+        card(|c| c.forget_heard());
+        if do_look() && to.is_some_and(|to| do_join(&to, false, true)) {
+            crate::serial_println!("[WIFI] on the network again {} ms after waking", crate::arch::time::now_ms() - begun);
+            return;
         }
     }
 }

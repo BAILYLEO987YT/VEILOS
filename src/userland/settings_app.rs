@@ -12,8 +12,8 @@
 //! What the scripts read:
 //!   page       the page shown; `event show_page` when it changes
 //!   now        every value shown, as an object of texts and true/false
-//!   lists      { themes, accents, displays, volumes, apps, methods, accounts,
-//!              choices }; `event lists_changed` when one does, or
+//!   lists      { themes, accents, displays, volumes, programs, apps, online, methods,
+//!              accounts, choices, bt_paired, bt_near }; `event lists_changed` when one does, or
 //!              something else a page is laid out by (LAID_OUT_BY)
 //!   narrow     the window is too narrow for a name and its control side by
 //!              side; `event lists_changed` too
@@ -38,6 +38,7 @@ use crate::gui::personal;
 use crate::native::ui::builtin::{self, Def, Event, Program, Win};
 use crate::net::netconfig;
 use crate::security::users;
+use crate::sys::idle::{self, Source};
 use crate::vsh::vsh_lang::{CallArg, Rgba, VValue};
 use crate::vsh::{accounts_api, shell, system_api};
 
@@ -56,6 +57,7 @@ static DEF: Def = Def {
 /// The pages, and other names they are asked for by.
 const PAGES: &[(&str, &[&str])] = &[
     ("network", &["wifi"]),
+    ("bluetooth", &[]),
     ("display", &[]),
     ("sound", &[]),
     ("personalise", &[]),
@@ -65,18 +67,23 @@ const PAGES: &[(&str, &[&str])] = &[
     ("apps", &[]),
     ("storage", &[]),
     ("admin", &["accounts"]),
+    ("power", &["sleep", "battery"]),
     ("system", &["about", "updates"]),
 ];
+/// What the PC runs on, and its name in the values and the scripts.
+const SOURCES: [(Source, &str); 2] = [(Source::Battery, "battery"), (Source::Mains, "mains")];
 /// Narrower than this, a control goes under its name.
 const NARROW: i32 = 620;
 /// What a page is laid out by, besides its lists: when one changes the page
 /// is made again. (Not what changes by itself while something is typed.)
 const LAID_OUT_BY: &[&str] = &[
     "admin", "confirmed", "wifi", "dhcp", "dns_auto", "many_displays", "scales", "sound", "text_sizes", "my_lock_own", "update_next",
-    "update_back",
+    "update_back", "laptop", "lid", "power", "bt_present", "bt_ready", "bt_searching", "bt_busy", "bt_trouble", "bt_code",
 ];
 const SECOND: u64 = 1000;
 const SLOW: u64 = 10 * SECOND;
+/// The Bluetooth page follows a search, and a code to compare, as they come.
+const BLUETOOTH: u64 = SECOND / 4;
 
 /// A page asked for while the window is open.
 static WANTED: Mutex<Option<String>> = Mutex::new(None);
@@ -200,6 +207,8 @@ enum Pick {
     Output,
     Scale,
     Mode(usize),
+    /// What closing the lid does.
+    Lid(Source),
 }
 
 struct Picking {
@@ -223,8 +232,10 @@ struct Settings {
     typed: BTreeMap<String, String>,
     read_ms: u64,
     slow_ms: u64,
-    /// An account whose Delete was pressed once.
+    /// An account whose Delete was pressed once, or a program whose Remove was.
     deleting: String,
+    /// The registry as the Apps page last read it (registry::changed_at).
+    registry_at: u64,
 }
 
 impl Settings {
@@ -239,6 +250,7 @@ impl Settings {
             read_ms: 0,
             slow_ms: 0,
             deleting: String::new(),
+            registry_at: 0,
         }
     }
 
@@ -272,6 +284,7 @@ impl Settings {
         self.put("confirmed", VValue::Boolean(!admin || users::elevated()));
         match self.page {
             "network" => self.read_network(),
+            "bluetooth" => self.read_bluetooth(),
             "display" => self.read_displays(),
             "sound" => self.read_sound(),
             "personalise" if slow => self.read_look(),
@@ -286,12 +299,16 @@ impl Settings {
             "time" => self.read_time(),
             "apps" => {
                 self.say("browser", crate::sys::browser::summary());
-                if slow {
+                // An uninstaller has done its work: seen within a second.
+                let at = crate::nt::registry::changed_at();
+                if slow || at != self.registry_at {
+                    self.registry_at = at;
                     self.read_apps();
                 }
             }
             "storage" if slow => self.read_storage(),
             "admin" if slow => self.read_accounts(),
+            "power" => self.read_power(),
             "system" => self.read_system(),
             _ => {}
         }
@@ -329,6 +346,16 @@ impl Settings {
         self.put("dns_auto", VValue::Boolean(set.dns.is_empty()));
     }
 
+    fn read_bluetooth(&mut self) {
+        crate::drivers::usb::bt::watched();
+        // As the shell's scripts have it: what's in it as `now[bt_...]`, its
+        // lists as `lists.bt_...`.
+        for (k, v) in system_api::bluetooth() {
+            let to = if matches!(v, VValue::Array(_)) { &mut self.lists } else { &mut self.now };
+            to.insert(format!("bt_{}", k), v);
+        }
+    }
+
     fn read_displays(&mut self) {
         use crate::gfx::graphics;
         let heads = graphics::heads_info();
@@ -358,7 +385,9 @@ impl Settings {
         self.put("sound", VValue::Boolean(audio::present()));
         let on: Vec<String> = audio::outputs().into_iter().filter(|o| o.1).map(|o| o.0).collect();
         self.say("output", audio::output_choice_name());
-        self.say("output_now", if !audio::present() {
+        self.say("output_now", if let Some(name) = crate::drivers::usb::bt::playing_on() {
+            format!("Playing on {}, by Bluetooth", name)
+        } else if !audio::present() {
             String::from("No sound device was found")
         } else if on.is_empty() {
             String::from("Nothing to play on is connected")
@@ -434,6 +463,22 @@ impl Settings {
             ])
         }).collect();
         self.list("apps", rows);
+        let rows = crate::userland::programs::installed().into_iter().map(|p| object(alloc::vec![
+            ("can", text(p.can())),
+            ("sure", VValue::Boolean(p.id == self.deleting)),
+            ("name", text(p.name)),
+            ("about", text(p.about)),
+            ("id", text(p.id)),
+        ])).collect();
+        self.list("programs", rows);
+        // Who may go online.
+        self.put("online_asks", VValue::Boolean(crate::net::online::asks()));
+        let rows = crate::net::online::programs().into_iter().map(|k| object(alloc::vec![
+            ("name", text(k.name)),
+            ("path", text(k.path)),
+            ("state", text(match k.allow { Some(true) => "allowed", Some(false) => "blocked", None => "waiting" })),
+        ])).collect();
+        self.list("online", rows);
     }
 
     fn read_storage(&mut self) {
@@ -482,6 +527,32 @@ impl Settings {
             ])
         }).collect();
         self.list("accounts", rows);
+    }
+
+    fn read_power(&mut self) {
+        use crate::arch::powermode;
+        self.say("power", powermode::mode().name());
+        self.say("power_help", powermode::describe());
+        let laptop = idle::laptop();
+        self.put("laptop", VValue::Boolean(laptop));
+        self.put("lid", VValue::Boolean(idle::has_lid()));
+        for (source, on) in SOURCES {
+            let p = idle::plan(source);
+            self.say(&format!("screen_{}", on), idle::rules::words(p.screen));
+            self.say(&format!("sleep_{}", on), idle::rules::words(p.sleep));
+            self.say(&format!("lid_{}", on), p.lid.name());
+        }
+        if laptop {
+            let s = crate::sys::acpi::status();
+            self.say("battery", match s.battery {
+                Some(b) => {
+                    let time = b.minutes.map(|m| format!(", {}:{:02} to {}", m / 60, m % 60, if b.charging { "full" } else { "empty" }));
+                    format!("{}%, {}{}", b.percent, if s.ac == Some(false) { "on battery" } else if b.charging { "charging" } else { "plugged in" }, time.unwrap_or_default())
+                }
+                None => String::from("No battery is fitted"),
+            });
+        }
+        self.say("sleep_note", idle::in_the_way().unwrap_or_default());
     }
 
     fn read_system(&mut self) {
@@ -599,6 +670,14 @@ impl Settings {
                 l.extend([100, 200, 300].iter().filter(|p| **p <= max).map(|p| format!("{}%", p)));
                 ("Scale", l, if auto { 0 } else { (pct / 100) as usize })
             }
+            Pick::Lid(source) => {
+                let now = idle::plan(*source).lid;
+                (
+                    if *source == Source::Battery { "When the lid closes, on battery" } else { "When the lid closes, plugged in" },
+                    idle::LIDS.iter().map(|l| String::from(l.name())).collect(),
+                    idle::LIDS.iter().position(|l| *l == now).unwrap_or(0),
+                )
+            }
             Pick::Mode(n) => {
                 let heads = graphics::heads_info();
                 let Some(h) = heads.get(n.wrapping_sub(1)) else { return };
@@ -646,6 +725,7 @@ impl Settings {
                 }
                 Pick::Output => crate::drivers::audio::set_output(n),
                 Pick::Scale => told("Display", graphics::set_scale(n.checked_sub(1).map(|i| [100, 200, 300][i.min(2)]))),
+                Pick::Lid(source) => told("Power", idle::set(source, |c| c.lid = Some(idle::LIDS[n]))),
                 Pick::Mode(d) => {
                     if let Some(&m) = graphics::heads_info().get(d - 1).and_then(|h| h.modes.get(n)) {
                         told("Display", graphics::set_mode_to(d, m));
@@ -686,6 +766,8 @@ impl Settings {
                     "keyboard_also" => Pick::KeyboardAlso,
                     "output" => Pick::Output,
                     "scale" => Pick::Scale,
+                    "lid_battery" => Pick::Lid(Source::Battery),
+                    "lid_mains" => Pick::Lid(Source::Mains),
                     _ => return,
                 };
                 return self.ask(win, what);
@@ -706,6 +788,9 @@ impl Settings {
             }
             "net_save" => self.save_address(),
             "dns_save" => self.save_dns(),
+
+            // Bluetooth: { what, address }.
+            "bluetooth" => { call("bluetooth_do", &[field(&value, "what"), field(&value, "address")]); }
 
             // Displays: undone in 15 s unless kept (the shell asks).
             "display_main" => { call("display_main", &[value]); }
@@ -747,9 +832,34 @@ impl Settings {
 
             // Apps, disks, the system.
             "browser" => { call("browser_dialog", &[]); }
+            // Asked for twice: some uninstallers don't ask.
+            "program_remove" => {
+                if self.deleting == name {
+                    self.deleting.clear();
+                    crate::userland::programs::remove(&name);
+                } else {
+                    self.deleting = name;
+                }
+            }
             "app_reset" => { call("default_app_reset", &[value]); }
+            "online_asks" => crate::net::online::set_asks(!crate::net::online::asks()),
+            "online_allow" => crate::net::online::set(&name, Some(true)),
+            "online_block" => crate::net::online::set(&name, Some(false)),
+            "online_forget" => crate::net::online::set(&name, None),
             "install" => shell::open_app("installer"),
             "mode" => { call("mode_switch", &[]); }
+            "power" => {
+                if let Some(m) = crate::arch::powermode::Mode::named(&name) {
+                    told("Power", crate::arch::powermode::set(m));
+                }
+            }
+            // { on: "battery", what: "screen", by: 1 }
+            "idle" => {
+                let on = string(&field(&value, "on"));
+                if let Some((source, _)) = SOURCES.into_iter().find(|s| s.1 == on) {
+                    told("Power", idle::step(source, string(&field(&value, "what")) == "screen", int(&field(&value, "by"))));
+                }
+            }
             "safe_mode" => { call("restart", &[text("safe")]); }
             "update" => match crate::sys::update::summary().1 {
                 "restart" => { call("restart", &[]); }
@@ -782,7 +892,7 @@ impl Settings {
                 return;
             }
         }
-        if what != "account_delete" {
+        if !matches!(what, "account_delete" | "program_remove") {
             self.deleting.clear();
         }
         self.again(win, true);
@@ -939,7 +1049,8 @@ impl Program for Settings {
                 win.set("narrow", VValue::Boolean(self.narrow));
                 win.trigger("lists_changed", &[]);
             }
-            if ms.wrapping_sub(self.read_ms) >= SECOND {
+            let every = if self.page == "bluetooth" && self.pick.is_none() { BLUETOOTH } else { SECOND };
+            if ms.wrapping_sub(self.read_ms) >= every {
                 self.again(win, ms.wrapping_sub(self.slow_ms) >= SLOW);
             }
         }

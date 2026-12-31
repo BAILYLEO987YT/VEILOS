@@ -103,14 +103,15 @@ const PATH_TIMEOUT:       u64  = 12_000;
 /// rolling counter through the IANA dynamic/private range (49152-65535);
 /// good enough for a mesh that only ever has a handful of connections open
 /// at once.
-static NEXT_EPHEMERAL_PORT: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(49152);
+static NEXT_EPHEMERAL_PORT: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
 
 pub fn next_ephemeral_port() -> u16 {
     let p = NEXT_EPHEMERAL_PORT.fetch_add(1, Ordering::Relaxed);
     if p < 49152 {
-        // Wrapped past 65535 back through zero — reset and use the floor.
-        NEXT_EPHEMERAL_PORT.store(49153, Ordering::Relaxed);
-        49152
+        // The first, or wrapped past 65535 back through zero.
+        let p = crate::net::network::some_ephemeral_port();
+        NEXT_EPHEMERAL_PORT.store(p + 1, Ordering::Relaxed);
+        p
     } else {
         p
     }
