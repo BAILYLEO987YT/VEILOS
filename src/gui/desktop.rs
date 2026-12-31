@@ -849,13 +849,19 @@ impl DesktopWindowManager {
     /// was, maximized if that was (gui::window_places), on a display that
     /// is still there.
     pub fn open_cascaded(&mut self, app: &'static str, title: &str, x: i32, y: i32, w: u32, h: u32, pid: u32) -> u32 {
+        self.open_cascaded_least(app, title, (x, y, w, h), (0, 0), pid)
+    }
+
+    /// `min`: the size below which the window is no use. It isn't put in a
+    /// tile smaller than that, nor back in one it was put in before.
+    pub fn open_cascaded_least(&mut self, app: &'static str, title: &str, usual: (i32, i32, u32, u32), min: (u32, u32), pid: u32) -> u32 {
         let recalled = crate::gui::window_places::recall(app);
-        let (x, y, w, h, maximized) = match recalled {
-            Some((r, m)) => (r.x, r.y, r.w, r.h, m),
-            None => (x, y, w, h, false),
-        };
+        let small = |w: u32, h: u32| w < min.0 || h < min.1;
+        let maximized = recalled.is_some_and(|(_, m)| m);
+        let kept = recalled.map(|(r, _)| r).filter(|r| !(small(r.w, r.h) && self.is_tile(r)));
+        let (x, y, w, h) = kept.map_or(usual, |r| (r.x, r.y, r.w, r.h));
         // A place the user gave it is kept: not moved to a free tile.
-        let id = self.open_cascaded_at(title, x, y, w, h, pid, recalled.is_none());
+        let id = self.open_cascaded_at(title, x, y, w, h, pid, kept.is_none(), min);
         if let Some(win) = self.windows.iter_mut().find(|win| win.id == id) {
             win.app = app;
         }
@@ -865,7 +871,7 @@ impl DesktopWindowManager {
         id
     }
 
-    fn open_cascaded_at(&mut self, title: &str, x: i32, y: i32, w: u32, h: u32, pid: u32, auto_tile: bool) -> u32 {
+    fn open_cascaded_at(&mut self, title: &str, x: i32, y: i32, w: u32, h: u32, pid: u32, auto_tile: bool, min: (u32, u32)) -> u32 {
         const STEP: i32 = 28;
         // An app's usual place (auto_tile) is on the main display; a place
         // the user gave it, on the display it's on.
@@ -894,15 +900,23 @@ impl DesktopWindowManager {
         }
         let cx = cx.min(right - w as i32).max(left);
         let cy = cy.min(bottom - h as i32).max(top);
-        self.open_tiled(title, cx, cy, w, h, pid, auto_tile)
+        self.open_tiled(title, cx, cy, w, h, pid, auto_tile, min)
+    }
+
+    /// Is `r` exactly one of the main display's tiles?
+    fn is_tile(&self, r: &Rect) -> bool {
+        let (x, y) = self.get_grid_lines();
+        let spans = |lines: &[i32], at: i32, len: u32| lines.windows(2).any(|l| l[0] == at && l[1] - l[0] == len as i32);
+        spans(&x, r.x, r.w) && spans(&y, r.y, r.h)
     }
 
     pub fn open(&mut self, title: &str, x: i32, y: i32, w: u32, h: u32, pid: u32) -> u32 {
-        self.open_tiled(title, x, y, w, h, pid, true)
+        self.open_tiled(title, x, y, w, h, pid, true, (0, 0))
     }
 
-    /// `auto_tile`: with tiling on, put it in the first free tile.
-    fn open_tiled(&mut self, title: &str, mut x: i32, mut y: i32, mut w: u32, mut h: u32, pid: u32, auto_tile: bool) -> u32 {
+    /// `auto_tile`: with tiling on, put it in the first free tile that is at
+    /// least `min`.
+    fn open_tiled(&mut self, title: &str, mut x: i32, mut y: i32, mut w: u32, mut h: u32, pid: u32, auto_tile: bool, min: (u32, u32)) -> u32 {
         if auto_tile && !self.window_stack && self.window_tiles != (1, 1) {
             let (x_lines, y_lines) = self.get_grid_lines();
             let mut found = false;
@@ -913,7 +927,8 @@ impl DesktopWindowManager {
                     let ty = y_lines[iy];
                     let tw = x_lines[ix+1] - tx;
                     let th = y_lines[iy+1] - ty;
-                    
+                    if (tw.max(0) as u32) < min.0 || (th.max(0) as u32) < min.1 { continue; }
+
                     let mut occupied = false;
                     for win in &self.windows {
                         if win.state != WindowState::Minimized {
@@ -1593,6 +1608,8 @@ fn decode_wallpaper(path: &str, data: &[u8]) -> Option<Picture> {
 
 pub struct DesktopBackground {
     pub desktop_dir: Option<String>,
+    /// The signed-in user's own: shown unless a script set `desktop_dir`.
+    session_dir: Option<String>,
     pub entries: Vec<crate::userland::apps::FileEntry>,
     pub last_refresh: u64,
 
@@ -1634,6 +1651,7 @@ impl DesktopBackground {
     pub const fn new() -> Self {
         Self {
             desktop_dir: None,
+            session_dir: None,
             entries: Vec::new(),
             last_refresh: 0,
             wallpaper_path: None,
@@ -1663,7 +1681,20 @@ impl DesktopBackground {
     }
 
     pub fn get_desktop_dir(&self) -> String {
-        self.desktop_dir.clone().unwrap_or_else(|| String::from("/desktop"))
+        self.desktop_dir.as_ref().or(self.session_dir.as_ref()).cloned()
+            .unwrap_or_else(|| String::from(crate::userland::home_folders::SHARED_DESKTOP))
+    }
+
+    /// Someone signed in, whose desktop's folder this is (None: they signed
+    /// out). Nothing of the one before stays.
+    fn set_session_dir(&mut self, dir: Option<String>) {
+        self.session_dir = dir;
+        self.entries.clear();
+        (self.selected, self.rename, self.panel) = (None, None, None);
+        self.last_refresh = 0;
+        if self.session_dir.is_some() {
+            self.reload();
+        }
     }
 
     pub fn set_wallpaper(&mut self, path: &str) {
@@ -3101,6 +3132,9 @@ pub fn session_started(name: &str, how: &str) {
         let db = crate::security::users::USER_DB.lock();
         db.find(name).map_or((None, false), |u| (Some(u.home_dir.clone()), u.role == crate::security::users::UserRole::Guest))
     };
+    // Their folders, before anything reads what's in them.
+    let desktop = home.as_deref().map(crate::userland::home_folders::start_session);
+    DESKTOP_BG.lock().set_session_dir(desktop);
     crate::gui::window_places::start_session(home.clone());
     // Their keyboard layouts, the first in use.
     crate::sys::keyboard_layout::start_session(home.clone());
@@ -3198,6 +3232,7 @@ pub fn sign_out() {
     crate::sys::keyboard_layout::end_session();
     // The system's wallpaper again.
     crate::gui::personal::end_session();
+    DESKTOP_BG.lock().set_session_dir(None);
     crate::security::users::SESSION.lock().logout();
     crate::gui::login::enter_login();
     DESKTOP_PHASE.store(DesktopPhase::Login as u8, Ordering::Release);
@@ -4103,7 +4138,8 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
     }
 }
 
-/// Ctrl+Z, Y, F, H: the focused Text Editor's undo, redo, find, replace. In a
+/// Ctrl+Z, Y, F, H: the focused Text Editor's undo, redo, find, replace, and
+/// Ctrl+O its Open, or Music's. In a
 /// File Manager and on the desktop, Ctrl+Z puts back what was last moved,
 /// renamed or deleted (not while a name, a path or an answer is awaited).
 pub fn editor_ctrl(c: char) {
@@ -4127,6 +4163,8 @@ pub fn editor_ctrl(c: char) {
             crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().ctrl_key(c);
         } else if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
             crate::userland::pdf_viewer::PDF_POOL[idx].lock().ctrl_key(c);
+        } else if c == 'o' && crate::userland::music_player::owns(id) {
+            crate::userland::music_player::choose();
         }
     }
 }

@@ -393,9 +393,6 @@ fn paint_network(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette
                 lines.push((format!("DNS {}", dns.join(", ")), p.text_secondary));
             }
         }
-        for l in crate::net::network::nic_status() {
-            lines.push((String::from(l.trim()), p.text_secondary));
-        }
     } else {
         lines.push((String::from("Wired: not connected"), p.warning));
     }

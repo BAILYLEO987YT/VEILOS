@@ -476,45 +476,62 @@ pub fn open_in_mode(path: &str, mode: crate::security::policy::PolicyMode) {
     apps::run_program_in(path, "", name, Some(mode));
 }
 
-/// Open the file at `path` with `h`.
-pub fn open_as(path: &str, name: &str, h: &Handler) {
+/// A file was chosen with Open in Text Editor window `editor`: it opens there
+/// if nothing is in it, else in another.
+pub fn text_chosen(editor: u32, answer: crate::userland::file_picker::Answer) {
+    if let crate::userland::file_picker::Answer::File(path) = answer {
+        let blank = apps::text_editor_slot_for_window(editor).filter(|&i| apps::TEXT_EDITOR_POOL[i].lock().is_blank());
+        open_text(&path, blank);
+    }
+}
+
+/// Open `path` in the Text Editor: the one in slot `blank`, or a new one.
+fn open_text(path: &str, blank: Option<usize>) {
+    let name = path.rsplit('/').next().unwrap_or(path);
     let size = VFS.stat(path).map_or(0, |s| s.size);
-    let too_big = |app: &str, max: u64| {
+    if size > TEXT_MAX {
+        return too_big(name, "the Text Editor", size, TEXT_MAX);
+    }
+    let Ok(data) = VFS.read_file(path) else { return unreadable(name) };
+    // In its encoding, which saving keeps (text_encoding).
+    let Some((text, encoding)) = crate::userland::text_encoding::decode(&data) else {
         notify(
             NotifCategory::Warning,
             "Open",
-            &format!("{} is too large for {} ({}; it opens files up to {})", name, app, apps::human_size(size), apps::human_size(max)),
+            &format!("{} isn't text, so the Text Editor can't open it. Open with... can choose another program", name),
         );
+        return;
     };
-    let unreadable = || {
-        notify(NotifCategory::Warning, "Couldn't open", &format!("Cannot read: {}", name));
-    };
+    let Some(idx) = blank.or_else(|| apps::open_text_editor(100, 80, 560, 400, 0, path).map(|w| w.1)) else { return };
+    let mut editor = apps::TEXT_EDITOR_POOL[idx].lock();
+    // At the top, with the view.
+    editor.path = String::from(path);
+    editor.set_text(&text);
+    editor.encoding = encoding;
+}
+
+fn too_big(name: &str, app: &str, size: u64, max: u64) {
+    notify(
+        NotifCategory::Warning,
+        "Open",
+        &format!("{} is too large for {} ({}; it opens files up to {})", name, app, apps::human_size(size), apps::human_size(max)),
+    );
+}
+
+fn unreadable(name: &str) {
+    notify(NotifCategory::Warning, "Couldn't open", &format!("Cannot read: {}", name));
+}
+
+/// Open the file at `path` with `h`.
+pub fn open_as(path: &str, name: &str, h: &Handler) {
+    let size = VFS.stat(path).map_or(0, |s| s.size);
     match h {
-        Handler::Editor => {
-            if size > TEXT_MAX {
-                return too_big("the Text Editor", TEXT_MAX);
-            }
-            let Ok(data) = VFS.read_file(path) else { return unreadable() };
-            // In its encoding, which saving keeps (text_encoding).
-            let Some((text, encoding)) = crate::userland::text_encoding::decode(&data) else {
-                notify(
-                    NotifCategory::Warning,
-                    "Open",
-                    &format!("{} isn't text, so the Text Editor can't open it. Open with... can choose another program", name),
-                );
-                return;
-            };
-            let Some((_id, idx)) = apps::open_text_editor(100, 80, 560, 400, 0, path) else { return };
-            let mut editor = apps::TEXT_EDITOR_POOL[idx].lock();
-            // At the top, with the view.
-            editor.set_text(&text);
-            editor.encoding = encoding;
-        }
+        Handler::Editor => open_text(path, None),
         Handler::Viewer => {
             if size > VIEW_MAX {
-                return too_big("Pictures", VIEW_MAX);
+                return too_big(name, "Pictures", size, VIEW_MAX);
             }
-            let Ok(data) = VFS.read_file(path) else { return unreadable() };
+            let Ok(data) = VFS.read_file(path) else { return unreadable(name) };
             apps::open_media_viewer(path, data);
         }
         Handler::Music => crate::userland::music_player::open(Some(path)),
@@ -522,7 +539,7 @@ pub fn open_as(path: &str, name: &str, h: &Handler) {
         Handler::Zip => crate::userland::zip_viewer::open(path),
         Handler::Bytes => {
             if !show_bytes(path, size) {
-                return unreadable();
+                return unreadable(name);
             }
         }
         Handler::Program { exe, args } => {

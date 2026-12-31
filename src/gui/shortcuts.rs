@@ -377,6 +377,14 @@ pub fn make_in(paths: &[String], dir: &str) {
     }
 }
 
+/// A shortcut to folder `path` in `dir`, called `label`, unless there is one.
+/// False if it couldn't be made.
+pub fn to_folder(dir: &str, label: &str, path: &str) -> bool {
+    let link = Lnk { target: crate::userland::file_prefs::windows_path(path), show: 1, ..Lnk::default() };
+    let file = apps::join_in(dir, &format!("{}.lnk", label));
+    VFS.stat(&file).is_some() || VFS.write_file(&file, &link.to_bytes(true)).is_ok()
+}
+
 fn item(label: &str, action: ContextAction) -> ContextMenuItem {
     ContextMenuItem { label: String::from(label), action, enabled: true }
 }

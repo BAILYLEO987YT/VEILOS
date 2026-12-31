@@ -7,7 +7,7 @@
 //! next, the volume (this app's; the taskbar's is everything's), and the
 //! playlist: a double click or Enter plays one. Space plays and pauses, Left
 //! and Right go back and forward 5 seconds, N and P are next and previous,
-//! + and - the volume.
+//! + and - the volume, and Ctrl+O chooses a file.
 //!
 //! Two sides. The window (MUSIC_POOL) belongs to the GUI task. A thread of
 //! its own reads, decodes and feeds the mixer, on another CPU where there is
@@ -643,6 +643,31 @@ pub fn open(path: Option<&str>) {
     start_thread();
 }
 
+/// "Open...": a window to choose a file in, at the folder of the one playing
+/// or the user's Music. (No lock held.)
+pub fn choose() {
+    use crate::userland::file_picker::{ask, home_folder, Want};
+    let playing = {
+        let s = SHARED.lock();
+        s.current.and_then(|i| s.list.get(i)).map(|t| crate::userland::apps::parent_dir(&t.path))
+    };
+    let folder = playing.unwrap_or_else(|| home_folder("Music"));
+    if !ask(Want::PlayMusic, WINDOW.load(Ordering::Acquire), &folder, "") {
+        crate::userland::apps::open_folder(&folder);
+    }
+}
+
+/// What came of it.
+pub fn chosen(answer: crate::userland::file_picker::Answer) {
+    use crate::userland::file_picker::{home_folder, Answer};
+    match answer {
+        Answer::File(path) => open(Some(&path)),
+        Answer::Cancelled => {}
+        // A double click there plays one too.
+        Answer::NoWindow => crate::userland::apps::open_folder(&home_folder("Music")),
+    }
+}
+
 /// The files in `dir` it plays and the user may read, in order of name.
 fn playlist(dir: &str) -> Vec<Track> {
     use crate::security::access::{user_may_quiet, Op};
@@ -728,6 +753,8 @@ struct Layout {
     previous: Rect,
     play: Rect,
     next: Rect,
+    /// "Open...".
+    open: Rect,
 }
 
 /// The part of `track` before x, in `of` parts.
@@ -776,6 +803,7 @@ impl Music {
             previous: button(0, 34),
             play: button(40, 64),
             next: button(110, 34),
+            open: button(160, 74),
         }
     }
 
@@ -802,6 +830,9 @@ impl Music {
         let Some(win) = self.win_rect() else { return };
         let l = Self::layout(win);
         let a = self.area(win);
+        if l.open.contains(x, y) {
+            return choose();
+        }
         let mut s = SHARED.lock();
         if l.play.contains(x, y) {
             s.toggle();
@@ -933,6 +964,7 @@ impl Music {
             None => {
                 line("Nothing is playing", 0, p.text_primary);
                 line("Open a WAV, MP3, FLAC or Ogg file to play it.", 1, p.text_secondary);
+                line("Those in your Music folder are listed below.", 2, p.text_secondary);
             }
         }
 
@@ -960,8 +992,13 @@ impl Music {
         look::sign_button(l.next, NEXT, 20, look::Kind::Plain.when(can_next), &p);
         look::sign_button(l.play, if s.playing { PAUSE } else { PLAY }, 20, look::Kind::Main.when(any), &p);
 
+        look::button(l.open, "Open...", look::Kind::Plain, &p);
+
         let label = format!("Volume {}%", s.volume);
-        r.draw_text(&label, l.volume.x - 14 - r.text_width("Volume 100%"), l.volume.y - 2, p.text_secondary);
+        let at = l.volume.x - 14 - r.text_width("Volume 100%");
+        if at > l.open.x + l.open.w as i32 + 8 {
+            r.draw_text(&label, at, l.volume.y - 2, p.text_secondary);
+        }
         slider(l.volume, s.volume as u64, 100, true);
 
         // The playlist.

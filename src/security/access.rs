@@ -496,7 +496,11 @@ fn needed(at: &Place) -> bool {
         return true;
     }
     match at.path.strip_prefix("/home/") {
-        Some(name) => !name.contains('/') && users::USER_DB.lock().find(name).is_some(),
+        // (Their Desktop too: its files are the icons on it.)
+        Some(rest) => {
+            let name = rest.strip_suffix("/desktop").unwrap_or(rest);
+            !name.contains('/') && users::USER_DB.lock().find(name).is_some()
+        }
         None => false,
     }
 }

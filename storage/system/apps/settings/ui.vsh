@@ -26,8 +26,9 @@
 //  What it does when asked: emit(what, value), as the buttons below
 //  do with their `act` and `arg`.
 //
-//  Passwords are never typed here: the buttons that need one open
-//  the system's own prompt.
+//  Your own passwords are never typed here: the buttons that need one
+//  open the system's own prompt. A new account's first one is, in
+//  fields that are `secure`: nothing in this file can read them.
 // =============================================================
 
 var page:      string = "network";
@@ -157,6 +158,13 @@ var Chip: element.button = {
     background: if(chosen, THEME[accent], THEME[background]),
     color:      if(chosen, THEME[on_accent], THEME[foreground]),
 };
+var RoleChip: element.button = {
+    ...Btn,
+    background: if(now[new_admin] == admin, THEME[accent], THEME[background]),
+    color:      if(now[new_admin] == admin, THEME[on_accent], THEME[foreground]),
+};
+// Why something can't be done; nothing while it can.
+var Trouble: element.label = { ...Words, size: ("100%", "auto"), wrap: true, padding: (4, 2), color: THEME[danger], text: now[key], visible: now[key] != "" };
 var Row: element.row = {
     size: ("100%", "auto"),
     flow: { axis: "horizontal", justify: "start", align: "center", gap: 8 },
@@ -211,6 +219,7 @@ var Field: element.field = {
     padding:          (0, 10),
     max_length:       80,
 };
+var FieldSecret: element.field = { ...Field, secure: true };
 var FieldWide: element.field = { ...Field, size: ("100%", 30) };
 
 // How full a disk is.
@@ -766,7 +775,7 @@ function page_admin() {
             add element.button(BtnDanger, parent: p, label: if(u.deleting, "Sure?", "Delete"), act: "account_delete", arg: u.name);
         }
     }
-    var n = setting(c, "Someone else", "You type a name and password for them in a terminal");
+    var n = setting(c, "Someone else", "They get their own files, desktop and settings");
     button(n, "New account...", "account_new", "");
     var g = setting(c, "Guest account", "Anyone can sign in; what they do isn't kept");
     switch(g, "guest", "guest", "");
@@ -781,6 +790,27 @@ function page_admin() {
     policy(c, "Shortest password", "", "password_length", "PASSWORD_MIN_LENGTH", 1, 4);
     policy(c, "Wrong passwords before a wait", "", "tries", "LOGIN_BACKOFF_AFTER", 1, 1);
     policy(c, "Longest wait", "It starts short and grows", "wait", "LOGIN_BACKOFF_MAX", 30, 1);
+}
+
+// The form for a new account ("New account...").
+function page_new_account() {
+    var r: element_ref = add element.row(Row, parent: body);
+    add element.button(Btn, parent: r, label: "‹ Accounts", act: "page", arg: "admin");
+    confirm_first();
+    var c = card("");
+    var n = setting(c, "Name", "To sign in with: small letters, digits, and . _ -");
+    add element.field(Field, parent: n, id: "new_name", text: "anna", max_length: 32);
+    var p = setting(c, "Password", "They choose their own when they first sign in. Leave it empty for none");
+    add element.field(FieldSecret, parent: p, id: "new_password", text: "");
+    var g = setting(c, "The password again", "");
+    add element.field(FieldSecret, parent: g, id: "new_again", text: "");
+    var k = setting(c, "What they may do", "An administrator can change everything here, and other people's accounts");
+    add element.button(RoleChip, parent: k, label: "Standard", admin: false, act: "new_role", arg: "standard");
+    add element.button(RoleChip, parent: k, label: "Admin", admin: true, act: "new_role", arg: "admin");
+    add element.label(Trouble, parent: body, key: "new_error");
+    var b: element_ref = add element.row(Row, parent: body);
+    add element.button(BtnMain, parent: b, label: "Create account", act: "account_create", arg: "");
+    button(b, "Cancel", "page", "admin");
 }
 
 // What an unused PC does. `on`: "battery" or "mains", each with its own.
@@ -886,6 +916,7 @@ var titles = {
     network: "Network", bluetooth: "Bluetooth", display: "Display", sound: "Sound", mouse: "Mouse and touchpad", personalise: "Personalise",
     accessibility: "Accessibility", account: "My account", time: "Time and keyboard",
     apps: "Apps", storage: "Storage", admin: "Accounts", power: "Power", system: "System",
+    new_account: "New account",
 };
 
 // The page's content, in place of what's there.
@@ -908,6 +939,7 @@ function fill() {
     if (page == "apps")          { page_apps(); }
     if (page == "storage")       { page_storage(); }
     if (page == "admin")         { page_admin(); }
+    if (page == "new_account")   { page_new_account(); }
     if (page == "power")         { page_power(); }
     if (page == "system")        { page_system(); }
     if (page == "pick")          { page_pick(); }

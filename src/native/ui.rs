@@ -1789,7 +1789,8 @@ pub fn paste(window_id: u32, text: &str) -> bool {
 }
 
 /// The app process whose secure field has the keyboard in app window
-/// `window_id`, with sec.input in force (security/secure_input.rs). None
+/// `window_id`, with sec.input in force (security/secure_input.rs); DESKTOP
+/// for a built-in window's, which has no process. None
 /// for any other window. DESKTOP_WM must not be held (a window's lock
 /// comes first).
 pub fn secure_focus(window_id: u32) -> Option<u32> {
@@ -1797,7 +1798,8 @@ pub fn secure_focus(window_id: u32) -> Option<u32> {
     if !win.secure_input() {
         return None;
     }
-    win.ui.lock().shell.secure_has_keys().then_some(win.pid)
+    let owner = if win.builtin.is_some() { crate::security::secure_input::DESKTOP } else { win.pid };
+    win.ui.lock().shell.secure_has_keys().then_some(owner)
 }
 
 /// Where the app windows with sec.input in force have elements to leave out

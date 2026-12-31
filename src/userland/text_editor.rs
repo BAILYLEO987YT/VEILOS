@@ -661,7 +661,7 @@ impl TextEditorState {
         }
     }
 
-    /// Ctrl with a letter (main.rs passes on Z, Y, F and H): true if it's
+    /// Ctrl with a letter (main.rs passes on Z, Y, F, H and O): true if it's
     /// the editor's.
     pub fn ctrl_key(&mut self, c: char) -> bool {
         if self.ask_close || self.path_edit.is_some() {
@@ -674,6 +674,7 @@ impl TextEditorState {
             'y' => self.redo(),
             'f' => self.open_find(false),
             'h' => self.open_find(true),
+            'o' => self.choose_open(),
             _ => return false,
         }
         true
@@ -897,10 +898,19 @@ impl TextEditorState {
         Rect::new(win.x + 1 + win.w.saturating_sub(2) as i32 - 70, win.y + 36 + 4, 60, 20)
     }
 
+    /// The header's other buttons, Open and Save as: left of Save, if the
+    /// path keeps some room.
+    fn file_buttons(win: Rect) -> Option<[Rect; 2]> {
+        let s = Self::save_rect(win);
+        let save_as = Rect::new(s.x - 6 - 72, s.y, 72, s.h);
+        let open = Rect::new(save_as.x - 6 - 60, s.y, 60, s.h);
+        (open.x >= win.x + 160).then_some([open, save_as])
+    }
+
     /// The header's path (a click starts Save as).
     pub(crate) fn header_path_rect(win: Rect) -> Rect {
-        let s = Self::save_rect(win);
-        Rect::new(win.x + 1, win.y + 36, (s.x - 8 - win.x - 1).max(0) as u32, HEADER_H as u32)
+        let end = Self::file_buttons(win).map_or(Self::save_rect(win).x, |b| b[0].x);
+        Rect::new(win.x + 1, win.y + 36, (end - 8 - win.x - 1).max(0) as u32, HEADER_H as u32)
     }
 
     /// The status bar's buttons, from the right: encoding, line ends, word
@@ -1198,14 +1208,18 @@ impl TextEditorState {
         let save = Self::save_rect(rect);
         // draw_text centres capitals 4 below its y.
         let text_y = save.y + save.h as i32 / 2 - 4;
-        let room = save.x - 8 - (cx + 4);
+        let room = Self::header_path_rect(rect).w as i32 - 4;
         match &self.path_edit {
             // Typing a path: Enter saves there, Esc cancels.
             Some(edit) => r.draw_text(&r.fit_text(&alloc::format!("  Save as: {}_", edit), room), cx + 4, text_y, p.text_primary),
-            None if self.path.is_empty() => r.draw_text(&r.fit_text("  Path: (not saved yet: click here or Save)", room), cx + 4, text_y, p.text_secondary),
+            None if self.path.is_empty() => r.draw_text(&r.fit_text("  Not saved yet", room), cx + 4, text_y, p.text_secondary),
             None => r.draw_text(&r.fit_text(&alloc::format!("  Path: {}", self.path), room), cx + 4, text_y, p.text_secondary),
         }
         look::button(save, "Save", Button::Main, &p);
+        if let Some([open, save_as]) = Self::file_buttons(rect) {
+            look::button(open, "Open", Button::Plain, &p);
+            look::button(save_as, "Save as", Button::Plain, &p);
+        }
 
         // The find bar.
         let count = if self.find.is_some() { self.find_count() } else { None };
@@ -1597,8 +1611,11 @@ impl TextEditorState {
             self.new_step = true;
         } else if save_rect.contains(x, y) {
             if self.path_edit.is_some() { self.finish_save_as(); } else { self.save(); }
+        } else if let Some(i) = Self::file_buttons(rect).and_then(|b| b.iter().position(|b| b.contains(x, y))) {
+            self.path_edit = None;
+            if i == 0 { self.choose_open() } else { self.begin_save_as() }
         } else if Self::header_path_rect(rect).contains(x, y) && self.path_edit.is_none() {
-            self.begin_save_as();
+            self.type_path();
         }
     }
 
@@ -1650,9 +1667,57 @@ impl TextEditorState {
         }
     }
 
+    /// Open: a window to choose a file in (gui::open_with::text_chosen has
+    /// what comes of it).
+    fn choose_open(&mut self) {
+        use crate::userland::file_picker::{ask, Want};
+        let folder = self.its_folder();
+        if !ask(Want::OpenText, self.window_id, &folder, "") {
+            notify(NotifCategory::Info, "Open", "Open the file from the File Manager: a double click, or Open with there");
+        }
+    }
+
+    /// Where its file is, or a new one would go.
+    fn its_folder(&self) -> String {
+        if self.path.is_empty() { crate::userland::file_picker::home_folder("Documents") } else { crate::userland::apps::parent_dir(&self.path) }
+    }
+
+    /// Nothing in it that isn't saved, and no file: another can take its
+    /// place.
+    pub(crate) fn is_blank(&self) -> bool {
+        self.path.is_empty() && !self.modified && self.text.len() == 0 && !self.ask_close && self.path_edit.is_none()
+    }
+
+    /// Save as: a window to choose the folder and the name in, or without
+    /// one, the path typed into the header.
+    fn begin_save_as(&mut self) {
+        use crate::userland::file_picker::{ask, Want};
+        let name = self.path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("Untitled.txt");
+        if !ask(Want::SaveText, self.window_id, &self.its_folder(), name) { self.type_path(); }
+    }
+
+    /// What came of it.
+    pub(crate) fn save_chosen(&mut self, answer: crate::userland::file_picker::Answer) {
+        use crate::userland::file_picker::Answer;
+        match answer {
+            Answer::File(path) => {
+                // (Asked again meanwhile whether to save: this is the answer.)
+                self.close_after_save |= core::mem::take(&mut self.ask_close);
+                self.path_edit = None;
+                self.path = path;
+                self.save();
+            }
+            // Not closing after all.
+            Answer::Cancelled => if core::mem::take(&mut self.close_after_save) {
+                crate::gui::session_end::declined(self.window_id);
+            },
+            Answer::NoWindow => self.type_path(),
+        }
+    }
+
     /// Start typing a path into the header, from the current one (or a new
     /// file's name on the desktop).
-    fn begin_save_as(&mut self) {
+    fn type_path(&mut self) {
         let start = if self.path.is_empty() {
             let dir = crate::gui::desktop::DESKTOP_BG.try_lock()
                 .map(|bg| bg.get_desktop_dir())
@@ -1669,7 +1734,7 @@ impl TextEditorState {
         let Some(edit) = self.path_edit.as_ref() else { return };
         let typed = String::from(edit.trim());
         if !typed.starts_with('/') || typed.ends_with('/') {
-            notify(NotifCategory::Warning, "Save as", "Type a full file path, like /desktop/NOTES.TXT");
+            notify(NotifCategory::Warning, "Save as", "Type a full file path, like /home/me/Documents/notes.txt");
             return;
         }
         self.path_edit = None;

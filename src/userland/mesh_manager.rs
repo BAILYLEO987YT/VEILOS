@@ -50,6 +50,7 @@ static DEF: Def = Def {
     place: "mesh",
     at: (150, 80),
     size: (960, 620),
+    min: (0, 0),
     takes_tab: false,
 };
 

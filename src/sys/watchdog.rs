@@ -90,6 +90,15 @@ pub static TEST_AS_DRIVER: AtomicBool = AtomicBool::new(false);
 /// device access can't take them, to test CPU 1 stopping the system.
 pub static TEST_DEAF: AtomicBool = AtomicBool::new(false);
 
+/// CPU 0 waits for a key with interrupts off, on purpose (power.rs): the
+/// message it shows isn't to become a crash after `HANG_MS`.
+static WAITING: AtomicBool = AtomicBool::new(false);
+
+/// CPU 0, about to wait for a key and then restart.
+pub fn waiting_for_key() {
+    WAITING.store(true, Ordering::Relaxed);
+}
+
 /// From each pass of the executor's loop (the BSP).
 pub fn executor_beat() {
     BEATS.fetch_add(1, Ordering::Relaxed);
@@ -127,8 +136,8 @@ pub fn ap_tick() {
     let ticks = crate::arch::interrupts::bsp_timer_irqs();
     let now = crate::arch::time::now_ms();
     crate::sys::update::watch(now);
-    if ticks == 0 {
-        return; // the BSP's timer hasn't started
+    if ticks == 0 || WAITING.load(Ordering::Relaxed) {
+        return; // the BSP's timer hasn't started, or it stopped on purpose
     }
     // Told to stop and hasn't: CPU 0 can't take the NMI. Stop from here.
     if HUNG.load(Ordering::Relaxed) {

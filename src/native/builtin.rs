@@ -53,6 +53,9 @@ pub struct Def {
     pub place: &'static str,
     pub at: (i32, i32),
     pub size: (u32, u32),
+    /// With less than this much content it can't show what it's for: it isn't
+    /// opened in a tile smaller than that. (0, 0): it can be any size.
+    pub min: (u32, u32),
     /// Tab, the arrows, Enter and Space are always the program's (a
     /// terminal's); otherwise they move between the window's elements while
     /// one has the keyboard, and Tab starts that.
@@ -308,7 +311,7 @@ fn rect_of(r: crate::gfx::render2d::IRect) -> Rect {
 /// GLOBAL_ENGINE must not be held.
 pub fn open(def: &'static Def, mut program: Box<dyn Program>) -> Result<u32, String> {
     crate::gfx::render2d_kernel::ensure_fonts();
-    let abilities = ability::UI_SCRIPT | ability::UI_USER_SCRIPT | ability::UI_NOTIFY;
+    let abilities = ability::UI_SCRIPT | ability::UI_USER_SCRIPT | ability::UI_NOTIFY | ability::SEC_INPUT;
     let app = App {
         id: String::from(def.id),
         name: String::from(def.name),
@@ -353,9 +356,10 @@ pub fn open(def: &'static Def, mut program: Box<dyn Program>) -> Result<u32, Str
         (ui.palette, ui.look.clone())
     };
     let (w, h) = look.window_size(def.size.0, def.size.1);
+    let min = if def.min == (0, 0) { def.min } else { look.window_size(def.min.0, def.min.1) };
     let id = {
         let mut wm = crate::gui::desktop::DESKTOP_WM.lock();
-        let id = wm.open_cascaded(def.place, def.name, def.at.0, def.at.1, w, h, 0);
+        let id = wm.open_cascaded_least(def.place, def.name, (def.at.0, def.at.1, w, h), min, 0);
         if let Some(dw) = wm.window_mut(id) {
             dw.palette = palette;
             look.apply(dw);

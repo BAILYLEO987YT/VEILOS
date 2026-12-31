@@ -1114,10 +1114,59 @@ fn update_slot_running(fs: &dyn crate::fs::vfs::FileSystem, device: &Partition) 
     })
 }
 
+/// What people are shown of a mount other than `/`.
+struct Shown {
+    path: String,
+    disk: String,
+    /// An EFI System Partition, by its type.
+    esp: bool,
+    /// VEILOS's kernel is at its root: what a PC starts VEILOS from.
+    kernel: bool,
+    name: String,
+}
+
+static SHOWN: Mutex<Vec<Shown>> = Mutex::new(Vec::new());
+
+/// Is the volume mounted at `path` what this PC starts VEILOS from? The
+/// partition with a VEILOS kernel in it, or the EFI System Partition of the
+/// disk `/` is on: nothing there is the user's.
+pub fn is_startup_volume(path: &str) -> bool {
+    let root = ROOT_AT.lock().as_ref().map(|(d, _, _)| d.name.clone());
+    SHOWN.lock().iter().find(|s| s.path == path).is_some_and(|s| s.kernel || s.esp && root.as_ref() == Some(&s.disk))
+}
+
+/// What to call the volume mounted at `path`: "USB drive (32 GB)".
+pub fn volume_name(path: &str) -> String {
+    if path == "/" {
+        return String::from("System disk");
+    }
+    SHOWN.lock().iter().find(|s| s.path == path).map(|s| s.name.clone())
+        .unwrap_or_else(|| format!("Disk {}", path.rsplit('/').next().unwrap_or("")))
+}
+
+fn note_shown(disk: &Disk, p: &PartitionInfo, fs: &dyn crate::fs::vfs::FileSystem, device: &Partition, path: &str, veilos: bool) {
+    let size = crate::vsh::system_api::size_text(p.sectors * SECTOR as u64);
+    let kernel = !veilos && fs.stat(device, KERNEL_FILE).is_some_and(|s| !s.is_dir);
+    let what = if kernel {
+        "VEILOS start-up"
+    } else if veilos {
+        "Another VEILOS"
+    } else if disk.name.starts_with("usb") {
+        "USB drive"
+    } else {
+        "Disk"
+    };
+    let mut shown = SHOWN.lock();
+    // (A drive unplugged and another plugged in can have the same path.)
+    shown.retain(|s| s.path != path);
+    shown.push(Shown { path: String::from(path), disk: disk.name.clone(), esp: p.esp, kernel, name: format!("{} ({})", what, size) });
+}
+
 /// Mount one filesystem (not `/`) read-only and note it.
 fn mount_other(disk: &Arc<Disk>, n: usize, p: &PartitionInfo, fs: Box<dyn crate::fs::vfs::FileSystem>, fs_name: &str, how: &str) {
     let device = Partition { disk: disk.clone(), start: p.start, sectors: p.sectors };
     let path = format!("/mnt/{}p{}", disk.name, n);
+    note_shown(disk, p, &*fs, &device, &path, is_veilos_volume(&*fs, &device));
     let line = format!("{} on disk {} partition {} ({} MiB) at {}, {}", fs_name, disk.name, n, p.sectors / 2048, path, how);
     crate::println!("  -> Mounted {}", line);
     crate::serial_println!("[BLOCK]   mounted {}", line);

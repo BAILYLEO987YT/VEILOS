@@ -24,16 +24,21 @@ fn common(within: &[&str]) -> String {
     path
 }
 
-/// Programs' own data (and what they download) has its folders in the home
-/// folder; every other user folder is the home folder itself. The desktop is
-/// everybody's.
+/// The user's folders are in their home folder, as VEILOS makes them
+/// (userland/home_folders.rs), and so is programs' own data. Everybody's
+/// desktop is the user's too: the desktop shows one folder, and what an
+/// installer puts there is to be seen.
 pub fn folder(csidl: u32) -> String {
     let system = || String::from("C:\\system");
     match csidl & 0xFF {
         0x02 => home(&[&MENU[..], &["Programs"]].concat()),
         0x07 => home(&[&MENU[..], &["Programs", "Startup"]].concat()),
         0x0B => home(&MENU),
-        0x00 | 0x10 | 0x19 => String::from("C:\\desktop"),
+        0x00 | 0x10 | 0x19 => home(&["Desktop"]),
+        0x05 | 0x0C => home(&["Documents"]),
+        0x0D => home(&["Music"]),
+        0x0E => home(&["Videos"]),
+        0x27 => home(&["Pictures"]),
         0x15 => home(&["AppData", "Roaming", "Microsoft", "Windows", "Templates"]),
         0x16 => common(&["ProgramData", "Microsoft", "Windows", "Start Menu"]),
         0x17 => common(&["ProgramData", "Microsoft", "Windows", "Start Menu", "Programs"]),
@@ -64,6 +69,10 @@ pub fn known(first: u32) -> String {
         0xBCBD3057 => return home(&["AppData", "Local", "Programs", "Common"]), // UserProgramFilesCommon
         0x62AB5D82 => 0x23,                                                 // ProgramData
         0xB4BFCC3A | 0xC4AA340D => 0x10,                                    // Desktop, PublicDesktop
+        0xFDD39AD0 => 0x05,                                                 // Documents
+        0x4BD8D571 => 0x0D,                                                 // Music
+        0x18989B1D => 0x0E,                                                 // Videos
+        0x33E28130 => 0x27,                                                 // Pictures
         0x3EB685DB => 0x1A,                                                 // RoamingAppData
         0xF1B32785 => 0x1C,                                                 // LocalAppData
         0xA520A1A4 => return home(&["AppData", "LocalLow"]),                // LocalAppDataLow

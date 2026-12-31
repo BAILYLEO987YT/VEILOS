@@ -156,8 +156,10 @@ pub fn places(desktop: &str) -> Vec<Place> {
     // The system disk first, then the others as they were mounted.
     let mut mounts = VFS.mount_points();
     mounts.sort_by_key(|m| m != "/");
-    for m in mounts {
-        let label = if m == "/" { String::from(if crate::userland::file_prefs::get().windows { "Local Disk (C:)" } else { "System disk" }) } else { alloc::format!("Disk {}", name_of(&m)) };
+    // (Not what the PC starts from: nothing there is the user's.)
+    for m in mounts.into_iter().filter(|m| !crate::fs::block::is_startup_volume(m)) {
+        let windows = m == "/" && crate::userland::file_prefs::get().windows;
+        let label = if windows { String::from("Local Disk (C:)") } else { crate::fs::block::volume_name(&m) };
         out.push(place(label, m, Kind::Disk));
     }
     out

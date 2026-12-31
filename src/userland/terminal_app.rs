@@ -39,6 +39,7 @@ pub static DEF: Def = Def {
     place: "terminal",
     at: (80, 80),
     size: (720, 440),
+    min: (0, 0),
     takes_tab: true,
 };
 
