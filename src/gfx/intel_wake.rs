@@ -219,6 +219,17 @@ pub fn supported() -> Result<(), String> {
     on_panel(card()?)
 }
 
+/// For CPU WHY: how long the panel's picture may do without memory, which is
+/// off in the processor's deeper sleeps. Each "watermark" level is a longer
+/// wait, and level 0 only the shortest. Reads only.
+pub fn memory_waits() -> Option<String> {
+    const PLANE_WM: u32 = 0x70240;
+    let g = card().ok()?;
+    on_panel(g).ok()?;
+    let on: Vec<String> = (0..8).filter(|&l| g.r(PLANE_WM + 4 * l) & ON != 0).map(|l| format!("{}", l)).collect();
+    Some(format!("Screen: it may wait for memory at levels {} of 0 to 7", if on.is_empty() { String::from("none") } else { on.join(", ") }))
+}
+
 /// Before S3, with the picture on: note how it is set up. If the screen is
 /// already dark (a wake that failed), what was noted before is kept.
 pub fn save() -> Result<String, String> {

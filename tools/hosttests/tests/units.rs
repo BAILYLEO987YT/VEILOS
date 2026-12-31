@@ -114,6 +114,39 @@ fn wifi_signal() {
     assert!((-80..=-79).contains(&l.dbm()), "{l:?}");
 }
 
+/// A cable network card with no cable in: off after 10 s, on for a cable.
+#[test]
+fn unused_network_card() {
+    use hosttests::drivers::net::unused::{Do::{self, *}, Phase, Watch};
+    // Every second (or 100 ms while it looks): what it's told to do, and when.
+    let run = |w: &mut Watch, from: u64, to: u64, sign: &dyn Fn(Phase, u64) -> bool| -> Vec<(u64, Do)> {
+        let (mut t, mut out) = (from, Vec::new());
+        while t <= to {
+            let d = w.step(t, sign(w.phase(), t));
+            if d != Nothing { out.push((t, d)); }
+            t += if w.phase() == Phase::Looking { 100 } else { 1_000 };
+        }
+        out
+    };
+    // In use, then the cable comes out at 60 s.
+    let mut w = Watch::new(0);
+    assert_eq!(run(&mut w, 0, 80_000, &|p, t| p == Phase::On && t < 60_000), [(69_000, TurnOff)]);
+    // Never a cable: it looks each minute, for 4 s.
+    let mut w = Watch::new(0);
+    assert_eq!(run(&mut w, 0, 80_000, &|_, _| false), [(10_000, TurnOff), (70_000, Look), (74_000, TurnOff)]);
+    // The card says there's a cable at 30 s: seen at once, the link 2 s later.
+    let mut w = Watch::new(0);
+    assert_eq!(run(&mut w, 0, 60_000, &|p, t| t >= if p == Phase::Off { 30_000 } else { 32_000 }), [(10_000, TurnOff), (30_000, Look), (32_000, Use)]);
+    assert!(w.said() && w.phase() == Phase::On);
+    // A card that doesn't say: found when it looks.
+    let mut w = Watch::new(0);
+    assert_eq!(run(&mut w, 0, 71_000, &|p, t| p != Phase::Off && t >= 30_000), [(10_000, TurnOff), (70_000, Look), (70_100, Use)]);
+    assert!(!w.said());
+    // One that always says so, with no cable: believed once, not each second.
+    let mut w = Watch::new(0);
+    assert_eq!(run(&mut w, 0, 80_000, &|p, _| p == Phase::Off), [(10_000, TurnOff), (11_000, Look), (15_000, TurnOff), (75_000, Look), (79_000, TurnOff)]);
+}
+
 #[test]
 fn wifi_networks_kept() {
     use hosttests::drivers::net::wifi_saved::*;

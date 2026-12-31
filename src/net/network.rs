@@ -249,6 +249,11 @@ pub trait Nic: Send {
     fn suspend(&mut self, _wake: bool) -> bool {
         false
     }
+    /// With no cable in: stop, but listen for one, to be turned off (D3hot).
+    /// `resume` starts it again. False: it can't.
+    fn rest(&mut self) -> bool {
+        false
+    }
     /// After S3 took its power: set it up again, without waiting for a link.
     fn resume(&mut self) -> Result<(), alloc::string::String> {
         Err(alloc::string::String::from("can't be woken yet; unusable until restart"))
@@ -326,6 +331,8 @@ struct Member {
     up: bool,
     /// Between `suspend_nic` and `resume_nic`: its registers aren't touched.
     asleep: bool,
+    /// It is so for having no cable (`rest_nic`).
+    unused: bool,
     /// The address it made up (link-local) before sleeping or losing its
     /// link: used again as soon as the link is back, while DHCP is asked.
     before: Option<Net>,
@@ -439,7 +446,7 @@ impl LogicalNic {
 
     fn push(&mut self, nic: alloc::boxed::Box<dyn Nic>) {
         let mac = nic.mac();
-        self.members.push(Member { nic, mac, lease: None, net: None, in_use: false, up: false, asleep: false, before: None, waiting: SendQueue::new() });
+        self.members.push(Member { nic, mac, lease: None, net: None, in_use: false, up: false, asleep: false, unused: false, before: None, waiting: SendQueue::new() });
     }
 
     /// Add another NIC, with a network of its own.
@@ -499,6 +506,7 @@ impl LogicalNic {
         if let Some(n) = was.filter(|n| n.source == AddrSource::Fallback) {
             m.before = Some(n);
         }
+        m.unused = false;
         m.nic.resume()?;
         m.asleep = false;
         Ok(())
@@ -682,7 +690,9 @@ impl LogicalNic {
             if m.waiting.len > 0 || m.waiting.dropped > 0 {
                 out.push(alloc::format!("         {} frame(s) waiting to be sent, {} dropped", m.waiting.len, m.waiting.dropped));
             }
-            let detail = if m.asleep { alloc::string::String::from("didn't come back from sleep") } else { m.nic.detail() };
+            let detail = if m.unused {
+                alloc::string::String::from("off to save power, until a cable is plugged in")
+            } else if m.asleep { alloc::string::String::from("didn't come back from sleep") } else { m.nic.detail() };
             if !detail.is_empty() {
                 out.push(alloc::format!("         {}", detail));
             }
@@ -1747,14 +1757,20 @@ pub fn suspend_nic(key: u64) -> bool {
     NETWORK.lock().as_mut().is_some_and(|s| s.device.suspend_member(key))
 }
 
-/// Stop the card whose BAR0 is `key`, if nothing is at the other end of its
-/// cable. `resume_nic` starts it again.
-pub fn suspend_unused_nic(key: u64) -> bool {
+/// Has the card whose BAR0 is `key` no cable, or nothing at its other end?
+pub fn nic_unused(key: u64) -> bool {
+    NETWORK.lock().as_ref().is_some_and(|s| s.device.members.iter().any(|m| m.nic.key() == key && !m.asleep && !m.up && !m.nic.link_up()))
+}
+
+/// Stop such a card so that it can be turned off (`Nic::rest`); `resume_nic`
+/// starts it again. False: it can't rest.
+pub fn rest_nic(key: u64) -> bool {
     NETWORK.lock().as_mut().is_some_and(|s| {
-        if !s.device.members.iter().any(|m| m.nic.key() == key && !m.asleep && !m.up && !m.nic.link_up()) {
+        let Some(m) = s.device.members.iter_mut().find(|m| m.nic.key() == key) else { return false };
+        if !m.nic.rest() {
             return false;
         }
-        s.device.suspend_member(key);
+        (m.asleep, m.unused) = (true, true);
         true
     })
 }
@@ -1803,7 +1819,7 @@ pub fn adapter() -> nt_abi::net::Adapter {
         // The one whose address NETWORK_CONFIG has.
         let Some(main) = nic.members.get(nic.main) else { return a };
         a.present = 1;
-        a.up = main.nic.link_up() as u8;
+        a.up = (!main.asleep && main.nic.link_up()) as u8;
         a.wifi = main.nic.wireless() as u8;
         a.mac.copy_from_slice(main.mac.as_bytes());
     }
