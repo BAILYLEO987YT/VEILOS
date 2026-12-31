@@ -958,7 +958,7 @@ impl Program for TerminalApp {
     fn event(&mut self, win: &Win, ev: Event) {
         let view = win.view_rect(VIEW).unwrap_or(Rect::new(0, 0, 0, 0));
         match ev {
-            Event::Emit(name, value) => {
+            Event::Emit(name, value, _) => {
                 self.command(win, &name, &value);
                 // The button that was clicked doesn't keep the keyboard.
                 win.focus("");
