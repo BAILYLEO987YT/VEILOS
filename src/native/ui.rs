@@ -78,7 +78,8 @@ const SCRIPT_MAX: usize = 1024 * 1024;
 
 /// An event waiting for the app (veil_abi::UiEvent once read).
 enum Ev {
-    Emit(String, VValue),
+    /// And whether what a click runs emitted it.
+    Emit(String, VValue, bool),
     Close,
     Canvas(String, i32, i32),
     /// A character, or a key without one by name.
@@ -343,6 +344,8 @@ struct AppHost<'a> {
     options: &'a mut BTreeMap<String, VValue>,
     actions: &'a mut Vec<Action>,
     now: DateTime,
+    /// It runs what a click on an element does.
+    clicked: bool,
 }
 
 fn now() -> DateTime {
@@ -522,7 +525,7 @@ impl Host for AppHost<'_> {
                     return Err(format!("emit's name must be 1 to {} bytes", limits::NAME_MAX));
                 }
                 let value = args.get(1).map_or(VValue::None, |a| a.value.clone());
-                self.win.push(Ev::Emit(ev, value));
+                self.win.push(Ev::Emit(ev, value, self.clicked));
                 Ok(VValue::None)
             })(),
             // The window's own buttons, for a frame its script draws
@@ -730,6 +733,7 @@ fn load_scripts(win: &AppWindow, scripts: Vec<(String, Result<String, String>)>)
             options: &mut ui.options,
             actions: &mut ui.actions,
             now,
+            clicked: false,
         };
         for (path, text) in &scripts {
             match text {
@@ -753,6 +757,7 @@ fn load_scripts(win: &AppWindow, scripts: Vec<(String, Result<String, String>)>)
             options: &mut ui.options,
             actions: &mut ui.actions,
             now,
+            clicked: false,
         };
         errs.extend(ui.interp.trigger("start", None, &BTreeMap::new(), &mut host));
         if ui.theme_dirty {
@@ -1045,7 +1050,7 @@ fn to_abi(ev: Ev, lost: bool) -> UiEvent {
         c
     };
     match ev {
-        Ev::Emit(n, v) => {
+        Ev::Emit(n, v, _) => {
             e.kind = event_kind::EMIT;
             cut |= name(&mut e, &n);
             match v {
@@ -1386,7 +1391,7 @@ pub fn pump(ms: u64) {
             if handlers.len() > HANDLERS_PER_FRAME {
                 errs.push(format!("{} clicks at once: only the first {} ran", handlers.len(), HANDLERS_PER_FRAME));
             }
-            for (hd, me) in handlers.into_iter().take(HANDLERS_PER_FRAME) {
+            for (hd, me, clicked) in handlers.into_iter().take(HANDLERS_PER_FRAME) {
                 let mut host = AppHost {
                     win,
                     shell: &mut ui.shell,
@@ -1396,6 +1401,7 @@ pub fn pump(ms: u64) {
                     options: &mut ui.options,
                     actions: &mut ui.actions,
                     now,
+                    clicked,
                 };
                 if let Err(e) = ui.interp.run_handler(&hd, alloc::vec![me], &mut host) {
                     errs.push(format!("handler: {}", e));

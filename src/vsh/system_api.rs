@@ -33,7 +33,8 @@
 //!                              "pairing", "connecting" or ""; on_event bluetooth_changed
 //!                              when any of it does
 //!   bluetooth_do(what, address) "search", "pair", "connect", "disconnect", "forget"; "yes" or
-//!                              "no" to a pairing code (those three need no address: "")
+//!                              "no" to a pairing code (those three need no address: "").
+//!                              "yes" only from a click
 //!   display_mode(n, delta)     display n's (1 the left) next or previous mode
 //!   display_main(n)            display n becomes the main one
 //!   display_move(n, delta)     display n moves left (-1) or right (1)
@@ -218,6 +219,15 @@ fn warn(title: &str, e: &str) -> VValue {
     VValue::Boolean(false)
 }
 
+/// What a Bluetooth button does (bt::act); why it can't is a notification.
+pub fn bluetooth_act(what: &str, address: &str) -> bool {
+    let done = crate::drivers::usb::bt::act(what, address);
+    if let Err(e) = &done {
+        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Bluetooth", e);
+    }
+    done.is_ok()
+}
+
 pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>> {
     let one_str = |what: &str| -> Result<String, String> {
         match args {
@@ -347,6 +357,11 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
         "online_answer" | "online_set" | "online_ask" if !crate::vsh::shell::user_clicked() => {
             Err(format!("{}(): only from what a click runs", name))
         }
+        "bluetooth_do" if matches!(args.first(), Some(CallArg { value: VValue::String(what), .. }) if what == "yes")
+            && !crate::vsh::shell::user_clicked() =>
+        {
+            Err(String::from("bluetooth_do(\"yes\"): only from what a click runs"))
+        }
         "online_answer" => match args {
             [CallArg { value: VValue::Integer(id), .. }, CallArg { value: VValue::Boolean(allow), .. }] => {
                 crate::net::online::answer(*id as u32, *allow);
@@ -372,11 +387,7 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
         "bluetooth" => Ok(VValue::Object(bluetooth())),
         "bluetooth_do" => match args {
             [CallArg { value: VValue::String(what), .. }, CallArg { value: VValue::String(address), .. }] => {
-                let done = crate::drivers::usb::bt::act(what, address);
-                if let Err(e) = &done {
-                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Bluetooth", e);
-                }
-                Ok(VValue::Boolean(done.is_ok()))
+                Ok(VValue::Boolean(bluetooth_act(what, address)))
             }
             _ => Err(String::from("bluetooth_do(what, address): expected two strings")),
         },
