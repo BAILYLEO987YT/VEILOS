@@ -744,3 +744,71 @@ fn a_free_page() {
     // A smaller BAR has its page to itself.
     assert_eq!(free_page(&[(0xC150_0000, 0xC150_0100), (0xC150_1000, 0xC150_2000)]), Some(0xC150_2000));
 }
+
+#[test]
+fn as_the_user_has_it() {
+    use hosttests::task::pointer::{self, Choices};
+    // The same movement at each speed: more each time, and as far as it
+    // says; slow ones lose nothing of it.
+    let far = |speed: u8| {
+        pointer::apply(&Choices { pad_speed: speed, ..Choices::default() });
+        let mut h = Hand::new();
+        h.g.settings = pointer::touchpad();
+        for n in 0..=200 {
+            h.at(&[(300 + 2 * n, 500 - n)], false);
+        }
+        assert!((h.moved.0 + 2 * h.moved.1).abs() <= 2, "{:?}", h.moved);
+        h.moved.0
+    };
+    let all: Vec<i32> = (1..=pointer::FASTEST).map(far).collect();
+    let usual = all[pointer::USUAL as usize - 1];
+    assert!(all.windows(2).all(|w| w[0] < w[1]), "{all:?}");
+    assert!((all[0] * 4 - usual).abs() <= 4 && (all[9] * 2 - usual * 7).abs() <= 7, "{all:?}");
+
+    // The other way round, the same amount.
+    let scroll = |page_follows: bool| {
+        let mut h = Hand::new();
+        h.g.settings.page_follows = page_follows;
+        for n in 0..=50 {
+            h.at(&[(300, 500 - 5 * n), (500, 510 - 5 * n)], false);
+        }
+        h.scroll
+    };
+    assert!(scroll(true) > 0 && scroll(true) == -scroll(false));
+
+    // Without tapping, only the pad's button clicks; it still drags.
+    let mut h = Hand::new();
+    h.g.settings.tap = false;
+    h.tap(&[(500, 300)]);
+    h.at(&[(500, 300)], false);
+    h.at(&[(600, 300)], false);
+    h.at(&[], false);
+    h.tap(&[(400, 300), (600, 300)]);
+    h.wait(400);
+    assert_eq!(h.clicks, "");
+    h.at(&[(500, 300)], true);
+    h.at(&[(600, 300)], true);
+    h.at(&[(600, 300)], false);
+    assert_eq!(h.clicks, "Ll");
+}
+
+#[test]
+fn choices_kept() {
+    use hosttests::task::pointer::Choices;
+    let read = |text: &str| {
+        let mut c = Choices::default();
+        for l in text.lines() {
+            let (k, v) = l.split_once('=').unwrap();
+            c.read(k, v);
+        }
+        c
+    };
+    // Nothing is written for what's as it comes.
+    assert_eq!(Choices::default().lines(), "");
+    let mine = Choices { mouse_speed: 1, wheel_reversed: true, pad_speed: 10, pad_page_follows: false, pad_tap: false };
+    assert_eq!(read(&mine.lines()), mine);
+    let one = Choices { pad_tap: false, ..Choices::default() };
+    assert_eq!((one.lines().as_str(), read(&one.lines())), ("touchpad_tap=no\n", one));
+    // What can't be is left out.
+    assert_eq!(read("mouse_speed=0\nmouse_speed=11\ntouchpad_speed=-1\ntouchpad_speed=fast\ntouchpad_tap=\nwheel_reversed=1\ntheme=yes"), Choices::default());
+}

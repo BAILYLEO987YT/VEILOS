@@ -111,6 +111,7 @@ const SETTINGS: &[(Setting, &str, &str, &str)] = &[
     (Setting::Panel("bluetooth"), "Bluetooth", "Pair and connect headphones and speakers", "bluetooth wireless headphones earbuds headset speaker pair pairing connect device"),
     (Setting::Panel("display"), "Display", "Resolution, scale, several displays", "display screen monitor resolution scale size dpi main"),
     (Setting::Panel("sound"), "Sound settings", "Volume, what it plays on", "sound settings audio output speakers headphones hdmi"),
+    (Setting::Panel("mouse"), "Mouse and touchpad", "Pointer speed, scrolling, tap to click", "mouse touchpad trackpad pointer cursor speed sensitivity dpi fast slow scroll scrolling direction natural reverse wheel tap click"),
     (Setting::Panel("system"), "Updates", "Look for a newer VEILOS", "update updates upgrade new version"),
     (Setting::Panel("power"), "Screen and sleep", "When the screen goes off and the PC sleeps, and the lid", "sleep screen off timeout idle lid close battery power standby suspend display turn away"),
     (Setting::Panel("power"), "Power mode", "Efficient, Balanced or Performance", "power mode battery saver efficient balanced performance speed heat fan energy"),

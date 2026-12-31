@@ -1084,7 +1084,7 @@ fn touchpad_seeds() -> Vec<Vec<u8>> {
 /// and then for each report how long after the last it comes, and what a
 /// read of it gives.
 pub fn touchpad(d: &[u8]) {
-    use crate::drivers::touchpad::{device::{Device, Said}, gestures::Gestures, Bus};
+    use crate::drivers::touchpad::{device::{Device, Said}, gestures::{Gestures, Settings}, Bus};
     struct Anything<'a> {
         desc: &'a [u8],
         reports: Bytes<'a>,
@@ -1117,6 +1117,7 @@ pub fn touchpad(d: &[u8]) {
     let mut now = 0;
     while !t.bus().reports.0.is_empty() {
         now += t.bus().reports.u8() as u64;
+        g.settings = Settings { speed: [8, 32, 112][now as usize % 3], page_follows: now & 4 == 0, tap: now & 8 == 0 };
         let mut said: Vec<_> = t.look(now).0.iter().filter_map(|s| match s {
             Said::Fingers(f) => Some(g.frame(f)),
             Said::Mouse(_) => None,

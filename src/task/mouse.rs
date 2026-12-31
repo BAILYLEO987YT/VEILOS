@@ -4,6 +4,8 @@ use x86_64::instructions::port::Port;
 use spin::Mutex;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
+use super::pointer;
+
 static MOUSE_BYTE_QUEUE: Lazy<ArrayQueue<u8>> = Lazy::new(|| ArrayQueue::new(256));
 
 pub struct MouseState {
@@ -259,7 +261,8 @@ pub fn add_byte(byte: u8) {
 // These three statics hold the in-progress PS/2 packet for the ISR path.
 // They are only ever written from the mouse ISR (single CPU, interrupts
 // disabled during ISR), so no locking is needed.
-/// Movement not yet in MOUSE_STATE (`report`), mouse counts, screen directions.
+/// Movement not yet in MOUSE_STATE (`report`): mouse counts at the user's
+/// speed, in parts of pointer::ONE; screen directions.
 static PENDING_DX: AtomicI32 = AtomicI32::new(0);
 static PENDING_DY: AtomicI32 = AtomicI32::new(0);
 static mut ISR_PACKET: [u8; 4] = [0u8; 4];
@@ -289,7 +292,7 @@ pub fn add_byte_and_process(byte: u8) {
         // A whole packet is movement, a button or the wheel: activity for
         // the idle lock (an atomic store, safe here in the interrupt).
         crate::security::users::note_input();
-        let mut wheel = if PACKET_SIZE.load(Ordering::Relaxed) == 4 { ISR_PACKET[3] as i8 as i32 } else { 0 };
+        let mut wheel = if PACKET_SIZE.load(Ordering::Relaxed) == 4 { pointer::wheel(ISR_PACKET[3] as i8 as i32) } else { 0 };
 
         let flags = ISR_PACKET[0];
         let mut dx = ISR_PACKET[1] as i32;
@@ -310,14 +313,15 @@ pub fn add_byte_and_process(byte: u8) {
         let (left, right) = counted((buttons & 0x01) != 0, (buttons & 0x02) != 0);
         note_buttons(left, right);
 
-        report(dx, -dy, left, right, wheel); // PS/2 Y is inverted
+        report(dx, -dy, pointer::mouse_speed(), left, right, wheel); // PS/2 Y is inverted
     }
 }
 
-/// Movement from another mouse (USB: usb::hid), in the same state the PS/2
-/// mouse fills. `dy` is positive downwards (screen direction), `wheel`
-/// positive towards the user. From an interrupt: never waits for the lock.
-pub fn add_motion(dx: i32, dy: i32, left: bool, right: bool, wheel: i32) {
+/// Movement from another mouse (USB: usb::hid) or a touchpad, in the same
+/// state the PS/2 mouse fills. `dy` is positive downwards (screen direction),
+/// `speed` in parts of pointer::ONE, `wheel` positive towards the user. From
+/// an interrupt: never waits for the lock.
+pub fn add_motion(dx: i32, dy: i32, speed: i32, left: bool, right: bool, wheel: i32) {
     // Idle lock (see add_byte_and_process). Only real input counts: some USB
     // mice repeat an unchanged report, which must not keep the session awake.
     if dx != 0 || dy != 0 || wheel != 0 || left || right {
@@ -325,7 +329,7 @@ pub fn add_motion(dx: i32, dy: i32, left: bool, right: bool, wheel: i32) {
     }
     let (left, right) = counted(left, right);
     note_buttons(left, right);
-    report(dx, dy, left, right, wheel);
+    report(dx, dy, speed, left, right, wheel);
 }
 
 /// Two fingers scroll on a touchpad (drivers::touchpad): 120ths of a wheel's
@@ -344,9 +348,12 @@ pub fn start_again() {
 /// never waits for the lock. If that's taken, the movement and wheel are done
 /// with the next report or the desktop's next look, whichever is first; the
 /// buttons are in BUTTONS already.
-fn report(dx: i32, dy: i32, left: bool, right: bool, wheel: i32) {
-    PENDING_DX.fetch_add(dx, Ordering::Relaxed);
-    PENDING_DY.fetch_add(dy, Ordering::Relaxed);
+fn report(dx: i32, dy: i32, speed: i32, left: bool, right: bool, wheel: i32) {
+    // Raw input is what the mouse said, whatever speed the pointer goes at.
+    RAW_X.fetch_add(dx, Ordering::Relaxed);
+    RAW_Y.fetch_add(dy, Ordering::Relaxed);
+    PENDING_DX.fetch_add(dx * speed, Ordering::Relaxed);
+    PENDING_DY.fetch_add(dy * speed, Ordering::Relaxed);
     PENDING_WHEEL.fetch_add(wheel, Ordering::Relaxed);
     // (Some mice repeat a report that says nothing new.)
     if (dx, dy, wheel) != (0, 0, 0) {
@@ -427,23 +434,18 @@ pub fn move_to(pid: u32, x: i32, y: i32) {
     AT_MOVE.store(0, Ordering::Relaxed);
 }
 
-/// What's left over of the movement, in the mouse's own counts, below one
-/// logical pixel (screen directions).
+/// What's left over of the movement, in the parts it's added up in, below
+/// one logical pixel (screen directions).
 static REM_X: AtomicI32 = AtomicI32::new(0);
 static REM_Y: AtomicI32 = AtomicI32::new(0);
 
-/// Movement (mouse counts, screen directions: y down) to the desktop's
-/// logical pixels. At 200% scaling a logical pixel is 2 of the display's,
+/// Movement (mouse counts in parts of pointer::ONE, screen directions: y
+/// down) to the desktop's logical pixels. At 200% scaling a logical pixel is 2 of the display's,
 /// so it takes 2 counts, and the pointer crosses the display at the same
 /// speed as at 100% (as Windows has it); the remainder carries over to the
 /// next report. ISR-safe (atomics only).
 fn to_logical(dx: i32, dy: i32) -> (i32, i32) {
-    RAW_X.fetch_add(dx, Ordering::Relaxed);
-    RAW_Y.fetch_add(dy, Ordering::Relaxed);
-    let s = crate::gfx::graphics::scale() as i32;
-    if s <= 1 {
-        return (dx, dy);
-    }
+    let s = crate::gfx::graphics::scale().max(1) as i32 * pointer::ONE;
     let one = |rem: &AtomicI32, d: i32| {
         let t = rem.load(Ordering::Relaxed) + d;
         let q = t.div_euclid(s);
@@ -812,7 +814,8 @@ fn process_packet(p: [u8; 3]) {
     note_buttons(left, right);
 
     let mut state = MOUSE_STATE.lock();
-    let (mx, my) = to_logical(dx, -dy); // Y is inverted in PS/2
+    let speed = pointer::mouse_speed();
+    let (mx, my) = to_logical(dx * speed, -dy * speed); // Y is inverted in PS/2
     state.x = (state.x + mx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);
     state.y = (state.y + my).clamp(0, crate::gui::ui::screen_h() as i32 - 1);
     // Not below a shorter display, nor out of a program's clip.
