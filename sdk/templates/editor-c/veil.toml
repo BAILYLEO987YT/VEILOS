@@ -3,11 +3,12 @@
 name = "Editor"
 id = "org.example.editor"
 version = "1.0"
-# 1.11: text fields (veil_ui_field_set).
-abi = "1.11"
+# 1.15: folders (va_list_folder), the clipboard, and Ctrl and Shift.
+abi = "1.15"
 #   ui.script       open a window that ui.vsh defines
 #   ui.user_script  let the user restyle it
-#   files.read, files.write   open and save files the user names
-abilities = ["ui.script", "ui.user_script", "files.read", "files.write"]
+#   ui.clipboard    copy and paste
+#   files.read, files.write   list folders, open and save files
+abilities = ["ui.script", "ui.user_script", "ui.clipboard", "files.read", "files.write"]
 ui = ["ui.vsh"]
 console = false

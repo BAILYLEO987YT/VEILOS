@@ -1,9 +1,11 @@
-/* veil_app.h's functions (text is in veil_text.c). `veilpack build` compiles this into every C and
+/* veil_app.h's functions (text is in veil_text.c, sound in veil_sound.c). `veilpack build` compiles this into every C and
  * C++ app; the linker leaves out what the app doesn't use. */
 #include "veil_app.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+void veil_set_last_error(long long s); /* veil_libc.c */
 
 const char *va_error(VeilStatus s) {
     static const char *const names[] = {
@@ -21,7 +23,10 @@ const char *va_error(VeilStatus s) {
 
 VeilHandle va_open(const char *title, int width, int height) {
     if (!title) title = "";
-    VeilWindowSpec spec = { sizeof spec, 0, (uint32_t)width, (uint32_t)height, title, strlen(title) };
+    /* KEY_DOWN and KEY_UP, where VEILOS has them: an older one refuses. */
+    uint32_t abi = 0;
+    veil_sys_version(&abi);
+    VeilWindowSpec spec = { sizeof spec, abi >= 0x1000f ? VEIL_WINDOW_KEYS : 0, (uint32_t)width, (uint32_t)height, title, strlen(title) };
     VeilHandle win = 0;
     VeilStatus s = veil_ui_open(&spec, &win);
     if (s < 0) {
@@ -60,11 +65,35 @@ void va_set_textf(VeilHandle win, const char *name, const char *format, ...) {
     va_set_text(win, name, text);
 }
 
+/* The keys that are down, by name. */
+static struct { char name[16]; } held[24];
+
+static int held_at(const char *name, size_t n) {
+    for (int i = 0; i < (int)(sizeof held / sizeof *held); i++)
+        if (strlen(held[i].name) == n && !memcmp(held[i].name, name, n)) return i;
+    return -1;
+}
+
+static void follow_keys(const VeilUiEvent *ev) {
+    /* A KEY_UP may be among what was lost; one still down comes again. */
+    if (ev->flags & VEIL_UI_EVENT_LOST) memset(held, 0, sizeof held);
+    if (!ev->name_len || ev->name_len >= sizeof held[0].name) return;
+    int i = held_at(ev->name, ev->name_len);
+    if (ev->kind == VEIL_UI_EVENT_KEY_UP && i >= 0) held[i].name[0] = 0;
+    if (ev->kind == VEIL_UI_EVENT_KEY_DOWN && i < 0 && (i = held_at("", 0)) >= 0) {
+        memcpy(held[i].name, ev->name, ev->name_len);
+        held[i].name[ev->name_len] = 0;
+    }
+}
+
+int va_held(const char *key) { return *key && held_at(key, strlen(key)) >= 0; }
+
 int va_next(VeilHandle win, VeilUiEvent *ev, int timeout_ms) {
     ev->size = sizeof *ev;
     VeilStatus s = veil_ui_next_event(win, ev, timeout_ms < 0 ? VEIL_WAIT_FOREVER : (uint64_t)timeout_ms);
     if (s == VEIL_TIMEOUT) return 0;
     if (s < 0) return -1;
+    follow_keys(ev);
     if (ev->kind == VEIL_UI_EVENT_ERROR) printf("ui: %.*s\n", (int)ev->text_len, ev->text);
     return 1;
 }
@@ -95,6 +124,29 @@ int va_key(const VeilUiEvent *ev, const char *name) {
     if (!strcmp(name, "escape")) return c == 27;
     if (!strcmp(name, "delete")) return c == 127;
     return !strcmp(name, "tab") && c == '\t';
+}
+
+int va_shift(const VeilUiEvent *ev) { return (ev->flags & VEIL_UI_EVENT_SHIFT) != 0; }
+int va_ctrl(const VeilUiEvent *ev) { return (ev->flags & VEIL_UI_EVENT_CTRL) != 0; }
+int va_alt(const VeilUiEvent *ev) { return (ev->flags & VEIL_UI_EVENT_ALT) != 0; }
+
+int va_pressed(const VeilUiEvent *ev, const char *key) {
+    return ev->kind == VEIL_UI_EVENT_KEY_DOWN && !(ev->flags & VEIL_UI_EVENT_REPEAT) && named(ev, key);
+}
+int va_released(const VeilUiEvent *ev, const char *key) { return ev->kind == VEIL_UI_EVENT_KEY_UP && named(ev, key); }
+
+int va_shortcut(const VeilUiEvent *ev, const char *keys) {
+    if (ev->kind != VEIL_UI_EVENT_KEY_DOWN) return 0;
+    static const struct { const char *name; uint32_t flag; } with[] = {
+        { "ctrl+", VEIL_UI_EVENT_CTRL }, { "shift+", VEIL_UI_EVENT_SHIFT }, { "alt+", VEIL_UI_EVENT_ALT },
+    };
+    uint32_t want = 0;
+    for (int i = 0; i < 3;) {
+        size_t n = strlen(with[i].name);
+        if (strncmp(keys, with[i].name, n)) i++;
+        else want |= with[i].flag, keys += n, i = 0;
+    }
+    return (ev->flags & (VEIL_UI_EVENT_CTRL | VEIL_UI_EVENT_SHIFT | VEIL_UI_EVENT_ALT)) == want && named(ev, keys);
 }
 
 const char *va_text_of(VeilUiEvent *ev) {
@@ -141,6 +193,50 @@ VeilStatus va_write_file(const char *path, const void *data, size_t size) {
     VeilStatus c = veil_file_close(f);
     return s < 0 ? s : c < 0 ? c : VEIL_OK;
 }
+
+VeilFileEntry *va_list_folder(const char *path, int *count) {
+    size_t have = 0, room = 32;
+    *count = 0;
+    if (!*path) path = ".";
+    VeilFileEntry *all = malloc(room * sizeof *all);
+    while (all) {
+        all[have].size = sizeof *all;
+        VeilStatus n = veil_file_list(path, strlen(path), have, all + have, room - have);
+        if (n < 0) {
+            veil_set_last_error(n);
+            free(all);
+            return 0;
+        }
+        have += (size_t)n;
+        if (have < room) break;
+        VeilFileEntry *more = realloc(all, (room *= 2) * sizeof *all);
+        if (!more) free(all);
+        all = more;
+    }
+    if (!all) veil_set_last_error(VEIL_NO_MEMORY);
+    else *count = (int)have;
+    return all;
+}
+
+char *va_clipboard_text(void) {
+    uint64_t n = 0;
+    /* Again if what is on it changed in between. */
+    for (int tries = 0; tries < 4; tries++) {
+        uint64_t room = n;
+        char *text = malloc(room + 1);
+        if (!text) return 0;
+        VeilStatus s = veil_clipboard_get(text, room, &n);
+        if (s >= 0 && n) {
+            text[n] = 0;
+            return text;
+        }
+        free(text);
+        if (s != VEIL_TOO_SMALL) return 0;
+    }
+    return 0;
+}
+
+VeilStatus va_copy_text(const char *text, size_t size) { return veil_clipboard_set(text, size); }
 
 uint64_t va_now_ms(void) {
     uint64_t ns = 0;

@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <float.h>
+#include "../../sdk/include/veil.h"
 
 int v_snprintf(char *, size_t, const char *, ...);
 double v_strtod(const char *, char **);
@@ -23,6 +24,17 @@ typedef struct { uint32_t *px; int width, height; } Canvas;
 int v_va_resize(Canvas *, int, int);
 void v_va_clear(Canvas *, uint32_t), v_va_rect(Canvas *, int, int, int, int, uint32_t), v_va_circle(Canvas *, int, int, int, uint32_t);
 void v_va_line(Canvas *, int, int, int, int, uint32_t), v_va_text(Canvas *, int, int, int, uint32_t, const char *);
+
+int v_va_next(VeilHandle, VeilUiEvent *, int), v_va_held(const char *), v_va_pressed(const VeilUiEvent *, const char *);
+int v_va_released(const VeilUiEvent *, const char *), v_va_shortcut(const VeilUiEvent *, const char *), v_va_key(const VeilUiEvent *, const char *);
+VeilHandle v_va_open(const char *, int, int);
+VeilFileEntry *v_va_list_folder(const char *, int *);
+char *v_va_clipboard_text(void);
+VeilStatus v_va_copy_text(const char *, size_t);
+long long v_veil_last_error(void);
+void *v_va_load_sound(const char *), *v_va_sound_from_wav(const void *, size_t), *v_va_tone(double, double, int);
+uint64_t v_va_play(const void *, int), v_va_play_loop(const void *, int);
+void v_va_free_sound(void *);
 
 static int failed, checks;
 #define CHECK(c, ...) do { checks++; if (!(c)) { failed++; printf("line %d: ", __LINE__); printf(__VA_ARGS__); puts(""); } } while (0)
@@ -52,10 +64,132 @@ int64_t v_veil_file_write(uint64_t h, uint64_t at, const void *from, uint64_t n,
 }
 int64_t v_veil_wait(void *w, uint32_t e, uint64_t ms) { return 0; }
 int64_t v_veil_sys_clock(uint64_t *ns) { return *ns = 0; }
-int64_t v_veil_ui_open(void *a, void *b) { return -5; }
+static uint32_t abi = VEIL_ABI_VERSION, opened_with;
+int64_t v_veil_sys_version(uint32_t *v) { *v = abi; return 0; }
+int64_t v_veil_ui_open(const VeilWindowSpec *s, uint64_t *h) { opened_with = s->flags; *h = 1; return 0; }
 int64_t v_veil_ui_set(uint64_t w, void *a, uint64_t n, void *v) { return 0; }
-int64_t v_veil_ui_next_event(uint64_t w, void *e, uint64_t t) { return -14; }
+static VeilUiEvent coming;
+int64_t v_veil_ui_next_event(uint64_t w, void *e, uint64_t t) {
+    if (!coming.kind) return -14;
+    memcpy(e, &coming, sizeof coming);
+    coming.kind = 0;
+    return 0;
+}
+/* A folder of `folder_files` files, 000 up. */
+static int folder_files;
+int64_t v_veil_file_list(const char *p, uint64_t n, uint64_t first, VeilFileEntry *out, uint64_t max) {
+    if (n == 4) return VEIL_NOT_FOUND;
+    CHECK(out->size == sizeof *out, "va_list_folder set no size");
+    int64_t i = 0;
+    for (; i < (int64_t)max && first + i < (uint64_t)folder_files; i++) {
+        out[i] = (VeilFileEntry){ sizeof *out, VEIL_FILE_KIND_FILE, 0, 0, 3, 0, "" };
+        sprintf(out[i].name, "%03d", (int)first + (int)i);
+    }
+    return i;
+}
+static char clip[100];
+int64_t v_veil_clipboard_get(char *to, uint64_t room, uint64_t *n) {
+    *n = strlen(clip);
+    if (!*n) return VEIL_NOT_FOUND;
+    if (*n > room) return VEIL_TOO_SMALL;
+    memcpy(to, clip, *n);
+    return 0;
+}
+int64_t v_veil_clipboard_set(const char *t, uint64_t n) { memcpy(clip, t, n); clip[n] = 0; return 0; }
+static VeilSoundClip played;
+static uint32_t gain_l, gain_r, play_flags;
+static const void *forgot;
+int64_t v_veil_voice_play(const VeilSoundClip *c, uint32_t l, uint32_t r, uint32_t f) { played = *c; gain_l = l, gain_r = r, play_flags = f; return 7; }
+void v_veil_voice_stop(uint64_t v) {}
+void v_veil_voice_forget(const void *s) { forgot = s; }
+void v_veil_voice_volume(uint64_t v, uint32_t l, uint32_t r) {}
+uint32_t v_veil_voice_playing(uint64_t v) { return 0; }
 int64_t v_veil_ui_canvas_present(uint64_t w, void *a, uint64_t n, void *i) { return 0; }
+
+/* Hands va_next one event. */
+static VeilUiEvent *send(uint32_t kind, const char *name, uint32_t flags) {
+    static VeilUiEvent got;
+    memset(&coming, 0, sizeof coming);
+    coming = (VeilUiEvent){ .size = sizeof coming, .kind = kind, .flags = flags, .name_len = (uint32_t)strlen(name) };
+    strcpy(coming.name, name);
+    CHECK(v_va_next(1, &got, 0) == 1, "va_next");
+    return &got;
+}
+
+static void keys(void) {
+    enum { DOWN = VEIL_UI_EVENT_KEY_DOWN, UP = VEIL_UI_EVENT_KEY_UP, S = VEIL_UI_EVENT_SHIFT, C = VEIL_UI_EVENT_CTRL, A = VEIL_UI_EVENT_ALT };
+    CHECK(v_va_open(0, 1, 1) && opened_with == VEIL_WINDOW_KEYS, "va_open asks for keys");
+    abi = 0x1000e;
+    CHECK(v_va_open(0, 1, 1) && opened_with == 0, "va_open on ABI 1.14");
+    CHECK(v_va_pressed(send(DOWN, "left", 0), "left") && v_va_held("left") && !v_va_held("up") && !v_va_held(""), "pressed");
+    CHECK(!v_va_pressed(send(DOWN, "left", VEIL_UI_EVENT_REPEAT), "left") && v_va_held("left"), "a repeat is no press");
+    send(DOWN, "a", 0);
+    CHECK(v_va_released(send(UP, "left", 0), "left") && !v_va_held("left") && v_va_held("a"), "released");
+    send(DOWN, "b", VEIL_UI_EVENT_LOST);
+    CHECK(!v_va_held("a") && v_va_held("b"), "after a loss");
+    CHECK(v_va_shortcut(send(DOWN, "s", C), "ctrl+s") && !v_va_shortcut(send(DOWN, "s", C | S), "ctrl+s"), "ctrl+s");
+    CHECK(v_va_shortcut(send(DOWN, "s", C | S), "ctrl+shift+s") && v_va_shortcut(send(DOWN, "s", C | S), "shift+ctrl+s"), "ctrl+shift+s");
+    CHECK(v_va_shortcut(send(DOWN, "+", C), "ctrl++") && v_va_shortcut(send(DOWN, "enter", A), "alt+enter") && !v_va_shortcut(send(UP, "s", C), "ctrl+s"), "others");
+    CHECK(!v_va_key(send(DOWN, "left", 0), "left"), "va_key is for KEY events");
+}
+
+static size_t wav(unsigned char *to, int format, int channels, int bits, const void *data, uint32_t n) {
+    unsigned char *p = to;
+#define PUT(v, b) for (int i_ = 0; i_ < (b); i_++) *p++ = (unsigned char)((uint32_t)(v) >> 8 * i_)
+    memcpy(p, "RIFF....WAVELIST\3\0\0\0abc", 23), p += 23;
+    PUT(0, 1); /* LIST was odd */
+    memcpy(p, "fmt ", 4), p += 4;
+    PUT(16, 4); PUT(format, 2); PUT(channels, 2); PUT(44100, 4); PUT(0, 4); PUT(0, 2); PUT(bits, 2);
+    memcpy(p, "data", 4), p += 4;
+    PUT(n, 4);
+    memcpy(p, data, n);
+    return (size_t)(p + n - to);
+}
+
+static void sounds(void) {
+    static unsigned char w[400];
+    int16_t two[] = { 1000, -2000, 3000, -4000 };
+    size_t n = wav(w, 1, 2, 16, two, 8);
+    memcpy(file, w, file_len = n);
+    void *s = v_va_load_sound("x.wav");
+    CHECK(s && v_va_play(s, 100) == 7 && played.size == sizeof played && played.rate == 44100 && played.channels == 2 && played.bits == 16
+          && played.length == 8 && !memcmp(played.samples, two, 8) && gain_l == VEIL_SOUND_FULL && gain_r == gain_l && !play_flags, "16-bit stereo");
+    v_va_play_loop(s, 50);
+    CHECK(gain_l == VEIL_SOUND_FULL / 4 && play_flags == VEIL_VOICE_LOOP, "volume 50");
+    v_va_free_sound(s);
+    CHECK(forgot == played.samples, "va_free_sound stops it");
+    float f[] = { 0.5f, -1, 7, NAN };
+    s = v_va_sound_from_wav(w, wav(w, 3, 1, 32, f, 16));
+    v_va_play(s, 1);
+    const int16_t *g = played.samples;
+    CHECK(played.length == 8 && g[0] == 16383 && g[1] == -32767 && g[2] == 32767 && g[3] == -32767, "float: %d %d %d %d", g[0], g[1], g[2], g[3]);
+    unsigned char t24[] = { 99, 0x34, 0x12, 1, 0, 0x80, 5 };
+    s = v_va_sound_from_wav(w, wav(w, 1, 1, 24, t24, 7));
+    v_va_play(s, 1);
+    g = played.samples;
+    CHECK(played.length == 4 && g[0] == 0x1234 && g[1] == -32768, "24-bit");
+    n = wav(w, 1, 1, 8, "abcd", 4);
+    s = v_va_sound_from_wav(w, n - 2); /* cut short */
+    v_va_play(s, 1);
+    CHECK(played.bits == 8 && played.length == 2, "a cut file: %d", (int)played.length);
+    CHECK(!v_va_sound_from_wav(w, 11) && !v_va_sound_from_wav("nonsense, not a sound at all", 28) && !v_va_sound_from_wav(w, wav(w, 2, 1, 4, "abcd", 4))
+          && !v_va_sound_from_wav(w, wav(w, 1, 6, 16, "abcdabcdabcd", 12)), "files it refuses");
+    CHECK(!v_va_play(0, 100), "no sound");
+    /* Every length of a cut file: no reading past its end. */
+    n = wav(w, 1, 2, 16, two, 8);
+    for (size_t i = 0; i <= n; i++) {
+        unsigned char *cut = malloc(i ? i : 1);
+        memcpy(cut, w, i);
+        v_va_free_sound(v_va_sound_from_wav(cut, i));
+        free(cut);
+    }
+    s = v_va_tone(440, 440, 100);
+    v_va_play(s, 100);
+    g = played.samples;
+    int crossings = 0, most = 0;
+    for (int i = 1; i < 4800; i++) crossings += (g[i] >= 0) != (g[i - 1] >= 0), most = abs(g[i]) > most ? abs(g[i]) : most;
+    CHECK(played.length == 9600 && played.rate == 48000 && crossings >= 86 && crossings <= 89 && most > 12000 && abs(g[4799]) < 50, "a tone: %d crossings, %d high", crossings, most);
+}
 
 static int by_int(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
 static double any_double(int range) {
@@ -173,6 +307,17 @@ int main(void) {
     char *all = v_va_read_file("x", &n);
     CHECK(n == file_len && !memcmp(all, file, n) && !all[n], "va_read_file");
     CHECK(!v_va_write_file("x", "abc", 3) && file_len == 3, "va_write_file");
+
+    keys();
+    int count;
+    for (folder_files = 0; folder_files < 200; folder_files += 32) {
+        VeilFileEntry *l = v_va_list_folder("a", &count);
+        CHECK(l && count == folder_files && (!count || atoi(l[count - 1].name) == count - 1), "va_list_folder: %d", count);
+        v_free(l);
+    }
+    CHECK(!v_va_list_folder("gone", &count) && v_veil_last_error() == VEIL_NOT_FOUND, "va_list_folder of no folder");
+    CHECK(!v_va_clipboard_text() && !v_va_copy_text("hello", 5) && !strcmp(v_va_clipboard_text(), "hello"), "the clipboard");
+    sounds();
 
     /* Drawing off every edge writes nothing outside (px is the size of the
      * canvas and one more, checked). */

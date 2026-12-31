@@ -11,6 +11,7 @@ extern crate alloc;
 use alloc::collections::VecDeque;
 use alloc::format;
 use veil::draw::{rgb, rgba, Canvas, Rng, CHAR_H, CHAR_W};
+use veil::sound::Sound;
 use veil::ui::{Event, Pointer, Value, Window};
 use veil::{fs, sys};
 
@@ -30,10 +31,26 @@ enum State {
     Over,
 }
 
+/// Made from notes; `Sound::from_wav(&fs::read("eat.wav")?)` plays a file
+/// instead.
+struct Sounds {
+    eat: Option<Sound>,
+    turn: Option<Sound>,
+    over: Option<Sound>,
+}
+
+/// A game goes on without a sound that can't be played.
+fn play(sound: &Option<Sound>, volume: u32) {
+    if let Some(s) = sound {
+        let _ = s.play(volume);
+    }
+}
+
 struct Game {
     win: Window,
     canvas: Canvas,
     rng: Rng,
+    sounds: Sounds,
     state: State,
     /// The head first.
     snake: VecDeque<Cell>,
@@ -52,6 +69,11 @@ impl Game {
             win,
             canvas: Canvas::default(),
             rng: Rng::new(sys::clock_ns()),
+            sounds: Sounds {
+                eat: Sound::tone(520.0, 1040.0, 110).ok(),
+                turn: Sound::tone(300.0, 280.0, 35).ok(),
+                over: Sound::tone(400.0, 70.0, 600).ok(),
+            },
             state: State::Ready,
             snake: VecDeque::new(),
             going: (1, 0),
@@ -103,6 +125,7 @@ impl Game {
 
     fn game_over(&mut self) {
         self.set_state(State::Over);
+        play(&self.sounds.over, 80);
         if self.score > self.best {
             self.best = self.score;
             self.set("best", self.best);
@@ -127,6 +150,7 @@ impl Game {
             self.snake.pop_back();
             return;
         }
+        play(&self.sounds.eat, 70);
         self.score += 1;
         self.set("score", self.score);
         if self.snake.len() as i32 == COLS * ROWS {
@@ -191,6 +215,7 @@ impl Game {
         let along = (to.0 != 0 && last.0 != 0) || (to.1 != 0 && last.1 != 0);
         if self.state == State::Playing && self.turns.len() < 2 && !along {
             self.turns.push_back(to);
+            play(&self.sounds.turn, 25);
         }
     }
 
@@ -251,7 +276,7 @@ fn main() -> i32 {
             game.step();
             // Held up: don't race to catch up.
             next = (next + game.step_ms()).max(now);
-        } else if matches!(got, Some(Event::Key { .. })) {
+        } else if matches!(got, Some(Event::Key { .. } | Event::KeyDown { .. } | Event::KeyUp { .. })) {
             continue; // a turn shows with the next step
         }
         game.draw();

@@ -307,6 +307,12 @@ pub fn nav_key(code: u16, shift: bool) -> bool {
     took
 }
 
+/// Does the shell have the keyboard (`nav_key`), Start open for one? False
+/// too while its scripts run.
+pub fn has_keys() -> bool {
+    is_active() && SHELL.try_lock().is_some_and(|sh| sh.engaged())
+}
+
 /// The keyboard is the windows' again: a window was activated (by the
 /// shell, Alt+Tab, or a program).
 fn keyboard_to_windows() {

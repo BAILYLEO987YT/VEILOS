@@ -57,7 +57,7 @@ makes your *developer key* and says where: it signs your apps, so
 | `rust` | The same in Rust |
 | `game-c` | Snake: a game loop, drawing, keys, a best score |
 | `game-rust` | The same game in Rust |
-| `editor-c` | A text editor with files and coloured code: a start for an IDE |
+| `editor-c` | A text editor with a folder's files, copy and paste and coloured code: a start for an IDE |
 
 `org.example.notes` is the app's ID: yours to make up, lowercase, unique, and
 never changed once people have the app. A domain you own, backwards, is the

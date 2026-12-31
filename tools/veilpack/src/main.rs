@@ -720,6 +720,7 @@ fn calls() -> String {
         (area::HW, "Hardware"),
         (area::MODE, "Security and Performance Mode"),
         (area::ABILITY, "Abilities"),
+        (area::SOUND, "Sound"),
         (area::RING, "Rings"),
         (area::CELL, "Cells"),
     ];
@@ -753,8 +754,10 @@ Made by `veilpack calls` from `win32/veil_abi`; don't edit it.
         for c in veil_abi::CALLS.iter().filter(|c| (c.number - veil_abi::VEIL_BASE) & !0xff == *area) {
             entry(&mut t, c.ret, c.export, c.params, c.doc);
         }
-        if *area == area::THREAD {
-            for f in veil_abi::LIBRARY {
+        // The library's functions go with the calls they build on.
+        for f in veil_abi::LIBRARY {
+            let home = if f.export.starts_with("veil_voice_") { area::SOUND } else { area::THREAD };
+            if *area == home {
                 entry(&mut t, f.ret, f.export, f.params, f.doc);
             }
         }
@@ -832,7 +835,7 @@ typedef uint64_t VeilHandle;
         h.push_str("\n */\n");
         let _ = writeln!(h, "VEIL_IMPORT {} {}({});\n", c.ret, c.export, c.params);
     }
-    h.push_str("/* ----- The crew runtime: in veil.dll, no system call per piece of work ----- */\n\n");
+    h.push_str("/* ----- The crew runtime and voices: in veil.dll, no system call of their own ----- */\n\n");
     for f in veil_abi::LIBRARY {
         h.push_str("/*");
         for line in f.doc.lines() {

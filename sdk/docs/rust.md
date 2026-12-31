@@ -9,12 +9,15 @@
 ## What you have
 
 A Native app is `#![no_std]` with `alloc`, plus the SDK's `veil` crate, whose source
-is [one file](../veil/src/lib.rs) with [`draw.rs`](../veil/src/draw.rs) beside it.
+is mostly [one file](../veil/src/lib.rs) with [`draw.rs`](../veil/src/draw.rs) and
+[`sound.rs`](../veil/src/sound.rs) beside it.
 
 | Module | For |
 |---|---|
 | `veil::ui` | The window: `Window`, `Event`, `Value` |
-| `veil::fs` | `read`, `read_to_string`, `write`, `stat`, `File` |
+| `veil::fs` | `read`, `read_to_string`, `write`, `list`, `stat`, `File` |
+| `veil::clipboard` | `text`, `set` |
+| `veil::sound` | `Sound`, `Voice`, `Stream` |
 | `veil::draw` | Pictures: `Canvas`, `rgb`, `rgba`, `Rng` |
 | `veil::sys` | `now_ms`, `clock_ns`, `version`, `has` |
 | `veil::thread`, `sync`, `crew`, `net`, `mesh`, `mode`, `hw`, `mem` | [Further down](#threads-the-network-and-the-rest) |
@@ -110,6 +113,37 @@ fn save(text: &str) -> veil::Result<()> {
 }
 ```
 
+**What is in a folder** (`files.read`), by name:
+
+```rust
+use veil::fs;
+
+fn show(folder: &str) -> veil::Result<()> { // "": the app's own
+    for f in fs::list(folder)? {
+        if f.is_folder { veil::println!("{}/", f.name) } else { veil::println!("{}, {} bytes", f.name, f.length) }
+    }
+    Ok(())
+}
+```
+
+**Shortcuts, and the clipboard** (`ui.clipboard`):
+
+```rust
+use alloc::string::String;
+use veil::{clipboard, ui::Received};
+
+fn on_key(got: &Received, text: &mut String) -> veil::Result<()> {
+    if got.shortcut("ctrl+c") {
+        clipboard::set(text)?;
+    } else if got.shortcut("ctrl+v") {
+        text.push_str(&clipboard::text()?.unwrap_or_default());
+    }
+    Ok(())
+}
+```
+
+A `field` does Ctrl+V by itself. More about keys: [games.md](games.md#keys-and-mouse).
+
 **A text field's text** (`element.field` with `id: "name"`):
 
 ```rust
@@ -151,7 +185,7 @@ fn run(win: &Window) {
 }
 ```
 
-**Draw, and react to the mouse:** [games.md](games.md).
+**Draw, react to the mouse, play a sound:** [games.md](games.md).
 
 ## What is missing without `std`
 

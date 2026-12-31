@@ -11,7 +11,7 @@
 
 | Header | For |
 |---|---|
-| [`veil_app.h`](../include/veil_app.h) | Start here: the window, events, whole files, time, drawing. Everything starts with `va_` |
+| [`veil_app.h`](../include/veil_app.h) | Start here: the window, events, keys, whole files, folders, the clipboard, time, sound, drawing. Everything starts with `va_` |
 | `stdio.h` `stdlib.h` `string.h` `ctype.h` `math.h` `assert.h` | The usual functions, from the SDK's own small C library |
 | `stdint.h` `stddef.h` `stdbool.h` `stdarg.h` `limits.h` `float.h` | From the compiler |
 | [`veil.h`](../include/veil.h) | Every system call ([list](calls.md)), for what `veil_app.h` doesn't cover. Includes no others |
@@ -80,6 +80,49 @@ char *load(const char *path) {                             /* free() it; 0: no s
 
 `fopen`, `fgets`, `fwrite` and the rest work too.
 
+**What is in a folder** (`files.read`), by name:
+
+```c
+#include "veil_app.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+void show(const char *folder) {                            /* "": the app's own */
+    int count;
+    VeilFileEntry *files = va_list_folder(folder, &count);
+    if (!files) {
+        printf("%s: %s\n", folder, va_error(veil_last_error()));
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        if (files[i].kind == VEIL_FILE_KIND_FOLDER) printf("%s/\n", files[i].name);
+        else printf("%s, %llu bytes\n", files[i].name, (unsigned long long)files[i].length);
+    }
+    free(files);
+}
+```
+
+**Shortcuts, and the clipboard** (`ui.clipboard`):
+
+```c
+#include "veil_app.h"
+#include <stdlib.h>
+#include <string.h>
+
+static void insert(const char *text) { (void)text; }
+
+void on_key(const VeilUiEvent *ev, const char *selected) {
+    if (va_shortcut(ev, "ctrl+c")) va_copy_text(selected, strlen(selected));
+    if (va_shortcut(ev, "ctrl+v")) {
+        char *text = va_clipboard_text();                  /* 0: no text there */
+        if (text) insert(text);
+        free(text);
+    }
+}
+```
+
+A `field` does Ctrl+V by itself. More about keys: [games.md](games.md#keys-and-mouse).
+
 **Settings, a line each:**
 
 ```c
@@ -143,7 +186,7 @@ void loop(VeilHandle win) {
 Never loop without waiting: a loop of `va_next(win, &ev, 0)` keeps a processor busy
 for nothing.
 
-**Draw, and react to the mouse:** [games.md](games.md). **Edit text of many lines:**
+**Draw, react to the mouse, play a sound:** [games.md](games.md). **Edit text of many lines:**
 start from the `editor-c` template; there is no element for it.
 
 ## What is missing from the C library
@@ -153,7 +196,8 @@ start from the `editor-c` template; there is no element for it.
 | `scanf`, `sscanf`, `getchar`, `stdin` | A `field` in the window; `strtol`, `strtod` and `strtok` to take text apart |
 | `time`, `clock`, `strftime` | `va_now_ms()`; for the time of day, `time("%H:%M")` in `ui.vsh` |
 | `sleep` | The timeout of `va_next`, or `va_sleep_ms` |
-| `remove`, `rename`, `opendir`, `system`, `getenv` | VEILOS has no calls for these yet ([limits.md](limits.md)) |
+| `opendir`, `readdir` | `va_list_folder` |
+| `remove`, `rename`, `system`, `getenv` | VEILOS has no calls for these yet ([limits.md](limits.md)) |
 | `malloc` from several threads | It is safe: it locks |
 | `long double`, `%a`, `%n`, `setjmp`, locales, wide characters | Nothing. Text is UTF-8 |
 

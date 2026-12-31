@@ -1,5 +1,5 @@
-// The editor's window: a bar with the file's path and buttons, the canvas
-// the program draws the text into, and a status line.
+// The editor's window: a bar with the file's path and buttons, the canvases
+// the program draws the folder and the text into, and a status line.
 
 // The program writes these.
 var status: string = "";
@@ -43,7 +43,12 @@ var New:  element.button = { ...Button, label: "New",  on_click: { emit("new"); 
 var Open: element.button = { ...Button, label: "Open", on_click: { emit("open"); } };
 var Save: element.button = { ...Button, label: "Save", on_click: { emit("save"); } };
 
-var Text: element.canvas = { size: ("100%", "100% - 70") };
+var Main: element.row = {
+    size: ("100%", "100% - 70"),
+    flow: { axis: "horizontal", justify: "start", align: "stretch", gap: 0 },
+};
+var Files: element.canvas = { size: (190, "100%") };
+var Text:  element.canvas = { size: ("100% - 190", "100%") };
 
 var StatusBar: element.row = {
     size:       ("100%", 26),
@@ -67,7 +72,9 @@ on_event start {
     add element.button(New,  parent: bar, id: "new");
     add element.button(Open, parent: bar, id: "open");
     add element.button(Save, parent: bar, id: "save");
-    add element.canvas(Text, parent: root, id: "text");
+    var main: element_ref = add element.row(Main, parent: root);
+    add element.canvas(Files, parent: main, id: "files");
+    add element.canvas(Text, parent: main, id: "text");
     var foot: element_ref = add element.row(StatusBar, parent: root);
     add element.label(Status, parent: foot);
     add element.label(Place, parent: foot);

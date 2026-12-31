@@ -198,7 +198,14 @@ impl ClipboardData {
         match self {
             Self::Text(s) => {
                 if s.len() <= max_len { s.clone() }
-                else { let mut p = String::from(&s[..max_len.min(s.len())]); p.push_str("..."); p }
+                else {
+                    // Not in the middle of a character.
+                    let mut end = max_len;
+                    while !s.is_char_boundary(end) { end -= 1; }
+                    let mut p = String::from(&s[..end]);
+                    p.push_str("...");
+                    p
+                }
             }
             Self::FilePaths(paths) => {
                 if paths.len() == 1 { paths[0].clone() } else { format!("{} files", paths.len()) }
@@ -536,6 +543,14 @@ impl ClipboardManager {
         let t = self.paste_text_at(idx);
         self.history[idx].storage = was;
         t
+    }
+
+    /// The latest entry was pasted, having been read with `peek_text`: one
+    /// kept until its first paste is used up.
+    pub fn pasted(&mut self, pid: u32) {
+        if let Some(i) = self.latest_for_pid(pid) {
+            self.history[i].consumed |= self.history[i].storage == ClipboardStorage::Clear;
+        }
     }
 
     pub fn paste_text(&mut self, pid: u32) -> Option<String> {
@@ -915,9 +930,12 @@ fn clipboard_paste_idx(opt_idx: Option<usize>) {
         return;
     }
     if crate::native::ui::owns(id) {
-        // A native app window: into the field that has the keyboard, if
-        // one does (an app has no clipboard call of its own).
-        let text = if let Some(history_idx) = opt_idx {
+        // A native app window: into the field that has the keyboard. With
+        // none, the app may read the clipboard itself (veil_clipboard_get):
+        // an entry kept until its first paste isn't used up here.
+        let text = if !crate::native::ui::field_has_keys(id) {
+            None
+        } else if let Some(history_idx) = opt_idx {
             CLIPBOARD.lock().paste_text_at(history_idx)
         } else {
             CLIPBOARD.lock().paste_text(0)

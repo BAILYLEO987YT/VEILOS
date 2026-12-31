@@ -30,6 +30,7 @@
 
 pub mod log;
 pub mod cell;
+mod clipboard;
 mod file;
 pub mod grants;
 pub mod hw;
@@ -39,6 +40,7 @@ pub mod net;
 mod process;
 mod ring;
 mod selfcheck;
+mod sound;
 mod thread;
 pub mod ui;
 pub use ui::builtin;
@@ -223,6 +225,7 @@ pub enum Object {
     Ring(Arc<ring::Ring>),
     Cell(Arc<cell::Cell>),
     Socket(Arc<crate::nt::socket::SocketObj>),
+    Sound(Arc<crate::nt::sound::SoundHandle>),
 }
 
 /// The most handles an app has at once.
@@ -411,6 +414,7 @@ const IMPLEMENTED: &[u64] = &[
     call::FILE_STAT,
     call::FILE_SYNC,
     call::FILE_SCRATCH,
+    call::FILE_LIST,
     call::CONSOLE_WRITE,
     call::THREAD_START,
     call::THREAD_EXIT,
@@ -434,6 +438,8 @@ const IMPLEMENTED: &[u64] = &[
     call::UI_CANVAS_INFO,
     call::UI_CANVAS_PRESENT,
     call::UI_FIELD_SET,
+    call::CLIPBOARD_GET,
+    call::CLIPBOARD_SET,
     call::MESH_SUBMIT,
     call::MESH_WAIT,
     call::MESH_READ,
@@ -466,6 +472,11 @@ const IMPLEMENTED: &[u64] = &[
     call::NET_RESOLVE,
     call::NET_POLL,
     call::NET_INFO,
+    call::SOUND_OPEN,
+    call::SOUND_WRITE,
+    call::SOUND_INFO,
+    call::SOUND_CONTROL,
+    call::SOUND_CLOSE,
 ];
 
 /// What a Windows program does through Win32 instead (§8): its files and its
@@ -482,6 +493,7 @@ const BRIDGE_LEAVES: &[u64] = &[
     call::FILE_STAT,
     call::FILE_SYNC,
     call::FILE_SCRATCH,
+    call::FILE_LIST,
     call::CONSOLE_WRITE,
     call::MESH_OUTPUT,
     call::CELL_START,
@@ -532,7 +544,7 @@ impl Subsystem for VeilSubsystem {
         // The fifth argument is on the app's stack: read it before anything
         // can wait (the CPU's saved user RSP is then another thread's).
         let a4 = match id {
-            call::FILE_READ | call::FILE_WRITE | call::NET_RECV | call::UI_FIELD_SET => crate::arch::interrupts::syscall_stack_arg(4),
+            call::FILE_READ | call::FILE_WRITE | call::NET_RECV | call::UI_FIELD_SET | call::FILE_LIST | call::SOUND_WRITE => crate::arch::interrupts::syscall_stack_arg(4),
             _ => Some(0),
         };
         // Borrowed from the thread's record, where the dispatcher holds it
@@ -566,6 +578,10 @@ impl Subsystem for VeilSubsystem {
             call::FILE_STAT => file::stat(self, proc, a0, a1, a2),
             call::FILE_SYNC => file::sync(self, a0),
             call::FILE_SCRATCH => file::scratch(self, proc, a0, a1),
+            call::FILE_LIST => match a4 {
+                Some(max) => file::list(self, proc, a0, a1, a2, a3, max),
+                None => Err(status::BAD_POINTER),
+            },
             call::CONSOLE_WRITE => file::console_write(proc, a0, a1),
             call::THREAD_START => thread::start(self, proc, a0, a1, a2 as u32, a3),
             call::THREAD_EXIT => thread::exit(proc, a0 as u32),
@@ -595,6 +611,8 @@ impl Subsystem for VeilSubsystem {
                 Some(text_len) => ui::field_set(self, a0, a1, a2, a3, text_len),
                 None => Err(status::BAD_POINTER),
             },
+            call::CLIPBOARD_GET => clipboard::get_text(self, proc, a0, a1, a2),
+            call::CLIPBOARD_SET => clipboard::set_text(self, proc, a0, a1),
             call::MESH_SUBMIT => mesh::submit(self, proc, a0, a1),
             call::MESH_WAIT => mesh::wait(self, a0, a1, a2),
             call::MESH_READ => mesh::read(self, a0, a1, a2),
@@ -630,6 +648,14 @@ impl Subsystem for VeilSubsystem {
             call::NET_RESOLVE => net::resolve(self, proc, a0, a1, a2, a3 as u32),
             call::NET_POLL => net::poll(self, a0, a1 as u32, a2),
             call::NET_INFO => net::info(self, a0),
+            call::SOUND_OPEN => sound::open(self, proc, a0, a1),
+            call::SOUND_WRITE => match a4 {
+                Some(done) => sound::write(self, a0, a1, a2, a3, done),
+                None => Err(status::BAD_POINTER),
+            },
+            call::SOUND_INFO => sound::info(self, a0, a1),
+            call::SOUND_CONTROL => sound::control(self, a0, a1 as u32, a2),
+            call::SOUND_CLOSE => sound::close(self, a0),
             _ => Err(status::UNKNOWN_CALL),
         })
     }

@@ -1,0 +1,7 @@
+name = "App calls test"
+id = "org.veilos.tests.app_calls"
+version = "1.0"
+abi = "1.15"
+abilities = ["ui.script", "ui.clipboard", "files.read", "files.write", "sound.play"]
+ui = ["ui.vsh"]
+console = false

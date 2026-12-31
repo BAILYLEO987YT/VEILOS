@@ -12,7 +12,7 @@ the files below. If it isn't in them, say so instead of inventing it.
 | `{SDK}/docs/ui.md` | VSH, the language of `ui.vsh`: all elements, properties, events, recipes |
 | `{SDK}/docs/c-and-cpp.md` or `{SDK}/docs/rust.md` | The program, for this app's language |
 | `{SDK}/docs/limits.md` | What is **not** possible, so you don't plan on it |
-| `{SDK}/include/veil_app.h` (C, C++) or `{SDK}/veil/src/draw.rs` and `lib.rs`, module `ui` (Rust) | The exact functions |
+| `{SDK}/include/veil_app.h` (C, C++) or `{SDK}/veil/src/draw.rs`, `sound.rs` and `lib.rs`, module `ui` (Rust) | The exact functions |
 | `{SDK}/docs/games.md` | For a game |
 
 The code already in this folder works. Change it in small steps; don't rewrite it whole.
@@ -64,10 +64,17 @@ assert.h stdint.h stddef.h stdbool.h stdarg.h limits.h float.h`. No `windows.h`,
 **Canvas:** it has no size until the `CANVAS` event: `va_resize` there, then draw, then
 `va_show`. Colours in C are `VA_RGB(r, g, b)`, which is 0xAARRGGBB.
 
-**Files** need `files.read` / `files.write` in `veil.toml`; paths start at the app's folder.
+**Keys:** `va_key(&ev, "a")` for typing and menus. To move while a key is held, ask
+`va_held("left")` in every step; `va_pressed`, `va_released` and `va_shortcut(&ev, "ctrl+s")` for
+the rest. In Rust `win.held("left")`, `Event::KeyDown`, `Event::KeyUp`, `got.shortcut("ctrl+s")`.
 
-**Not possible yet:** listing folders, deleting files, starting programs, clipboard, sound,
-gamepads, GPU, key releases, Ctrl/Alt/Shift, the Tab key, mouse wheel or right click.
+**Abilities** in `veil.toml`, or the call is refused (`VEIL_DENIED`): `files.read` and
+`files.write` for files (paths start at the app's folder) and `va_list_folder` / `fs::list`;
+`ui.clipboard` for `va_clipboard_text`, `va_copy_text` / `veil::clipboard`; `sound.play` for
+`va_play` / `veil::sound`. These four need `abi = "1.15"`.
+
+**Not possible yet:** deleting or renaming files, starting programs, gamepads, GPU, the Tab key,
+mouse wheel or right click, sound files other than WAV.
 
 ## Before saying it is done
 

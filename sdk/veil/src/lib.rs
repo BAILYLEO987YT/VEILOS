@@ -10,8 +10,8 @@
 //!   and its switches, [`ability`] for giving abilities up, [`ring`] for
 //!   many requests in one system call or none, [`cell`] for running part
 //!   of the app as a process with fewer abilities, [`net`] for sockets,
-//!   [`crew`] for running work on every CPU, and [`draw`] for shapes and
-//!   text in a canvas);
+//!   [`crew`] for running work on every CPU, [`ui`] for windows, [`draw`]
+//!   for shapes and text in a canvas, [`clipboard`], and [`sound`]);
 //! - with the default `runtime` feature, a heap allocator (so `alloc`'s
 //!   `Vec`, `String` and `Box` work) and a panic handler that prints the
 //!   panic and ends the app;
@@ -41,10 +41,11 @@ use veil_abi::{status, Handle, Status};
 pub mod draw;
 #[cfg(feature = "runtime")]
 mod runtime;
+pub mod sound;
 
 /// The functions `veil.dll` exports (`veil.h` declares the same ones for C).
 pub mod ffi {
-    use veil_abi::{Bytes, CanvasInfo, CellChannel, CellInfo, CellSpec, CrewGroup, CrewSpec, FileInfo, Handle, HwDevice, Image, MemStats, MeshJob, MeshResult, MeshSink, ModeEvent, ModeInfo, NetAddr, NetInfo, NetPoll, PlaceRequest, Placement, RingInfo, RingSpec, SelfCheck, Status, Topology, UiEvent, Value, WindowSpec};
+    use veil_abi::{Bytes, CanvasInfo, CellChannel, CellInfo, CellSpec, CrewGroup, CrewSpec, FileEntry, FileInfo, Handle, HwDevice, Image, MemStats, MeshJob, MeshResult, MeshSink, ModeEvent, ModeInfo, NetAddr, NetInfo, NetPoll, PlaceRequest, Placement, RingInfo, RingSpec, SelfCheck, SoundClip, SoundInfo, SoundSpec, Status, Topology, UiEvent, Value, WindowSpec};
 
     /// `uint32_t entry(void *arg, uint32_t worker)`.
     pub type ThreadFn = unsafe extern "C" fn(*mut u8, u32) -> u32;
@@ -73,6 +74,7 @@ pub mod ffi {
         pub fn veil_file_stat(path: *const u8, path_len: u64, info: *mut FileInfo) -> Status;
         pub fn veil_file_sync(file: Handle) -> Status;
         pub fn veil_file_scratch(path: *const u8, path_len: u64) -> Status;
+        pub fn veil_file_list(path: *const u8, path_len: u64, first: u64, out: *mut FileEntry, max: u64) -> Status;
         pub fn veil_ability_drop(abilities: u64) -> Status;
         pub fn veil_self_check(out: *mut SelfCheck) -> Status;
         pub fn veil_ring_create(spec: *const RingSpec, out: *mut RingInfo) -> Status;
@@ -138,6 +140,18 @@ pub mod ffi {
         pub fn veil_ui_canvas_info(window: Handle, id: *const u8, id_len: u64, info: *mut CanvasInfo) -> Status;
         pub fn veil_ui_canvas_present(window: Handle, id: *const u8, id_len: u64, image: *const Image) -> Status;
         pub fn veil_ui_field_set(window: Handle, id: *const u8, id_len: u64, text: *const u8, text_len: u64) -> Status;
+        pub fn veil_clipboard_get(buf: *mut u8, cap: u64, len: *mut u64) -> Status;
+        pub fn veil_clipboard_set(text: *const u8, len: u64) -> Status;
+        pub fn veil_sound_open(spec: *const SoundSpec, out: *mut Handle) -> Status;
+        pub fn veil_sound_write(stream: Handle, data: *const u8, len: u64, timeout_ms: u64, done: *mut u64) -> Status;
+        pub fn veil_sound_info(stream: Handle, out: *mut SoundInfo) -> Status;
+        pub fn veil_sound_control(stream: Handle, what: u32, value: u64) -> Status;
+        pub fn veil_sound_close(stream: Handle) -> Status;
+        pub fn veil_voice_play(clip: *const SoundClip, left: u32, right: u32, flags: u32) -> Status;
+        pub fn veil_voice_stop(voice: u64);
+        pub fn veil_voice_forget(samples: *const u8);
+        pub fn veil_voice_volume(voice: u64, left: u32, right: u32);
+        pub fn veil_voice_playing(voice: u64) -> u32;
         /// The stack probe compilers call for frames of 4 KiB or more
         /// (declared so the import is there; never called from Rust code).
         pub fn __chkstk();
@@ -1313,6 +1327,39 @@ pub mod fs {
         }
     }
 
+    /// One thing in a folder ([`list`]).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Entry {
+        /// Without the folder.
+        pub name: alloc::string::String,
+        pub is_folder: bool,
+        /// Bytes, for a file.
+        pub length: u64,
+        /// Last change, in milliseconds since 1970-01-01 UTC (0: unknown).
+        pub modified_ms: u64,
+    }
+
+    /// What is in the folder at `path` ("." or "": the app's own), in the
+    /// order of the names (needs `files.read`).
+    pub fn list(path: &str) -> Result<alloc::vec::Vec<Entry>> {
+        let path = if path.is_empty() { "." } else { path };
+        let mut out = alloc::vec::Vec::new();
+        let mut some = alloc::vec![veil_abi::FileEntry::default(); 32];
+        loop {
+            some[0].size = core::mem::size_of::<veil_abi::FileEntry>() as u32;
+            let n = check(unsafe { super::ffi::veil_file_list(path.as_ptr(), path.len() as u64, out.len() as u64, some.as_mut_ptr(), some.len() as u64) })? as usize;
+            out.extend(some[..n].iter().map(|e| Entry {
+                name: alloc::string::String::from_utf8_lossy(&e.name[..e.name_len as usize]).into_owned(),
+                is_folder: e.kind == file_kind::FOLDER,
+                length: e.length,
+                modified_ms: e.modified_ms,
+            }));
+            if n < some.len() {
+                return Ok(out);
+            }
+        }
+    }
+
     /// The whole file at `path` (needs `files.read`).
     pub fn read(path: &str) -> Result<alloc::vec::Vec<u8>> {
         File::open(path, open::READ)?.read_all()
@@ -1379,11 +1426,46 @@ pub mod fs {
     }
 }
 
+pub mod clipboard {
+    //! The clipboard's text (the `ui.clipboard` ability): only while the user
+    //! is in one of the app's windows, `Err(VEIL_DENIED)` otherwise.
+    use super::{check, ffi, Error, Result};
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use veil_abi::status;
+
+    /// The text on it, with `\n` between lines; None if there is none.
+    pub fn text() -> Result<Option<String>> {
+        let mut buf: Vec<u8> = Vec::new();
+        // Again if what is on it changed in between.
+        for _ in 0..4 {
+            let mut len = 0u64;
+            match check(unsafe { ffi::veil_clipboard_get(buf.as_mut_ptr(), buf.len() as u64, &mut len) }) {
+                Ok(_) => {
+                    buf.truncate(len as usize);
+                    return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+                }
+                Err(Error(status::NOT_FOUND)) => return Ok(None),
+                Err(Error(status::TOO_SMALL)) => buf.resize(len as usize, 0),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error(status::BUSY))
+    }
+
+    /// Puts `text` on it; "" empties it.
+    pub fn set(text: &str) -> Result<()> {
+        check(unsafe { ffi::veil_clipboard_set(text.as_ptr(), text.len() as u64) }).map(|_| ())
+    }
+}
+
 pub mod ui {
     //! App windows whose content a VSH script (`ui.vsh`) defines
     //! (NATIVE_ABI_DESIGN.md §6). Needs the `ui.script` ability.
+    use super::sync::Mutex;
     use super::{check, Handle, Result};
     use alloc::string::String;
+    use alloc::vec::Vec;
     pub use veil_abi::{event_flags, event_kind, field_change, pointer_action, ui as limits, CanvasInfo, Image, UiEvent, WindowSpec};
 
     /// A value written into a script variable (`Window::set`).
@@ -1423,8 +1505,10 @@ pub mod ui {
         Submitted,
     }
 
-    /// What happened in a window.
+    /// What happened in a window. There will be more kinds: end a `match`
+    /// with `_ => {}`.
     #[derive(Clone, Debug, PartialEq)]
+    #[non_exhaustive]
     pub enum Event {
         /// A script called `emit(name, value)`.
         Emit { name: String, value: EventValue },
@@ -1437,6 +1521,16 @@ pub mod ui {
         /// A key typed in the window: a character, or a key without one by
         /// name (`left`, `page_up`, `f5`...).
         Key { ch: Option<char>, name: String },
+        /// A key went down (`repeat`: it is held and comes again). `key` is
+        /// what it types without Shift ("a", "7"), or "space", "enter",
+        /// "escape", "shift", "ctrl", "alt", "left", "f5" and so on
+        /// (`event_kind::KEY_DOWN` has them all). The `Key` event for what it
+        /// types follows, if there is one; Ctrl with a letter has none. Not
+        /// while a field has the keyboard, nor on a VEILOS older than ABI
+        /// 1.15.
+        KeyDown { key: String, repeat: bool },
+        /// It was let go, or the keyboard went elsewhere.
+        KeyUp { key: String },
         /// A script's problem (it failed to load, or a handler stopped).
         Error(String),
         /// The window's scripts loaded again (`reload`, or the user's
@@ -1462,6 +1556,10 @@ pub mod ui {
         /// Events were dropped before this one (more than
         /// `limits::EVENTS_MAX` waited unread).
         pub lost: bool,
+        /// Held at this key or pointer event.
+        pub shift: bool,
+        pub ctrl: bool,
+        pub alt: bool,
     }
 
     fn text(bytes: &[u8], len: u32) -> String {
@@ -1470,6 +1568,19 @@ pub mod ui {
     }
 
     impl Received {
+        /// Did this press a key with exactly these held: "ctrl+s",
+        /// "ctrl+shift+z", "alt+enter", "shift+left"? Held down, it comes
+        /// again.
+        pub fn shortcut(&self, keys: &str) -> bool {
+            let Event::KeyDown { key, .. } = &self.event else { return false };
+            let (mut rest, mut want) = (keys, [false; 3]);
+            while let Some(i) = ["ctrl+", "shift+", "alt+"].iter().position(|w| rest.starts_with(w)) {
+                rest = rest.split_once('+').map_or("", |r| r.1);
+                want[i] = true;
+            }
+            want == [self.ctrl, self.shift, self.alt] && rest == key
+        }
+
         /// The event the kernel wrote.
         pub fn from_raw(e: &UiEvent) -> Option<Received> {
             let name = || text(&e.name, e.name_len);
@@ -1490,6 +1601,8 @@ pub mod ui {
                     ch: if e.text_len > 0 { char::from_u32(e.int_value as u32) } else { None },
                     name: name(),
                 },
+                event_kind::KEY_DOWN => Event::KeyDown { key: name(), repeat: e.flags & event_flags::REPEAT != 0 },
+                event_kind::KEY_UP => Event::KeyUp { key: name() },
                 event_kind::ERROR => Event::Error(text(&e.text, e.text_len)),
                 event_kind::RELOADED => Event::Reloaded,
                 event_kind::POINTER => Event::Pointer {
@@ -1509,22 +1622,35 @@ pub mod ui {
                 },
                 _ => return None,
             };
-            Some(Received { event, truncated: e.flags & event_flags::TRUNCATED != 0, lost: e.flags & event_flags::LOST != 0 })
+            let has = |flag| e.flags & flag != 0;
+            Some(Received {
+                event,
+                truncated: has(event_flags::TRUNCATED),
+                lost: has(event_flags::LOST),
+                shift: has(event_flags::SHIFT),
+                ctrl: has(event_flags::CTRL),
+                alt: has(event_flags::ALT),
+            })
         }
     }
 
     /// A window, closed when dropped.
-    #[derive(Debug)]
-    pub struct Window(Handle);
+    pub struct Window {
+        handle: Handle,
+        /// The keys that are down, as of the last event taken.
+        down: Mutex<Vec<String>>,
+    }
 
     impl Window {
         /// Opens a window `width` x `height` (0: the default size) titled
         /// `title` ("": the app's name), its content from the manifest's
         /// `ui` scripts and the user's override.
         pub fn open(title: &str, width: u32, height: u32) -> Result<Window> {
+            // KEY_DOWN and KEY_UP, where VEILOS has them: an older one refuses.
+            let keys = super::sys::version().is_ok_and(|v| v >= 1 << 16 | 15);
             let spec = WindowSpec {
                 size: core::mem::size_of::<WindowSpec>() as u32,
-                flags: 0,
+                flags: if keys { veil_abi::window_flags::KEYS } else { 0 },
                 width,
                 height,
                 title: title.as_ptr() as u64,
@@ -1532,7 +1658,26 @@ pub mod ui {
             };
             let mut h: Handle = 0;
             check(unsafe { super::ffi::veil_ui_open(&spec, &mut h) })?;
-            Ok(Window(h))
+            Ok(Window { handle: h, down: Mutex::new(Vec::new()) })
+        }
+
+        /// Is the key down now (as of the last event `next_event` gave)? For
+        /// moving while a key is held. `key` as in [`Event::KeyDown`].
+        pub fn held(&self, key: &str) -> bool {
+            self.down.lock().iter().any(|k| k == key)
+        }
+
+        fn follow_keys(&self, r: &Received) {
+            let mut down = self.down.lock();
+            if r.lost {
+                // A KeyUp may be among it; a key still down comes again.
+                down.clear();
+            }
+            match &r.event {
+                Event::KeyDown { key, .. } if !down.contains(key) => down.push(key.clone()),
+                Event::KeyUp { key } => down.retain(|k| k != key),
+                _ => {}
+            }
         }
 
         /// Writes the script variable `name`; live properties that read it
@@ -1559,7 +1704,7 @@ pub mod ui {
                     v.str_len = s.len() as u64;
                 }
             }
-            check(unsafe { super::ffi::veil_ui_set(self.0, name.as_ptr(), name.len() as u64, &v) }).map(|_| ())
+            check(unsafe { super::ffi::veil_ui_set(self.handle, name.as_ptr(), name.len() as u64, &v) }).map(|_| ())
         }
 
         /// The next event, waiting up to `timeout_ms` (Some(0): don't wait;
@@ -1567,7 +1712,7 @@ pub mod ui {
         pub fn next_event(&self, timeout_ms: Option<u64>) -> Result<Received> {
             let mut e = UiEvent::default();
             loop {
-                check(unsafe { super::ffi::veil_ui_next_event(self.0, &mut e, timeout_ms.unwrap_or(veil_abi::WAIT_FOREVER)) })?;
+                check(unsafe { super::ffi::veil_ui_next_event(self.handle, &mut e, timeout_ms.unwrap_or(veil_abi::WAIT_FOREVER)) })?;
                 let r = Received::from_raw(&e);
                 // A field's text isn't left on the stack.
                 if e.kind == event_kind::FIELD {
@@ -1577,6 +1722,7 @@ pub mod ui {
                 }
                 // A kind this SDK doesn't know (a newer kernel's): skipped.
                 if let Some(r) = r {
+                    self.follow_keys(&r);
                     return Ok(r);
                 }
             }
@@ -1584,14 +1730,14 @@ pub mod ui {
 
         /// Loads the window's scripts again from their files.
         pub fn reload(&self) -> Result<()> {
-            check(unsafe { super::ffi::veil_ui_reload(self.0) }).map(|_| ())
+            check(unsafe { super::ffi::veil_ui_reload(self.handle) }).map(|_| ())
         }
 
         /// The size of the canvas whose `id` is `id`, in pixels (0 x 0 until
         /// laid out).
         pub fn canvas_size(&self, id: &str) -> Result<(u32, u32)> {
             let mut info = CanvasInfo { size: core::mem::size_of::<CanvasInfo>() as u32, ..Default::default() };
-            check(unsafe { super::ffi::veil_ui_canvas_info(self.0, id.as_ptr(), id.len() as u64, &mut info) })?;
+            check(unsafe { super::ffi::veil_ui_canvas_info(self.handle, id.as_ptr(), id.len() as u64, &mut info) })?;
             Ok((info.width, info.height))
         }
 
@@ -1610,25 +1756,25 @@ pub mod ui {
                 stride: stride as u64 * 4,
                 pixels: pixels.as_ptr() as u64,
             };
-            check(unsafe { super::ffi::veil_ui_canvas_present(self.0, id.as_ptr(), id.len() as u64, &img) }).map(|_| ())
+            check(unsafe { super::ffi::veil_ui_canvas_present(self.handle, id.as_ptr(), id.len() as u64, &img) }).map(|_| ())
         }
 
         /// Sets the text of the field whose `id` is `id` (no `Field` event
         /// comes of it); "" empties it. Err(VEIL_NOT_FOUND) if there's no
         /// such field.
         pub fn set_field(&self, id: &str, text: &str) -> Result<()> {
-            check(unsafe { super::ffi::veil_ui_field_set(self.0, id.as_ptr(), id.len() as u64, text.as_ptr(), text.len() as u64) }).map(|_| ())
+            check(unsafe { super::ffi::veil_ui_field_set(self.handle, id.as_ptr(), id.len() as u64, text.as_ptr(), text.len() as u64) }).map(|_| ())
         }
 
         /// The kernel's handle.
         pub fn handle(&self) -> Handle {
-            self.0
+            self.handle
         }
     }
 
     impl Drop for Window {
         fn drop(&mut self) {
-            unsafe { super::ffi::veil_ui_close(self.0) };
+            unsafe { super::ffi::veil_ui_close(self.handle) };
         }
     }
 }

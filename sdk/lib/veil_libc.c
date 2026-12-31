@@ -755,6 +755,8 @@ FILE *const veil_stdout = &console;
 static long long last_error;
 
 long long veil_last_error(void) { return last_error; }
+/* For veil_app.c. */
+void veil_set_last_error(long long s) { last_error = s; }
 
 FILE *fopen(const char *path, const char *mode) {
     int more = strchr(mode, '+') != 0;

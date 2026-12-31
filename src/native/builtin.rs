@@ -330,6 +330,7 @@ pub fn open(def: &'static Def, mut program: Box<dyn Program>) -> Result<u32, Str
             window_id: AtomicU32::new(0),
             pid: 0,
             app,
+            keys: false,
             title: String::from(def.name),
             ui: Mutex::new(AppUi::new()),
             queue: Mutex::new(Queue { q: VecDeque::new(), lost: false }),
@@ -478,17 +479,18 @@ pub(super) fn run(ms: u64) {
                     Some(k) => Event::Key(k),
                     None => continue,
                 },
-                Ev::Pointer(view, PointerAction::Press, x, y) => Event::Press { view, x, y },
-                Ev::Pointer(view, PointerAction::Drag, x, y) => Event::Drag { view, x, y },
-                Ev::Pointer(view, PointerAction::Release, x, y) => Event::Release { view, x, y },
+                Ev::Pointer(view, PointerAction::Press, x, y, _) => Event::Press { view, x, y },
+                Ev::Pointer(view, PointerAction::Drag, x, y, _) => Event::Drag { view, x, y },
+                Ev::Pointer(view, PointerAction::Release, x, y, _) => Event::Release { view, x, y },
                 Ev::RightPress(view, x, y) => Event::RightPress { view, x, y },
                 Ev::Hover(view, x, y) => Event::Hover { view, x, y },
                 Ev::Wheel(view, by, ctrl, x, y) => Event::Wheel { view, x, y, by, ctrl },
                 Ev::Field(name, change, text) => Event::Field { name, text: String::from(text.as_str()), submitted: change == FieldChange::Submitted },
                 Ev::Canvas(view, w, h) => Event::Resized { view, w, h },
                 Ev::Reloaded => Event::Reloaded,
-                // Logged by AppWindow::error; no process, so no mode of its own.
-                Ev::Error(_) | Ev::Mode(_) => continue,
+                // Logged by AppWindow::error; no process, so no mode of its own;
+                // built-in windows don't ask for KEY_DOWN.
+                Ev::Error(_) | Ev::Mode(_) | Ev::KeyChange(..) => continue,
             };
             EVENT_HELD.store(held, Ordering::Relaxed);
             program.lock().event(&win, ev);

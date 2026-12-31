@@ -808,6 +808,8 @@ stay out of reach.
     are merged, and once a press lands on a canvas it keeps the pointer
     until release.
   - `KEY`: a character, or a key's name (`left`, `page_up`, `f5`...).
+  - `KEY_DOWN`, `KEY_UP` (ABI 1.15): the key itself, for a window that asked
+    ("As built in ABI 1.15").
   - `ERROR`: a script's error, also written to the kernel log.
   - `RELOADED`.
   
@@ -1050,6 +1052,7 @@ before it runs, which is what makes unwanted behaviour easy to spot.
 
 | `hw.inspect` | list the individual devices behind the logical ones, with vendor and model (§9) | granted, logged (a detailed device list can identify a machine) |
 | `ui.notify`, `ui.launch`, `ui.clipboard` | script or app actions outside its own windows | asked |
+| `sound.play` | play sound (ABI 1.15) | granted |
 
 These become new `Capability` bits in `security/capability.rs`, checked in the
 native dispatcher. The syscall filter in `Process::handle_syscall` already
@@ -2344,6 +2347,32 @@ install record, never from anything the app or the package says.
   `/home/tester/.recycle/R0000001 (runs, not from the package)`. Windows
   `avx1` (four DLLs) and `hello_native_c` ran as before.
 
+**As built in ABI 1.15** (2026-12-31): folders, the clipboard, keys held and
+sound, which apps missed most.
+
+- `veil_file_list` reads a folder in pages of entries, sorted by name without
+  regard to case, with an open file's size as it is now. It needs
+  `files.read` and is logged as a file outside the app's folder is. The vault
+  can't be listed.
+- `veil_clipboard_get` and `_set` (`ui.clipboard`) carry text, only while one
+  of the app's windows has the focus: an app in the background can't watch
+  what is copied, nor replace it. A refusal is logged.
+- `VEIL_WINDOW_KEYS` in a window's `flags` asks for `KEY_DOWN` and `KEY_UP`
+  (`native/ui.rs`, `key_change`), named by the layout's unshifted character or
+  a word, and for the Shift, Ctrl and Alt flags on key and pointer events. A
+  window that doesn't ask gets exactly what it did before. A key the desktop
+  takes never comes. The kernel remembers which keys went down in which
+  window: their release goes there, and when the keyboard goes elsewhere
+  (another window, a field, Start, Search, a menu, the lock screen) they are
+  let go at once, so none is stuck. Nothing comes while a field has the keyboard.
+- `veil_sound_*` (`sound.play`) are streams of the kernel's mixer, as Windows
+  programs' are. `veil_voice_*` in `veil.dll` play a sound that is whole in
+  memory: the caller queues up to two seconds itself, so it starts at once,
+  and a thread that ends when idle refills long and looping ones.
+
+`tools/native_test/run.py` checks all of it in QEMU with
+`sdk/tests/app_calls`, the sound by what the sound card was given.
+
 **Since 2026-12-31 (after N10c): `veilpack new`, `ui` and `build`.** They
 replaced the templates' `build.sh` files and `new_app.sh`'s own work, so an app
 is started and built the same way in PowerShell as on Linux, with no shell
@@ -2495,7 +2524,7 @@ Win32 plans.
 | **N8** (CPU part done) | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |
 | **N9** (modes part and every grant done but those that wait: perf.gpu, sec.self_check, shadow stacks) | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix, done), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
 | **N10** (done: package format N10a, `sec.self_check` N10b, SDK guide and templates N10c) | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
-| **Later** | Native-only means native apps need their own versions of what Windows programs get from DLLs: 2D/3D graphics on the GPU command model (`gfx/gpu_driver.rs`), the vendor-neutral compute and ray-tracing API (§9), audio, sockets, file dialogs. Each gets its own plan when it's next. | |
+| **Later** | Native-only means native apps need their own versions of what Windows programs get from DLLs: 2D/3D graphics on the GPU command model (`gfx/gpu_driver.rs`), the vendor-neutral compute and ray-tracing API (§9), file dialogs. Each gets its own plan when it's next. | |
 
 N9 needs N1 and the event rings of N3; its grants can land one at a time.
 N2 and N3 are independent once N1 is done; either can go first. N5 must come

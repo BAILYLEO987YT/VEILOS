@@ -3,11 +3,12 @@
 name = "Snake (C)"
 id = "org.example.snake-c"
 version = "1.0"
-# 1.2: windows and canvases.
-abi = "1.2"
+# 1.15: sound.
+abi = "1.15"
 #   ui.script       open a window that ui.vsh defines
 #   ui.user_script  let the user restyle it
 #   files.read, files.write   the best score, in the app's own folder
-abilities = ["ui.script", "ui.user_script", "files.read", "files.write"]
+#   sound.play      its sounds
+abilities = ["ui.script", "ui.user_script", "files.read", "files.write", "sound.play"]
 ui = ["ui.vsh"]
 console = false

@@ -143,8 +143,8 @@ fn main() -> i32 {
                 }
             }
             Event::Close => break,
-            // Its script has no field elements, so it gets no Field events.
-            Event::Canvas { .. } | Event::Pointer { .. } | Event::Field { .. } => {}
+            // Other canvases, keys going down and up, and what comes later.
+            _ => {}
         }
     }
     drop(win);
