@@ -203,7 +203,7 @@ def choices(args):
     time.sleep(1.5)
     vm.line("screen and sleep")
     time.sleep(4)
-    vm.click(980, 16)  # its maximise button
+    vm.click(893, 76)  # its maximise button
     time.sleep(2)
     vm.picture("power-page")
     vm.key("end")

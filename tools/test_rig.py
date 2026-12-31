@@ -1297,7 +1297,7 @@ def use_online(hands):
         hands.key("ret")
         time.sleep(6)
         if not large:
-            hands.click(980, 16)
+            hands.click(893, 76)
             time.sleep(3)
         hands.click(60, 334)  # Apps, the ninth page
         time.sleep(3)

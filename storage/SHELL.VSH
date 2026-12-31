@@ -1210,13 +1210,17 @@ function window_label(id) {
 // tray and the clock leave. With too little for the titles, Start and
 // Search give up their words (tight); with too little even then, the
 // titles go, and the icons and the tips are left (full). Larger text
-// needs more.
+// needs more, and what the tray shows only at times takes some.
+function bar_room() {
+    return SCREEN_WIDTH - if(NOTIFY_COUNT > 0, 45, 0) - if(BATTERY_PRESENT, 60, 0);
+}
+
 function bar_is_tight() {
-    return window_count * 10 * THEME[font_size] > SCREEN_WIDTH - 490;
+    return window_count * 10 * THEME[font_size] > bar_room() - 490;
 }
 
 function bar_is_full() {
-    return window_count * 15 * THEME[font_size] / 2 > SCREEN_WIDTH - 375;
+    return window_count * 15 * THEME[font_size] / 2 > bar_room() - 375;
 }
 
 // The titles without window `id`'s.

@@ -23,7 +23,7 @@ KEYS, OLD_KEYS = "/etc/keys/bluetooth.keys", "/etc/bluetooth.keys"
 X, BOTTOM, ROW = 949, 687, 52
 NO, YES = (487, 227), (617, 227)
 SETTINGS = 640  # with nothing paired or found
-SETTINGS_YES = (801, 158)
+SETTINGS_YES = (853, 180)
 
 
 def start(out, kernel, disk, devices):
@@ -189,7 +189,7 @@ def main():
     pc.mouse(X, 536)  # Settings
     time.sleep(3)
     pc.show("settings")
-    pc.mouse(819, 196)  # Forget, the first
+    pc.mouse(871, 218)  # Forget, the first
     want("Forget", pc.until("[BT] forgot Kitchen Headphones", 5))
     time.sleep(1)
     pc.show("forgotten")

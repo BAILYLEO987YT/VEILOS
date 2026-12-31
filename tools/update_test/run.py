@@ -1094,7 +1094,7 @@ class Test:
             # Maximized (and the next time by itself): what the page says
             # takes a line or two there.
             if name == "1":
-                click((980, 16), None, "maximized")
+                click((893, 76), None, "maximized")
             return pc, click
         pc, click = opened("1")
         click(test, "Test builds are on", "on")

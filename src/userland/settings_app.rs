@@ -525,7 +525,7 @@ impl Settings {
 
     fn read_storage(&mut self) {
         let rows = crate::fs::vfs::VFS.volumes().iter().filter(|v| !crate::fs::block::is_startup_volume(&v.path)).map(|v| {
-            let name = crate::fs::block::volume_name(&v.path);
+            let name = crate::userland::quick_access::volume_name(&v.path);
             let kind = format!("{}{} at {}", v.fs, if v.read_only { ", read only" } else { "" }, v.path);
             let (space, used) = match (v.total, v.free) {
                 (Some(t), Some(f)) if t > 0 => (

@@ -75,7 +75,7 @@ def main():
     pc.show("flyout-performance")
     pc.key("esc")
     search("power mode")
-    pc.mouse(468, 380)  # Settings' maximise button
+    pc.mouse(893, 76)  # Settings' maximise button
     pc.show("settings")
     log = pc.off(out + "/end.png")
     want("no fault", not re.search("PANIC|EXCEPTION", log))

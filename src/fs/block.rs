@@ -1140,7 +1140,8 @@ struct Shown {
     esp: bool,
     /// VEILOS's kernel is at its root: what a PC starts VEILOS from.
     kernel: bool,
-    name: String,
+    what: &'static str,
+    bytes: u64,
 }
 
 static SHOWN: Mutex<Vec<Shown>> = Mutex::new(Vec::new());
@@ -1153,17 +1154,12 @@ pub fn is_startup_volume(path: &str) -> bool {
     SHOWN.lock().iter().find(|s| s.path == path).is_some_and(|s| s.kernel || s.esp && root.as_ref() == Some(&s.disk))
 }
 
-/// What to call the volume mounted at `path`: "USB drive (32 GB)".
-pub fn volume_name(path: &str) -> String {
-    if path == "/" {
-        return String::from("System disk");
-    }
-    SHOWN.lock().iter().find(|s| s.path == path).map(|s| s.name.clone())
-        .unwrap_or_else(|| format!("Disk {}", path.rsplit('/').next().unwrap_or("")))
+/// What the volume mounted at `path` is ("USB drive"), and its size in bytes.
+pub fn volume_about(path: &str) -> Option<(&'static str, u64)> {
+    SHOWN.lock().iter().find(|s| s.path == path).map(|s| (s.what, s.bytes))
 }
 
 fn note_shown(disk: &Disk, p: &PartitionInfo, fs: &dyn crate::fs::vfs::FileSystem, device: &Partition, path: &str, veilos: bool) {
-    let size = crate::vsh::system_api::size_text(p.sectors * SECTOR as u64);
     let kernel = !veilos && fs.stat(device, KERNEL_FILE).is_some_and(|s| !s.is_dir);
     let what = if kernel {
         "VEILOS start-up"
@@ -1177,7 +1173,7 @@ fn note_shown(disk: &Disk, p: &PartitionInfo, fs: &dyn crate::fs::vfs::FileSyste
     let mut shown = SHOWN.lock();
     // (A drive unplugged and another plugged in can have the same path.)
     shown.retain(|s| s.path != path);
-    shown.push(Shown { path: String::from(path), disk: disk.name.clone(), esp: p.esp, kernel, name: format!("{} ({})", what, size) });
+    shown.push(Shown { path: String::from(path), disk: disk.name.clone(), esp: p.esp, kernel, what, bytes: p.sectors * SECTOR as u64 });
 }
 
 /// Mount one filesystem (not `/`) read-only and note it.
