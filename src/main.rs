@@ -676,16 +676,17 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // The Wi-Fi networks kept: on one, if it's around.
     crate::drivers::net::wifi::start();
 
+    use crate::arch::spent::{counted, Part};
     let mut executor = task::executor::Executor::new();
     
     // Spawn core kernel tasks
     executor.spawn(task::Task::new(task::mouse::mouse_tick()));
-    executor.spawn(task::Task::new(gui_refresh_task()));
+    executor.spawn(task::Task::new(counted(Part::Desktop, gui_refresh_task())));
     #[cfg(feature = "autorun")]
     executor.spawn(task::Task::new(crate::sys::autorun::task()));
     executor.spawn(task::Task::new(crate::sched::scheduler::reaper_task()));
-    executor.spawn(task::Task::new(crate::drivers::usb::hotplug_task()));
-    executor.spawn(task::Task::new(crate::sys::cooling::watch_task()));
+    executor.spawn(task::Task::new(counted(Part::Usb, crate::drivers::usb::hotplug_task())));
+    executor.spawn(task::Task::new(counted(Part::Heat, crate::sys::cooling::watch_task())));
     executor.spawn(task::Task::new(crate::hal::vtd::watch_task()));
     
     // (All non-blocking system apps are initialized in userland::apps::init())
@@ -1344,7 +1345,10 @@ async fn gui_refresh_task() {
         // Tick always-on subsystems.
         // Drive the smoltcp network stack — processes incoming Ethernet
         // frames, runs DHCP/DNS, and delivers UDP/TCP data to sockets.
-        crate::net::network::poll();
+        {
+            let _t = crate::arch::spent::on(crate::arch::spent::Part::Network);
+            crate::net::network::poll();
+        }
         // Performance Mode's lazy writer (block.rs).
         crate::fs::block::tick(crate::arch::time::now_ms());
         // Memory the heap has and nobody wants, given back.
@@ -1359,7 +1363,10 @@ async fn gui_refresh_task() {
         // Drive the distributed mesh layer — sends LAN announcements,
         // polls the discovery UDP socket, and processes incoming packets.
         let tick_ms = ms / 1000;
-        crate::net::distributed::tick();
+        {
+            let _t = crate::arch::spent::on(crate::arch::spent::Part::Network);
+            crate::net::distributed::tick();
+        }
         crate::net::mesh_sleep::sleep_if_idle();
         crate::sys::sleeptest::service();
         // The mesh's peer count, logged when it changes (checked every
@@ -1484,6 +1491,7 @@ async fn gui_refresh_task() {
         crate::gui::desktop::drain_deferred_clicks();
 
         // VSH shell: handlers, window events, live values, layout, OS actions.
+        let scripts = crate::arch::spent::on(crate::arch::spent::Part::Scripts);
         if crate::vsh::shell::pump(ms) {
             ui_dirty = true;
         }
@@ -1493,6 +1501,7 @@ async fn gui_refresh_task() {
         }
         // Native apps' windows: their handlers, live values and layout.
         crate::native::ui::pump(ms);
+        drop(scripts);
         // Who has secure input (sec.input), as the frame leaves things: a
         // click may have moved the focus.
         crate::security::secure_input::refresh();
@@ -1511,7 +1520,10 @@ async fn gui_refresh_task() {
         crate::userland::apps::release_closed_tick(ms);
         // Sound: headphones plugged in or out, the test tone, the settings
         // kept.
-        crate::drivers::audio::poll(ms);
+        {
+            let _t = crate::arch::spent::on(crate::arch::spent::Part::Sound);
+            crate::drivers::audio::poll(ms);
+        }
         // The brightness kept.
         crate::gfx::backlight::poll(ms);
 
@@ -1600,6 +1612,7 @@ async fn gui_refresh_task() {
         // Whether the pointer has to be put back on the screen.
         let mut pointer_gone = cursor_moved;
         if drawn {
+            let _t = crate::arch::spent::on(crate::arch::spent::Part::Drawing);
             // A moved pointer's old place, unless all of it is drawn anyway.
             if cursor_moved && !view_moved && !whole {
                 crate::gui::pointer::erase();

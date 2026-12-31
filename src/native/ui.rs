@@ -1407,9 +1407,10 @@ pub fn pump(ms: u64) {
                 apply_theme(ui, &sys);
             }
             // 2. Live properties.
-            let scopes = ui.shell.scopes();
-            let mut ev = Eval::new(&mut ui.interp, scopes, now);
-            changed |= ui.shell.refresh(&mut ev, now_sec);
+            if ui.shell.needs_refresh(ui.interp.generation, now_sec) {
+                let scopes = ui.shell.scopes();
+                changed |= ui.shell.refresh(&mut Eval::new(&mut ui.interp, scopes, now), now_sec);
+            }
         }
         // 3. Layout in the content box (FONTS before the window, as paint).
         {

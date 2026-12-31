@@ -1171,6 +1171,7 @@ extern "x86-interrupt" fn spurious_interrupt_handler(_stack_frame: InterruptStac
 extern "x86-interrupt" fn usb_interrupt_handler(_stack_frame: InterruptStackFrame) {
     crate::arch::smp::lapic_eoi();
     crate::arch::rest::keep_clocks();
+    let _t = crate::arch::spent::on(crate::arch::spent::Part::UsbInterrupt);
     crate::drivers::usb::xhci::interrupt();
 }
 
@@ -1217,6 +1218,7 @@ pub extern "x86-interrupt" fn timer_interrupt_handler(stack_frame: InterruptStac
 
 /// The first CPU's tick, which interrupted the code at `rip`.
 pub fn timer_tick(rip: u64, from_program: bool) {
+    let part = crate::arch::spent::on(crate::arch::spent::Part::Timer);
     TIMER_IRQS.fetch_add(1, Ordering::Relaxed);
     crate::serial_tick();
     crate::sys::sampler::sample(rip);
@@ -1276,6 +1278,7 @@ pub fn timer_tick(rip: u64, from_program: bool) {
     // Kernel threads switch cooperatively (see kthread). The switch happens
     // last, after EOI, with nothing held: the interrupted thread resumes here
     // when it is switched back in and returns through this frame's iretq.
+    drop(part);
     if from_program {
         LAST_USER_MODE_TICK.store(tick, Ordering::Relaxed);
         crate::exec::loader::kill_if_requested();

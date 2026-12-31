@@ -9,6 +9,7 @@ pub mod ioapic;
 pub mod meter;
 pub mod powermode;
 pub mod rest;
+pub mod spent;
 pub mod smp;
 pub mod time;
 pub mod usercopy;

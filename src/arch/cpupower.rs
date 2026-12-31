@@ -289,6 +289,12 @@ pub fn idle(soonest: Option<u64>) {
     crate::sched::kthread::woke();
 }
 
+/// How long this CPU has run (not slept) since it started, at the TSC's rate,
+/// if it counts that.
+pub fn ran() -> Option<u64> {
+    APERF_MPERF.load(Ordering::Relaxed).then(|| rdmsr(IA32_MPERF))
+}
+
 /// This CPU's temperature, speed and how busy it was, at most twice a
 /// second: from its timer tick, so a CPU that never idles is measured too.
 ///

@@ -170,6 +170,7 @@ pub const HELP: &[(&str, &[&str])] = &[
         "BT [SCAN|PAIR|PLAY|STOP]",
         "CPU",
         "CPU MODE EFFICIENT|BALANCED|PERFORMANCE",
+        "CPU WHY",
     ]),
     ("Apps", &[
         "PKG [LIST]",

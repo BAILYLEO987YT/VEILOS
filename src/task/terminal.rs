@@ -2309,7 +2309,8 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         }
         "CPU" => {
             // Speed, idle state and temperatures (arch/cpupower.rs), power
-            // (arch/meter.rs). CPU MODE <name>: the power mode.
+            // (arch/meter.rs). CPU MODE <name>: the power mode. CPU WHY:
+            // what keeps the PC from resting (arch/spent.rs).
             use crate::arch::powermode::{self, Mode};
             if parts.get(1).copied() == Some("MODE") {
                 match parts.get(2).map(|n| Mode::named(n)) {
@@ -2324,7 +2325,11 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 history.push(alloc::format!("  Power mode {}: {}", powermode::mode().name(), powermode::describe()));
                 return;
             }
-            history.push(alloc::format!("  power mode {} (CPU MODE changes it)", powermode::mode().name()));
+            if parts.get(1).copied() == Some("WHY") {
+                history.push(alloc::format!("  {}", crate::arch::spent::why()));
+                return;
+            }
+            history.push(alloc::format!("  power mode {} (CPU MODE changes it, CPU WHY finds what keeps it busy)", powermode::mode().name()));
             for part in crate::arch::cpupower::summary().split("; ") {
                 history.push(alloc::format!("  {}", part));
             }

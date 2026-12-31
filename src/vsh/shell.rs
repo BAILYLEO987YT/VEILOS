@@ -1433,9 +1433,10 @@ pub fn pump(ms: u64) -> bool {
         let fonts_guard = crate::gfx::render2d_kernel::FONTS.lock();
         let fonts = if fonts_guard.is_empty() { None } else { Some(&*fonts_guard) };
         let mut sh = SHELL.lock();
-        let scopes = sh.scopes();
-        let mut ev = Eval::new(&mut **eng, scopes, now);
-        changed = sh.refresh(&mut ev, now_sec);
+        changed = sh.needs_refresh(eng.generation, now_sec) && {
+            let scopes = sh.scopes();
+            sh.refresh(&mut Eval::new(&mut **eng, scopes, now), now_sec)
+        };
         // The taskbar gives way to a film that fills the screen, unless the
         // user is doing something with it: Start, or one of its panels.
         sh.full_screen = full_screen && !sh.menu_open() && !crate::gui::flyout::is_open() && !crate::gui::notif_center::is_open();
