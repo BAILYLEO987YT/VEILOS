@@ -60,7 +60,8 @@ def main():
     # all but still (they once worked every live value out at each pass:
     # 15% here, 1% without).
     pc.line("cpu why")
-    want("CPU WHY answers", pc.until("[WHY] SATA", 75))
+    want("CPU WHY answers", pc.until("[WHY] SATA", 100))
+    want("the disk's link let rest and put back", pc.until("[WHY] SATA links allowed to rest", 5) and "didn't wake" not in pc.log() and "[AHCI] WARN" not in pc.log())
     found = re.search(r"\[WHY\] +([\d.]+)%  VSH and windows", pc.log())
     want("the desktop's scripts rest", bool(found) and float(found[1]) < 6)
     time.sleep(1)

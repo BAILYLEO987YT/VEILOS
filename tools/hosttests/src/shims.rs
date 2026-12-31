@@ -81,6 +81,9 @@ pub mod drivers {
             use crate::mm::memory::PhysOffset;
             /// Never made here: tests use block.rs's RamDisk.
             pub struct HbaPort;
+            pub fn link_may_rest(_port: &mut HbaPort, _rest: bool) -> Result<(), String> {
+                Ok(())
+            }
             impl HbaPort {
                 pub fn read_sectors(&mut self, _lba: u64, _count: u32, _phys: u64, _offset: PhysOffset) -> bool {
                     false

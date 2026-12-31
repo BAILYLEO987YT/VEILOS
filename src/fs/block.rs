@@ -73,6 +73,11 @@ pub trait Transport: Send {
     /// to its medium. True only if that is so. No default: a transport that
     /// can't must say so where it is written.
     fn flush(&mut self) -> bool;
+    /// For CPU WHY: let the link to it rest when nothing is asked of it (or
+    /// as it was before). Not done unless it says how.
+    fn link_may_rest(&mut self, _rest: bool) -> Result<(), String> {
+        Err(String::from("it isn't on a SATA link"))
+    }
     /// It is memory itself: a copy of what is read from it saves nothing.
     fn in_memory(&self) -> bool {
         false
@@ -132,6 +137,10 @@ impl Transport for AhciTransport {
 
     fn flush(&mut self) -> bool {
         unsafe { &mut *self.port }.flush_cache(crate::mm::memory::get_phys_mem_offset())
+    }
+
+    fn link_may_rest(&mut self, rest: bool) -> Result<(), String> {
+        crate::drivers::storage::ahci::link_may_rest(unsafe { &mut *self.port }, rest)
     }
 }
 
@@ -725,6 +734,15 @@ impl Disk {
             d.cache.forget(l);
         }
         d.forget_kept(start, sectors);
+    }
+
+    /// `Transport::link_may_rest`, with everything written first.
+    pub fn link_may_rest(&self, rest: bool) -> Result<(), String> {
+        let mut d = self.inner.lock();
+        if rest && !d.sync() {
+            return Err(String::from("what is to be written to it can't be"));
+        }
+        d.transport.link_may_rest(rest)
     }
 
     /// False once the device has been unplugged (true if it is busy now).
