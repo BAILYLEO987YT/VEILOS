@@ -38,18 +38,23 @@ A native app is an x86-64 PE program, written in C, C++ or Rust, that
 imports only veil.dll, carries a manifest of what it may do, and ships as
 a signed package (.vpk) that each user installs for themselves.
 
-The full guide is sdk/README.md in the VEILOS source; the design behind
-it is NATIVE_ABI_DESIGN.md. In short:
+The guide is sdk/README.md in the VEILOS source; it covers the window
+language (VSH), C, Rust, games, packages, and what isn't possible yet.
+The design behind it is NATIVE_ABI_DESIGN.md. In short, on a Windows or
+Linux computer:
 
-Tools (Linux, or Git Bash on Windows)
-  C apps:     LLVM (clang, lld-link)
-  Rust apps:  rustup; the template names the nightly it builds with
-  veilpack:   the packaging tool; build it once: sh sdk/build_veilpack.sh
+Tools
+  VEILOS-SDK-Windows.zip or -Linux.zip from github.com/BAILYLEO987YT/VEILOS/releases/latest,
+  and for C: LLVM (clang, lld-link); for Rust: rustup.
+  veilpack doctor says what is missing.
 
 A first app
-  sh sdk/new_app.sh c ~/src/notes org.example.notes "Notes"   (or rust)
-  sh ~/src/notes/build.sh
-  The first build makes your developer key, ~/.veilos/developer.key.
+  veilpack new c notes org.example.notes "Notes"
+  (or rust, game-c, game-rust, editor-c)
+  veilpack ui notes --png window.png     checks ui.vsh and draws it
+  veilpack build notes                   makes notes/build/notes.vpk
+  The first build makes your developer key, .veilos/developer.key in your
+  home folder there. Keep a copy: it signs your updates.
 
 What the build does
   1. Compiles and links a PE that imports veil.dll (sdk/lib/veil.lib for
@@ -63,7 +68,7 @@ What the build does
 Installing (the user's, never an app's)
   PKG INSTALL <file.vpk>, or open the .vpk in the File Manager.
   The first install pins your key to the app's ID; updates must be signed
-  by it, or carry a handover from it (veilpack handover; sdk/README.md §8).
+  by it, or carry a handover from it (veilpack handover).
   PKG LIST, PKG INFO <file.vpk>, PKG REMOVE <id> [ALL], PKG FORGET <id>.
 
 Trying a program without packaging it

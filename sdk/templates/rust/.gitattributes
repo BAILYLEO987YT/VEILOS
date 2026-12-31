@@ -1,2 +1,0 @@
-# Shell scripts must keep LF line endings, or sh (Git Bash too) fails on them.
-*.sh text eol=lf

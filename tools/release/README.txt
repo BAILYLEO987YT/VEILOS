@@ -35,6 +35,7 @@ Sharing files with VEILOS
    in it when VEILOS starts appears inside VEILOS at /mnt/d1p0 (read-only).
    To install an app you built (a .vpk file), put it in "shared", start
    VEILOS, open a terminal and type:  PKG INSTALL /mnt/d1p0/yourapp.vpk
+   To make one, app or game: VEILOS-SDK-Windows.zip or -Linux.zip, from where you got this.
    Files added while VEILOS is running show up after a restart. Keep the
    folder under 500 MB: with more, QEMU stops at once with "Directory does
    not fit in FAT16" (empty the folder and start again).

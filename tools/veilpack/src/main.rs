@@ -1,5 +1,13 @@
 //! veilpack: makes a linked PE a native VEILOS app (NATIVE_ABI_DESIGN.md §2).
 //!
+//!   veilpack new TEMPLATE FOLDER APP_ID [NAME]
+//!   veilpack build [FOLDER] [--to FOLDER]
+//!   veilpack ui [FOLDER | FILE.vsh...] [--png OUT.png] ...
+//!   veilpack doctor
+//!       What an app's developer uses (sdk/README.md): start an app from a
+//!       template, build it into a signed package, check and draw its
+//!       window, see whether the tools are there. The rest are the steps
+//!       `build` takes, and what keys and updates need.
 //!   veilpack pack PROGRAM.exe --manifest veil.toml -o OUT.exe
 //!       Checks the program imports nothing but veil.dll (and the app's own
 //!       DLLs listed in veil.toml), writes the manifest into a `.veil`
@@ -35,15 +43,31 @@
 //!   veilpack inspect APP.vpk
 //!       Checks a package as the kernel will (layout, signature, every
 //!       file's hash, the program's manifest) and lists it.
+//!   veilpack font [-o mono.font]
+//!       Writes the letters the SDK's drawing calls use (sdk/lib/mono.font).
 //!   veilpack header [-o veil.h]      veilpack def [-o veil.def]
 //!       Writes the C header or the module-definition file (for an import
 //!       library: `llvm-lib /def:veil.def /machine:x64 /out:veil.lib`).
+//!   veilpack calls [-o calls.md]
+//!       Writes the list of every call (sdk/docs/calls.md).
 //!
 //! Whatever compiled the program, C, C++ or Rust, this is the one step that
 //! turns it into a native app.
 
+extern crate alloc;
+
+mod font;
+// The kernel's own code, for `ui`: what it doesn't call isn't dead.
+#[allow(dead_code, unused)]
+mod gfx;
+#[allow(dead_code, unused)]
+mod gui;
 mod package;
 mod pe;
+mod sdk;
+mod ui;
+#[allow(dead_code, unused)]
+mod vsh;
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -53,7 +77,12 @@ use pe::Pe;
 use veil_abi::{ability, manifest, manifest_flags, placement, status, Manifest, ManifestHeader};
 
 const USAGE: &str = "\
-usage: veilpack pack [--windows] PROGRAM.exe --manifest veil.toml -o OUT.exe
+usage: veilpack new TEMPLATE FOLDER APP_ID [\"App name\"]     start an app
+       veilpack build [FOLDER] [--to FOLDER]                 build it into a package
+       veilpack ui [FOLDER | FILE.vsh...] [--png OUT.png]    check and draw its window
+       veilpack doctor                                       are the tools here?
+   the steps, one by one:
+       veilpack pack [--windows] PROGRAM.exe --manifest veil.toml -o OUT.exe
        veilpack check FILE
        veilpack check-dll veil.dll
        veilpack keygen -o KEY
@@ -61,12 +90,18 @@ usage: veilpack pack [--windows] PROGRAM.exe --manifest veil.toml -o OUT.exe
        veilpack handover --key OLD_KEY --to NEW_KEY|PUBLIC_HEX --id APP_ID -o FILE
        veilpack package --key KEY [--handover FILE]... PROGRAM.exe [--file SRC[=DEST]]... [--dir DIR[=DEST]]... -o APP.vpk
        veilpack inspect APP.vpk
+       veilpack font [-o mono.font]
        veilpack header [-o veil.h]
        veilpack def [-o veil.def]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
+        Some("new") => sdk::new(&args[1..]),
+        Some("build") => sdk::build(&args[1..]),
+        Some("ui") => ui::command(&args[1..]),
+        Some("doctor") => sdk::doctor(&args[1..]),
+        Some("font") => font::command(&args[1..]),
         Some("pack") => pack(&args[1..]),
         Some("check") => check(&args[1..]),
         Some("check-dll") => check_dll(&args[1..]),
@@ -77,6 +112,7 @@ fn main() -> ExitCode {
         Some("inspect") => package::inspect(&args[1..]),
         Some("header") => write_out(&args[1..], header()),
         Some("def") => write_out(&args[1..], def()),
+        Some("calls") => write_out(&args[1..], calls()),
         _ => Err(USAGE.to_string()),
     };
     match result {
@@ -473,6 +509,14 @@ fn abilities_of(v: &toml::Value, key: &str) -> Result<u64> {
 }
 
 impl AppToml {
+    /// The veil.toml in an app's folder.
+    fn read(folder: &std::path::Path) -> Result<AppToml> {
+        let path = folder.join("veil.toml");
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("{}: {e} (is this an app's folder? `veilpack new` makes one)", path.display()))?;
+        AppToml::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
     fn parse(text: &str) -> Result<AppToml> {
         let table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
         let mut app = AppToml { abi: veil_abi::ABI_VERSION, ..Default::default() };
@@ -658,6 +702,65 @@ impl AppToml {
 // =====================================================================
 // -----| veil.h and veil.def |-----
 // =====================================================================
+
+/// sdk/docs/calls.md: every call, by subject.
+fn calls() -> String {
+    // The subjects in the order they are wanted. A new area without a line
+    // here fails `header_and_def_list_every_call`.
+    use veil_abi::area;
+    const SUBJECTS: &[(u64, &str)] = &[
+        (area::UI, "Windows"),
+        (area::FILE, "Files"),
+        (area::PROCESS, "The app and its memory"),
+        (area::SYSTEM, "The system, time and messages"),
+        (area::THREAD, "Threads and crews"),
+        (area::SYNC, "Waiting and waking"),
+        (area::NET, "The network"),
+        (area::MESH, "The mesh"),
+        (area::HW, "Hardware"),
+        (area::MODE, "Security and Performance Mode"),
+        (area::ABILITY, "Abilities"),
+        (area::RING, "Rings"),
+        (area::CELL, "Cells"),
+    ];
+    let mut t = format!(
+        "\
+# Every call
+
+What VEILOS does for a Native app, ABI {}.{}. These are the functions of
+[`veil.h`](../include/veil.h) and of `veil::ffi` in Rust; the header has the structures
+and constants they use. Most apps need few of them directly: the short forms in
+[`veil_app.h`](../include/veil_app.h) and the [`veil` crate](rust.md) come first.
+
+`VeilStatus` is 0 or more for success and [below 0 for an error](troubleshooting.md#status-codes).
+Strings are UTF-8 with a length, not ended by a zero. Times are milliseconds;
+`VEIL_WAIT_FOREVER` waits without end.
+
+Made by `veilpack calls` from `win32/veil_abi`; don't edit it.
+",
+        veil_abi::ABI_VERSION >> 16,
+        veil_abi::ABI_VERSION & 0xffff
+    );
+    let entry = |t: &mut String, ret: &str, export: &str, params: &str, doc: &str| {
+        let _ = write!(t, "\n### `{export}`\n\n```c\n{ret} {export}({params});\n```\n\n");
+        for line in doc.lines() {
+            // Bare < and * would be read as Markdown.
+            let _ = writeln!(t, "{}", line.trim().replace('<', "\\<"));
+        }
+    };
+    for (area, title) in SUBJECTS {
+        let _ = write!(t, "\n## {title}\n");
+        for c in veil_abi::CALLS.iter().filter(|c| (c.number - veil_abi::VEIL_BASE) & !0xff == *area) {
+            entry(&mut t, c.ret, c.export, c.params, c.doc);
+        }
+        if *area == area::THREAD {
+            for f in veil_abi::LIBRARY {
+                entry(&mut t, f.ret, f.export, f.params, f.doc);
+            }
+        }
+    }
+    t
+}
 
 fn header() -> String {
     let mut h = String::new();
@@ -873,14 +976,26 @@ grants = ["sec.endpoints"]
     fn header_and_def_list_every_call() {
         let h = header();
         let d = def();
+        let list = calls();
         for c in veil_abi::CALLS {
             assert!(h.contains(&format!(" {}(", c.export)), "{}", c.export);
             assert!(d.contains(&format!("    {}\n", c.export)), "{}", c.export);
+            assert!(list.contains(&format!("### `{}`\n", c.export)), "{}", c.export);
         }
         for f in veil_abi::LIBRARY {
             assert!(h.contains(&format!(" {}(", f.export)), "{}", f.export);
             assert!(d.contains(&format!("    {}\n", f.export)), "{}", f.export);
         }
         assert!(d.contains("__chkstk"));
+    }
+
+    /// The generated files in the repository are what veilpack makes today.
+    #[test]
+    fn the_sdk_is_up_to_date() {
+        let sdk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk");
+        for (file, now, how) in [("include/veil.h", header(), "header"), ("lib/veil.def", def(), "def"), ("docs/calls.md", calls(), "calls")] {
+            let text = std::fs::read_to_string(sdk.join(file)).unwrap().replace("\r\n", "\n");
+            assert!(text == now, "sdk/{file} is out of date: veilpack {how} -o sdk/{file}");
+        }
     }
 }
