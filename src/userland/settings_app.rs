@@ -79,7 +79,8 @@ const NARROW: i32 = 620;
 /// is made again. (Not what changes by itself while something is typed.)
 const LAID_OUT_BY: &[&str] = &[
     "admin", "confirmed", "wifi", "dhcp", "dns_auto", "many_displays", "scales", "sound", "text_sizes", "my_lock_own", "update_next",
-    "update_back", "laptop", "lid", "power", "touchpad", "touchpad_works", "bt_present", "bt_ready", "bt_searching", "bt_busy", "bt_trouble", "bt_code",
+    "update_back", "laptop", "lid", "power", "bt_present", "bt_ready", "bt_searching", "bt_busy", "bt_trouble", "bt_code",
+    "touchpad", "touchpad_works",
 ];
 const SECOND: u64 = 1000;
 const SLOW: u64 = 10 * SECOND;
