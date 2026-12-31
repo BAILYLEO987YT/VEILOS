@@ -103,6 +103,9 @@ pub fn toggle(f: Flyout) {
     crate::gui::search::close();
     close();
     OPEN.store(f as u8, Ordering::Release);
+    if f == Flyout::Network {
+        crate::drivers::net::r8169::look_now();
+    }
     if f == Flyout::Network && crate::drivers::net::wifi::present() {
         crate::gui::wifi_panel::opened();
     }

@@ -217,10 +217,21 @@ VEILOS's own network drivers kept links from resting on both. Two things put rig
 
 - A Realtek cable card can hang if its link rests while it's on, so with no cable in it's turned off, as Linux does
   (`drivers/net/r8169.rs`, `unused.rs`). Test PC 5.5 W to 4.2 W, laptop 1.9 W to 1.8 W. A cable plugged in is
-  noticed within a second if the card says so, or else within about a minute.
+  noticed within a second if the card says so, when the network panel is opened, or else within about a minute. If
+  the PC at the other end does the same and neither card says so, it takes at most 13 minutes, or about a minute
+  with the panel open on one of them. **Not tried on a real card yet**: only the decisions are tested, in host tests.
 - The laptop's Wi-Fi card (`ath10k.rs`) keeps its link awake only while it's reset and started: 1.8 W to 1.3 W.
 
-Both are still never deeper than C2. Why isn't known. On the laptop `CPU WHY` now reads the two likely reasons.
+With both, and only a Terminal open (bbbfa23): test PC 4.2 W, laptop 1.4 W. Both are still never deeper than C2.
+
+- Laptop: the firmware set only the shortest of the screen's 8 waits for memory (watermark level 0). In C3 and
+  deeper, memory takes longer to answer. `CPU WHY` tries the longer ones for 10 s, worked out as Linux does
+  (`gfx/watermarks.rs`), and says if the picture ran short of data. After that the chipset's PCI Express ports are
+  next: one asks for memory within 72 us.
+- Test PC: its picture comes from the graphics card, so that isn't it. Its SATA disk's link was awake although the
+  controller is told to let it rest. `CPU WHY` looks how it's set and how long it rests, and lets it rest for 10 s.
+
+Neither is proven. If a trial helps, it is to be made permanent.
 
 Not done: AMD's equivalent (CPPC), and anything for graphics cards.
 

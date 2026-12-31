@@ -19,6 +19,9 @@ pub mod drivers {
             use crate::mm::memory::Virt;
             /// Only so that `AhciTransport` compiles: never made here.
             pub struct HbaPort;
+            pub fn link_may_rest(_port: &mut HbaPort, _rest: bool) -> Result<(), String> {
+                Ok(())
+            }
             impl HbaPort {
                 pub fn read_sectors(&mut self, _: u64, _: u32, _: u64, _: Virt) -> bool { unreachable!() }
                 pub fn write_sectors(&mut self, _: u64, _: u32, _: u64, _: Virt) -> bool { unreachable!() }

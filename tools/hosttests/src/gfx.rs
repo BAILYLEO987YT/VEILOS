@@ -11,3 +11,5 @@ pub mod render2d;
 pub mod icon;
 #[path = "../../../src/gfx/vecicon.rs"]
 pub mod vecicon;
+#[path = "../../../src/gfx/watermarks.rs"]
+pub mod watermarks;

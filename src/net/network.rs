@@ -254,6 +254,8 @@ pub trait Nic: Send {
     fn rest(&mut self) -> bool {
         false
     }
+    /// On again after `rest`, only to look for a cable: see that it can.
+    fn seek_cable(&mut self) {}
     /// After S3 took its power: set it up again, without waiting for a link.
     fn resume(&mut self) -> Result<(), alloc::string::String> {
         Err(alloc::string::String::from("can't be woken yet; unusable until restart"))
@@ -506,9 +508,8 @@ impl LogicalNic {
         if let Some(n) = was.filter(|n| n.source == AddrSource::Fallback) {
             m.before = Some(n);
         }
-        m.unused = false;
         m.nic.resume()?;
-        m.asleep = false;
+        (m.asleep, m.unused) = (false, false);
         Ok(())
     }
 
@@ -1773,6 +1774,13 @@ pub fn rest_nic(key: u64) -> bool {
         (m.asleep, m.unused) = (true, true);
         true
     })
+}
+
+/// `Nic::seek_cable`.
+pub fn seek_cable(key: u64) {
+    if let Some(m) = NETWORK.lock().as_mut().and_then(|s| s.device.members.iter_mut().find(|m| m.nic.key() == key)) {
+        m.nic.seek_cable();
+    }
 }
 
 /// A NIC driver's `resume`: the card set up again, and its address asked for.

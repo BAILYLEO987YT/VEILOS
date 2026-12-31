@@ -223,11 +223,164 @@ pub fn supported() -> Result<(), String> {
 /// off in the processor's deeper sleeps. Each "watermark" level is a longer
 /// wait, and level 0 only the shortest. Reads only.
 pub fn memory_waits() -> Option<String> {
-    const PLANE_WM: u32 = 0x70240;
     let g = card().ok()?;
     on_panel(g).ok()?;
     let on: Vec<String> = (0..8).filter(|&l| g.r(PLANE_WM + 4 * l) & ON != 0).map(|l| format!("{}", l)).collect();
     Some(format!("Screen: it may wait for memory at levels {} of 0 to 7", if on.is_empty() { String::from("none") } else { on.join(", ") }))
+}
+
+/// The first plane's watermarks (8 levels) and share of the display's buffer.
+const PLANE_WM: u32 = 0x70240;
+const PLANE_BUFFER: u32 = 0x7027C;
+const LINE_TIME: u32 = 0x45270;
+/// The buffer's blocks but the 32 at the end, which are the pointer's.
+const WHOLE_BUFFER: u32 = 860;
+/// Pipe A's events: which are noted (0: noted), and those that were.
+const PIPE_EVENTS_OFF: u32 = 0x44404;
+const PIPE_EVENTS: u32 = 0x44408;
+/// The picture ran out of data (a "FIFO underrun").
+const RAN_OUT: u32 = 1 << 31;
+
+/// For CPU WHY: the panel's picture allowed longer waits for memory for a
+/// while, worked out as Linux does (watermarks.rs). `end` puts back what the
+/// firmware set.
+pub struct LongerWaits {
+    g: Regs,
+    levels: [u32; 7],
+    buffer: u32,
+    line_time: u32,
+    events_off: u32,
+}
+
+/// None: it isn't a laptop's panel on such graphics. Else what was set, or
+/// why nothing was.
+pub fn longer_waits() -> Option<Result<(LongerWaits, String), String>> {
+    let g = card().ok()?;
+    on_panel(g).ok()?;
+    Some(set_longer_waits(g))
+}
+
+fn set_longer_waits(g: Regs) -> Result<(LongerWaits, String), String> {
+    use super::watermarks::{levels, waits, Picture};
+    let control = g.r(PLANES[0]);
+    // 32 bits a pixel, not compressed, not on its side, no tiles or X tiles.
+    let tiles = control >> 10 & 7;
+    if control >> 24 & 0xF != 4 || control & (1 << 15 | 1) != 0 || tiles > 1 {
+        return Err(format!("the picture is of a kind that isn't worked out ({:#x})", control));
+    }
+    let two = |at: u32| (g.r(at) & 0xFFFF, g.r(at) >> 16);
+    let (shown, line) = two(0x6F000);
+    let (rows, all_rows) = two(0x6F00C);
+    let (height, width) = (g.r(PLANES[0] + 0x10) >> 16 & 0xFFF, g.r(PLANES[0] + 0x10) & 0x1FFF);
+    if width > shown || height > rows || line <= shown || all_rows <= rows {
+        return Err(format!("the picture is made smaller for the panel ({} x {} on {} x {})", width + 1, height + 1, shown + 1, rows + 1));
+    }
+    // Pixels: the link's rate (kHz of symbols), times M / N.
+    let pll = g.r(DPLL_CTRL2) >> 1 & 3;
+    let link: u64 = match g.r(DPLL_CTRL1) >> (6 * pll + 1) & 7 {
+        0 => 540_000,
+        1 => 270_000,
+        2 => 162_000,
+        3 => 324_000,
+        4 => 216_000,
+        5 => 432_000,
+        r => return Err(format!("the panel's link rate isn't known ({})", r)),
+    };
+    let (m, n) = (g.r(0x6F040) & 0xFF_FFFF, g.r(0x6F044) & 0xFF_FFFF);
+    let pixels = if n == 0 { 0 } else { link * m as u64 / n as u64 };
+    if !(20_000..=1_200_000).contains(&pixels) {
+        return Err(format!("the panel's pixel rate isn't plausible ({} kHz)", pixels));
+    }
+    let picture = Picture {
+        pixels: pixels as u32,
+        line: line + 1,
+        blank_lines: all_rows - rows,
+        width: width + 1,
+        bytes_per_pixel: 4,
+        tiled: tiles == 1,
+    };
+
+    let mut answers = [0; 2];
+    for (i, a) in answers.iter_mut().enumerate() {
+        // The low byte is then the error.
+        if !mailbox(g, MEMORY_WAITS_COMMAND, i as u32) || g.r(MAILBOX) & 0xFF != 0 {
+            return Err(format!("the power controller doesn't say how long memory takes ({:#x})", g.r(MAILBOX)));
+        }
+        *a = g.r(MAILBOX_DATA0);
+    }
+    let waits = waits(answers);
+    // 7th generation and later, with the display's own memory priority on.
+    let gen6 = crate::hal::pci::find(|d| d.vendor_id == 0x8086 && d.class == 3 && d.bus == 0 && d.device == 2).iter().any(|d| d.device_id >> 8 == 0x19);
+    let more = if !gen6 && g.r(0x45004) & 1 << 3 != 0 { 4 } else { 0 };
+
+    let was = LongerWaits {
+        g,
+        levels: core::array::from_fn(|i| g.r(PLANE_WM + 4 + 4 * i as u32)),
+        buffer: g.r(PLANE_BUFFER),
+        line_time: g.r(LINE_TIME),
+        events_off: g.r(PIPE_EVENTS_OFF),
+    };
+    let (first, last) = (was.buffer & 0x7FF, was.buffer >> 16 & 0x7FF);
+    let own = if last == 0 { 0 } else { (last + 1).saturating_sub(first) };
+    let level0 = g.r(PLANE_WM);
+    let count = |l: &[u32; 7]| l.iter().filter(|&&v| v != 0).count();
+    let (mut set, mut buffer, mut blocks) = (levels(&picture, &waits, more, level0, own), was.buffer, own);
+    // All of the buffer, if nothing else is shown: no other pipe or plane,
+    // no pointer.
+    let alone = [0x70008, 0x71008, 0x72008].iter().all(|&p| g.r(p) & ON == 0)
+        && PLANES[1..].iter().all(|&p| g.r(p) & ON == 0)
+        && g.r(0x70080) & 0x27 == 0;
+    let more_room = levels(&picture, &waits, more, level0, WHOLE_BUFFER);
+    if alone && own < WHOLE_BUFFER && count(&more_room) > count(&set) {
+        (set, buffer, blocks) = (more_room, (WHOLE_BUFFER - 1) << 16, WHOLE_BUFFER);
+    }
+    let about = format!(
+        "{} kHz, {} x {} (lines of {}), tiles {}, memory waits {:?} us, {} of {} blocks",
+        pixels, width + 1, height + 1, line + 1, tiles, waits, blocks, own
+    );
+    crate::serial_println!("[WHY] screen: {}; levels {:x?}, were {:x?} above {:#x}; {}", about, set, was.levels, level0, if alone { "alone" } else { "not alone" });
+    if count(&set) == 0 {
+        return Err(format!("no longer wait fits ({})", about));
+    }
+
+    // Noted from here: whether the picture runs out of data.
+    g.w(PIPE_EVENTS_OFF, was.events_off & !RAN_OUT);
+    if g.r(LINE_TIME) & 0x1FF == 0 {
+        // Eighths of a microsecond.
+        g.w(LINE_TIME, (picture.line as u64 * 8000).div_ceil(pixels).min(0x1FF) as u32);
+    }
+    was.write(&set, buffer);
+    delay_ms(40); // in effect from the next frame
+    g.w(PIPE_EVENTS, RAN_OUT); // (written to be cleared)
+    Ok((was, format!("Screen: allowed to wait for memory up to level {} for this ({})", count(&set), about)))
+}
+
+impl LongerWaits {
+    fn write(&self, levels: &[u32; 7], buffer: u32) {
+        let g = self.g;
+        for (i, &v) in levels.iter().enumerate() {
+            g.w(PLANE_WM + 4 + 4 * i as u32, v);
+        }
+        g.w(PLANE_BUFFER, buffer);
+        // This makes the plane's settings take effect, at the next frame.
+        g.w(PLANES[0] + PLANE_SURF, g.r(PLANES[0] + PLANE_SURF));
+    }
+
+    /// The picture ran out of data since.
+    pub fn ran_out(&self) -> bool {
+        self.g.r(PIPE_EVENTS) & RAN_OUT != 0
+    }
+
+    /// As it was. Returns whether the picture ran out of data.
+    pub fn end(self) -> bool {
+        let ran_out = self.ran_out();
+        self.write(&self.levels, self.buffer);
+        delay_ms(40);
+        self.g.w(LINE_TIME, self.line_time);
+        self.g.w(PIPE_EVENTS_OFF, self.events_off);
+        self.g.w(PIPE_EVENTS, RAN_OUT);
+        ran_out
+    }
 }
 
 /// Before S3, with the picture on: note how it is set up. If the screen is
@@ -426,7 +579,7 @@ fn power_and_clock(g: Regs, s: &Saved) -> Result<(), String> {
         g.w(CDCLK_CTL, s.cdclk);
         wait_us(20);
         let level = [1, 2, 0, 3][((s.cdclk >> 26) & 3) as usize];
-        mailbox(g, level);
+        mailbox(g, CLOCK_COMMAND, level);
     }
     g.w(DBUF_CTL, s.dbuf | ON);
     if !g.wait(DBUF_CTL, 1 << 30, 1 << 30, 1000) {
@@ -445,17 +598,22 @@ fn power_and_clock(g: Regs, s: &Saved) -> Result<(), String> {
 /// Tell the power controller the display clock is about to change; it may
 /// take a few milliseconds to say yes.
 fn tell_clock_change(g: Regs) -> bool {
-    spin_until(5_000, || mailbox(g, 3) && g.r(MAILBOX_DATA0) & 1 != 0)
+    spin_until(5_000, || mailbox(g, CLOCK_COMMAND, 3) && g.r(MAILBOX_DATA0) & 1 != 0)
 }
 
-/// The power controller's display clock command (7), with `data`.
-fn mailbox(g: Regs, data: u32) -> bool {
+/// Commands of the power controller: how long memory takes at each level, and
+/// the display clock.
+const MEMORY_WAITS_COMMAND: u32 = 6;
+const CLOCK_COMMAND: u32 = 7;
+
+/// A command to the power controller, with `data`.
+fn mailbox(g: Regs, command: u32, data: u32) -> bool {
     if !g.wait(MAILBOX, ON, 0, 1000) {
         return false;
     }
     g.w(MAILBOX_DATA0, data);
     g.w(MAILBOX_DATA1, 0);
-    g.w(MAILBOX, ON | 7);
+    g.w(MAILBOX, ON | command);
     g.wait(MAILBOX, ON, 0, 1000)
 }
 

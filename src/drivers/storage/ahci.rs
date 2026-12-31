@@ -76,22 +76,104 @@ Initializing AHCI controller at {}:{}:{}...", dev.bus, dev.device, dev.function)
 /// `resume`.
 static RUNNING: spin::Mutex<alloc::vec::Vec<(u64, usize, u64)>> = spin::Mutex::new(alloc::vec::Vec::new());
 
-/// For CPU WHY: whether each disk's link goes to rest by itself (PxCMD.ALPE:
-/// the controller lets it when no command waits), and how it is now. Reads
-/// only.
-pub fn link_rest() -> alloc::vec::Vec<alloc::string::String> {
-    const PXCMD_ALPE: u32 = 1 << 26;
+/// What a disk said of its link (IDENTIFY DEVICE, `rest_refused`), by port.
+static REFUSED: spin::Mutex<alloc::vec::Vec<(u64, Option<&'static str>)>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+/// Why a disk's link mustn't be let rest, if so. `sata`: word 76 of what it
+/// says of itself.
+fn rest_refused(sata: u16, model: &str) -> Option<&'static str> {
+    // Those Linux knows not to manage (libata-core.c, NOLPM), by the start
+    // of their names; and SATA 1 disks, some of which don't either.
+    const TROUBLE: [&str; 9] = [
+        "ST1000LM024 HN-M101MBB", "CT500BX100SSD1", "Crucial_CT512MX100", "Crucial_CT480M500", "Crucial_CT960M500",
+        "SAMSUNG MZMPC128HBFU-000MV", "SAMSUNG SSD PM830 mSATA", "SAMSUNG MZ7TD256HAFV-000L9", "SAMSUNG MZ7TE512HMHP-000L1",
+    ];
+    if TROUBLE.iter().any(|t| model.starts_with(t)) {
+        Some("this disk is known not to manage it")
+    } else if sata == 0 || sata == 0xFFFF || sata & 1 << 9 == 0 {
+        Some("the disk doesn't take it from the controller")
+    } else if sata & 0xE == 0x2 {
+        Some("the disk is of the first SATA generation")
+    } else {
+        None
+    }
+}
+
+/// How each disk's link is set and is now, for CPU WHY. Reads only.
+pub struct LinkNow {
+    pub port: usize,
+    /// The controller asks for rest as soon as no command waits.
+    pub asks: bool,
+    /// Rest isn't forbidden in the port's control register (both kinds).
+    pub allowed: bool,
+    pub resting: bool,
+    /// Why it can't be let rest.
+    pub refused: Option<&'static str>,
+}
+
+pub fn links_now() -> alloc::vec::Vec<LinkNow> {
     RUNNING.lock().iter().map(|&(abar, i, _)| {
         // SAFETY: a controller this driver started; reading these changes nothing.
         let port = unsafe { &(*(abar as *const HbaMemory)).ports[i] };
-        let rests = port.command_and_status.read() & PXCMD_ALPE != 0;
-        let now = match port.sata_status.read() >> 8 & 0xF {
-            1 => "awake",
-            2 | 6 | 8 => "resting",
-            _ => "not known",
-        };
-        alloc::format!("SATA disk {}: its link {}, {} now", i, if rests { "may rest" } else { "isn't told to rest" }, now)
+        let at = port as *const HbaPort as u64;
+        LinkNow {
+            port: i,
+            asks: port.command_and_status.read() & PXCMD_ALPE != 0,
+            allowed: port.sata_control.read() & SCTL_NO_REST != SCTL_NO_REST,
+            resting: matches!(port.sata_status.read() >> 8 & 0xF, 2 | 6 | 8),
+            refused: REFUSED.lock().iter().find(|r| r.0 == at).map_or(Some("the disk didn't say what it can do"), |r| r.1),
+        }
     }).collect()
+}
+
+const PXCMD_ALPE: u32 = 1 << 26; // the controller lets the link rest by itself...
+const PXCMD_ASP: u32 = 1 << 27; // ...and deeply ("slumber")
+const PXCMD_ICC: u32 = 0xF << 28;
+/// Rest forbidden: light ("partial") and deep ("slumber").
+const SCTL_NO_REST: u32 = 3 << 8;
+const SERR_LINK_CHANGED: u32 = 1 << 16;
+const CAP_ALPM: u32 = 1 << 26;
+const CAP_SLUMBER: u32 = 1 << 14;
+
+/// Ports let rest by `link_may_rest`: command and control as they were.
+static LET_REST: spin::Mutex<alloc::vec::Vec<(u64, u32, u32)>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+/// Let a disk's link rest deeply whenever no command waits, as Linux does by
+/// default, or put it back as it was. With the disk held: no command runs.
+pub fn link_may_rest(port: &mut HbaPort, rest: bool) -> Result<(), alloc::string::String> {
+    use alloc::string::String;
+    let at = port as *mut HbaPort as u64;
+    let mut kept = LET_REST.lock();
+    if rest {
+        let abar = RUNNING.lock().iter().find(|p| p.0 + 0x100 + 0x80 * p.1 as u64 == at).map(|p| p.0).ok_or("it isn't running")?;
+        // SAFETY: the controller this driver started.
+        // (QEMU's can't, nor its disks, but takes the registers: a
+        // `power-test` build goes on.)
+        let made_up = cfg!(feature = "power-test");
+        let cap = unsafe { &*(abar as *const HbaMemory) }.capability.read();
+        if !made_up && (cap & CAP_ALPM == 0 || cap & CAP_SLUMBER == 0) {
+            return Err(String::from("the controller can't"));
+        }
+        if let Some(why) = REFUSED.lock().iter().find(|r| r.0 == at).map_or(Some("the disk didn't say what it can do"), |r| r.1).filter(|_| !made_up) {
+            return Err(String::from(why));
+        }
+        let (command, control) = (port.command_and_status.read(), port.sata_control.read());
+        kept.push((at, command, control));
+        port.sata_control.write(control & !SCTL_NO_REST);
+        port.sata_error.write(SERR_LINK_CHANGED);
+        port.command_and_status.write(command & !PXCMD_ICC | PXCMD_ALPE | PXCMD_ASP);
+        return Ok(());
+    }
+    let i = kept.iter().position(|k| k.0 == at).ok_or("it wasn't changed")?;
+    let (_, command, control) = kept.remove(i);
+    // Awake first, then as it was.
+    let now = port.command_and_status.read() & !(PXCMD_ICC | PXCMD_ALPE | PXCMD_ASP);
+    port.command_and_status.write(now | PXCMD_ICC_ACTIVE);
+    let up = crate::arch::time::spin_until(20_000, || port.sata_status.read() & 0xF0F == 0x103);
+    port.sata_control.write(port.sata_control.read() & !SCTL_NO_REST | control & SCTL_NO_REST);
+    port.command_and_status.write(port.command_and_status.read() & !PXCMD_ICC | command & (PXCMD_ALPE | PXCMD_ASP));
+    port.sata_error.write(SERR_LINK_CHANGED);
+    if up { Ok(()) } else { Err(alloc::format!("its link didn't wake ({:#x})", port.sata_status.read())) }
 }
 
 /// After S3: the controller forgot everything. AHCI mode and ownership back,
@@ -309,6 +391,7 @@ fn setup_port(
         }
         let model_str = core::str::from_utf8(&model).unwrap_or("Unknown Model");
         println!("     - Model: {}", model_str.trim());
+        REFUSED.lock().push((port as *mut HbaPort as u64, rest_refused(raw_data[76], model_str.trim())));
         crate::sys::disk_info::note(&alloc::format!("d{}", port_num), model_str);
 
         // Hand the port to the block layer: one shared, locked device per
