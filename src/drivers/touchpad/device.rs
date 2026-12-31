@@ -89,6 +89,11 @@ fn size(f: &Field) -> i64 {
     }
 }
 
+/// At most so many reports in one look, and so many waits (1 ms) for the
+/// rest of a frame that has begun.
+const REPORTS: usize = 16;
+const WAITS: u32 = 3;
+
 pub enum Said {
     Fingers(Frame),
     /// Still, or again, a mouse: buttons, dx, dy, wheel.
@@ -114,6 +119,10 @@ pub struct Device<B: Bus> {
     /// Fingers of a frame that comes in several reports, and how many it has.
     part: Vec<Contact>,
     due: usize,
+    /// Its button, which only the first report has: the others say 0.
+    button: bool,
+    /// The last look at it.
+    looked: u64,
 }
 
 fn word(b: &[u8], at: usize) -> u16 {
@@ -141,7 +150,7 @@ impl<B: Bus> Device<B> {
         let mut d = Device {
             bus, register, command: word(&h, 16), data: word(&h, 18), longest: (word(&h, 10) as usize).clamp(4, 256),
             vendor: word(&h, 20), product: word(&h, 22),
-            descriptor: Descriptor::default(), layout: None, mouse: None, last: Vec::new(), answer: 0, part: Vec::new(), due: 0,
+            descriptor: Descriptor::default(), layout: None, mouse: None, last: Vec::new(), answer: 0, part: Vec::new(), due: 0, button: false, looked: 0,
         };
         d.reset()?;
         let mut desc = alloc::vec![0u8; (word(&h, 4) as usize).min(4096)];
@@ -250,6 +259,44 @@ impl<B: Bus> Device<B> {
         Ok(())
     }
 
+    /// All it has to say since the last look, and how that ended. Touched, it
+    /// has a report every 7 ms or so, and some have one for each finger: read
+    /// one at a time, it would fall behind the fingers.
+    pub fn look(&mut self, now: u64) -> (Vec<Said>, Result<(), &'static str>) {
+        let (mut said, mut waits, mut end) = (Vec::new(), 0, Ok(()));
+        for _ in 0..REPORTS {
+            let before = self.part.len();
+            match self.poll(now) {
+                Ok(Some(s)) => said.push(s),
+                Ok(None) if self.part.len() != before => {}
+                Ok(None) if self.part.is_empty() => break,
+                // It won't come.
+                Ok(None) if waits == WAITS => {
+                    self.part.clear();
+                    self.due = 0;
+                    break;
+                }
+                Ok(None) => {
+                    waits += 1;
+                    self.bus.sleep_ms(1);
+                }
+                Err(why) => {
+                    end = Err(why);
+                    break;
+                }
+            }
+        }
+        // When each came isn't known: evenly since the last look.
+        let (from, n) = (self.looked.min(now), said.len() as u64);
+        for (k, s) in (1..).zip(&mut said) {
+            if let Said::Fingers(f) = s {
+                f.now = from + (now - from) * k / n;
+            }
+        }
+        self.looked = now;
+        (said, end)
+    }
+
     /// The next report, if there's one it hasn't said already.
     pub fn poll(&mut self, now: u64) -> Result<Option<Said>, &'static str> {
         let mut b = alloc::vec![0u8; self.longest];
@@ -285,9 +332,14 @@ impl<B: Bus> Device<B> {
             Some(c) => c.get(data)?.max(0) as usize,
             None => l.fingers.len(),
         };
+        // The rest of one whose first was missed: not a frame of no fingers.
+        if said == 0 && self.due == 0 && l.fingers.iter().any(|f| f.tip.get(data).is_some_and(|v| v != 0)) {
+            return None;
+        }
         if said > 0 || self.part.len() >= self.due {
             self.part.clear();
             self.due = said.min(FINGERS);
+            self.button = l.button.and_then(|b| b.get(data)).is_some_and(|v| v != 0);
         }
         for f in &l.fingers {
             if self.part.len() >= self.due {
@@ -304,8 +356,7 @@ impl<B: Bus> Device<B> {
         if self.part.len() < self.due {
             return None;
         }
-        let button = l.button.and_then(|b| b.get(data)).is_some_and(|v| v != 0);
-        let mut frame = Frame { now, button, ..Default::default() };
+        let mut frame = Frame { now, button: self.button, ..Default::default() };
         for (to, c) in frame.contacts.iter_mut().zip(&self.part) {
             *to = Some(*c);
         }

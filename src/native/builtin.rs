@@ -60,8 +60,8 @@ pub struct Def {
 }
 
 pub enum Event {
-    /// A script's emit(name, value).
-    Emit(String, VValue),
+    /// A script's emit(name, value), and whether a click ran it.
+    Emit(String, VValue, bool),
     /// A typed character, or a key that makes none.
     Char(char),
     Key(KeyCode),
@@ -174,6 +174,7 @@ impl Win {
                 options: &mut ui.options,
                 actions: &mut ui.actions,
                 now: now(),
+                clicked: false,
             };
             ui.interp.trigger(name, None, &payload, &mut host)
         };
@@ -471,7 +472,7 @@ pub(super) fn run(ms: u64) {
                     close = program.lock().closing(&win);
                     continue;
                 }
-                Ev::Emit(n, v) => Event::Emit(n, v),
+                Ev::Emit(n, v, clicked) => Event::Emit(n, v, clicked),
                 Ev::Key(Some(c), ..) => Event::Char(c),
                 Ev::Key(None, name, _) => match key_named(name) {
                     Some(k) => Event::Key(k),

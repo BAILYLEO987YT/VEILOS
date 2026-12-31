@@ -243,22 +243,28 @@ fn run(mut d: Device<Master<Registers>>) -> ! {
             (heard, tries, errors, told, rest) = (false, 0, 0, 0, REST_MS.0);
             since = SinceWake::now();
         } else if failed.is_none() {
-            let said = d.poll(now);
-            let silent = since.looked(now, &said, d.answer);
-            match said {
-                Ok(Some(Said::Fingers(f))) => {
-                    if !heard {
-                        heard = true;
-                        crate::serial_println!("[TOUCHPAD] first report: {:?}", f);
+            let (said, end) = d.look(now);
+            let silent = since.looked(now, said.len() as u32, end.is_err(), d.answer);
+            let nothing = said.is_empty();
+            for s in said {
+                (errors, tries) = (0, 0);
+                match s {
+                    Said::Fingers(f) => {
+                        if !heard {
+                            heard = true;
+                            crate::serial_println!("[TOUCHPAD] first report: {:?}", f);
+                        }
+                        rest = REST_MS.0;
+                        let s = g.frame(&f);
+                        to.presses(&f, &s);
+                        to.say(s);
                     }
-                    (errors, tries, rest) = (0, 0, REST_MS.0);
-                    to.say(g.frame(&f));
+                    Said::Mouse(m) => to.say(gestures::Said { dx: m.dx, dy: m.dy, scroll: -m.wheel * 120, left: m.buttons & 1 != 0, right: m.buttons & 2 != 0 }),
                 }
-                Ok(Some(Said::Mouse(m))) => {
-                    (errors, tries) = (0, 0);
-                    to.say(gestures::Said { dx: m.dx, dy: m.dy, scroll: -m.wheel * 120, left: m.buttons & 1 != 0, right: m.buttons & 2 != 0 });
-                }
-                Ok(None) => {
+            }
+            match end {
+                Ok(()) if !nothing => {}
+                Ok(()) => {
                     errors = 0;
                     if g.busy() {
                         to.say(g.quiet(now));
@@ -358,13 +364,13 @@ impl SinceWake {
     }
 
     /// True: it had some time, and hasn't reported anything.
-    fn looked(&mut self, now: u64, said: &Result<Option<Said>, &'static str>, answer: u16) -> bool {
+    fn looked(&mut self, now: u64, reports: u32, failed: bool, answer: u16) -> bool {
         if self.due == 0 {
             return false;
         }
         self.looks += 1;
-        self.errors += said.is_err() as u32;
-        self.reports += matches!(said, Ok(Some(_))) as u32;
+        self.errors += failed as u32;
+        self.reports += reports;
         if now.saturating_sub(self.from) < self.due * 1000 {
             return false;
         }
@@ -388,9 +394,26 @@ struct Pointer {
     /// Scrolled, but not a notch yet: programs that read the mouse itself
     /// hear of whole ones.
     part: i32,
+    /// The pad's button was down, and how many presses are in the log.
+    pressed: bool,
+    logged: u32,
 }
 
+/// So many presses of the pad's button are put in the log.
+const LOGGED: u32 = 40;
+
 impl Pointer {
+    /// For the log: where the fingers were at a press, and which button that
+    /// was.
+    fn presses(&mut self, f: &gestures::Frame, s: &gestures::Said) {
+        if f.button && !self.pressed && self.logged < LOGGED {
+            self.logged += 1;
+            let mm: Vec<_> = f.contacts.iter().flatten().filter(|c| c.down).map(|c| (c.x / 1000, c.y / 1000, c.sure)).collect();
+            crate::serial_println!("[TOUCHPAD] pressed with fingers at {:?} mm: {}", mm, if s.right { "right" } else { "left" });
+        }
+        self.pressed = f.button;
+    }
+
     fn say(&mut self, s: gestures::Said) {
         let buttons = s.left as u8 | (s.right as u8) << 1;
         if (s.dx, s.dy, s.scroll) == (0, 0, 0) && buttons == self.buttons {
