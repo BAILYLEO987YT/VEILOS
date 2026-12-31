@@ -501,6 +501,8 @@ pub fn suspend() -> Result<String, String> {
     if crate::sys::sleeptest::round().map_or(true, |a| a.tell) {
         crate::net::mesh_sleep::going_to_sleep();
     }
+    #[cfg(feature = "wifi-test")]
+    crate::drivers::net::wifi_test::suspend();
     let saved = crate::hal::suspend_devices();
     firmware.going();
 

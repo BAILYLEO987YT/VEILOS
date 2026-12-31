@@ -21,7 +21,7 @@
 //! it was on (`before_sleep`, `after_sleep`).
 
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use spin::Mutex;
 
 use super::bss::{best_bss, hidden_ways, security_for, try_next, ways_in, Bss, CHANGED, OTHER_NAME};
@@ -150,6 +150,11 @@ static BANDS: Mutex<Vec<(Vec<u8>, Band)>> = Mutex::new(Vec::new());
 static BEFORE_SLEEP: Mutex<Option<Saved>> = Mutex::new(None);
 /// The PC is going to sleep, or was asleep: the card stays off.
 static ASLEEP: AtomicBool = AtomicBool::new(false);
+/// Sleeps so far.
+static SLEEPS: AtomicU32 = AtomicU32::new(0);
+/// A sleep came while a kept network was still being looked for, as after a
+/// start: to be done on waking.
+static CUT_SHORT: AtomicBool = AtomicBool::new(false);
 
 /// A driver has a card (its `probe`).
 pub fn found() {
@@ -596,6 +601,7 @@ fn connect(c: &mut dyn Card, to: &Saved, mut fresh: bool) -> Result<(), String> 
 pub fn leave_now(c: &mut dyn Card) {
     c.disconnect("by request");
     *BEFORE_SLEEP.lock() = None;
+    CUT_SHORT.store(false, Ordering::Release);
 }
 
 /// The terminal's WIFI CONNECT and WIFI HIDDEN: what to say, and what
@@ -639,9 +645,16 @@ fn pause(ms: u64) -> bool {
     true
 }
 
+fn join_saved() {
+    let sleeps = SLEEPS.load(Ordering::Acquire);
+    look_for_saved();
+    let slept = SLEEPS.load(Ordering::Acquire) != sleeps && !card(|c| c.on().is_some()).unwrap_or(true);
+    CUT_SHORT.store(slept, Ordering::Release);
+}
+
 /// The networks kept that are around, the loudest first, a few times over:
 /// a router may start with the PC. Stops for whatever the user asks for.
-fn join_saved() {
+fn look_for_saved() {
     for attempt in 0..START_TRIES {
         if attempt > 0 && !pause(5000 * attempt) {
             return;
@@ -678,14 +691,13 @@ pub fn before_sleep(on: Option<Saved>) {
     if on.is_some() {
         *BEFORE_SLEEP.lock() = on;
     }
+    SLEEPS.fetch_add(1, Ordering::AcqRel);
     ASLEEP.store(true, Ordering::Release);
 }
 
 /// Once the PC is awake with its CPUs, or didn't sleep after all: start the
 /// card and go back to the network, in the background.
 pub fn after_sleep() {
-    #[cfg(feature = "wifi-test")]
-    super::wifi_test::slept();
     if ASLEEP.swap(false, Ordering::AcqRel) {
         ask(Job::Wake);
     }
@@ -694,6 +706,10 @@ pub fn after_sleep() {
 /// Several tries: the access point may take a moment to be heard.
 fn wake() {
     let begun = crate::arch::time::now_ms();
+    if CUT_SHORT.swap(false, Ordering::AcqRel) && BEFORE_SLEEP.lock().is_none() {
+        crate::serial_println!("[WIFI] the sleep came before a network was joined: looking for one again");
+        return join_saved();
+    }
     for attempt in 0..WAKE_TRIES {
         if attempt > 0 && !pause(3000 * attempt) {
             return;

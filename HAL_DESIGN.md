@@ -238,6 +238,14 @@ Qualcomm Wi-Fi (`ath10k.rs`) leaves its network before sleeping and resets the c
 background thread loads its firmware and joins the network again (up to five tries), with the key
 kept in memory, never the password; one that had a password isn't joined by itself if it is open now.
 
+A laptop's touchpad (`drivers/touchpad/`) hangs on an I2C controller that its firmware may leave
+powered down and without an address, after a sleep as at the start. `Port::power_up` puts both right
+each time the controller is set up, power first: leaving D3hot can clear an address written before.
+On the Inspiron 3583 the touchpad stayed dead after every sleep without it (2026-12-31).
+
+A sleep that comes before Wi-Fi has joined a kept network is made up for after waking (`wifi.rs`,
+`CUT_SHORT`): the search starts again.
+
 Not done: `_DSW`/`_PSW` (but for the lid) and power resources, and Intel Wi-Fi, which is off after sleep until `WIFI UP` or the network flyout is opened.
 A PC can also sleep until the mesh has work for it: NATIVE_ABI_DESIGN.md, *Sleep*.
 

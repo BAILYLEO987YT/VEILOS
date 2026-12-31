@@ -3,9 +3,9 @@
 with the made-up card of a `wifi-test` build (src/drivers/net/wifi_test.rs),
 and look at what VEILOS did and kept. Pictures of each step go in OUTDIR.
 
-Two parts at the same time: `panel` (a wrong password, a network kept, its
-band, an open one) and `other` (WPA3, a hidden network, sleep). A third word
-runs only that one.
+Three parts at the same time: `panel` (a wrong password, a network kept, its
+band, an open one), `other` (WPA3, a hidden network, sleep) and `early` (sleep
+before a network was joined). A third word runs only that one.
 
 KERNEL.img is a veilos-bios.img (tools/build.sh --bios --features wifi-test).
 Needs QEMU and mtools. Exit status 0 if everything is as expected."""
@@ -92,16 +92,48 @@ def main():
     global OUT
     kernel, OUT = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
     if len(sys.argv) < 4:
-        parts = [subprocess.Popen([sys.executable, __file__, kernel, OUT + "/" + p, p]) for p in ("panel", "other")]
+        parts = [subprocess.Popen([sys.executable, __file__, kernel, OUT + "/" + p, p]) for p in ("panel", "other", "early")]
         return any([p.wait() for p in parts])
     os.makedirs(OUT, exist_ok=True)
     disk = OUT + "/disk.img"
     open(OUT + "/users", "wb").write(base.OLD)
     subprocess.run([sys.executable, REPO + "/tools/mkdisk.py", disk, "--size", "512M", "--add", OUT + "/users=" + base.USERS], check=True, stdout=subprocess.DEVNULL)
-    {"panel": panel, "other": other}[sys.argv[3]](kernel, disk)
+    {"panel": panel, "other": other, "early": early}[sys.argv[3]](kernel, disk)
     os.remove(disk)
     print("%d not as expected" % len(bad))
     return bool(bad)
+
+
+def sleep(pc):
+    """By Start's button, and awake again."""
+    pc.key("meta_l")
+    time.sleep(1.5)
+    pc.mouse(*SLEEP)
+    end = time.monotonic() + 40
+    while pc.tell("query-status")["status"] != "suspended":
+        if time.monotonic() > end:
+            want("asleep", False)
+            break
+        time.sleep(0.1)
+    time.sleep(1)
+    pc.tell("system_wakeup")
+
+
+def early(kernel, disk):
+    # The one network kept never answers, so it's still being tried for.
+    open(OUT + "/kept", "wb").write(b"VWIFI1\n" + line(b"Silent"))
+    subprocess.run([sys.executable, REPO + "/tools/mkdisk.py", disk, "--size", "512M", "--add", OUT + "/users=" + base.USERS, "--add", OUT + "/kept=" + SAVED], check=True, stdout=subprocess.DEVNULL)
+    pc = Pc(OUT, kernel, disk)
+    said = "[WIFI] join: the AP didn't answer"
+    want("a kept network is tried at the start", pc.until(said, 40))
+    at = len(pc.log())
+    sleep(pc)
+    want("early: awake", pc.until("[SLEEP] awake after", 40, at))
+    at = pc.log().rfind("[SLEEP] awake after")
+    want("early: still wanted after the sleep", pc.until("the sleep came before a network was joined", 20, at))
+    want("early: and tried again", pc.until(said, 30, at))
+    log = pc.off(OUT + "/end-early.png")
+    want("no panic", "KERNEL PANIC" not in log + pc.log())
 
 
 def other(kernel, disk):
@@ -154,18 +186,8 @@ def other(kernel, disk):
     want("secure input off after it", pc.log().rfind("[SECURE] off") > pc.log().rfind("[SECURE] on:"))
     pc.key("esc")
     # Asleep and awake again.
-    pc.key("meta_l")
-    time.sleep(1.5)
     at = len(pc.log())
-    pc.mouse(*SLEEP)
-    end = time.monotonic() + 40
-    while pc.tell("query-status")["status"] != "suspended":
-        if time.monotonic() > end:
-            want("asleep", False)
-            break
-        time.sleep(0.1)
-    time.sleep(1)
-    pc.tell("system_wakeup")
+    sleep(pc)
     want("on the network again after sleep", pc.until("on the network again", 40, at) and "test card: on Quiet place" in pc.log()[at:])
     time.sleep(1)
     log = pc.off(OUT + "/end1.png")

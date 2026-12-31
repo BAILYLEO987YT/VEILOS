@@ -34,8 +34,8 @@ pub fn try_card<R>(f: impl FnOnce(&mut dyn Card) -> R) -> Option<R> {
     Some(f(&mut *CARD.try_lock()?))
 }
 
-/// The PC slept: as a driver's `suspend` does it.
-pub fn slept() {
+/// The PC is about to sleep: as a driver's `suspend` does it.
+pub fn suspend() {
     let mut c = CARD.lock();
     super::wifi::before_sleep(c.joined());
     (c.running, c.on) = (false, None);
