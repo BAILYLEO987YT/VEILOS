@@ -12,7 +12,10 @@
 // And it says what else is known to keep the whole processor out of its
 // deeper sleeps: the firmware's limit, PCI Express links that don't rest, what
 // the chipset's parts ask for (ltr.rs), and how the screen reads memory.
-// It changes nothing but the sound, for as long as it measures.
+//
+// Two of those are also tried without, 10 s each, then put back as they were:
+// the screen of a laptop allowed to wait longer for memory, and the SATA
+// links of the disks allowed to rest.
 
 use alloc::format;
 use alloc::string::String;
@@ -164,9 +167,79 @@ fn limits() -> Vec<String> {
         out.push(String::from("Links that never rest (L1 is off):"));
         out.extend(awake.iter().map(|l| format!("  {} {}{}", l.location, l.name, if l.could { ", though it can" } else { ", and it can't" })));
     }
-    out.extend(crate::drivers::storage::ahci::link_rest());
+    out.extend(crate::drivers::net::r8169::about());
     out.extend(super::ltr::report());
     out.extend(crate::gfx::intel_wake::memory_waits());
+    out
+}
+
+/// The SATA links: how they're set, and how much of a second they rested.
+async fn sata_links() -> Vec<String> {
+    use crate::drivers::storage::ahci::links_now;
+    const LOOKS: usize = 50;
+    let mut rested: Vec<(usize, usize)> = links_now().iter().map(|l| (l.port, 0)).collect();
+    if rested.is_empty() {
+        return Vec::new();
+    }
+    for _ in 0..LOOKS {
+        SleepFuture::new(20).await;
+        for l in links_now().iter().filter(|l| l.resting) {
+            if let Some(r) = rested.iter_mut().find(|r| r.0 == l.port) {
+                r.1 += 1;
+            }
+        }
+    }
+    links_now().iter().map(|l| {
+        let set = match (l.asks, l.allowed) {
+            (true, true) => "is told to rest",
+            (true, false) => "is told to rest, but rest is forbidden",
+            (false, _) => "isn't told to rest",
+        };
+        let n = rested.iter().find(|r| r.0 == l.port).map_or(0, |r| r.1);
+        format!("SATA disk {}: its link {}, resting {}% of the time{}", l.port, set, n * 100 / LOOKS, l.refused.map_or_else(String::new, |w| format!("; {}", w)))
+    }).collect()
+}
+
+/// The screen allowed to wait longer for memory.
+async fn try_screen() -> Vec<String> {
+    let (trial, said) = match crate::gfx::intel_wake::longer_waits() {
+        None => return Vec::new(),
+        Some(Err(why)) => return alloc::vec![format!("Screen allowed longer waits: not tried, {}", why)],
+        Some(Ok(t)) => t,
+    };
+    let mut out = alloc::vec![said];
+    SleepFuture::new(1_000).await;
+    if trial.ran_out() {
+        out.push(String::from("  The picture ran short of data at once, so it was put back"));
+        trial.end();
+        return out;
+    }
+    out.extend(measure("Screen allowed longer waits").await);
+    out.push(String::from(if trial.end() { "  The picture ran short of data" } else { "  The picture never ran short of data" }));
+    out
+}
+
+/// The disks' SATA links allowed to rest.
+async fn try_sata() -> Vec<String> {
+    let mut out = Vec::new();
+    let mut resting = Vec::new();
+    for d in crate::fs::block::disks().into_iter().filter(|d| d.name.starts_with('d')) {
+        match d.link_may_rest(true) {
+            Ok(()) => resting.push(d),
+            Err(why) => out.push(format!("SATA link of {} allowed to rest: not tried, {}", d.name, why)),
+        }
+    }
+    if resting.is_empty() {
+        return out;
+    }
+    SleepFuture::new(1_000).await;
+    out.extend(measure("SATA links allowed to rest").await);
+    out.extend(sata_links().await.into_iter().map(|l| format!("  {}", l)));
+    for d in resting {
+        if let Err(e) = d.link_may_rest(false) {
+            out.push(format!("  {}: {}", d.name, e));
+        }
+    }
     out
 }
 
@@ -194,6 +267,9 @@ pub fn why() -> String {
             out.push(String::from("Sound card: there is none, or it plays something, so not tried without"));
         }
         out.extend(limits());
+        out.extend(sata_links().await);
+        out.extend(try_screen().await);
+        out.extend(try_sata().await);
         for l in &out {
             crate::serial_println!("[WHY] {}", l);
         }
@@ -201,5 +277,6 @@ pub fn why() -> String {
         crate::gui::pace::stir();
         RUNNING.store(false, Relaxed);
     }));
-    format!("CPU WHY: measuring for up to {} seconds. Leave the mouse and keyboard alone.", (SETTLE_MS + 2 * MEASURE_MS) / 1000)
+    // (Three trials, and the short looks between.)
+    format!("CPU WHY: measuring for up to {} seconds. Leave the mouse and keyboard alone.", (SETTLE_MS + 4 * MEASURE_MS + 5_000) / 1000)
 }

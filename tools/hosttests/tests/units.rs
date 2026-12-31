@@ -147,6 +147,34 @@ fn unused_network_card() {
     assert_eq!(run(&mut w, 0, 80_000, &|p, _| p == Phase::Off), [(10_000, TurnOff), (11_000, Look), (15_000, TurnOff), (75_000, Look), (79_000, TurnOff)]);
 }
 
+/// How full the display's buffer is kept for each wait for memory.
+#[test]
+fn screen_watermarks() {
+    use hosttests::gfx::watermarks::*;
+    // A byte each; none above a level that isn't there; 2 us more if level
+    // 0 has none.
+    assert_eq!(waits([0x0A06_0402, 0x2814_1410]), [2, 4, 6, 10, 16, 20, 20, 40]);
+    assert_eq!(waits([0x0A06_0400, 0x2800_1410]), [2, 6, 8, 12, 18, 22, 0, 0]);
+    // A laptop's panel at 60 Hz: 1366 x 768 in 1560 x 800, 32 bits a pixel.
+    let mut p = Picture { pixels: 74_880, line: 1560, blank_lines: 32, width: 1366, bytes_per_pixel: 4, tiled: false };
+    let w = [2, 19, 34, 34, 70, 90, 90, 110];
+    let on = |lines: u32, blocks: u32| 1 << 31 | lines << 14 | blocks;
+    // Level 1: 19 us x 74.88 x 4 / 512 = 11.1, so 12 + 2; under one line
+    // (20.8 us, 11 + 1 blocks), so in blocks. Level 2: 34 us is 19.9 in
+    // blocks, 24 in lines; the lower. And so on.
+    assert_eq!(levels(&p, &w, 0, on(0, 3), 860), [on(1, 14), on(2, 22), on(2, 22), on(4, 43), on(5, 55), on(5, 55), on(6, 67)]);
+    // Little of the buffer: only the levels that fit, with one block over.
+    assert_eq!(levels(&p, &w, 0, on(0, 3), 55), [on(1, 14), on(2, 22), on(2, 22), on(4, 43), 0, 0, 0]);
+    assert_eq!(levels(&p, &w, 0, on(0, 3), 0), [0; 7]);
+    // Never less than the level below.
+    assert_eq!(levels(&p, &w, 0, on(0, 30), 860)[..3], [on(1, 30), on(2, 30), on(2, 30)]);
+    // A pause between frames too short for the longest: 110 us is 6 lines.
+    p.blank_lines = 6;
+    assert_eq!(levels(&p, &w, 0, on(0, 3), 860)[4..], [on(5, 55), on(5, 55), 0]);
+    p.pixels = 0;
+    assert_eq!(levels(&p, &w, 0, on(0, 3), 860), [0; 7]);
+}
+
 #[test]
 fn wifi_networks_kept() {
     use hosttests::drivers::net::wifi_saved::*;

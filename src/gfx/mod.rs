@@ -16,3 +16,4 @@ pub mod render2d;
 pub mod render2d_kernel;
 pub mod vecicon;
 pub mod vga_buffer;
+pub mod watermarks;
