@@ -117,7 +117,7 @@ fn intel_model() -> u32 {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Sample {
+pub struct Sample {
     ms: u64,
     tsc: u64,
     energy: [Option<u32>; 3],
@@ -209,6 +209,41 @@ pub fn tick() {
     m.kept.push_back(s);
 }
 
+/// A reading now, if there is a meter.
+pub fn now() -> Option<Sample> {
+    METER.lock().as_ref().filter(|m| m.unit != 0).map(|m| m.read())
+}
+
+/// Between two of `now`'s: "8.2 W, asleep 71% (C2 71%)".
+pub fn brief(a: &Sample, b: &Sample) -> Option<String> {
+    let unit = METER.lock().as_ref()?.unit;
+    let s = between(a, b, unit)?;
+    let mut out = s.mw[0].map_or_else(String::new, |mw| format!("{}, ", watts(mw)));
+    out += &format!("asleep {}%", s.asleep.iter().flatten().sum::<u64>().min(100));
+    let states = sleep_states(&s);
+    if !states.is_empty() {
+        out += &format!(" ({})", states.join(", "));
+    }
+    Some(out)
+}
+
+fn sleep_states(s: &Span) -> Vec<String> {
+    PACKAGE_SLEEP.iter().zip(s.asleep).filter_map(|((c, _), p)| p.filter(|&p| p > 0).map(|p| format!("C{} {}%", c, p))).collect()
+}
+
+/// How deep the firmware lets the whole processor sleep. The names are the
+/// 6th to 10th generations' (as Linux's turbostat has them).
+pub fn firmware_limit() -> Option<String> {
+    const MSR_PKG_CST_CONFIG_CONTROL: u32 = 0xE2;
+    const DEEPEST: [&str; 9] = ["C0 (no sleep)", "C2", "C3", "C6", "C7", "C7", "C8", "C9", "no limit"];
+    if !GEN9.contains(&intel_model()) {
+        return None;
+    }
+    let v = try_rdmsr(MSR_PKG_CST_CONFIG_CONTROL)?;
+    let deepest = DEEPEST.get(v as usize & 0xF).copied().unwrap_or("unknown");
+    Some(format!("Firmware's limit on the whole processor's sleep: {}{} ({:#x})", deepest, if v & 1 << 15 != 0 { ", locked" } else { "" }, v))
+}
+
 /// Between two readings.
 struct Span {
     ms: u64,
@@ -260,8 +295,7 @@ pub fn report() -> Vec<String> {
         out.push(line);
     }
     if all.asleep.iter().any(|p| p.is_some()) {
-        let states: Vec<String> = PACKAGE_SLEEP.iter().zip(all.asleep)
-            .filter_map(|((c, _), p)| p.filter(|&p| p > 0).map(|p| format!("C{} {}%", c, p))).collect();
+        let states = sleep_states(&all);
         let total: u64 = all.asleep.iter().flatten().sum::<u64>().min(100);
         let states = if states.is_empty() { String::new() } else { format!(": {}", states.join(", ")) };
         out.push(format!("Whole processor asleep {}% of the {}{}", total, over, states));

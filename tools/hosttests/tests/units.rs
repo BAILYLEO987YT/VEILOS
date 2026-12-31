@@ -755,6 +755,32 @@ fn vsh_language() {
     assert_eq!(vsh(&format!("print({}1);", "1 + ".repeat(200))).0, ["201"]);
 }
 
+/// Live properties are worked out again when `generation` moves. A function's
+/// own variables don't move it: one that a property calls would make each
+/// evaluation the reason for the next, and an idle desktop never rests.
+#[test]
+fn vsh_local_variables_are_no_change() {
+    use hosttests::vsh::vsh_lang::{Interp, VValue};
+    let mut i = Interp::new();
+    let mut d = Desk(Vec::new());
+    let text = "var names = [\"a\", \"b\"]; var count = 0;
+        function joined(l) { var s = \"\"; for n in l { var t = s; s = t + n; } var o = [1]; o[0] = 2; o.append(3); return s; }
+        on_event look() { print(joined(names)); }
+        on_event more() { count = count + 1; }
+        on_event grow() { names.append(\"c\"); }";
+    assert_eq!(i.load("t", text, &mut d), Vec::<String>::new());
+    let mut moved = |event: &str, d: &mut Desk| {
+        let before = i.generation;
+        assert_eq!(i.trigger(event, None, &Default::default(), d), Vec::<String>::new());
+        (i.generation != before, i.writes_since(before).is_none(), i.get_global("count") == Some(&VValue::Integer(1)))
+    };
+    assert_eq!(moved("look", &mut d), (false, false, false));
+    assert_eq!(moved("more", &mut d), (true, true, true));
+    assert_eq!(moved("grow", &mut d), (true, true, true));
+    assert_eq!(moved("look", &mut d), (false, false, true));
+    assert_eq!(d.0, ["ab", "abc"]);
+}
+
 #[test]
 fn vsh_limits_say_so() {
     for (text, why) in [

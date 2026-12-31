@@ -804,6 +804,51 @@ pub fn find(pred: impl Fn(&PciDevice) -> bool) -> Vec<PciDevice> {
     DEVICES.lock().iter().filter(|d| pred(d)).cloned().collect()
 }
 
+/// A PCI Express link, as the device at one of its ends has it.
+pub struct Link {
+    pub location: String,
+    pub name: &'static str,
+    /// Something is at the other end.
+    pub up: bool,
+    /// It may go to L1 by itself when nothing goes over it (ASPM), and
+    /// whether the device can.
+    pub rests: bool,
+    pub could: bool,
+}
+
+/// Every PCI Express link's settings. Reads only.
+pub fn links() -> Vec<Link> {
+    const CAP_ID_EXPRESS: u8 = 0x10;
+    find(|_| true).into_iter().filter_map(|d| {
+        let cap = d.find_capability(CAP_ID_EXPRESS)?;
+        let a = d.address();
+        // An integrated endpoint or event collector has no link.
+        if matches!(a.read_u16(cap + 2) >> 4 & 0xF, 9 | 10) {
+            return None;
+        }
+        let can = a.read_u32(cap + 0x0C);
+        let (control, status) = (a.read_u16(cap + 0x10), a.read_u16(cap + 0x12));
+        if can == u32::MAX || can == 0 {
+            return None;
+        }
+        Some(Link {
+            location: format!("{:02x}:{:02x}.{}", d.bus, d.device, d.function),
+            name: match d.class {
+                0x01 => "storage",
+                0x02 => "network",
+                0x03 => "graphics",
+                0x04 => "sound",
+                0x06 => "PCI Express port",
+                0x0C => "USB or the like",
+                _ => "device",
+            },
+            up: status >> 4 & 0x3F != 0,
+            rests: control & 2 != 0,
+            could: can >> 10 & 2 != 0,
+        })
+    }).collect()
+}
+
 /// All devices of a class, optionally narrowed to one subclass.
 pub fn find_class(class: u8, subclass: Option<u8>) -> Vec<PciDevice> {
     find(|d| d.class == class && subclass.map_or(true, |s| d.subclass == s))

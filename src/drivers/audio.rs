@@ -833,6 +833,28 @@ impl Hda {
     }
 }
 
+/// CPU WHY: the sound cards stop reading silence from memory, if nothing
+/// plays. A program that starts to play is heard once it goes on.
+pub fn pause_silence() -> bool {
+    without_interrupts(|| {
+        if !PRESENT.load(Ordering::Relaxed) || needs_tick() {
+            return false;
+        }
+        for h in DEVICES.lock().iter().filter(|h| h.up) {
+            h.w8(h.sd + SD_CTL, 0x00);
+        }
+        true
+    })
+}
+
+pub fn resume_silence() {
+    without_interrupts(|| {
+        for h in DEVICES.lock().iter().filter(|h| h.up) {
+            h.w8(h.sd + SD_CTL, 0x02);
+        }
+    })
+}
+
 static LAST_MIX_MS: AtomicU64 = AtomicU64::new(0);
 
 /// The test tone (`test_tone`): frames still to play, left then right, and

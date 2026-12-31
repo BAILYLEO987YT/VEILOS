@@ -56,6 +56,13 @@ def main():
         at = len(pc.log())
         pc.line("cpu mode " + mode)
         want(mode + ": both CPUs told", all(pc.until("[HINT] CPU %d %s\n" % (c, front), 5, at) for c in (0, 1)))
+    # What keeps it busy. With nothing going on the desktop's scripts are
+    # all but still (they once worked every live value out at each pass:
+    # 15% here, 1% without).
+    pc.line("cpu why")
+    want("CPU WHY answers", pc.until("[WHY] Links", 60))
+    found = re.search(r"\[WHY\] +([\d.]+)%  VSH and windows", pc.log())
+    want("the desktop's scripts rest", bool(found) and float(found[1]) < 6)
     time.sleep(1)
     pc.show("modes")
     # The battery's label in the tray, then Performance in its flyout.

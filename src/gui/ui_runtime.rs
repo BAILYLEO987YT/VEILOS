@@ -23,6 +23,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
 
@@ -893,6 +894,9 @@ pub enum EventKind {
     RightClick,
 }
 
+/// An element's `scope`: made with it and never changed, so it can be shared.
+pub type Scope = Arc<BTreeMap<String, VValue>>;
+
 pub struct Elem {
     pub id: u32,
     pub kind: Kind,
@@ -900,7 +904,7 @@ pub struct Elem {
     pub children: Vec<u32>,
     seq: u64,
     /// The element's named `add` arguments (plus `self`), visible to its expressions.
-    pub scope: BTreeMap<String, VValue>,
+    pub scope: Scope,
     live_exprs: Vec<(String, Expr)>,
     hover_exprs: Vec<(String, Expr)>,
     pressed_exprs: Vec<(String, Expr)>,
@@ -1518,7 +1522,7 @@ impl Shell {
             parent,
             children: Vec::new(),
             seq: self.seq,
-            scope,
+            scope: Arc::new(scope),
             live_exprs,
             hover_exprs,
             pressed_exprs,
@@ -1634,10 +1638,16 @@ impl Shell {
         }
     }
 
-    /// A copy of every element's scope, so live expressions can read `ref[...]`
-    /// of other elements while the tree is borrowed.
-    pub fn scopes(&self) -> BTreeMap<u32, BTreeMap<String, VValue>> {
+    /// Every element's scope, so live expressions can read `ref[...]` of other
+    /// elements while the tree is borrowed.
+    pub fn scopes(&self) -> BTreeMap<u32, Scope> {
         self.elems.iter().map(|(k, e)| (*k, e.scope.clone())).collect()
+    }
+
+    /// Whether `refresh` has anything to do: a variable was written, a second
+    /// went by, or the elements changed since it last ran.
+    pub fn needs_refresh(&self, generation: u64, now_sec: u64) -> bool {
+        self.structure_changed || generation != self.gen_seen || now_sec != self.time_seen
     }
 
     // ---------------- live evaluation ----------------
@@ -1649,7 +1659,7 @@ impl Shell {
         let generation = ev.generation();
         let all = generation != self.gen_seen;
         let tick = now_sec != self.time_seen;
-        if !all && !tick && !self.structure_changed {
+        if !self.needs_refresh(generation, now_sec) {
             return false;
         }
         // Only the kernel's variables changed (CPU_USAGE each second, the
@@ -3668,7 +3678,7 @@ pub const ACTION_FUNCTIONS: &[&str] = &["launch", "focus_window", "toggle_window
 
 /// Host used while evaluating live properties: reads only.
 pub struct ReadOnlyHost<'a> {
-    pub scopes: &'a BTreeMap<u32, BTreeMap<String, VValue>>,
+    pub scopes: &'a BTreeMap<u32, Scope>,
     pub now: DateTime,
     /// time() was called.
     pub called_time: bool,
@@ -3718,7 +3728,7 @@ pub fn time_call(args: &[CallArg], now: &DateTime) -> Result<VValue, String> {
 /// The interpreter as an `Evaluator` for `Shell::refresh`.
 pub struct Eval<'a> {
     pub interp: &'a mut Interp,
-    pub scopes: BTreeMap<u32, BTreeMap<String, VValue>>,
+    pub scopes: BTreeMap<u32, Scope>,
     pub now: DateTime,
     /// Since `begin_reads`: time() called, another element's property read.
     called_time: bool,
@@ -3726,7 +3736,7 @@ pub struct Eval<'a> {
 }
 
 impl<'a> Eval<'a> {
-    pub fn new(interp: &'a mut Interp, scopes: BTreeMap<u32, BTreeMap<String, VValue>>, now: DateTime) -> Self {
+    pub fn new(interp: &'a mut Interp, scopes: BTreeMap<u32, Scope>, now: DateTime) -> Self {
         Eval { interp, scopes, now, called_time: false, read_element: false }
     }
 }

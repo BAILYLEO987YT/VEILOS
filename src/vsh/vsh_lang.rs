@@ -1942,7 +1942,7 @@ impl Interp {
     }
 
     fn declare(&mut self, name: &str, value: VValue, ty: Option<Type>) {
-        self.bump();
+        // (A function's own variable is no change: nothing outside sees it.)
         if let Some(frame) = self.frames.last_mut() {
             if let Some(scope) = frame.scopes.last_mut() {
                 scope.insert(name.to_string(), Binding { value, ty });
@@ -1950,6 +1950,7 @@ impl Interp {
             }
         }
         // Global declaration.
+        self.bump();
         self.variables.insert(name.to_string(), value);
         match ty {
             Some(t) => { self.global_types.insert(name.to_string(), t); }
@@ -1959,6 +1960,11 @@ impl Interp {
             let info = self.source_mut(&src);
             if !info.globals.iter().any(|g| g == name) { info.globals.push(name.to_string()); }
         }
+    }
+
+    /// `name` is a variable of the function that runs now.
+    fn is_local(&self, name: &str) -> bool {
+        self.frames.last().is_some_and(|f| f.scopes.iter().any(|s| s.contains_key(name)))
     }
 
     /// Find the binding for `name`: local scopes first, then globals.
@@ -2214,7 +2220,12 @@ impl Interp {
     // ---------------- assignment ----------------
 
     fn assign(&mut self, target: &Target, value: VValue, host: &mut dyn Host) -> Result<(), String> {
-        self.bump();
+        // Only a global's change is one. (A function with variables of its
+        // own that a live property calls made each evaluation the reason for
+        // the next: every property, at every pass, for ever.)
+        if !self.is_local(&target.name) {
+            self.bump();
+        }
         // Evaluate path keys first (they may read variables).
         enum Key { Name(String), Idx(i64) }
         let mut keys: Vec<Key> = Vec::new();

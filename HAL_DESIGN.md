@@ -185,7 +185,16 @@ decides the hint and `arch/cpupower.rs` gives it, on the CPU itself, when it cha
   a processor lacks faults, and that is caught, so there is no list of models.
 
 `tools/power_test/run.py` tests this in QEMU on a `power-test` build, which makes up the processor and a battery:
-no emulator can show whether a real one uses less. Not measured on a real PC yet.
+no emulator can show whether a real one uses less.
+
+On the test PC (i7-6700, 2026-12-31, Efficient, only a Terminal open) the processor used about 8 W, 1.6 W of it
+the cores'. It was asleep as a whole 71% of the time, never deeper than C2, with the first CPU 29% busy and the
+others 1%. `CPU WHY` (`arch/spent.rs`) measures what such a PC is doing: what the first CPU spends its time on
+(`spent::on`), the same with the sound card's stream stopped, the firmware's limit on the whole processor's
+sleep (MSR 0xE2), and the PCI Express links that may not rest (L1). It hasn't been run on a real PC yet.
+One cause was found in QEMU and is gone: a live property that called a function with variables of its own
+made the shell work out all its properties at every pass (`Interp::bump` is for global variables only).
+
 Not done: AMD's equivalent (CPPC), and anything for graphics cards.
 
 ### Sleep, network cards and Wake-on-LAN
