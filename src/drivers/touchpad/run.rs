@@ -9,7 +9,7 @@ use super::device::{Device, Said};
 use super::firmware::Found;
 use super::gestures::{self, Gestures};
 use super::i2c::{clock_mhz, Master, Port, Timing};
-use crate::hal::pci::{BarKind, PciDevice, PowerState};
+use crate::hal::pci::{BarKind, PciDevice, PowerState, CMD_MEMORY_SPACE};
 use crate::sched::kthread;
 
 const NAME: &str = "touchpad";
@@ -67,10 +67,7 @@ pub fn start(found: Vec<Found>) {
             wait_for_ps2();
             crate::serial_println!("[TOUCHPAD] {:?}", f);
             match open(f) {
-                Ok(d) => {
-                    let why = run(d);
-                    crate::serial_println!("[TOUCHPAD] {}: {}; a PS/2 mouse again", f.name, why);
-                }
+                Ok(d) => run(d),
                 Err(why) => crate::serial_println!("[TOUCHPAD] {}: {}", f.name, why),
             }
             // Whatever was said to it, it's a mouse now or can be made one.
@@ -104,17 +101,49 @@ fn wait_for_ps2() {
     }
 }
 
-/// The controller's registers.
-struct Registers(u64);
+/// The controller's registers, at `base`.
+struct Registers {
+    base: u64,
+    dev: PciDevice,
+}
 
 impl Port for Registers {
+    /// Firmware that leaves the controller off and without an address at the
+    /// start does so after a sleep too. Leaving D3hot may also clear an
+    /// address that was put back before (hal::resume_devices), so power
+    /// comes first.
+    fn power_up(&mut self) -> Result<(), &'static str> {
+        let (d, a) = (&self.dev, self.dev.address());
+        if a.read_u32(0) == u32::MAX {
+            return Err("its I2C controller is gone");
+        }
+        let state = d.power_state();
+        if state.is_some_and(|s| s != PowerState::D0) {
+            d.set_power_state(PowerState::D0);
+        }
+        let (low, high) = (a.read_u32(0x10), a.read_u32(0x14));
+        let wide = low & 6 == 4;
+        let lost = low & !0xF != self.base as u32 || wide && high != (self.base >> 32) as u32;
+        if lost {
+            d.clear_command_bits(CMD_MEMORY_SPACE);
+            a.write_u32(0x10, self.base as u32);
+            if wide {
+                a.write_u32(0x14, (self.base >> 32) as u32);
+            }
+        }
+        d.enable_decode();
+        if lost || state.is_some_and(|s| s != PowerState::D0) {
+            crate::serial_println!("[TOUCHPAD] controller: was in {:?} with its registers at {:#x}; now in {:?}, at {:#x}", state, (high as u64) << 32 | low as u64 & !0xF, d.power_state(), a.read_u32(0x10) & !0xF);
+        }
+        Ok(())
+    }
     fn read(&mut self, offset: u32) -> u32 {
         // SAFETY: `open` mapped the BAR's page, uncached; offsets are below it.
-        unsafe { ((self.0 + offset as u64) as *const u32).read_volatile() }
+        unsafe { ((self.base + offset as u64) as *const u32).read_volatile() }
     }
     fn write(&mut self, offset: u32, value: u32) {
         // SAFETY: as above.
-        unsafe { ((self.0 + offset as u64) as *mut u32).write_volatile(value) }
+        unsafe { ((self.base + offset as u64) as *mut u32).write_volatile(value) }
     }
     fn pause(&mut self) {
         sleep(1);
@@ -183,7 +212,7 @@ fn open_claimed(f: &Found, dev: &PciDevice, mhz: u32) -> Result<Device<Master<Re
     dev.enable_decode();
     let timing = f.timing.unwrap_or(Timing::at(mhz));
     crate::serial_println!("[TOUCHPAD] controller {:04x}:{:04x} at {:#x}, {:?}", dev.vendor_id, dev.device_id, base, timing);
-    let bus = Master::new(Registers(base), f.address, timing)?;
+    let bus = Master::new(Registers { base, dev: dev.clone() }, f.address, timing)?;
     let d = Device::new(bus, f.register)?;
     if d.fingers() == 0 {
         return Err(format!("{:04x}:{:04x} doesn't report fingers", d.vendor, d.product));
@@ -193,14 +222,15 @@ fn open_claimed(f: &Found, dev: &PciDevice, mhz: u32) -> Result<Device<Master<Re
     Ok(d)
 }
 
-/// Until it's plainly a PS/2 mouse. Returns why.
-fn run(mut d: Device<Master<Registers>>) -> String {
+/// Hands on what it says, for good.
+fn run(mut d: Device<Master<Registers>>) -> ! {
     let mut g = Gestures::new(d.size());
     let mut to = Pointer::default();
     let (mut errors, mut tries, mut last_touch) = (0, 0, 0);
     let (mut heard, mut again) = (false, false);
     let mut rest = REST_MS.0;
     let (mut ps2, mut told) = (crate::task::mouse::packets(), 0);
+    let mut since = SinceWake::default();
     loop {
         let now = ticks();
         let mut failed = core::mem::take(&mut again).then_some("once more");
@@ -210,9 +240,12 @@ fn run(mut d: Device<Master<Registers>>) -> String {
             to.say(gestures::Said::default());
             failed = Some("woken from sleep");
             wait_for_ps2();
-            (heard, tries) = (false, 0);
+            (heard, tries, errors, told, rest) = (false, 0, 0, 0, REST_MS.0);
+            since = SinceWake::now();
         } else if failed.is_none() {
-            match d.poll(now) {
+            let said = d.poll(now);
+            let silent = since.looked(now, &said, d.answer);
+            match said {
                 Ok(Some(Said::Fingers(f))) => {
                     if !heard {
                         heard = true;
@@ -247,6 +280,11 @@ fn run(mut d: Device<Master<Registers>>) -> String {
                     }
                 }
             }
+            // Not touched, or not as well as it says: telling it again does
+            // an untouched one no harm.
+            if silent && failed.is_none() {
+                (failed, tries) = (Some("nothing heard since waking"), 0);
+            }
         }
         if let Some(why) = failed {
             errors = 0;
@@ -274,7 +312,13 @@ fn run(mut d: Device<Master<Registers>>) -> String {
                         sleep(100);
                     }
                     if crate::task::mouse::packets().wrapping_sub(ps2) >= STILL_PS2 {
-                        return e;
+                        // It works as that: left alone until a sleep, after
+                        // which it may answer again.
+                        crate::serial_println!("[TOUCHPAD] a PS/2 mouse until the next sleep");
+                        while !WOKEN.load(Ordering::Acquire) {
+                            sleep(500);
+                        }
+                        continue;
                     }
                     rest = (rest * 2).min(REST_MS.1);
                     // One try: if that works, it's listened to again.
@@ -291,6 +335,49 @@ fn run(mut d: Device<Master<Registers>>) -> String {
             last_touch = now;
         }
         sleep(if now.saturating_sub(last_touch) < AFTER_MS { TOUCHED_MS } else { IDLE_MS });
+    }
+}
+
+/// How it does after a sleep, for the log (which sys/sleep.rs saves 10, 30
+/// and 60 s after): one that isn't touched and one that lost its voice look
+/// the same to `run`.
+#[derive(Default)]
+struct SinceWake {
+    from: u64,
+    /// When to say it next, in s; 0: said it all.
+    due: u64,
+    looks: u32,
+    errors: u32,
+    reports: u32,
+    ps2: u32,
+}
+
+impl SinceWake {
+    fn now() -> Self {
+        SinceWake { from: ticks(), due: 8, ps2: crate::task::mouse::packets(), ..Default::default() }
+    }
+
+    /// True: it had some time, and hasn't reported anything.
+    fn looked(&mut self, now: u64, said: &Result<Option<Said>, &'static str>, answer: u16) -> bool {
+        if self.due == 0 {
+            return false;
+        }
+        self.looks += 1;
+        self.errors += said.is_err() as u32;
+        self.reports += matches!(said, Ok(Some(_))) as u32;
+        if now.saturating_sub(self.from) < self.due * 1000 {
+            return false;
+        }
+        crate::serial_println!(
+            "[TOUCHPAD] {} s after waking: {} looks, {} errors, {} reports, the last answer began {:#06x}; {} PS/2 reports",
+            self.due, self.looks, self.errors, self.reports, answer, crate::task::mouse::packets().wrapping_sub(self.ps2)
+        );
+        self.due = match self.due {
+            8 => 27,
+            27 => 56,
+            _ => 0,
+        };
+        self.due != 0 && self.reports == 0
     }
 }
 

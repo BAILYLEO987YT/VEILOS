@@ -97,6 +97,8 @@ pub enum Said {
 
 pub struct Device<B: Bus> {
     bus: B,
+    /// Where its HID descriptor is.
+    register: u16,
     /// The registers it named. (Its reports come without naming one.)
     command: u16,
     data: u16,
@@ -107,6 +109,8 @@ pub struct Device<B: Bus> {
     layout: Option<Layout>,
     mouse: Option<Mouse>,
     last: Vec<u8>,
+    /// What a look at it began with last (a report's length), for the log.
+    pub answer: u16,
     /// Fingers of a frame that comes in several reports, and how many it has.
     part: Vec<Contact>,
     due: usize,
@@ -116,23 +120,28 @@ fn word(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
 }
 
+fn hid_descriptor(bus: &mut impl Bus, register: u16) -> Result<[u8; 30], String> {
+    let mut h = [0u8; 30];
+    // It may be asleep: the first try wakes it.
+    if bus.transfer(&register.to_le_bytes(), &mut h).is_err() {
+        bus.sleep_ms(5);
+        bus.transfer(&register.to_le_bytes(), &mut h)?;
+    }
+    if word(&h, 0) != 30 || word(&h, 2) != 0x0100 {
+        return Err(alloc::format!("its HID descriptor isn't one: {:02x?}", h));
+    }
+    Ok(h)
+}
+
 impl<B: Bus> Device<B> {
     /// Find out what's there, by the HID descriptor at `register`, and make
     /// it report fingers.
     pub fn new(mut bus: B, register: u16) -> Result<Self, String> {
-        let mut h = [0u8; 30];
-        // It may be asleep: the first try wakes it.
-        if bus.transfer(&register.to_le_bytes(), &mut h).is_err() {
-            bus.sleep_ms(5);
-            bus.transfer(&register.to_le_bytes(), &mut h)?;
-        }
-        if word(&h, 0) != 30 || word(&h, 2) != 0x0100 {
-            return Err(alloc::format!("its HID descriptor isn't one: {:02x?}", h));
-        }
+        let h = hid_descriptor(&mut bus, register)?;
         let mut d = Device {
-            bus, command: word(&h, 16), data: word(&h, 18), longest: (word(&h, 10) as usize).clamp(4, 256),
+            bus, register, command: word(&h, 16), data: word(&h, 18), longest: (word(&h, 10) as usize).clamp(4, 256),
             vendor: word(&h, 20), product: word(&h, 22),
-            descriptor: Descriptor::default(), layout: None, mouse: None, last: Vec::new(), part: Vec::new(), due: 0,
+            descriptor: Descriptor::default(), layout: None, mouse: None, last: Vec::new(), answer: 0, part: Vec::new(), due: 0,
         };
         d.reset()?;
         let mut desc = alloc::vec![0u8; (word(&h, 4) as usize).min(4096)];
@@ -161,8 +170,14 @@ impl<B: Bus> Device<B> {
         self.layout.as_ref().map_or((0, 0), |l| (size(&l.fingers[0].x) as i32, size(&l.fingers[0].y) as i32))
     }
 
-    /// After a sleep: everything again but reading its descriptors.
+    /// After a sleep: everything again but reading what its reports are like.
+    /// (Its HID descriptor is read, to know that it's there and itself.)
     pub fn wake(&mut self) -> Result<(), String> {
+        let h = hid_descriptor(&mut self.bus, self.register)?;
+        let is = (word(&h, 20), word(&h, 22));
+        if is != (self.vendor, self.product) {
+            return Err(alloc::format!("it says it's {:04x}:{:04x} now", is.0, is.1));
+        }
         self.reset()?;
         self.report_fingers()
     }
@@ -240,7 +255,8 @@ impl<B: Bus> Device<B> {
         let mut b = alloc::vec![0u8; self.longest];
         self.bus.transfer(&[], &mut b)?;
         // Nothing to say: a length of 0 (or nobody there: FFFF).
-        let n = word(&b, 0) as usize;
+        self.answer = word(&b, 0);
+        let n = self.answer as usize;
         if n <= 2 || n > b.len() {
             return Ok(None);
         }
