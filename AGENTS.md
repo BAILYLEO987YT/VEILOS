@@ -46,6 +46,8 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   After changing when the screen goes off, sleep or the lid (`sys/idle`,
   `sys/awake.rs`, `net/mesh_sleep.rs`): `python3 tools/idle_test/run.py --boot
   KERNEL.img` (about 4 minutes).
+  After changing the mouse (`task/mouse.rs`, `task/pointer.rs`, its page in
+  Settings), on a `power-test` build: `python3 tools/pointer_test/run.py KERNEL.img OUTDIR`.
   After changing Start, Search, the tray's panels or signing in:
   `python3 tools/desktop_test/run.py KERNEL.img OUTDIR` (about a minute).
   After changing the first-time setup (`gui/login/setup_steps.rs`) or how the

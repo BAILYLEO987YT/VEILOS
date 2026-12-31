@@ -29,6 +29,7 @@ pub mod gfx;
 pub mod fs;
 pub mod exec;
 pub mod sys;
+pub mod task;
 pub mod userland;
 pub mod hal;
 pub mod msi;

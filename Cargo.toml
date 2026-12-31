@@ -26,7 +26,8 @@ update-test-stall = []
 wifi-test = []
 # A made-up Intel processor's speed hints and power meter, which QEMU has none
 # of (src/arch/cpupower.rs, meter.rs, tools/power_test), and a laptop's
-# backlight (src/gfx/backlight.rs). Never shipped.
+# backlight (src/gfx/backlight.rs) and touchpad (Settings' page only,
+# tools/pointer_test). Never shipped.
 power-test = []
 
 # -----| dependencies |-----

@@ -2,6 +2,7 @@ pub mod simple_executor;
 pub mod executor;
 pub mod keyboard;
 pub mod mouse;
+pub mod pointer;
 pub mod terminal;
 pub mod command_line;
 

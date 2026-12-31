@@ -60,6 +60,7 @@ const PAGES: &[(&str, &[&str])] = &[
     ("bluetooth", &[]),
     ("display", &[]),
     ("sound", &[]),
+    ("mouse", &["touchpad"]),
     ("personalise", &[]),
     ("accessibility", &[]),
     ("account", &[]),
@@ -79,6 +80,7 @@ const NARROW: i32 = 620;
 const LAID_OUT_BY: &[&str] = &[
     "admin", "confirmed", "time_auto", "wifi", "dhcp", "dns_auto", "many_displays", "scales", "sound", "text_sizes", "my_lock_own", "update_next",
     "update_back", "laptop", "lid", "power", "bt_present", "bt_ready", "bt_searching", "bt_busy", "bt_trouble", "bt_code",
+    "touchpad", "touchpad_works",
 ];
 const SECOND: u64 = 1000;
 const SLOW: u64 = 10 * SECOND;
@@ -297,6 +299,7 @@ impl Settings {
             "bluetooth" => self.read_bluetooth(),
             "display" => self.read_displays(),
             "sound" => self.read_sound(),
+            "mouse" => self.read_mouse(),
             "personalise" if slow => self.read_look(),
             "accessibility" => {
                 self.say("text_size", format!("{}%", personal::text_size()));
@@ -404,6 +407,22 @@ impl Settings {
         } else {
             format!("Playing on {}", on.join(", "))
         });
+    }
+
+    fn read_mouse(&mut self) {
+        use crate::drivers::touchpad;
+        use crate::task::pointer::{Choices, FASTEST, USUAL};
+        let c = personal::current().map_or(Choices::default(), |p| p.pointer);
+        for (name, speed) in [("mouse_speed", c.mouse_speed), ("touchpad_speed", c.pad_speed)] {
+            self.put(name, VValue::Integer(speed as i64));
+            self.say(&format!("{}_text", name), format!("{} of {}{}", speed, FASTEST, if speed == USUAL { ", the usual" } else { "" }));
+        }
+        self.put("wheel_reversed", VValue::Boolean(c.wheel_reversed));
+        self.put("touchpad_page_follows", VValue::Boolean(c.pad_page_follows));
+        self.put("touchpad_tap", VValue::Boolean(c.pad_tap));
+        self.put("touchpad", VValue::Boolean(touchpad::present()));
+        self.put("touchpad_works", VValue::Boolean(touchpad::works()));
+        self.put("laptop", VValue::Boolean(idle::laptop()));
     }
 
     fn read_look(&mut self) {
@@ -816,6 +835,16 @@ impl Settings {
                 crate::drivers::audio::set_volume((now + n).clamp(0, 100) as u8);
             }
             "mute" => crate::drivers::audio::set_muted(!crate::drivers::audio::muted()),
+
+            // The mouse and the touchpad: a speed to have, or to add to it.
+            "mouse_speed" | "touchpad_speed" | "mouse_speed_by" | "touchpad_speed_by" => told("Mouse and touchpad", personal::change_pointer(|c| {
+                let speed = if what.starts_with("mouse") { &mut c.mouse_speed } else { &mut c.pad_speed };
+                let to = if what.ends_with("_by") { *speed as i64 + n } else { n };
+                *speed = to.clamp(1, crate::task::pointer::FASTEST as i64) as u8;
+            })),
+            "wheel_reversed" => told("Mouse and touchpad", personal::change_pointer(|c| c.wheel_reversed = !c.wheel_reversed)),
+            "touchpad_page_follows" => told("Mouse and touchpad", personal::change_pointer(|c| c.pad_page_follows = !c.pad_page_follows)),
+            "touchpad_tap" => told("Mouse and touchpad", personal::change_pointer(|c| c.pad_tap = !c.pad_tap)),
 
             // The user's look.
             "theme" | "accent" => {
