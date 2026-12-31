@@ -10,10 +10,11 @@ in a Windows terminal (PowerShell) and on Linux.
 
 ## 1. Get the tools
 
-1. **The SDK.** Download
-   [VEILOS-SDK.zip](https://github.com/BAILYLEO987YT/VEILOS/releases/latest/download/VEILOS-SDK.zip)
+1. **The SDK.** Download it for
+   [Windows](https://github.com/BAILYLEO987YT/VEILOS/releases/latest/download/VEILOS-SDK-Windows.zip) or
+   [Linux](https://github.com/BAILYLEO987YT/VEILOS/releases/latest/download/VEILOS-SDK-Linux.zip),
    and unzip it somewhere it can stay. It holds `veilpack`, the one tool you
-   use, for Windows and Linux.
+   use.
 2. **A compiler**, for the language you pick. If you don't mind which, C needs
    the least installing.
 

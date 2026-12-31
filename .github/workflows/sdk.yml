@@ -1,5 +1,5 @@
 # The SDK for Native apps: veilpack's tests, the C library and the examples in
-# the documentation, then VEILOS-SDK.zip used as its readers will: unzipped on
+# the documentation, then the SDK's downloads used as its readers will: unzipped on
 # Windows (PowerShell) and Linux, every template made and built.
 name: SDK
 
@@ -48,13 +48,13 @@ jobs:
           sh sdk/build_veilpack.sh
           python3 tools/sdk_test/docs.py
 
-      - name: VEILOS-SDK.zip
+      - name: The downloads
         run: bash tools/package_sdk.sh
 
       - uses: actions/upload-artifact@v5
         with:
           name: VEILOS-SDK
-          path: dist/VEILOS-SDK.zip
+          path: dist/VEILOS-SDK-*.zip
           compression-level: 0
 
   use:
@@ -80,7 +80,7 @@ jobs:
       # As the guide says, from a folder with a space in its name.
       - name: Follow the guide
         run: |
-          Expand-Archive VEILOS-SDK.zip "my sdk"
+          Expand-Archive "VEILOS-SDK-$(if ($IsLinux) { 'Linux' } else { 'Windows' }).zip" "my sdk"
           $sdk = Join-Path (Get-Location) "my sdk/VEILOS-SDK"
           if ($IsLinux) { chmod +x "$sdk/veilpack" }
           $veilpack = Join-Path $sdk "veilpack"

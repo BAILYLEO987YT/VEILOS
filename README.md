@@ -126,7 +126,7 @@ VEILOS's own `ntdll.dll`, `kernel32.dll`, `user32.dll` and the rest are built fr
 
 ### Native VEILOS apps
 
-Native apps are programs written for VEILOS itself, in C or C++ ([`sdk/include/veil.h`](sdk/include/veil.h), [`sdk/lib/veil.lib`](sdk/lib/veil.lib)) or Rust ([`sdk/veil`](sdk/veil)): PE files that import only `veil.dll`, carry a manifest saying what they may do, and ship as signed packages (`.vpk`) that each user installs. Windows programs can use the same calls through a bridge. **To make one, app or game, read [`sdk/README.md`](sdk/README.md).** It needs no copy of this repository: [VEILOS-SDK.zip](https://github.com/BAILYLEO987YT/VEILOS/releases/latest/download/VEILOS-SDK.zip) has the tool, the headers, the documentation and five starter projects, for Windows and Linux.
+Native apps are programs written for VEILOS itself, in C or C++ ([`sdk/include/veil.h`](sdk/include/veil.h), [`sdk/lib/veil.lib`](sdk/lib/veil.lib)) or Rust ([`sdk/veil`](sdk/veil)): PE files that import only `veil.dll`, carry a manifest saying what they may do, and ship as signed packages (`.vpk`) that each user installs. Windows programs can use the same calls through a bridge. **To make one, app or game, read [`sdk/README.md`](sdk/README.md).** It needs no copy of this repository: the SDK for [Windows](https://github.com/BAILYLEO987YT/VEILOS/releases/latest/download/VEILOS-SDK-Windows.zip) or [Linux](https://github.com/BAILYLEO987YT/VEILOS/releases/latest/download/VEILOS-SDK-Linux.zip) has the tool, the headers, the documentation and five starter projects.
 
 ```
 veilpack new game-c mygame org.example.mygame "My Game"

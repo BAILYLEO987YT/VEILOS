@@ -44,7 +44,7 @@ The design behind it is NATIVE_ABI_DESIGN.md. In short, on a Windows or
 Linux computer:
 
 Tools
-  VEILOS-SDK.zip from github.com/BAILYLEO987YT/VEILOS/releases/latest,
+  VEILOS-SDK-Windows.zip or -Linux.zip from github.com/BAILYLEO987YT/VEILOS/releases/latest,
   and for C: LLVM (clang, lld-link); for Rust: rustup.
   veilpack doctor says what is missing.
 

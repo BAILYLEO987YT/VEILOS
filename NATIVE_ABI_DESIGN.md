@@ -2349,7 +2349,7 @@ and renderer, built for the host, and says what is wrong with them on which
 line. C apps get a small C library (`sdk/lib/veil_libc.c`) and short forms
 (`veil_app.h`), Rust ones `veil::draw`. The guide is now `sdk/README.md` with
 `sdk/docs`; `tools/sdk_test` compiles every example in it, and
-`VEILOS-SDK.zip` in each release has it all. What follows is how it was first
+`VEILOS-SDK-Windows.zip` and `-Linux.zip` in each release have it all. What follows is how it was first
 built.
 
 **Built in N10c: the SDK guide and templates.** `sdk/README.md` is the
