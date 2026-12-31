@@ -130,6 +130,15 @@ pointer didn't move until the copying was done. It waits 25 ms at most in the sa
 waiting for the CPU no longer counts as the controller failing either, and a touchpad that was given up
 is tried again (after 2 s, then twice as long each time) unless it works as a PS/2 mouse.
 
+Some pads, the Dell's among them ("1 fingers" in the log), say one finger in a report, so a frame of two
+takes two, of which only the first has the pad's button (the others say 0, as Linux found too). Until
+2026-12-31 it was read from the last, so a press with a second finger on the pad never arrived. Such a
+press would also have been the right button wherever the fingers were, the pointer went as far as they
+did on average (half as far, with one still), and only one report was read every 10 ms. Now each look
+reads all there is, the button comes from a frame's first report, a press is the right button only with
+two fingers side by side or in the right corner, and while a button is down the pointer goes with
+whichever finger moves. The log has where the fingers were at the first presses (`DMESG TOUCHPAD`).
+
 The host tests run all but the thread against a made-up controller and touchpad
 (`tools/hosttests/tests/touchpad.rs`), and fuzz what a touchpad may say (`touchpad`). QEMU has no such
 controller. Not yet tried on the laptop. Not done: gestures with three fingers, pinching, sideways

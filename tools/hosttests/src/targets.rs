@@ -1117,13 +1117,16 @@ pub fn touchpad(d: &[u8]) {
     let mut now = 0;
     while !t.bus().reports.0.is_empty() {
         now += t.bus().reports.u8() as u64;
-        let said = match t.poll(now) {
-            Ok(Some(Said::Fingers(f))) => g.frame(&f),
-            _ => g.quiet(now),
-        };
+        let mut said: Vec<_> = t.look(now).0.iter().filter_map(|s| match s {
+            Said::Fingers(f) => Some(g.frame(f)),
+            Said::Mouse(_) => None,
+        }).collect();
+        if said.is_empty() {
+            said.push(g.quiet(now));
+        }
         // No more than across the pad at its fastest, and no more scrolling
         // than its height.
-        assert!(said.dx.abs() <= 12_000 && said.dy.abs() <= 12_000 && said.scroll.abs() <= 6_000, "{said:?}");
+        assert!(said.iter().all(|s| s.dx.abs() <= 12_000 && s.dy.abs() <= 12_000 && s.scroll.abs() <= 6_000), "{said:?}");
     }
     // Left alone, nothing stays pressed.
     for _ in 0..3 {
