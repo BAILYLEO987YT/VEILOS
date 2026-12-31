@@ -162,7 +162,7 @@ from these ([recipes](#recipes)), and pictures and long text go in a `canvas`.
 list of different things:
 
 ```vsh
-var Root: element.column = { size: ("100%", "100%"), background: THEME[background], flow: { gap: 4, padding: 8 } };
+var Root: element.column = { size: ("100%", "100%"), background: THEME[background], flow: { axis: "vertical", gap: 4, padding: 8 } };
 var Item: element.button = {
     label:      "{title}",
     size:       ("100%", 28),
@@ -221,7 +221,7 @@ element and `add` it again.
 | `padding`, `border_thickness` | one number, `(top and bottom, left and right)`, or `(top, right, bottom, left)` |
 | `flow` | how it lays out what is in it ([below](#layout)) |
 | `position` | `(x, y)` or `(x, y, z)`: its place in its parent, out of the flow |
-| `anchor` | which point `position` places: `("right", "bottom")`, `"center"` |
+| `anchor` | where in the parent `position` counts from, `(horizontal, vertical)`: `("right", "bottom")` with `position: (10, 10)` is 10 pixels in from that corner; `"center"` with `position: (0, 0)` is the exact middle |
 | `z` | higher is in front |
 | `text_align` | `"left"`, `"center"`, `"right"` |
 | `wrap` | `true`: a label breaks into lines. Runs of spaces become one, so not for code |
@@ -247,7 +247,7 @@ pixels (`"100% - 32"`), or `"auto"`: as big as what is in it (the default).
 
 ```
 flow: {
-    axis:    "vertical",     // or "horizontal"; row and column have theirs already
+    axis:    "vertical",     // for a column; "horizontal" for a row
     justify: "start",        // along: start, center, end, space_between, space_around, space_evenly
     align:   "stretch",      // across: start, center, end, stretch
     gap:     8,              // between them
@@ -255,8 +255,9 @@ flow: {
 },
 ```
 
-- With `flow` written, `align` is `"start"` unless you give it, and the axis is the
-  element's own (`panel`: horizontal).
+- **Always write the `axis`.** A VEILOS from before 2027 lays a `flow` without one out
+  sideways, even in a column, and the rest ends up outside the window. `align` is
+  `"start"` unless you give it.
 - Give the outermost element `size: ("100%", "100%")` and `position: (0, 0, 0)`:
   it then fills the window at any size. Windows are often tiled, so yours
   won't always be the size it asked for. Try it: `--size 500x320`.
@@ -360,7 +361,7 @@ added, so draw it in a small canvas, or show steps:
 
 ```vsh
 var progress: float = 0.4;
-var Bar: element.row = { size: (212, 12), flow: { gap: 2 } };
+var Bar: element.row = { size: (212, 12), flow: { axis: "horizontal", gap: 2 } };
 var Step: element.panel = {
     size: (19, 12), border_radius: 2,
     background: if(progress * 10 > at, THEME[accent], THEME[surface_raised]),
@@ -380,7 +381,7 @@ var row0: string = "First";
 var row1: string = "Second";
 var row2: string = "";
 var chosen: int = -1;
-var Root: element.column = { size: ("100%", "100%"), background: THEME[background], flow: { gap: 2, padding: 8 } };
+var Root: element.column = { size: ("100%", "100%"), background: THEME[background], flow: { axis: "vertical", gap: 2, padding: 8 } };
 var Row: element.button = {
     size: ("100%", 26), text_align: "left", padding: (3, 8), color: THEME[foreground],
     hover: { background: THEME[surface_raised] },
@@ -402,7 +403,7 @@ on_event start {
 
 ```vsh
 var page: string = "home";
-var Page: element.column = { size: ("100%", "100%"), background: THEME[background], flow: { align: "start", gap: 8, padding: 12 } };
+var Page: element.column = { size: ("100%", "100%"), background: THEME[background], flow: { axis: "vertical", align: "start", gap: 8, padding: 12 } };
 var Home: element.column = { ...Page, visible: page == "home" };
 var Settings: element.column = { ...Page, visible: page == "settings" };
 var Go: element.button = { label: "{to}", size: (100, 30), background: THEME[accent], color: THEME[on_accent], on_click: { page = self[to]; } };
@@ -412,6 +413,14 @@ on_event start {
     add element.button(Go, parent: home, to: "settings", id: "go-settings");
     add element.button(Go, parent: settings, to: "home", id: "go-home");
 }
+```
+
+**Something over the rest, in the middle** (a message on a game's canvas):
+
+```vsh
+var over: bool = true;
+var Over: element.label = { text: "Game over", color: #ffffff, font_size: 24, visible: over };
+on_event start { add element.label(Over, position: (0, 0, 1), anchor: "center"); }
 ```
 
 **Text that is typed in:** a `field`, whose text the program gets as events. The
@@ -431,6 +440,7 @@ on_event start { add element.field(Name, position: (10, 10), id: "name"); }
 |---|---|
 | The window is empty | No `on_event start`, or the outer element has no size: give it `("100%", "100%")` |
 | `undefined variable` in a handler | Use `self[name]` for an argument given to `add` |
+| An element isn't there | It is outside the window: `veilpack ui` says so. A `flow` without `axis: "vertical"`, or `position` counted from another corner than you thought (`anchor`) |
 | Magenta | A colour is wrong: often a `THEME` key that doesn't exist |
 | Text is cut | A label is one line: `wrap: true`, or a wider `size` |
 | A label with `wrap` lost its spaces | It joins runs of spaces. Show code or tables in a canvas |

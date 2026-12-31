@@ -45,6 +45,8 @@ sets the script's variables and reads events:
 - text with a number in it: `"Score {format(int, score)}"`
 - kinds are only `panel row column button label field canvas divider icon menu`
 - an element shows only when `on_event start { ... }` `add`s it
+- every `flow` needs its axis: `flow: { axis: "vertical", gap: 8, padding: 12 }` in a column
+- the middle of the window is `position: (0, 0, 1), anchor: "center"`, not `"50%"`
 - in a handler, an argument given to `add` is read as `self[name]`
 - `field` and `canvas` need `id: "..."` in `add`
 

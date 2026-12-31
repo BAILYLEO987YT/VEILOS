@@ -694,7 +694,7 @@ pub fn command(args: &[String]) -> Result<()> {
     for p in &w.did.prints {
         println!("print: {p}");
     }
-    for warning in &w.warnings {
+    for warning in w.warnings.iter().cloned().chain(outside(&w, size)) {
         eprintln!("warning: {warning}");
     }
     if let Some(out) = png {
@@ -724,6 +724,39 @@ fn declared(app: &App) -> Vec<String> {
         }
     }
     out
+}
+
+/// Elements that show but are wholly outside the window.
+fn outside(w: &Window, size: (i32, i32)) -> Vec<String> {
+    let int = |id, key| match w.shell.prop(id, key) {
+        Ok(VValue::Integer(n)) => n as i32,
+        _ => 0,
+    };
+    let scrolled = |id| {
+        let mut up = w.shell.elem(id).and_then(|e| e.parent);
+        while let Some(e) = up.and_then(|p| w.shell.elem(p)) {
+            if e.snap.scroll {
+                return true;
+            }
+            up = e.parent;
+        }
+        false
+    };
+    let mut found = Vec::new();
+    for id in w.shell.desktop_order().iter().chain(w.shell.overlay_order()) {
+        let (x, y, wide, high) = (int(*id, "x"), int(*id, "y"), int(*id, "width"), int(*id, "height"));
+        if wide > 0 && high > 0 && (x >= size.0 || y >= size.1 || x + wide <= 0 || y + high <= 0) && !scrolled(*id) {
+            let what = w.handlers.iter().find(|h| h.element == *id).map_or(String::from("an element"), |h| match &h.id {
+                Some(name) => format!("{} \"{name}\"", h.kind),
+                None => format!("a {}", h.kind),
+            });
+            found.push(format!(
+                "{what} is outside the {}x{} window, at x {x}, y {y}: check `position` and `anchor`, and that its parent's flow has an `axis` (or try --size)",
+                size.0, size.1
+            ));
+        }
+    }
+    found
 }
 
 /// The window's content as a PNG.
@@ -847,5 +880,21 @@ mod tests {
              }",
         );
         assert!(r.errors.is_empty() && r.clicks.is_empty(), "{:?} {:?}", r.errors, r.clicks);
+    }
+
+    #[test]
+    fn an_element_outside_the_window_is_reported() {
+        let find = |script: &str| {
+            let file = std::env::temp_dir().join(format!("veilpack-outside-{}-{}.vsh", std::process::id(), script.len()));
+            std::fs::write(&file, script).unwrap();
+            let app = App { folder: std::env::temp_dir(), name: "T".into(), scripts: vec![("ui.vsh".into(), file.clone())], abilities: None };
+            let (w, errors) = Window::open(&app, &system_theme("dark").unwrap(), &[], (480, 360), &fonts().unwrap());
+            std::fs::remove_file(&file).unwrap();
+            assert!(errors.is_empty(), "{errors:?}");
+            outside(&w, (480, 360))
+        };
+        let label = |place: &str| format!("var L: element.label = {{ text: \"hello\" }};\non_event start {{ add element.label(L, {place}); }}");
+        assert!(find(&label("position: (\"50%\", \"60%\"), anchor: \"center\""))[0].contains("a label is outside"));
+        assert!(find(&label("position: (0, 0), anchor: \"center\"")).is_empty());
     }
 }

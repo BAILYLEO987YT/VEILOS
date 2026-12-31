@@ -9,8 +9,11 @@ extern "C" {
 #define M_PI 3.14159265358979323846
 #define M_PI_2 1.57079632679489661923
 #define M_SQRT2 1.41421356237309504880
-#define INFINITY __builtin_inff()
-#define NAN __builtin_nanf("")
+/* Newer compilers' float.h has these too. */
+#undef INFINITY
+#undef NAN
+#define INFINITY (__builtin_inff())
+#define NAN (__builtin_nanf(""))
 #define HUGE_VAL __builtin_inf()
 #define isnan(x) __builtin_isnan(x)
 #define isinf(x) __builtin_isinf(x)
