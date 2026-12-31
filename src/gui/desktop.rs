@@ -324,15 +324,32 @@ impl DesktopWindow {
             return Some(self.shape.clone());
         }
         let r = crate::gui::look::window_radius();
-        if !self.rounded || r == 0 || self.cut || (self.scripted_frame && self.fills_display()) {
+        if !self.rounded || r == 0 || self.cut || (self.scripted_frame && self.fills_display()) || self.docked() {
             return None;
         }
         Some(crate::gui::shape::WindowShape::Rounded([r as u16; 4]))
     }
 
+    /// Is it in a corner of a display (a tile: a half, a quarter)? Such a
+    /// window has square corners and no shadow, as Windows' snapped ones have
+    /// square corners: the windows beside it meet it, and nothing behind
+    /// them has to be drawn for what would show at the corners.
+    fn docked(&self) -> bool {
+        // (Not `work_of` or `main_display`, which allocate: see `fills_display`.)
+        let r = &self.rect;
+        let (top, bar) = if crate::vsh::shell::is_active() { crate::vsh::shell::bars() } else { (PANEL_HEIGHT as i32, 0) };
+        let main = MAIN_X.load(Ordering::Relaxed);
+        DISPLAYS[..DISPLAY_COUNT.load(Ordering::Acquire).min(MAX_DISPLAYS)].iter().any(|d| {
+            let d = d.load(Ordering::Relaxed);
+            let (x, w, h) = ((d >> 32) as u32 as i32, (d >> 16 & 0xFFFF) as i32, (d & 0xFFFF) as i32);
+            let bottom = if x == main { h - bar } else { h };
+            w > 0 && h > 0 && (r.x == x || r.x + r.w as i32 == x + w) && (r.y == top || r.y + r.h as i32 == bottom)
+        })
+    }
+
     fn fills_display(&self) -> bool {
         let r = &self.rect;
-// (Not `displays`: the timer interrupt asks too, and mustn't allocate.)
+        // (Not `displays`: the timer interrupt asks too, and mustn't allocate.)
         DISPLAYS[..DISPLAY_COUNT.load(Ordering::Acquire).min(MAX_DISPLAYS)].iter().any(|d| {
             let d = d.load(Ordering::Relaxed);
             let (x, w, h) = ((d >> 32) as u32 as i32, (d >> 16 & 0xFFFF) as i32, (d & 0xFFFF) as i32);
@@ -362,7 +379,7 @@ impl DesktopWindow {
     /// Where a soft shadow goes around, if it has one.
     fn casts_shadow(&self) -> Option<Rect> {
         let none = self.frameless || self.state == WindowState::Maximized || matches!(self.shape, crate::gui::shape::WindowShape::Mask(_))
-            || (self.scripted_frame && self.fills_display()) || self.cut;
+            || (self.scripted_frame && self.fills_display()) || self.cut || self.docked();
         (!none).then_some(self.rect)
     }
 

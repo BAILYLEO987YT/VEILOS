@@ -658,26 +658,30 @@ fn shadow(r: Rect, radius: i32, shade: Shade) {
         };
         ((up(at) + up(n - 1 - at) - 256).clamp(0, 256) * 255) >> 8
     };
-    let across: Vec<u8> = (-l..w + rt).map(|x| side(x, w) as u8).collect();
+    let across: Vec<u32> = (-l..w + rt).map(|x| (side(x, w) * shade.opacity) as u32).collect();
     let _ = with_backbuffer(|c, _| {
         let clip = c.clip();
         let mut row = alloc::vec![0u8; across.len()];
+        // What `row` was made for: beside a tall box, most rows are the same.
+        let mut made = 0;
         for y in (-t).max(clip.y - r.y)..(h + b).min(clip.bottom() - r.y) {
             let v = side(y - down, h) as u32;
             if v == 0 {
                 continue;
             }
-            for (o, a) in row.iter_mut().zip(&across) {
-                *o = ((*a as u32 * v) / 255) as u8;
+            if v != made {
+                made = v;
+                for (o, a) in row.iter_mut().zip(&across) {
+                    *o = (*a * v / (255 * 255)) as u8;
+                }
             }
             // Beside the box, and under its round corners.
             let cut = if y < 0 || y >= h { w } else if y < radius || y >= h - radius { radius.min(w) } else { 0 };
-            let (py, op) = (r.y + y, shade.opacity as u8);
             if cut == w {
-                c.blit_mask(&row, l + w + rt, 1, r.x - l, py, Color32::BLACK, op);
+                c.darken_row(r.x - l, r.y + y, &row);
             } else {
-                c.blit_mask(&row[..(l + cut) as usize], l + cut, 1, r.x - l, py, Color32::BLACK, op);
-                c.blit_mask(&row[(l + w - cut) as usize..], cut + rt, 1, r.x + w - cut, py, Color32::BLACK, op);
+                c.darken_row(r.x - l, r.y + y, &row[..(l + cut) as usize]);
+                c.darken_row(r.x + w - cut, r.y + y, &row[(l + w - cut) as usize..]);
             }
         }
     });
@@ -883,8 +887,12 @@ pub fn button(r: Rect, label: &str, kind: Kind, p: &ColorPalette) {
 /// `button`, the pointer on it or not as `on` says.
 pub fn button_as(r: Rect, label: &str, kind: Kind, on: bool, p: &ColorPalette) {
     let c = button_box(r, kind, on, p);
-    let shown = text::fit(Face::Ui, label, r.w as i32 - 6);
-    text::draw_centred(Face::Ui, &shown, r.x + r.w as i32 / 2, r.y + r.h as i32 / 2 - 4, c);
+    let (w, y) = (text::measure(Face::Ui, label), r.y + r.h as i32 / 2 - 4);
+    if w <= r.w as i32 - 6 {
+        text::draw(Face::Ui, label, r.x + (r.w as i32 - w) / 2, y, c);
+    } else {
+        text::draw_centred(Face::Ui, &text::fit(Face::Ui, label, r.w as i32 - 6), r.x + r.w as i32 / 2, y, c);
+    }
 }
 
 /// A button with a filled icon in the middle.

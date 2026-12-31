@@ -463,12 +463,11 @@ fn paint_list(r: &Renderer, b: Rect, panel: &Panel, v: &View, p: &ColorPalette) 
     let idle = v.busy == Busy::No;
     look::button(look_button(b), "Look again", Kind::Plain.when(idle), p);
     let list = rows(v);
-    let mouse = crate::task::mouse::MOUSE_STATE.try_lock().map(|m| (m.x as i32, m.y as i32));
     for (i, n) in list.iter().enumerate().skip(panel.top).take(ROWS) {
         let row = row_rect(b, i - panel.top);
         if panel.row == Some(i) {
             look::chosen(row, p);
-        } else if mouse.is_some_and(|(x, y)| row.contains(x, y)) {
+        } else if look::hovered(row) {
             look::row_hover(row, p);
         }
         bars(r, row.x + 10, row.y + 25, n.signal, p);
@@ -492,7 +491,7 @@ fn paint_list(r: &Renderer, b: Rect, panel: &Panel, v: &View, p: &ColorPalette) 
         let row = row_rect(b, list.len() - panel.top);
         if panel.row == Some(list.len()) {
             look::chosen(row, p);
-        } else if mouse.is_some_and(|(x, y)| row.contains(x, y)) {
+        } else if look::hovered(row) {
             look::row_hover(row, p);
         }
         r.draw_text("Hidden network", row.x + 40, row.y + 13, p.text_primary);

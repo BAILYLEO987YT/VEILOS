@@ -48,8 +48,9 @@ var LOOK = {
     },
 
     // -- A window's edge ----------------------------------------
-    // Square corners in a theme whose border_radius is 0, and for
-    // a maximized window.
+    // Square corners in a theme whose border_radius is 0, for a
+    // maximized window, and for one tiled in a corner of the
+    // screen (that one has no shadow either).
     window: {
         radius:         10,
         border:         "border",
