@@ -1442,9 +1442,26 @@ def use_video(hands):
     hands.click(page.x + 600, page.y + 300)  # the page has the keys
     hands.key("p")
     hands.wait(r"RIG playing", 60)
-    hands.key("f")
-    hands.wait(r"RIG full", 60)
-    time.sleep(6)
+    # Chromium leaves full screen by itself when its "press Esc" hint isn't
+    # drawn within 1.5 s of the window (ExclusiveAccessBubbleViews'
+    # OnPresentationTimeout), which a busy machine that emulates the CPU can
+    # miss, mostly the first time. A person would press F again.
+    for left in range(2, -1, -1):
+        hands.key("f")
+        hands.wait(r"RIG full", 60)
+        time.sleep(6)
+        if not has_bar(rows("full")):
+            break
+        # The taskbar is there: over the video, or has the browser left? (The
+        # page says so late on a busy machine.)
+        try:
+            hands.wait(r"RIG not full", 30)
+        except Stuck:
+            break
+        if not left:
+            raise Stuck("the browser left full screen by itself, three times")
+        say("the browser left full screen by itself: once more")
+        time.sleep(4)
     look("full", False, "the taskbar is over the video")
     # The Windows key brings the taskbar back over it, with Start.
     hands.key("meta_l")
