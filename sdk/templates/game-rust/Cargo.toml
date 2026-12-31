@@ -1,0 +1,19 @@
+[package]
+name = "snake"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+# The VEILOS SDK crate. `veilpack new` points this at the SDK it copied the
+# template from.
+veil = { path = "../../veil" }
+
+# A native app has no unwinder: a panic prints and ends the app.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+
+# Its own workspace, so it builds wherever it is copied to.
+[workspace]

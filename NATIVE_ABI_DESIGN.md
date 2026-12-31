@@ -2341,6 +2341,17 @@ install record, never from anything the app or the package says.
   `/home/tester/.recycle/R0000001 (runs, not from the package)`. Windows
   `avx1` (four DLLs) and `hello_native_c` ran as before.
 
+**Since 2026-12-31 (after N10c): `veilpack new`, `ui` and `build`.** They
+replaced the templates' `build.sh` files and `new_app.sh`'s own work, so an app
+is started and built the same way in PowerShell as on Linux, with no shell
+script. `veilpack ui` runs an app's scripts with the kernel's own interpreter
+and renderer, built for the host, and says what is wrong with them on which
+line. C apps get a small C library (`sdk/lib/veil_libc.c`) and short forms
+(`veil_app.h`), Rust ones `veil::draw`. The guide is now `sdk/README.md` with
+`sdk/docs`; `tools/sdk_test` compiles every example in it, and
+`VEILOS-SDK.zip` in each release has it all. What follows is how it was first
+built.
+
 **Built in N10c: the SDK guide and templates.** `sdk/README.md` is the
 guide (the crate's documentation already pointed there): tools on Linux
 and on Windows, a first app, the program and its manifest (every

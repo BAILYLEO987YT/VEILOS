@@ -8,3 +8,5 @@
 storage/lib/firmware/**/*.bin binary
 # Brave's signed checksum: a changed byte is a wrong signature.
 tools/rig/brave/** binary
+# The SDK's bitmap letters.
+*.font binary

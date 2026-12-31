@@ -1,0 +1,106 @@
+# The SDK for Native apps: veilpack's tests, the C library and the examples in
+# the documentation, then VEILOS-SDK.zip used as its readers will: unzipped on
+# Windows (PowerShell) and Linux, every template made and built.
+name: SDK
+
+on:
+  pull_request:
+    paths: ["sdk/**", "tools/veilpack/**", "tools/sdk_test/**", "tools/package_sdk.sh", "win32/veil_abi/**",
+            "src/gui/**", "src/gfx/**", "src/vsh/**", ".github/workflows/sdk.yml"]
+  push:
+    branches: [main]
+    paths: ["sdk/**", "tools/veilpack/**", "tools/sdk_test/**", "tools/package_sdk.sh", "win32/veil_abi/**",
+            "src/gui/**", "src/gfx/**", "src/vsh/**", ".github/workflows/sdk.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sdk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      # veilpack builds with stable Rust, from outside the repository, whose
+      # rust-toolchain.toml is for the kernel.
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang lld gcc-mingw-w64-x86-64
+          rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl --target x86_64-pc-windows-gnu
+          rustup default stable
+
+      - name: veilpack's tests
+        working-directory: ${{ runner.temp }}
+        run: cargo test --release --manifest-path "$GITHUB_WORKSPACE/tools/veilpack/Cargo.toml"
+
+      - name: The C library
+        run: sh tools/sdk_test/run.sh
+
+      - name: The documentation's examples and links
+        run: |
+          sh sdk/build_veilpack.sh
+          python3 tools/sdk_test/docs.py
+
+      - name: VEILOS-SDK.zip
+        run: bash tools/package_sdk.sh
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: VEILOS-SDK
+          path: dist/VEILOS-SDK.zip
+          compression-level: 0
+
+  use:
+    needs: sdk
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: VEILOS-SDK
+
+      - name: A compiler (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q clang lld
+
+      # As the guide says, from a folder with a space in its name.
+      - name: Follow the guide
+        run: |
+          Expand-Archive VEILOS-SDK.zip "my sdk"
+          $sdk = Join-Path (Get-Location) "my sdk/VEILOS-SDK"
+          if ($IsLinux) { chmod +x "$sdk/veilpack" }
+          $veilpack = Join-Path $sdk "veilpack"
+          function Run { & $veilpack @args; if ($LASTEXITCODE -ne 0) { throw "veilpack $args failed" } }
+          Run doctor
+          New-Item -ItemType Directory "my apps" | Out-Null
+          Set-Location "my apps"
+          foreach ($t in "c", "game-c", "editor-c", "rust", "game-rust") {
+            Run new $t "try $t" "org.example.$($t -replace '-','_')" "Try & see $t"
+            Run ui "try $t" --png "$t.png"
+            Run build "try $t"
+          }
+          Get-ChildItem -Recurse -Filter *.vpk | ForEach-Object { Run inspect $_.FullName }
+          # A wrong program fails, and says where.
+          Add-Content "try c/app.c" "#include <windows.h>"
+          & $veilpack build "try c"
+          if ($LASTEXITCODE -eq 0) { throw "a program with an error was built" }
+          exit 0
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: built-on-${{ matrix.os }}
+          path: my apps/*/build/*.vpk
