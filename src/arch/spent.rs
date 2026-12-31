@@ -7,11 +7,13 @@
 // it returns goes; a part inside another, or an interrupt in it, counts only
 // as itself.
 //
-// CPU WHY measures an idle PC twice: as it is, and with the sound card's
-// stream stopped (it plays silence all the time, and reads memory for it).
+// CPU WHY measures an idle PC as it is, with a cable network card that has no
+// cable in turned off (its link can't rest while it's on, net/r8169.rs), and
+// with the sound card's stream stopped too (it plays silence all the time,
+// and reads memory for it).
 // And it says what else is known to keep the whole processor out of its
 // deeper sleeps: the firmware's limit, and PCI Express links that don't rest.
-// It changes nothing but that stream, for as long as it measures.
+// It changes nothing but those two, for as long as it measures.
 
 use alloc::format;
 use alloc::string::String;
@@ -163,7 +165,14 @@ fn limits() -> Vec<String> {
         out.push(String::from("Links that never rest (L1 is off):"));
         out.extend(awake.iter().map(|l| format!("  {} {}{}", l.location, l.name, if l.could { ", though it can" } else { ", and it can't" })));
     }
+    out.extend(crate::drivers::storage::ahci::link_rest());
     out
+}
+
+async fn measure(what: &str) -> Vec<String> {
+    let a = read();
+    SleepFuture::new(MEASURE_MS).await;
+    describe(what, &a, &read(), false)
 }
 
 /// The command: what it says at once. The rest comes to the terminal later.
@@ -177,14 +186,20 @@ pub fn why() -> String {
         SleepFuture::new(MEASURE_MS).await;
         let b = read();
         let mut out = describe("As it is", &a, &b, true);
+        // One at a time, then together: with two of them in the way, neither
+        // alone makes a difference.
+        let card = crate::drivers::net::r8169::rest_unused();
+        if card.is_some() {
+            out.extend(measure("Unused cable network card asleep").await);
+        }
         if crate::drivers::audio::pause_silence() {
-            let a = read();
-            SleepFuture::new(MEASURE_MS).await;
-            let b = read();
+            out.extend(measure(if card.is_some() { "And the sound card stopped" } else { "Sound card stopped" }).await);
             crate::drivers::audio::resume_silence();
-            out.extend(describe("Sound card stopped", &a, &b, false));
         } else {
             out.push(String::from("Sound card: there is none, or it plays something, so not tried without"));
+        }
+        if let Some(Err(e)) = card.map(|c| c.wake()) {
+            out.push(format!("The network card didn't come back ({}): restart the PC to use it", e));
         }
         out.extend(limits());
         for l in &out {
@@ -194,5 +209,5 @@ pub fn why() -> String {
         crate::gui::pace::stir();
         RUNNING.store(false, Relaxed);
     }));
-    format!("CPU WHY: measuring for {} seconds. Leave the mouse and keyboard alone.", (SETTLE_MS + 2 * MEASURE_MS) / 1000)
+    format!("CPU WHY: measuring for up to {} seconds. Leave the mouse and keyboard alone.", (SETTLE_MS + 3 * MEASURE_MS) / 1000)
 }

@@ -60,7 +60,7 @@ def main():
     # all but still (they once worked every live value out at each pass:
     # 15% here, 1% without).
     pc.line("cpu why")
-    want("CPU WHY answers", pc.until("[WHY] Links", 60))
+    want("CPU WHY answers", pc.until("[WHY] SATA", 60))
     found = re.search(r"\[WHY\] +([\d.]+)%  VSH and windows", pc.log())
     want("the desktop's scripts rest", bool(found) and float(found[1]) < 6)
     time.sleep(1)
