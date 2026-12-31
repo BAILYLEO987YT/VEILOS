@@ -146,7 +146,7 @@ jobs:
           {
             echo "Built from [\`$short\`](https://github.com/${{ github.repository }}/commit/$GITHUB_SHA): $(git log -1 --format=%s)"
             echo
-            echo "**To try it:** download **VEILOS.zip** below, unzip it, install [QEMU](https://www.qemu.org/download/), then run \`run-windows.bat\` (Windows) or \`sh run.sh\` (macOS / Linux). Log in as \`admin\` / \`veilos\`. README.txt in the zip has the details."
+            echo "**To try it:** download **VEILOS.zip** below, unzip it, install [QEMU](https://www.qemu.org/download/), then run \`run-windows.bat\` (Windows) or \`sh run.sh\` (macOS / Linux). The first start asks you to create your account; there are no built-in logins. README.txt in the zip has the details."
             echo
             echo "**To make apps and games for it:** download **VEILOS-SDK-Windows.zip** or **VEILOS-SDK-Linux.zip**, unzip it and follow [the guide](https://github.com/${{ github.repository }}/blob/main/sdk/README.md)."
           } > "$RUNNER_TEMP/notes.md"

@@ -1,6 +1,6 @@
 # VEILOS browsers: getting Chromium running
 
-**Status:** B0 to B4 are done (2026-12-22): Chrome runs in a window, where typing, clicking, scrolling, menus, tabs, pointer lock, and moving, sizing and closing it work. It runs with its sandbox on (2026-12-25; B6, in part: see "The sandbox" for what isn't finished). VEILOS gets Brave for whoever asks for a browser (2026-12-29: "Get a browser"). The plan is from 2026-12-21, and the measurements are from that day, with an unmodified Windows build of Chromium (snapshot r1779442) on VEILOS `eb96a08` in QEMU (TCG).
+**Status:** B0 to B4 are done (2026-12-22): Chrome runs in a window, where typing, clicking, scrolling, menus, tabs, pointer lock, and moving, sizing and closing it work. It runs with its sandbox on (2026-12-25; B6, in part: see "The sandbox" for what isn't finished). VEILOS gets Brave for whoever asks for a browser (2026-12-29: "Get a browser"), and it is in use on two real PCs, with sound and full-screen video (2026-12-31). The plan is from 2026-12-21, and the measurements are from that day, with an unmodified Windows build of Chromium (snapshot r1779442) on VEILOS `eb96a08` in QEMU (TCG).
 
 ## Goal
 
@@ -126,9 +126,9 @@ The estimates are rough guesses, scaled from this repository's own history (Win3
 | **B4: a window ✅** | #11, #20 to #25, shared image pages. `UpdateLayeredWindow`, regions, frames that programs draw themselves, and which window takes the mouse. Drawing in another process's window. Pointer shapes, pointer lock, raw input, `ToUnicodeEx`. None of the COM classes Chrome asks for turned out to be needed. | `content_shell`, then Chrome, shows a page; mouse, keyboard and scrolling work | 1-2 weeks |
 | **B5: daily use** (**done, 2026-12-25**, in the test rig: all three browsers do the "working" list, and had an hour with ten tabs) | File locks, `ReplaceFileW`, sharing modes, folder watching, job objects, WASAPI sound, file dialogs, #28 to #32. Then Edge and Brave. | The "working" list above, in all three; ten tabs for an hour | 2-3 weeks |
 | **B6: sandbox** | #14, restricted and AppContainer tokens, integrity levels, separate desktops, thread contexts, mitigation policies | Chrome runs without `--no-sandbox`, and a renderer can't open the user's files | 2-4 weeks |
-| **B7: after** | An Electron app; compositing on the GPU; installers (`setup.exe`); Firefox | Each on its own | not sized |
+| **B7: after** | An Electron app (VS Code runs since 2026-12-30); compositing on the GPU; installers (done 2026-12-30, WIN32_DESIGN.md, "Installers"); Firefox | Each on its own | not sized |
 
-**Dates.** B0 to B4, the first browser window, add up to about 4 to 7 weeks at November's pace: **mid-January to early February 2027**. Through B6 it's about 8 to 14 weeks. A browser by Christmas Eve 2026 isn't realistic. **B0, plus a start on B1, is.**
+**Dates.** The first guess (2026-12-21) was a browser window by mid-January to early February 2027. B0 to B5 were done by 2026-12-25.
 
 **Electron** apps can be tried from B4, and don't need B5's Edge and Brave work. They add Node's side, which B2 covers.
 
@@ -215,7 +215,7 @@ What doesn't hold yet, or isn't there:
 
 - **DirectWrite is as much as Chromium uses.** Text layout (`IDWriteTextLayout`) and the rest log their names and fail.
 - **A browser profile is many small databases written all the time.** The volume's journal (since 2026-12-23) keeps the filesystem whole through a power cut; whether Chrome's databases also come through one with a Chrome running hasn't been tried.
-- **Memory.** Up to 512 MB of kernel heap, 256 KiB of it per thread. A browser with ten tabs may have hundreds of threads. Measured in B4: with one page open (12 processes), the whole system uses 970 MB of 4 GB, and each further tab with a small page adds about 20 MB. Ten tabs of real sites are B5's test.
+- **Memory.** Up to 512 MB of kernel heap (taken only as needed since 2026-12-29), 256 KiB of it per thread. A browser with ten tabs may have hundreds of threads. Measured in B4: with one page open (12 processes), the whole system uses 970 MB of 4 GB, and each further tab with a small page adds about 20 MB. Ten tabs of real sites are B5's test.
 - **Chromium changes every few weeks.** Pin one build per stage and move forward between stages.
 - **Emulation is slow** and trips Chromium's own timers: a process that isn't answered in 15 seconds ends itself and is started again. That was common under QEMU without KVM until #21 and #27; it hasn't been seen since, with 2 CPUs and another machine running beside it. Check on the test PC too.
 

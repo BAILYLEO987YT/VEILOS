@@ -107,17 +107,18 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   `win32/opengl32/src/lib.rs`). Search them for the function you need and read
   that range, rather than reading the whole file.
 - The design docs are large and some have very long lines (`WIN32_DESIGN.md`
-  is ~130 KB on ~108 lines, `WDDM_DESIGN.md` is ~100 KB, and
-  `NATIVE_ABI_DESIGN.md` and `ACCOUNTS_DESIGN.md` are 34–40 KB). Search them for the relevant heading; only open the doc for the
+  is ~155 KB on ~200 lines, `NATIVE_ABI_DESIGN.md` ~170 KB, `WDDM_DESIGN.md`
+  ~110 KB, `BROWSER_DESIGN.md` ~60 KB, the rest 7 to 50 KB). Search them for the relevant heading; only open the doc for the
   area you're changing:
-  - Windows programs, NT syscalls, DLLs, GDI → `WIN32_DESIGN.md`
+  - Windows programs, NT syscalls, DLLs, GDI, installers, 32-bit programs, `cmd.exe` → `WIN32_DESIGN.md`
   - Windows display/kernel drivers, dxgkrnl → `WDDM_DESIGN.md`
-  - running Chromium-based browsers (plan) → `BROWSER_DESIGN.md`
+  - running Chromium-based browsers, "Get a browser", the sandbox → `BROWSER_DESIGN.md`
   - accounts, sign-in, permissions, security log → `ACCOUNTS_DESIGN.md`
-  - device model, PCI, hot-plug, power → `HAL_DESIGN.md`
+  - device model, PCI, hot-plug, laptops, heat, power modes, sleep → `HAL_DESIGN.md`
   - overall vision, Security/Performance modes → `VEILOS_DESIGN.md`
   - native app ABI → `NATIVE_ABI_DESIGN.md`
   - online updates, the boot selector, release signing → `UPDATE_DESIGN.md`
+  - power cuts, the journal → `CRASH_SAFETY_DESIGN.md`
   - what's left for v1 → `V1_CHECKLIST.md` (update its row when a change
     finishes or alters one)
 - Syscall numbers and layouts shared by the kernel and `ntdll.dll` live in

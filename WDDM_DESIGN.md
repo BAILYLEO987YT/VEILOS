@@ -14,8 +14,9 @@ progress](#w4-progress)). **W5: programs' command buffers complete on the
 GPU (2026-12-13),** a first triangle included; recovery from a GPU hang
 (TDR) isn't done (see [W5 progress](#w5-progress)). **W6 in progress
 (2026-12-19):** Direct3D 11 programs that opt in draw and run compute
-shaders on the GTX 745 (see [W6 progress](#w6-progress)). Next: geometry,
-hull and domain shaders, and stream output.
+shaders on the GTX 745, with every shader stage, stream output (2026-12-21)
+and unordered access views in draws (2026-12-22; see [W6
+progress](#w6-progress)). Not started: W7.
 
 ## Goal
 

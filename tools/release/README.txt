@@ -14,8 +14,8 @@ Rust or anything else; this folder has everything except QEMU itself.
    macOS / Linux  open a terminal in this folder and type:  sh run.sh
 
 3. Create your account
-   The first boot opens a setup wizard: choose a username, and a password or
-   PIN (or none). There are no built-in logins. It also offers a recovery key:
+   The first boot opens a setup wizard. It asks for your keyboard layout and
+   time zone, then for a username, and a password or PIN (or none). There are no built-in logins. It also offers a recovery key:
    write it down, as it's shown only once.
 
 VEILOS gets 4 GB of your PC's memory while it runs, which a web browser needs.
@@ -46,5 +46,8 @@ serial.log in this folder has the boot messages; send it along with your report.
 
 veilos-uefi.img is the same disk for UEFI firmware (QEMU with OVMF, or a PC);
 veilos.img boots through the BIOS. The launch scripts use veilos.img.
+On a PC, VEILOS can install itself to a disk, which it erases, and update
+itself from there (Settings, System). Read the warnings first:
+https://github.com/BAILYLEO987YT/VEILOS#install-and-update
 
 Built from commit: see VERSION.txt
