@@ -39,10 +39,11 @@
 // PME (as Linux's __rtl8169_set_wol and rtl_prepare_power_down); `resume`
 // starts everything again as at boot, but for waiting for the link.
 //
-// With no cable in for 10 s the card is turned off (D3hot) until there is one
+// With no cable in for 75 s the card is turned off (D3hot) until there is one
 // (unused.rs, `watch_cables`), as Linux does. Its PCI Express link rests then,
 // which it mustn't while the card is on; on two real PCs that saved 1.3 W and
-// 0.1 W (`CPU WHY`, 2026-12-31).
+// 0.1 W (`CPU WHY`, 2026-12-31). That it comes back for a cable hasn't been
+// tried on a real card.
 //
 // Under load (found with two real PCs sending each other 8 MiB at once):
 //   * a "frames to send" request (TPPOLL) made while the chip finishes the
@@ -192,11 +193,21 @@ async fn watch_cables() {
         let looking = CARDS.lock().iter().any(|c| c.watch.phase() == Phase::Looking);
         crate::arch::interrupts::SleepFuture::new(if looking { 100 } else { 1_000 }).await;
         let now = crate::arch::time::now_ms();
+        let wanted = WANTED.swap(false, core::sync::atomic::Ordering::Relaxed);
         for c in CARDS.lock().iter_mut() {
+            if wanted {
+                c.watch.wanted();
+            }
             c.step(now);
         }
     }
 }
+
+/// Someone opened the network panel: a card that is off looks for a cable.
+pub fn look_now() {
+    WANTED.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+static WANTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// For CPU WHY: what each card is doing about having no cable.
 pub fn about() -> Vec<String> {
@@ -238,6 +249,7 @@ impl Card {
                     // The 10 ms it needs after being turned on have passed.
                     self.restore();
                     self.ready = true;
+                    crate::net::network::seek_cable(self.key);
                 }
                 // SAFETY: the registers `probe` mapped.
                 let s = unsafe { ((self.key + PHY_STATUS) as *const u8).read_volatile() };
@@ -257,9 +269,7 @@ impl Card {
                     self.bars = core::array::from_fn(|i| a.read_u32(0x10 + 4 * i as u8));
                     crate::serial_println!("[RTL] {:02x}:{:02x}.{} no cable: off until there is one", a.bus, a.device, a.function);
                 }
-                a.write_u16(0x04, self.command & !BUS_MASTER);
-                // (Clears what it said about a link before.)
-                a.write_u16(csr, a.read_u16(csr) & !PM_STATE | PM_D3HOT | PM_PME_STATUS);
+                self.power_off(a, csr);
             }
             Do::Look => {
                 a.write_u16(csr, a.read_u16(csr) & !PM_STATE | PM_PME_STATUS);
@@ -270,10 +280,20 @@ impl Card {
                     if self.watch.said() { ", the card says" } else { ", found by looking" });
                 a.write_u16(0x04, self.command);
                 if let Err(e) = crate::net::network::resume_nic(self.key) {
-                    crate::serial_println!("[RTL] {}", e);
+                    // Off again, or it would stay as it is: it counts as
+                    // asleep, not as without a cable.
+                    crate::serial_println!("[RTL] {}: tried again in a minute", e);
+                    self.power_off(a, csr);
+                    self.watch.failed(now);
                 }
             }
         }
+    }
+
+    fn power_off(&self, a: crate::hal::pci::PciAddress, csr: u8) {
+        a.write_u16(0x04, self.command & !BUS_MASTER);
+        // (Clears what it said about a link before.)
+        a.write_u16(csr, a.read_u16(csr) & !PM_STATE | PM_D3HOT | PM_PME_STATUS);
     }
 
     fn restore(&self) {
@@ -989,6 +1009,23 @@ impl crate::net::network::Nic for Rtl {
         self.set_wake(false, true);
         self.w8(PMCH, self.r8(PMCH) | 0xC0);
         true
+    }
+
+    /// Being turned on again may have reset the PHY, or its PLL's setting.
+    fn seek_cable(&mut self) {
+        if self.link_up() || self.r32(TX_CONFIG) == u32::MAX {
+            return;
+        }
+        let pll = self.r8(PMCH);
+        if pll & 0xC0 != 0xC0 {
+            self.w8(PMCH, pll | 0xC0);
+            crate::arch::time::delay_ms(10);
+        }
+        let bmcr = self.phy_read(BMCR).unwrap_or(0);
+        if pll & 0xC0 != 0xC0 || bmcr & BMCR_PDOWN != 0 || bmcr & BMCR_ANENABLE == 0 {
+            crate::serial_println!("[RTL] looking for a cable: its PHY was off (PMCH {:#04x}, BMCR {:#06x})", pll, bmcr);
+            self.phy_write(BMCR, bmcr & !BMCR_PDOWN | BMCR_ANENABLE | BMCR_ANRESTART);
+        }
     }
 
     fn resume(&mut self) -> Result<(), String> {

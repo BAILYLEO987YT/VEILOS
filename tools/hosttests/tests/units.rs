@@ -114,7 +114,7 @@ fn wifi_signal() {
     assert!((-80..=-79).contains(&l.dbm()), "{l:?}");
 }
 
-/// A cable network card with no cable in: off after 10 s, on for a cable.
+/// A cable network card with no cable in: off after 75 s, on for a cable.
 #[test]
 fn unused_network_card() {
     use hosttests::drivers::net::unused::{Do::{self, *}, Phase, Watch};
@@ -130,21 +130,62 @@ fn unused_network_card() {
     };
     // In use, then the cable comes out at 60 s.
     let mut w = Watch::new(0);
-    assert_eq!(run(&mut w, 0, 80_000, &|p, t| p == Phase::On && t < 60_000), [(69_000, TurnOff)]);
-    // Never a cable: it looks each minute, for 4 s.
+    assert_eq!(run(&mut w, 0, 140_000, &|p, t| p == Phase::On && t < 60_000), [(134_000, TurnOff)]);
+    // Never a cable: it looks each minute, for 6 s; the tenth time for 75.
     let mut w = Watch::new(0);
-    assert_eq!(run(&mut w, 0, 80_000, &|_, _| false), [(10_000, TurnOff), (70_000, Look), (74_000, TurnOff)]);
-    // The card says there's a cable at 30 s: seen at once, the link 2 s later.
+    let did = run(&mut w, 0, 900_000, &|_, _| false);
+    assert_eq!(did[..5], [(75_000, TurnOff), (135_000, Look), (141_000, TurnOff), (201_000, Look), (207_000, TurnOff)]);
+    assert_eq!(did[19..21], [(729_000, Look), (804_000, TurnOff)]);
+    // Or at once, for long, when someone wants to know.
     let mut w = Watch::new(0);
-    assert_eq!(run(&mut w, 0, 60_000, &|p, t| t >= if p == Phase::Off { 30_000 } else { 32_000 }), [(10_000, TurnOff), (30_000, Look), (32_000, Use)]);
+    run(&mut w, 0, 80_000, &|_, _| false);
+    w.wanted();
+    assert_eq!(run(&mut w, 81_000, 160_000, &|_, _| false), [(81_000, Look), (156_000, TurnOff)]);
+    // The card says there's a cable at 90 s: seen at once, the link 2 s later.
+    let mut w = Watch::new(0);
+    assert_eq!(run(&mut w, 0, 120_000, &|p, t| t >= if p == Phase::Off { 90_000 } else { 92_000 }), [(75_000, TurnOff), (90_000, Look), (92_000, Use)]);
     assert!(w.said() && w.phase() == Phase::On);
     // A card that doesn't say: found when it looks.
     let mut w = Watch::new(0);
-    assert_eq!(run(&mut w, 0, 71_000, &|p, t| p != Phase::Off && t >= 30_000), [(10_000, TurnOff), (70_000, Look), (70_100, Use)]);
+    assert_eq!(run(&mut w, 0, 136_000, &|p, t| p != Phase::Off && t >= 90_000), [(75_000, TurnOff), (135_000, Look), (135_100, Use)]);
     assert!(!w.said());
+    // It can't be set up again: tried again at the next look, not each second.
+    w.failed(136_000);
+    assert_eq!(run(&mut w, 137_000, 200_000, &|_, _| true), [(196_000, Look), (196_100, Use)]);
     // One that always says so, with no cable: believed once, not each second.
     let mut w = Watch::new(0);
-    assert_eq!(run(&mut w, 0, 80_000, &|p, _| p == Phase::Off), [(10_000, TurnOff), (11_000, Look), (15_000, TurnOff), (75_000, Look), (79_000, TurnOff)]);
+    assert_eq!(run(&mut w, 0, 150_000, &|p, _| p == Phase::Off), [(75_000, TurnOff), (76_000, Look), (82_000, TurnOff), (142_000, Look), (148_000, TurnOff)]);
+}
+
+/// Two PCs, a cable between them, and cards that neither say nor answer
+/// while they're off: whenever it's plugged in, both find it.
+#[test]
+fn unused_network_cards_find_each_other() {
+    use hosttests::drivers::net::unused::{Do, Phase, Watch};
+    let mut longest = 0;
+    for later in (0..66_000).step_by(3_000) {
+        for plugged in (100_000..1_000_000).step_by(37_000) {
+            let mut pc = [Watch::new(0), Watch::new(later)];
+            // How long both have been on with the cable in: 3 s for a link.
+            let (mut both, mut t, mut used) = (0, later, [false; 2]);
+            while used != [true; 2] {
+                let on = t >= plugged && pc.iter().all(|w| w.phase() != Phase::Off);
+                both = if on { both + 100 } else { 0 };
+                for (w, used) in pc.iter_mut().zip(&mut used) {
+                    let looks = w.phase() == Phase::Looking;
+                    if looks || t % 1_000 == 0 {
+                        let up = both >= 3_000 && w.phase() != Phase::Off;
+                        *used |= w.step(t, up) == Do::Use || up && w.phase() == Phase::On;
+                    }
+                }
+                t += 100;
+                assert!(t < plugged + 1_000_000, "never: {later} {plugged}");
+            }
+            longest = longest.max(t - plugged);
+        }
+    }
+    assert!(longest < 13 * 60_000, "{longest}");
+    eprintln!("longest: {} s", longest / 1000);
 }
 
 /// How full the display's buffer is kept for each wait for memory.
