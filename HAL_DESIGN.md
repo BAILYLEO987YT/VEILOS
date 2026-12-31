@@ -141,7 +141,7 @@ whichever finger moves. The log has where the fingers were at the first presses 
 
 The host tests run all but the thread against a made-up controller and touchpad
 (`tools/hosttests/tests/touchpad.rs`), and fuzz what a touchpad may say (`touchpad`). QEMU has no such
-controller. Not yet tried on the laptop. Not done: gestures with three fingers, pinching, sideways
+controller. It works on that laptop, after a sleep too (2026-12-31). Not done: gestures with three fingers, pinching, sideways
 scrolling, and controllers that firmware hides from PCI.
 
 ### Heat, and fans the firmware leaves to the OS
@@ -282,7 +282,9 @@ On the Inspiron 3583 the touchpad stayed dead after every sleep without it (2026
 A sleep that comes before Wi-Fi has joined a kept network is made up for after waking (`wifi.rs`,
 `CUT_SHORT`): the search starts again.
 
-Not done: `_DSW`/`_PSW` (but for the lid) and power resources, and Intel Wi-Fi, which is off after sleep until `WIFI UP` or the network flyout is opened.
+Intel Wi-Fi (`iwlwifi.rs`) does the same since 2026-12-30.
+
+Not done: `_DSW`/`_PSW` (but for the lid) and power resources.
 A PC can also sleep until the mesh has work for it: NATIVE_ABI_DESIGN.md, *Sleep*.
 
 ### Screen off, and sleep by itself
@@ -314,8 +316,8 @@ changed: `battery.screen=300`, seconds, 0 for never). Until then (`rules.rs`):
 - **Several graphics cards**: such a PC, unless it's a laptop, never sleeps by itself, as only the
   first card is started again on waking.
 
-`tools/idle_test/run.py` tests this in QEMU with a made-up laptop. QEMU is woken from outside there,
-so that opening a real lid wakes the PC is untried, as is all of this on a real PC.
+`tools/idle_test/run.py` tests this in QEMU with a made-up laptop. QEMU is woken from outside there.
+On the laptop the idle times and the lid, opening it included, passed on 2026-12-31.
 
 ## Decisions (agreed 2026-10-28)
 

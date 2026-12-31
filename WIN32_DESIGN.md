@@ -184,7 +184,8 @@ There is one Terminal (2026-12-30). Its window is the kernel's (`userland/apps.r
 - **`conpty.dll`.** Programs bring Windows Terminal's (VS Code), which needs Windows' console driver (`\Device\ConDrv\Server`). The loader gives them the system's, whose pseudo-consoles are kernel32's.
 - **`msalruntime.dll`.** Microsoft's sign-in library (VS Code brings it) needs Windows' account service, `WebAuthenticationCoreManager`, which VEILOS doesn't have. Once loaded it says it's ready and then fails at each sign-in, so programs never try the browser. The loader refuses it, and an add-on that imports it, as if it weren't there (`WITHOUT_ITS_SERVICE` in `exec/modules.rs`); they then sign in with the browser. Take it off the list if VEILOS gets the service.
 - **VS Code gives a new terminal five seconds** to open its output, and ends it otherwise, leaving it blank. That happened in the emulator while something else kept the processors busy.
-- **Signing in to Microsoft from VS Code.** Its add-on is a front for Windows' account service, which VEILOS doesn't have: the add-on starts, finds no accounts, and answers a sign-in with an error. VS Code has other ways to sign in after that (not tried). A DLL loaded by its full path with `LOAD_WITH_ALTERED_SEARCH_PATH`, as Node loads every add-on, gets the DLLs beside it (`win32/tests/w85`).
+- **Signing in to Microsoft from VS Code** goes through the browser (the line above; BROWSER_DESIGN.md, "Links"). The build with it passed on a real PC (2026-12-31).
+- **DLLs beside an add-on.** A DLL loaded by its full path with `LOAD_WITH_ALTERED_SEARCH_PATH`, as Node loads every add-on, gets the DLLs beside it (`win32/tests/w85`).
 - Not there: `assoc`, `ftype`, `mklink`, `choice`, `xcopy`, `find`, `findstr` and other programs Windows has beside it, code pages other than UTF-8, and a list of earlier lines in a program's terminal (`doskey`).
 
 ## Open questions (decided as each step starts)

@@ -115,8 +115,10 @@ three machines in the same room is genuinely useful.
 - Nodes authenticate each other using capability tokens. A node that has not been explicitly
   trusted by the user cannot join the cluster. Trust is always user-initiated.
 
-*Not built yet: the WireGuard tunnels and the authentication. Until then, only use the mesh on a
-network you trust.*
+*As built (2026-12): nodes are paired by a code people compare on both machines, and what paired
+nodes send each other is authenticated and encrypted with the Noise protocol
+([NATIVE_ABI_DESIGN.md](NATIVE_ABI_DESIGN.md) §5), not WireGuard. Unpaired nodes are refused. Tunnels
+to machines outside the local network aren't built.*
 
 #### Task Capsule Model
 
