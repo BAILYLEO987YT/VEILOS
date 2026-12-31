@@ -203,10 +203,17 @@ no emulator can show whether a real one uses less.
 On the test PC (i7-6700, 2026-12-31, Efficient, only a Terminal open) the processor used about 8 W, 1.6 W of it
 the cores'. It was asleep as a whole 71% of the time, never deeper than C2, with the first CPU 29% busy and the
 others 1%. `CPU WHY` (`arch/spent.rs`) measures what such a PC is doing: what the first CPU spends its time on
-(`spent::on`), the same with the sound card's stream stopped, the firmware's limit on the whole processor's
-sleep (MSR 0xE2), and the PCI Express links that may not rest (L1). It hasn't been run on a real PC yet.
+(`spent::on`), the same with an unused cable network card turned off, a Qualcomm Wi-Fi card's link let
+rest, and the sound card's stream stopped, the firmware's limit on the whole processor's sleep (MSR 0xE2), and the PCI Express and SATA links that don't rest.
 One cause was found in QEMU and is gone: a live property that called a function with variables of its own
 made the shell work out all its properties at every pass (`Interp::bump` is for global variables only).
+Without it (690e26d) the test PC used 5.4 W, the first CPU 2.8% busy, asleep as a whole 95% of the time, still
+only in C2. The firmware allows C8 and the sound card makes no difference. What is left to try is the Realtek
+cable card: with no cable in, it is on all the time and its link never rests, because these chips can hang with L1
+on (Linux keeps it off for them too, and turns the unused card off instead). Not proven to be the reason.
+The laptop is the same: 1.9 W, asleep 96% of the time, only in C2, with no limit from the firmware. Its links that
+never rest are such a cable card's and the Wi-Fi card's, where `ath10k.rs` turns L1 off for loading the firmware
+and, unlike Linux, never on again. Its built-in graphics sleep (RC6) 100% of the time by themselves.
 
 Not done: AMD's equivalent (CPPC), and anything for graphics cards.
 
