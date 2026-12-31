@@ -25,6 +25,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::gfx::graphics::Color;
+use crate::gui::gui_toolkit::{text_on, ColorPalette, Rect, ACTIVE_THEME};
+use crate::gui::look::{self, Kind};
 use crate::gui::text::{self, Face};
 use crate::gui::ui::{commit_dirty_rect, draw_rect_atomic, screen_h, screen_w};
 use crate::security::users::{self, AuthError, KeyProof, Method, Setup, Step, User, UserRole};
@@ -61,18 +63,44 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
 }
 
 impl Look {
+    /// The theme's: the locked session's own, or the system's.
     fn builtin() -> Look {
+        let p = ACTIVE_THEME.lock().palette;
         Look {
-            bg: rgb(8, 12, 28),
-            card: rgb(18, 24, 48),
-            accent: rgb(70, 120, 230),
-            text: rgb(225, 232, 250),
-            dim: rgb(120, 140, 185),
-            field: rgb(12, 18, 38),
+            bg: p.sunken,
+            card: p.surface,
+            accent: p.accent,
+            text: p.text_primary,
+            dim: p.text_secondary,
+            field: p.background,
             welcome: String::new(),
             clock: ClockMode::H24,
             left: false,
         }
+    }
+
+    /// The theme with this look's colours in it, for what gui::look draws.
+    fn palette(&self) -> ColorPalette {
+        let mut p = ACTIVE_THEME.lock().palette;
+        if self.accent != p.accent {
+            p.accent = self.accent;
+            p.accent_hover = look::mix(self.accent, self.text, 20);
+            p.on_accent = text_on(self.accent);
+        }
+        if self.card != p.surface || self.text != p.text_primary {
+            p.border = look::mix(self.card, self.text, 20);
+        }
+        p.sunken = self.bg;
+        p.surface = self.card;
+        p.background = self.field;
+        p.text_primary = self.text;
+        p.text_secondary = self.dim;
+        p
+    }
+
+    /// Words about something that went wrong, readable on the card.
+    fn trouble(&self) -> Color {
+        look::mix(self.palette().danger, self.text, 35)
     }
 }
 
@@ -1175,38 +1203,26 @@ fn rect(x: i32, y: i32, w: i32, h: i32, c: Color) {
     }
 }
 
-fn frame(x: i32, y: i32, w: i32, h: i32, c: Color) {
-    rect(x, y, w, 1, c);
-    rect(x, y + h - 1, w, 1, c);
-    rect(x, y, 1, h, c);
-    rect(x + w - 1, y, 1, h, c);
-}
-
-fn lighter(c: Color, by: u8) -> Color {
-    rgb(c.r.saturating_add(by), c.g.saturating_add(by), c.b.saturating_add(by))
+fn at(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect::new(x, y, w.max(0) as u32, h.max(0) as u32)
 }
 
 impl Ui {
     fn button(&mut self, x: i32, y: i32, w: i32, h: i32, label: &str, primary: bool, b: Btn) {
-        let base = if primary { self.look.accent } else { self.look.field };
-        let col = if self.hover == Some(b) { lighter(base, 24) } else { base };
-        rect(x, y, w, h, col);
-        frame(x, y, w, h, lighter(self.look.field, 40));
-        let tw = text::measure(Face::Ui, label);
-        text::draw(Face::Ui, label, x + (w - tw) / 2, y + h / 2 - 4, self.look.text);
+        self.button_of(x, y, w, h, label, Kind::main(primary), b);
+    }
+
+    fn button_of(&mut self, x: i32, y: i32, w: i32, h: i32, label: &str, kind: Kind, b: Btn) {
+        look::button_as(at(x, y, w, h), label, kind, self.hover == Some(b), &self.look.palette());
         self.buttons.push((x, y, w, h, b));
     }
 
     fn checkbox(&mut self, x: i32, y: i32, on: bool, label: &str, t: u8) {
-        let box_c = if self.hover == Some(Btn::Toggle(t)) { lighter(self.look.field, 30) } else { self.look.field };
-        rect(x, y, 16, 16, box_c);
-        frame(x, y, 16, 16, self.look.dim);
-        if on {
-            rect(x + 4, y + 4, 8, 8, self.look.accent);
-        }
+        let size = look::check_size();
+        look::check(x, y + 8 - size / 2, on, self.hover == Some(Btn::Toggle(t)), &self.look.palette());
         let w = text::measure(Face::Ui, label);
-        text::draw(Face::Ui, label, x + 24, y + 4, self.look.text);
-        self.buttons.push((x, y - 2, 24 + w, 20, Btn::Toggle(t)));
+        text::draw(Face::Ui, label, x + size + 8, y + 4, self.look.text);
+        self.buttons.push((x, y - 2, size + 8 + w, 20, Btn::Toggle(t)));
     }
 
     /// A field: label, box, text, caret, Show/Hide. Returns the height used.
@@ -1221,16 +1237,15 @@ impl Ui {
         let masked = f.masked;
         let reveal = f.reveal;
         let caret_px = text::measure(Face::Ui, &shown.chars().take(f.caret).collect::<String>());
-        rect(x, by, w, 30, look.field);
-        rect(x, by + 29, w, 1, if focus { look.accent } else { lighter(look.field, 40) });
+        look::field(at(x, by, w, 30), focus, &look.palette());
         let room = w - 16 - reveal_w;
         text::draw(Face::Ui, &shown, x + 8, by + 11, look.text);
         if focus && (ms / 500) % 2 == 0 && caret_px <= room {
-            rect(x + 8 + caret_px, by + 7, 2, 16, look.accent);
+            rect(x + 8 + caret_px, by + 7, 1, 16, look.text);
         }
         self.buttons.push((x, by, w - reveal_w, 30, Btn::Field(i, x + 8)));
         if masked {
-            self.button(x + w - reveal_w, by + 3, reveal_w - 4, 24, if reveal { "Hide" } else { "Show" }, false, Btn::Reveal(i));
+            self.button_of(x + w - reveal_w, by + 3, reveal_w - 3, 24, if reveal { "Hide" } else { "Show" }, Kind::Bare, Btn::Reveal(i));
         }
         54
     }
@@ -1250,6 +1265,7 @@ pub fn paint(ms: u64) {
     ui.painted_tick = ms;
     let (full_w, full_h) = (screen_w() as i32, screen_h() as i32);
     let look = ui.look.clone();
+    let palette = look.palette();
 
     // The background on every display; the rest on the main one.
     rect(0, 0, full_w, full_h, look.bg);
@@ -1284,7 +1300,7 @@ pub fn paint(ms: u64) {
     }
     if !look.welcome.is_empty() {
         let w = text::measure(Face::Ui, &look.welcome).min(CARD_W);
-        frame(cx - w / 2 - 10, top, w + 20, 26, look.dim);
+        look::round_line(at(cx - w / 2 - 10, top, w + 20, 26), look::corner(6), 1, look.dim);
         let shown = text::fit(Face::Ui, &look.welcome, CARD_W);
         text::draw(Face::Ui, &shown, cx - w / 2, top + 9, look.text);
         top += 34;
@@ -1294,9 +1310,7 @@ pub fn paint(ms: u64) {
     let card_x = cx - CARD_W / 2;
     let card_y = top + 14;
     let card_h = 360;
-    rect(card_x + 6, card_y + 6, CARD_W, card_h, rgb(0, 0, 0));
-    rect(card_x, card_y, CARD_W, card_h, look.card);
-    rect(card_x, card_y, CARD_W, 2, look.accent);
+    look::panel(at(card_x, card_y, CARD_W, card_h), &palette);
     let x = card_x + 24;
     let w = CARD_W - 48;
     let mut y = card_y + 22;
@@ -1417,13 +1431,10 @@ pub fn paint(ms: u64) {
             let cands = upgrade_candidates();
             for (i, name) in cands.iter().enumerate().take(5) {
                 let selected = i == sel;
-                if selected {
-                    rect(x - 4, y - 4, w + 8, 30, lighter(look.card, 18));
-                }
-                ui.button(x, y, w, 24, name, selected, Btn::Tile(i));
+                ui.button(x, y, w, 26, name, selected, Btn::Tile(i));
                 y += 30;
             }
-            ui.button(x, y, w, 24, "Create a new admin account", sel >= cands.len(), Btn::Tile(cands.len()));
+            ui.button(x, y, w, 26, "Create a new admin account", sel >= cands.len(), Btn::Tile(cands.len()));
             primary_label = "Continue";
             account_on_strip = Some(String::from("Upgrade"));
         }
@@ -1443,14 +1454,14 @@ pub fn paint(ms: u64) {
                 };
                 let selected = i == sel;
                 let hov = ui.hover == Some(Btn::Tile(i));
-                rect(tx, ty, tw, 86, if selected || hov { lighter(look.card, 22) } else { look.field });
+                look::card(at(tx, ty, tw, 86), if hov { palette.border } else { look.field }, &palette);
                 if selected {
-                    frame(tx, ty, tw, 86, look.accent);
+                    look::round_line(at(tx, ty, tw, 86), look::corner(8), 2, look.accent);
                 }
                 let initial: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-                rect(tx + tw / 2 - 16, ty + 10, 32, 32, look.accent);
+                look::round(at(tx + tw / 2 - 16, ty + 10, 32, 32), 16, look.accent);
                 let iw = text::measure_px(&initial, 18);
-                text::draw_px(&initial, tx + tw / 2 - iw / 2, ty + 26, 18, look.text);
+                text::draw_px(&initial, tx + tw / 2 - iw / 2, ty + 26, 18, palette.on_accent);
                 let nm = text::fit(Face::Ui, &name, tw - 8);
                 let nw = text::measure(Face::Ui, &nm);
                 text::draw(Face::Ui, &nm, tx + (tw - nw) / 2, ty + 52, look.text);
@@ -1577,11 +1588,11 @@ pub fn paint(ms: u64) {
         }
     }
     if CAPS_LOCK.load(Ordering::Relaxed) && !fields_mut(&mut ui.screen).is_empty() {
-        text::draw(Face::Ui, "Caps Lock is on", x, y, rgb(230, 170, 60));
+        text::draw(Face::Ui, "Caps Lock is on", x, y, palette.warning);
         y += 20;
     }
     if !error.is_empty() {
-        text::draw(Face::Ui, &text::fit(Face::Ui, &error, w), x, y, rgb(255, 95, 95));
+        text::draw(Face::Ui, &text::fit(Face::Ui, &error, w), x, y, look.trouble());
     }
 
     // Buttons along the card's foot.

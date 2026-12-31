@@ -177,7 +177,7 @@ struct ThemeHost;
 
 impl crate::vsh::vsh_lang::Host for ThemeHost {
     fn set_system(&mut self, name: &str, _value: &VValue) -> Result<(), String> {
-        Err(format!("a theme file can't set {}", name))
+        Err(format!("a file of values can't set {}", name))
     }
     fn call(&mut self, _name: &str, _args: &[crate::vsh::vsh_lang::CallArg]) -> Option<Result<VValue, String>> {
         None
@@ -186,11 +186,16 @@ impl crate::vsh::vsh_lang::Host for ThemeHost {
 
 /// /THEMES/NAME.VSH's NAME object.
 pub fn theme_object(name: &str) -> Result<BTreeMap<String, VValue>, String> {
-    let path = format!("{}/{}.VSH", THEMES_DIR, name);
-    let text = VFS.read_file(&path).ok().and_then(|b| String::from_utf8(b).ok())
+    object_in(&format!("{}/{}.VSH", THEMES_DIR, name), name)
+}
+
+/// The object `name` that the script at `path` defines, which can't do
+/// anything else.
+pub fn object_in(path: &str, name: &str) -> Result<BTreeMap<String, VValue>, String> {
+    let text = VFS.read_file(path).ok().and_then(|b| String::from_utf8(b).ok())
         .ok_or_else(|| format!("{} can't be read", path))?;
     let mut interp = crate::vsh::vsh_lang::Interp::new();
-    let errs = interp.load(&path, &text, &mut ThemeHost);
+    let errs = interp.load(path, &text, &mut ThemeHost);
     if let Some(e) = errs.first() {
         return Err(format!("{}: {}", path, e));
     }

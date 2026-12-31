@@ -25,6 +25,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use spin::Mutex;
 
+use crate::gui::look;
 use crate::fs::vfs::VFS;
 use crate::gfx::render2d::{Color32, IRect};
 use crate::gui::desktop::{notify, NotifCategory, DESKTOP_WM};
@@ -1183,8 +1184,7 @@ impl PdfViewer {
                 self.message(&r, p, "This PDF is protected by a password", if *wrong { "That password isn't right. Try again:" } else { "Type it and press Enter:" });
                 let v = self.view;
                 let f = Rect::new(v.x + (v.w as i32 - 260) / 2, v.y + v.h as i32 / 2 + 10, 260, 24);
-                r.fill_rect(f, p.surface);
-                r.stroke_rect(f, p.accent);
+                look::field(f, true, &p);
                 let dots: String = self.password.chars().map(|_| '\u{2022}').collect();
                 let shown = r.fit_text(&dots, f.w as i32 - 16);
                 r.draw_text(&shown, f.x + 6, f.y + 8, p.text_primary);
@@ -1310,15 +1310,10 @@ impl PdfViewer {
         r.fill_rect(Rect::new(c.x, c.y, c.w, top as u32), p.surface);
         r.fill_rect(Rect::new(c.x, c.y + top - 1, c.w, 1), p.border);
         let open = matches!(self.stage, Stage::Open);
-        let ink = if open { p.text_primary } else { p.text_disabled };
-        let button = |b: Rect, label: &str, on: bool| {
-            r.fill_rect(b, if on { p.selection } else { p.background });
-            r.stroke_rect(b, p.border);
-            r.draw_text(label, b.x + (b.w as i32 - r.text_width(label)) / 2, b.y + 7, ink);
-        };
+        let button = |b: Rect, label: &str, on: bool| look::button(b, label, look::Kind::main(on).when(open), &p);
+        let sign = |b: Rect, path: &str| look::icon_button(b, path, 16, look::Kind::Plain.when(open), &p);
         let field = |f: Rect, text: &str, typing: bool| {
-            r.fill_rect(f, p.background);
-            r.stroke_rect(f, if typing { p.accent } else { p.border });
+            look::field(f, typing, &p);
             // Its end shows, where the typing is.
             let mut t = text;
             while r.text_width(t) > f.w as i32 - 12 {
@@ -1332,16 +1327,16 @@ impl PdfViewer {
             }
         };
         let here = if open { self.current_page() + 1 } else { 0 };
-        button(b.prev, "<", false);
-        button(b.next, ">", false);
+        sign(b.prev, "M14.5 6l-6 6l6 6");
+        sign(b.next, "M9.5 6l6 6l-6 6");
         let typing = self.focus == Focus::Number;
         let number = if typing { self.number.clone() } else if open { format!("{}", here) } else { String::new() };
         field(b.number, &number, typing);
         if open {
             r.draw_text(&format!("of {}", self.sizes.len()), b.count_x, b.number.y + 7, p.text_secondary);
         }
-        button(b.minus, "-", false);
-        button(b.plus, "+", false);
+        sign(b.minus, "M6 12h12");
+        sign(b.plus, "M6 12h12M12 6v12");
         if open {
             let t = format!("{}%", (self.zoom * 100 + ZOOM_100 / 2) / ZOOM_100);
             r.draw_text(&t, b.percent.x + (b.percent.w as i32 - r.text_width(&t)) / 2, b.percent.y + 7, p.text_primary);
@@ -1354,7 +1349,7 @@ impl PdfViewer {
             field(b.query, &self.query, self.focus == Focus::Find);
             button(b.back, "Previous", false);
             button(b.on, "Next", false);
-            button(b.close, "x", false);
+            sign(b.close, "M6.5 6.5l11 11M17.5 6.5l-11 11");
             let busy = self.searched < self.sizes.len();
             let said = if pdf::needle(&self.query).is_empty() {
                 String::new()

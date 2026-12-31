@@ -611,6 +611,8 @@ fn log_errors(errs: &[String]) {
 pub fn start(path: &str) -> Result<String, String> {
     crate::gfx::render2d_kernel::ensure_fonts();
     let text = read_text(path)?;
+    // What the kernel draws itself looks like (a changed /LOOK.VSH).
+    crate::gui::look::load();
     // A different file replaces the old shell completely.
     let old = SOURCE.lock().clone();
     {

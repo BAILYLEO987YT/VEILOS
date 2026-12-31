@@ -910,6 +910,28 @@ pub extern "system" fn GetSysColor(index: i32) -> u32 {
     }
 }
 
+/// Is a high-contrast theme on? Its colours are the system colours then.
+pub fn high_contrast() -> bool {
+    ask(nt_abi::colour_query::HIGH_CONTRAST)[0] == 1
+}
+
+/// How a message box looks: `what` is one of nt_abi's `LOOK_*`. None if the
+/// kernel doesn't say.
+pub fn look(what: u32) -> Option<u32> {
+    match ask(nt_abi::colour_query::LOOK | what << 8) {
+        [1, v] => Some(v as u32),
+        _ => None,
+    }
+}
+
+/// The text size, in percent.
+pub fn text_size() -> i32 {
+    match ask(nt_abi::colour_query::TEXT_SIZE)[0] {
+        p @ 50..=400 => p,
+        _ => 100,
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn GetSysColorBrush(index: i32) -> u64 {
     if SYS_COLORS.get(index as usize).is_none() {
@@ -976,11 +998,7 @@ pub extern "system" fn GetSystemMetricsForDpi(index: i32, _dpi: u32) -> i32 {
 fn ui_font(out: *mut u8, height: i32, weight: i32) {
     // At the text size (Settings, accessibility), as Windows' Text size
     // makes these fonts bigger.
-    let pct = match ask(nt_abi::colour_query::TEXT_SIZE)[0] {
-        p @ 50..=400 => p,
-        _ => 100,
-    };
-    let height = (height * pct - 50) / 100;
+    let height = (height * text_size() - 50) / 100;
     unsafe {
         core::ptr::write_bytes(out, 0, 92);
         *(out as *mut i32) = height;
@@ -1055,7 +1073,7 @@ pub extern "system" fn SystemParametersInfoW(action: u32, p: u32, out: *mut u8, 
         // high-contrast theme is on (its colours are the system colours).
         0x42 => {
             if !out.is_null() {
-                let on = ask(nt_abi::colour_query::HIGH_CONTRAST)[0] == 1;
+                let on = high_contrast();
                 unsafe {
                     *(out.add(4) as *mut u32) = if on { 0x1 | 0x2 } else { 0x2 };
                     *(out.add(8) as *mut u64) = 0;

@@ -802,14 +802,14 @@ fn vsh_limits_say_so() {
 #[test]
 fn vsh_scripts_shipped() {
     let mut n = 0;
-    for p in ["config.vsh", "SHELL.VSH", "ICONS.VSH", "SETTINGS.VSH", "THEMES/DARK.VSH", "THEMES/LIGHT.VSH", "THEMES/HIGH_CONTRAST.VSH", "tests/ui_demo/ui.vsh", "tests/shape_demo/ui.vsh", "tests/input_test/input.vsh", "system/apps/files/ui.vsh", "system/apps/files/example_override.vsh", "system/apps/terminal/ui.vsh", "system/apps/terminal/example_override.vsh"] {
+    for p in ["config.vsh", "SHELL.VSH", "ICONS.VSH", "LOOK.VSH", "SETTINGS.VSH", "THEMES/DARK.VSH", "THEMES/LIGHT.VSH", "THEMES/HIGH_CONTRAST.VSH", "tests/ui_demo/ui.vsh", "tests/shape_demo/ui.vsh", "tests/input_test/input.vsh", "system/apps/files/ui.vsh", "system/apps/files/example_override.vsh", "system/apps/terminal/ui.vsh", "system/apps/terminal/example_override.vsh"] {
         let (_, errors) = vsh(&std::fs::read_to_string(repo("storage").join(p)).unwrap());
         for e in errors {
             assert!(!e.contains("LEX") && !e.contains("PARSE") && !e.contains("nested") && !e.contains("too l") && !e.contains("memory"), "{p}: {e}");
         }
         n += 1;
     }
-    assert_eq!(n, 14);
+    assert_eq!(n, 15);
 }
 
 #[test]

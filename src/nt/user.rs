@@ -1704,6 +1704,14 @@ pub fn set_look(pid: u32, hwnd: u64, look: u64) -> NtStatus {
     }
     let new = unsafe { core::ptr::read_unaligned(look as *const WindowLook) };
     let old = core::mem::replace(&mut *win.look.lock(), new);
+    if !win.popup && old.style != new.style {
+        if let Some(dw) = crate::gui::desktop::DESKTOP_WM.lock().windows.iter_mut().find(|w| w.id == win.vid) {
+            // Only what its style has: a message box has just the one to
+            // close it, and a window of a fixed size keeps it.
+            dw.resizable = new.style & nt_abi::WS_THICKFRAME != 0;
+            dw.caps = crate::gui::look::Caps { minimize: new.style & nt_abi::WS_MINIMIZEBOX != 0, maximize: new.style & nt_abi::WS_MAXIMIZEBOX != 0 };
+        }
+    }
     if win.popup || (old.bare != 0) == (new.bare != 0) {
         return status::SUCCESS;
     }
@@ -1783,18 +1791,11 @@ pub fn set_shape(pid: u32, hwnd: u64, rects: u64, count: u64) -> NtStatus {
     }
     let at = |i: usize| unsafe { core::ptr::read_unaligned((rects as *const [i32; 4]).add(i)) };
     *win.shape.lock() = (rects != 0).then(|| (0..n).map(at).collect());
+    if let Some(dw) = crate::gui::desktop::DESKTOP_WM.lock().windows.iter_mut().find(|w| w.id == win.vid) {
+        dw.cut = rects != 0;
+    }
     crate::gui::damage::all();
     status::SUCCESS
-}
-
-/// Whether desktop window `vid` has a shape (SetWindowRgn).
-pub fn has_shape(vid: u32) -> bool {
-    WINDOWS.try_lock().is_some_and(|ws| ws.iter().any(|w| w.vid == vid && w.shape.lock().is_some()))
-}
-
-/// Whether desktop window `vid` has a shape, or that can't be told now.
-pub fn may_have_shape(vid: u32) -> bool {
-    WINDOWS.try_lock().is_none_or(|ws| ws.iter().any(|w| w.vid == vid && w.shape.try_lock().is_none_or(|s| s.is_some())))
 }
 
 /// Whether what's under desktop window `vid` may show through it: it has a
@@ -2237,6 +2238,7 @@ pub fn query(pid: u32, what: u64, out: u64) -> NtStatus {
                     Some(c) => [1, c as i32],
                     None => [0, 0],
                 },
+                cq::LOOK => crate::gui::look::for_programs(w >> 8).map_or([0, 0], |v| [1, v as i32]),
                 q::ACTIVE => [kl::active() as i32, kl::list().len() as i32],
                 q::LIST => {
                     let list = kl::list();

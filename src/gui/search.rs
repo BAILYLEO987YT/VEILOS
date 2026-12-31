@@ -26,6 +26,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
 use crate::gui::gui_toolkit::{Rect, Renderer, ACTIVE_THEME};
+use crate::gui::look;
 
 #[derive(Clone)]
 enum Action {
@@ -510,15 +511,13 @@ pub fn paint() {
     let r = Renderer::new(0);
     let p = ACTIVE_THEME.lock().palette;
     let (panel, rows) = layout(&s.hits);
-    r.fill_rect(panel, p.background);
-    r.stroke_rect(panel, p.accent);
+    look::panel(panel, &p);
 
     // The box.
     let b = Rect::new(panel.x + 10, panel.y + 10, panel.w - 20, BOX_H as u32 - 8);
-    r.fill_rect(b, p.surface);
-    r.stroke_rect(b, p.border);
+    look::field(b, true, &p);
     if s.query.is_empty() {
-        r.draw_text("Search apps, settings, files and commands", b.x + 10, b.y + 12, p.text_disabled);
+        r.draw_text("Search apps, settings, files and commands", b.x + 10, b.y + 12, p.text_secondary);
         r.fill_rect(Rect::new(b.x + 8, b.y + 7, 1, b.h - 14), p.cursor);
     } else {
         let shown = r.fit_text(&s.query, b.w as i32 - 24);
@@ -534,12 +533,10 @@ pub fn paint() {
         if *head {
             r.draw_text(h.group.name(), row.x + 4, row.y - HEAD_H + 6, p.text_secondary);
         }
-        if i == s.pick {
-            r.fill_rect(*row, p.selection);
-        }
+        let ink = if i == s.pick { look::chosen(*row, &p) } else { p.text_primary };
         let title_w = r.text_width(&h.title).min(row.w as i32 / 2);
-        r.draw_text(&r.fit_text(&h.title, row.w as i32 / 2), row.x + 10, row.y + 11, p.text_primary);
+        r.draw_text(&r.fit_text(&h.title, row.w as i32 / 2), row.x + 10, row.y + 11, ink);
         let dx = row.x + 10 + title_w + 16;
-        r.draw_text(&r.fit_text(&h.detail, row.x + row.w as i32 - 10 - dx), dx, row.y + 11, p.text_secondary);
+        r.draw_text(&r.fit_text(&h.detail, row.x + row.w as i32 - 10 - dx), dx, row.y + 11, if ink == p.text_primary { p.text_secondary } else { ink });
     }
 }

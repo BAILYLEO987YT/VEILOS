@@ -24,6 +24,7 @@ use spin::Mutex;
 use crate::fs::vfs::VFS;
 use crate::gfx::graphics::Color;
 use crate::gui::desktop::{notify, notify_passing, ContextAction, ContextMenuItem, NotifCategory, DESKTOP_BG};
+use crate::gui::look::{self, Kind};
 use crate::gui::gui_toolkit::{ColorPalette, Rect, Renderer};
 use crate::gui::lnk::{self, Lnk};
 use crate::security::access::{user_may, user_may_quiet, Op};
@@ -627,15 +628,13 @@ impl AppPanel {
     }
 
     pub fn paint(&self, r: &Renderer, panel: Rect, p: ColorPalette) {
-        r.fill_rect(panel, p.surface);
-        r.stroke_rect(panel, p.accent);
-        r.draw_text("Add app shortcuts", panel.x + 16, panel.y + 14, p.text_primary);
+        look::panel(panel, &p);
+        look::title("Add app shortcuts", panel.x + 16, panel.y + 14, panel.w as i32 - 32, &p);
         r.draw_text(&r.fit_text("Click an app to put it on the desktop", panel.w as i32 - 32), panel.x + 16, panel.y + 34, p.text_secondary);
         for (i, c) in self.shown(panel) {
             let a = &self.apps[i];
             if i == self.at {
-                r.fill_rect(c, p.selection);
-                r.stroke_rect(c, p.accent);
+                look::chosen(c, &p);
             }
             draw_look(r, &a.look, c.x + 4, c.y + 3, 32, p);
             let (tx, room) = (c.x + 44, c.w as i32 - 48);
@@ -650,9 +649,9 @@ impl AppPanel {
         if pages > 1 {
             let page = self.at / Self::per_page(panel) + 1;
             r.draw_text(&format!("Page {} of {}", page, pages), panel.x + 16, panel.y + panel.h as i32 - 30, p.text_secondary);
-            apps::panel_button_paint(r, apps::panel_button(panel, 1), "Next page", p.background, p.text_primary, p);
+            apps::panel_button_paint(apps::panel_button(panel, 1), "Next page", Kind::Plain, p);
         }
-        apps::panel_button_paint(r, apps::panel_button(panel, 0), "Done", p.accent, p.titlebar_text, p);
+        apps::panel_button_paint(apps::panel_button(panel, 0), "Done", Kind::Main, p);
     }
 
     fn add(&mut self) {

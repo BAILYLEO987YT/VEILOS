@@ -17,8 +17,8 @@ use alloc::vec::Vec;
 use spin::Mutex;
 
 use crate::drivers::net::wifi::{self, Band, Busy, Network, Security, View};
-use crate::gfx::graphics::Color;
 use crate::gui::gui_toolkit::{ColorPalette, Rect, Renderer};
+use crate::gui::look::{self, Kind};
 
 pub const W: u32 = 360;
 pub const H: u32 = 432;
@@ -394,12 +394,6 @@ pub fn paste() -> bool {
 
 // -----| drawing |-----
 
-fn button(r: &Renderer, b: Rect, label: &str, fill: Color, text: Color, border: Color) {
-    r.fill_rect(b, fill);
-    r.stroke_rect(b, border);
-    r.draw_text(label, b.x + (b.w as i32 - r.text_width(label)) / 2, b.y + b.h as i32 / 2 - 4, text);
-}
-
 fn bars(r: &Renderer, x: i32, bottom: i32, signal: i8, p: &ColorPalette) {
     let n = crate::drivers::net::signal::bars(signal) as i32;
     for i in 0..4 {
@@ -422,7 +416,7 @@ fn paint_state(r: &Renderer, b: Rect, v: &View, p: &ColorPalette) {
         (false, false) if v.on.is_some() => ("On Wi-Fi, getting an address...", p.text_secondary),
         _ => ("Not connected", p.warning),
     };
-    r.draw_text("Network", b.x + PAD, b.y + 14, p.text_primary);
+    look::title("Network", b.x + PAD, b.y + 14, b.w as i32 - 2 * PAD, p);
     r.draw_text(text, b.x + PAD, b.y + 38, colour);
     if let Some(n) = nets.first() {
         let mut line = format!("Address {}", n.ip.address());
@@ -467,15 +461,15 @@ pub fn paint(r: &Renderer, b: Rect, p: ColorPalette) {
 
 fn paint_list(r: &Renderer, b: Rect, panel: &Panel, v: &View, p: &ColorPalette) {
     let idle = v.busy == Busy::No;
-    button(r, look_button(b), "Look again", p.surface, if idle { p.text_primary } else { p.text_disabled }, p.border);
+    look::button(look_button(b), "Look again", Kind::Plain.when(idle), p);
     let list = rows(v);
     let mouse = crate::task::mouse::MOUSE_STATE.try_lock().map(|m| (m.x as i32, m.y as i32));
     for (i, n) in list.iter().enumerate().skip(panel.top).take(ROWS) {
         let row = row_rect(b, i - panel.top);
         if panel.row == Some(i) {
-            r.fill_rect(row, p.selection);
+            look::chosen(row, p);
         } else if mouse.is_some_and(|(x, y)| row.contains(x, y)) {
-            r.fill_rect(row, p.surface);
+            look::row_hover(row, p);
         }
         bars(r, row.x + 10, row.y + 25, n.signal, p);
         let (state, colour) = if is_on(n, v) {
@@ -497,9 +491,9 @@ fn paint_list(r: &Renderer, b: Rect, panel: &Panel, v: &View, p: &ColorPalette) 
     if (panel.top..panel.top + ROWS).contains(&list.len()) {
         let row = row_rect(b, list.len() - panel.top);
         if panel.row == Some(list.len()) {
-            r.fill_rect(row, p.selection);
+            look::chosen(row, p);
         } else if mouse.is_some_and(|(x, y)| row.contains(x, y)) {
-            r.fill_rect(row, p.surface);
+            look::row_hover(row, p);
         }
         r.draw_text("Hidden network", row.x + 40, row.y + 13, p.text_primary);
         let state = "Type its name";
@@ -527,8 +521,7 @@ fn paint_picked(r: &Renderer, b: Rect, k: &Picked, v: &View, p: &ColorPalette) {
                 };
                 let here = k.at_name == (*what == Control::Name);
                 r.draw_text(label, c.x, c.y - 14, p.text_secondary);
-                r.fill_rect(*c, p.surface);
-                r.stroke_rect(*c, if here { p.accent } else { p.border });
+                look::field(*c, here, p);
                 let mut shown = text;
                 // Its end, where the typing is.
                 while r.text_width(&shown) > c.w as i32 - 20 {
@@ -539,14 +532,9 @@ fn paint_picked(r: &Renderer, b: Rect, k: &Picked, v: &View, p: &ColorPalette) {
                     r.fill_rect(Rect::new(c.x + 9 + r.text_width(&shown), c.y + 7, 1, c.h - 14), p.cursor);
                 }
             }
-            Control::Show => button(r, *c, if k.show { "Hide" } else { "Show" }, p.surface, p.text_primary, p.border),
+            Control::Show => look::button(*c, if k.show { "Hide" } else { "Show" }, Kind::Plain, p),
             Control::Keep => {
-                let tick = Rect::new(c.x, c.y + 4, 16, 16);
-                r.fill_rect(tick, if k.keep { p.accent } else { p.surface });
-                r.stroke_rect(tick, p.border);
-                if k.keep {
-                    r.fill_rect(Rect::new(tick.x + 5, tick.y + 5, 6, 6), p.titlebar_text);
-                }
+                look::check(c.x, c.y + 12 - look::check_size() / 2, k.keep, look::hovered(*c), p);
                 r.draw_text("Connect to it when VEILOS starts", c.x + 26, c.y + 8, p.text_primary);
             }
             Control::Band(band) => {
@@ -554,15 +542,15 @@ fn paint_picked(r: &Renderer, b: Rect, k: &Picked, v: &View, p: &ColorPalette) {
                     r.draw_text("Band", c.x, c.y - 14, p.text_secondary);
                 }
                 let chosen = wifi::band_of(&k.net.ssid) == *band;
-                button(r, *c, band.name(), if chosen { p.accent } else { p.surface }, p.text_primary, p.border);
+                look::button(*c, band.name(), Kind::main(chosen), p);
             }
             Control::Connect => {
                 let ready = may_connect(k, v);
-                button(r, *c, "Connect", if ready { p.accent } else { p.surface }, if ready { p.text_primary } else { p.text_disabled }, p.border);
+                look::button(*c, "Connect", Kind::Main.when(ready), p);
             }
-            Control::Disconnect => button(r, *c, "Disconnect", p.surface, p.text_primary, p.border),
-            Control::Forget => button(r, *c, "Forget", p.surface, p.text_primary, p.border),
-            Control::Back => button(r, *c, "Back", p.surface, p.text_primary, p.border),
+            Control::Disconnect => look::button(*c, "Disconnect", Kind::Plain, p),
+            Control::Forget => look::button(*c, "Forget", Kind::Plain, p),
+            Control::Back => look::button(*c, "Back", Kind::Plain, p),
         }
     }
     // What to know about it, under the buttons.

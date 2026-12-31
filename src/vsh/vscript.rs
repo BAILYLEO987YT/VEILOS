@@ -251,6 +251,12 @@ fn apply_system_setting(name: &str, v: &VValue) -> Result<(), String> {
             VValue::Object(obj) => apply_theme_object(obj),
             other => Err(format!("THEME expects an object, got {}", other.type_name())),
         },
+        // What windows, buttons and boxes look like (gui::look): over what's
+        // in use, /LOOK.VSH's.
+        "LOOK" => match v {
+            VValue::Object(obj) => crate::gui::look::apply(obj),
+            other => Err(format!("LOOK expects an object, got {}", other.type_name())),
+        },
         "SHELL" => {
             // `set SHELL = "/SHELL.VSH";` starts the VSH shell once this script finishes.
             let s = want_str(name, v)?;
@@ -381,7 +387,7 @@ fn apply_system_setting(name: &str, v: &VValue) -> Result<(), String> {
 // -----| THEME |-----
 // =====================================================================
 
-fn theme_color(key: &str, v: &VValue) -> Result<Color, String> {
+pub fn theme_color(key: &str, v: &VValue) -> Result<Color, String> {
     match v {
         // The palette has no alpha channel yet; alpha is dropped here.
         VValue::Color(c) => Ok(Color { r: c.r, g: c.g, b: c.b }),
@@ -414,8 +420,24 @@ fn palette_slot<'a>(p: &'a mut ColorPalette, key: &str) -> Option<&'a mut Color>
         "titlebar_text" => Some(&mut p.titlebar_text),
         "selection" => Some(&mut p.selection),
         "cursor" => Some(&mut p.cursor),
+        "surface_sunken" => Some(&mut p.sunken),
+        "on_accent" => Some(&mut p.on_accent),
         _ => None,
     }
+}
+
+/// Which of `ColorPalette::all` the theme key `key` is.
+pub fn palette_index(key: &str) -> Option<usize> {
+    // Marked with a colour none of a palette's others can be.
+    let black = Color { r: 0, g: 0, b: 0 };
+    let mark = Color { r: 1, g: 2, b: 3 };
+    let mut p = ColorPalette { ..ColorPalette::high_contrast() };
+    for k in ["background", "foreground", "foreground_dim", "text_disabled", "surface_raised", "border", "accent", "accent_hover", "accent_press",
+        "danger", "warning", "success", "titlebar", "titlebar_text", "selection", "cursor", "surface_sunken", "on_accent"] {
+        *palette_slot(&mut p, k)? = black;
+    }
+    *palette_slot(&mut p, key)? = mark;
+    p.all().iter().position(|c| *c == mark)
 }
 
 /// Bumped each time the system theme changes (`set THEME`, a shell started or
@@ -431,7 +453,7 @@ pub fn theme_changed() {
 /// system's alone.
 pub fn check_app_theme_key(k: &str, v: &VValue) -> Result<(), String> {
     let mut p = ColorPalette::veil();
-    if palette_slot(&mut p, k).is_some() || k == "surface_sunken" || k == "on_accent" {
+    if palette_slot(&mut p, k).is_some() {
         return theme_color(k, v).map(|_| ());
     }
     match k {
@@ -473,13 +495,13 @@ pub fn theme_object_from_palette() -> BTreeMap<String, VValue> {
     o.insert(String::from("accent"), c(p.accent));
     o.insert(String::from("accent_hover"), c(p.accent_hover));
     o.insert(String::from("accent_press"), c(p.accent_press));
-    o.insert(String::from("on_accent"), c(Color { r: 255, g: 255, b: 255 }));
+    o.insert(String::from("on_accent"), c(p.on_accent));
     o.insert(String::from("danger"), c(p.danger));
     o.insert(String::from("warning"), c(p.warning));
     o.insert(String::from("success"), c(p.success));
     o.insert(String::from("border"), c(p.border));
     o.insert(String::from("surface_raised"), c(p.surface));
-    o.insert(String::from("surface_sunken"), c(p.background));
+    o.insert(String::from("surface_sunken"), c(p.sunken));
     o.insert(String::from("titlebar"), c(p.titlebar));
     o.insert(String::from("titlebar_text"), c(p.titlebar_text));
     o.insert(String::from("selection"), c(p.selection));
@@ -509,11 +531,6 @@ pub fn apply_theme_object(obj: &BTreeMap<String, VValue>) -> Result<(), String> 
         }
         match k.as_str() {
             "border_radius" => radius = want_int("THEME[border_radius]", v, 0, 64)? as u32,
-            // Accepted for the theme contract; consumed by the element runtime
-            // / font engine when those land, not by the palette.
-            "surface_sunken" => { theme_color(k, v)?; }
-            // Text on the accent colour (a selected tab): the shell's.
-            "on_accent" => { theme_color(k, v)?; }
             "font_family" => { family = String::from(want_str("THEME[font_family]", v)?); }
             "font_size" => { size_px = want_int("THEME[font_size]", v, 4, 128)?; }
             "high_contrast" => {
@@ -525,6 +542,12 @@ pub fn apply_theme_object(obj: &BTreeMap<String, VValue>) -> Result<(), String> 
             _ => unknown.push(k.clone()),
         }
     }
+    if !obj.contains_key("on_accent") {
+        p.on_accent = crate::gui::gui_toolkit::text_on(p.accent);
+    }
+    if !obj.contains_key("surface_sunken") {
+        p.sunken = p.background;
+    }
     if !unknown.is_empty() {
         return Err(format!("unknown THEME key(s): {}", unknown.join(", ")));
     }
@@ -534,6 +557,7 @@ pub fn apply_theme_object(obj: &BTreeMap<String, VValue>) -> Result<(), String> 
         t.palette = p;
         t.corner_radius = radius;
     }
+    crate::gui::look::set_theme_radius(radius);
     crate::gui::text::set_ui_font(&family, size_px as u32);
     crate::gui::gui_toolkit::set_high_contrast(if high_contrast { Some(&p) } else { None });
     crate::gui::desktop::DESKTOP_WM.lock().z_order_dirty = true;

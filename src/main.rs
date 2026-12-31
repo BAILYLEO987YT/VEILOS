@@ -834,6 +834,9 @@ async fn gui_refresh_task() {
         crate::gui::ui::BACK_BUFFER.lock().is_some());
     // ---- end diagnostics ----
 
+    // What windows, buttons and boxes look like, the sign-in screen's too.
+    crate::gui::look::load();
+
     let mut last_mb = false;
     let mut last_mx = 512;
     let mut last_my = 384;

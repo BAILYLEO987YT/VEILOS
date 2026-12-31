@@ -3,7 +3,9 @@
 //! edit.rs, ListBox and ComboBox in listbox.rs, ScrollBar in scroll.rs.
 //!
 //! They draw in Windows' classic (unthemed) look, which is what programs
-//! without a common-controls 6 manifest get on Windows too.
+//! without a common-controls 6 manifest get on Windows too. Push buttons and
+//! group boxes are flat, as Windows 10's, and a message box's buttons are
+//! VEILOS's own (dialog::Look).
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -125,6 +127,66 @@ pub fn default_ctl_color(hdc: u64, msg: u32) -> u64 {
 pub fn select_font(hwnd: Hwnd, hdc: u64) -> u64 {
     let f = font(hwnd);
     if f == 0 { 0 } else { unsafe { crate::SelectObject(hdc, f) } }
+}
+
+/// A push button's box as Windows 10 draws it: flat, an edge round it, which
+/// is the accent for the default button. In a high-contrast theme, its
+/// button colours.
+fn button_face(hdc: u64, r: [i32; 4], default: bool, pushed: bool, enabled: bool) {
+    let sys = crate::paint::GetSysColor;
+    let (face, line) = if crate::paint::high_contrast() {
+        (sys(15), sys(if default || pushed { 13 } else { 18 }))
+    } else {
+        match (enabled, pushed, default) {
+            (false, ..) => (0xCCCCCC, 0xBFBFBF),
+            (_, true, _) => (0xF7E4CC, 0x995400),
+            (_, _, true) => (0xE1E1E1, 0xD77800),
+            _ => (0xE1E1E1, 0xADADAD),
+        }
+    };
+    round_box(hdc, r, 0, face, line, face);
+    // The default one's edge is twice as wide.
+    if default && !pushed && r[2] - r[0] > 4 && r[3] - r[1] > 4 {
+        solid(hdc, [r[0] + 1, r[1] + 1, r[2] - 1, r[3] - 1], line);
+        solid(hdc, [r[0] + 2, r[1] + 2, r[2] - 2, r[3] - 2], face);
+    }
+}
+
+/// `r` in the COLORREF `color`.
+fn solid(hdc: u64, r: [i32; 4], color: u32) {
+    let brush = unsafe { crate::CreateSolidBrush(color) };
+    crate::paint::FillRect(hdc, &r, brush);
+    unsafe { crate::DeleteObject(brush) };
+}
+
+/// A box with a `line` round it and corners of `radius` pixels, smooth
+/// against `back`, which is behind it.
+fn round_box(hdc: u64, r: [i32; 4], radius: i32, face: u32, line: u32, back: u32) {
+    solid(hdc, r, line);
+    solid(hdc, [r[0] + 1, r[1] + 1, r[2] - 1, r[3] - 1], face);
+    let n = radius.min((r[2] - r[0]) / 2).min((r[3] - r[1]) / 2);
+    // How much of a pixel (of 16) is within `radius` of the corner's centre.
+    let inside = |x: i32, y: i32, radius: i32| {
+        let mut part = 0;
+        for k in 0..16 {
+            // In eighths of a pixel.
+            let (dx, dy) = (n * 8 - (x * 8 + (k % 4) * 2 + 1), n * 8 - (y * 8 + (k / 4) * 2 + 1));
+            part += (dx * dx + dy * dy <= radius * radius * 64) as u32;
+        }
+        part
+    };
+    let mix = |a: u32, b: u32, of_b: u32| {
+        let one = |s: u32| ((a >> s & 0xFF) * (16 - of_b) + (b >> s & 0xFF) * of_b) / 16 << s;
+        one(0) | one(8) | one(16)
+    };
+    for y in 0..n {
+        for x in 0..n {
+            let c = mix(mix(back, line, inside(x, y, n)), face, inside(x, y, n - 1));
+            for (px, py) in [(r[0] + x, r[1] + y), (r[2] - 1 - x, r[1] + y), (r[0] + x, r[3] - 1 - y), (r[2] - 1 - x, r[3] - 1 - y)] {
+                unsafe { crate::SetPixelV(hdc, px, py, c) };
+            }
+        }
+    }
 }
 
 /// The common messages: font, and the control data's end.
@@ -551,13 +613,15 @@ fn paint_button(hwnd: Hwnd, hdc: u64) {
             let mut sz = [0i32; 2];
             unsafe { crate::GetTextExtentPoint32W(hdc, [b'X' as u16].as_ptr(), 1, &mut sz) };
             let top = sz[1] / 2;
-            fill(hdc, [r[0], r[1] + top, r[2] - 1, r[1] + top + 1], 16);
-            fill(hdc, [r[0], r[1] + top, r[0] + 1, r[3] - 1], 16);
-            fill(hdc, [r[0], r[3] - 2, r[2] - 1, r[3] - 1], 16);
-            fill(hdc, [r[2] - 2, r[1] + top, r[2] - 1, r[3] - 1], 16);
-            fill(hdc, [r[0] + 1, r[1] + top + 1, r[2] - 2, r[1] + top + 2], 20);
-            fill(hdc, [r[0], r[3] - 1, r[2], r[3]], 20);
-            fill(hdc, [r[2] - 1, r[1] + top, r[2], r[3]], 20);
+            // One line, as Windows 10 has it.
+            let frame = [r[0], r[1] + top, r[2], r[3]];
+            if crate::paint::high_contrast() {
+                crate::paint::FrameRect(hdc, &frame, crate::paint::GetSysColorBrush(18));
+            } else {
+                let line = unsafe { crate::CreateSolidBrush(0xDCDCDC) };
+                crate::paint::FrameRect(hdc, &frame, line);
+                unsafe { crate::DeleteObject(line) };
+            }
             if !text.is_empty() {
                 let mut tr = [r[0] + 8, r[1], r[2] - 8, r[1] + sz[1]];
                 let mut t = text.clone();
@@ -596,20 +660,23 @@ fn paint_button(hwnd: Hwnd, hdc: u64) {
             }
         }
         _ => {
-            // A push button.
-            fill(hdc, r, 15);
+            // A push button: a message box's looks as VEILOS's own do.
             let default = kind == BS_DEFPUSHBUTTON;
-            let mut b = r;
-            if default {
-                crate::paint::FrameRect(hdc, &r, crate::paint::GetSysColorBrush(21));
-                b = [r[0] + 1, r[1] + 1, r[2] - 1, r[3] - 1];
+            let parent = state().get(hwnd).map_or(0, |w| w.parent);
+            if let Some(l) = crate::dialog::look_of(parent) {
+                let (face, line, ink) = l.button(default, pushed);
+                round_box(hdc, r, l.radius, face, line, l.back);
+                let old = unsafe { crate::SetTextColor(hdc, ink) };
+                draw_label(hdc, &text, [r[0] + 2, r[1], r[2] - 2, r[3]], 0x25, enabled);
+                unsafe { crate::SetTextColor(hdc, old) };
+                if old_font != 0 {
+                    unsafe { crate::SelectObject(hdc, old_font) };
+                }
+                return;
             }
-            if pushed {
-                crate::paint::FrameRect(hdc, &b, crate::paint::GetSysColorBrush(16));
-            } else {
-                edge(hdc, b, false);
-            }
-            let off = pushed as i32;
+            button_face(hdc, r, default, pushed, enabled);
+            let b = r;
+            let off = 0;
             if image != 0 && style & (BS_ICON | BS_BITMAP) != 0 {
                 if style & BS_ICON != 0 {
                     crate::image::DrawIconEx(hdc, (r[0] + r[2] - 16) / 2 + off, (r[1] + r[3] - 16) / 2 + off, image, 16, 16, 0, 0, 3);

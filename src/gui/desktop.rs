@@ -41,11 +41,12 @@ use alloc::string::String;
 use alloc::boxed::Box;
 use spin::Mutex;
 use core::sync::atomic::{AtomicU32, AtomicU8, AtomicBool, Ordering};
+use crate::gui::look;
 use crate::println;
 use crate::gui::ui::screen_w;
 use crate::gfx::graphics::Color;
 use crate::gfx::render2d::IRect;
-use crate::gui::gui_toolkit::{Widget, Renderer, Rect, ThemeKind, ACTIVE_THEME};
+use crate::gui::gui_toolkit::{ColorPalette, Widget, Renderer, Rect, ACTIVE_THEME};
 use crate::net::distributed::NodeId;
 use smoltcp::wire::Ipv4Address;
 
@@ -201,6 +202,16 @@ pub struct DesktopWindow {
     /// ordinary window otherwise: a taskbar button, focus, Alt+F4, resizing
     /// from its edges.
     pub scripted_frame: bool,
+    /// One without a shape has the corners of the system's look
+    /// (gui::look). Not a native app's that draws its own frame: that one
+    /// says what it wants.
+    pub rounded: bool,
+    /// A Windows program cut it to a region of its own (SetWindowRgn): its
+    /// content is drawn in that, and nothing around it.
+    pub cut: bool,
+    /// Whether its title bar has the buttons for these (a Windows program's
+    /// dialog has neither). One that can't be resized can't be maximized.
+    pub caps: crate::gui::look::Caps,
     /// Minimized (or hidden): it was maximized, and is again after.
     was_maximized: bool,
 }
@@ -285,6 +296,9 @@ impl DesktopWindow {
             palette: None,
             shape: crate::gui::shape::WindowShape::Rect,
             scripted_frame: false,
+            rounded: true,
+            cut: false,
+            caps: crate::gui::look::Caps { minimize: true, maximize: true },
             was_maximized: false,
         }
     }
@@ -300,13 +314,69 @@ impl DesktopWindow {
     }
 
     /// The shape it's drawn and hit-tested with, if it isn't a rectangle: a
-    /// maximized window fills its display edge to edge, as a rectangle.
-    pub fn effective_shape(&self) -> Option<&crate::gui::shape::WindowShape> {
-        if self.frameless || self.state == WindowState::Maximized || self.shape.is_rect() {
-            None
-        } else {
-            Some(&self.shape)
+    /// maximized window fills its display edge to edge, as a rectangle, and
+    /// so does one that covers a display (a film, a game).
+    pub fn effective_shape(&self) -> Option<crate::gui::shape::WindowShape> {
+        if self.frameless || self.state == WindowState::Maximized {
+            return None;
         }
+        if !self.shape.is_rect() {
+            return Some(self.shape.clone());
+        }
+        let r = crate::gui::look::window_radius();
+        if !self.rounded || r == 0 || self.cut || (self.scripted_frame && self.fills_display()) {
+            return None;
+        }
+        Some(crate::gui::shape::WindowShape::Rounded([r as u16; 4]))
+    }
+
+    fn fills_display(&self) -> bool {
+        let r = &self.rect;
+// (Not `displays`: the timer interrupt asks too, and mustn't allocate.)
+        DISPLAYS[..DISPLAY_COUNT.load(Ordering::Acquire).min(MAX_DISPLAYS)].iter().any(|d| {
+            let d = d.load(Ordering::Relaxed);
+            let (x, w, h) = ((d >> 32) as u32 as i32, (d >> 16 & 0xFFFF) as i32, (d & 0xFFFF) as i32);
+            w > 0 && h > 0 && r.x <= x && r.y <= 0 && r.x + r.w as i32 >= x + w && r.y + r.h as i32 >= h
+        })
+    }
+
+    /// The buttons its title bar has.
+    fn caption_buttons(&self) -> crate::gui::look::Caps {
+        crate::gui::look::Caps { minimize: self.caps.minimize, maximize: self.caps.maximize && (self.resizable || self.state == WindowState::Maximized) }
+    }
+
+    /// Its shadow, before the window is drawn (a mask's is drawn after, in
+    /// its shape: gui::shape). None at the edges of a display it fills.
+    pub fn paint_shadow(&self, shape: Option<&crate::gui::shape::WindowShape>) {
+        use crate::gui::shape::WindowShape;
+        if let Some(r) = self.casts_shadow() {
+            let radius = match shape {
+                None | Some(WindowShape::Rect) => 0,
+                Some(WindowShape::Rounded(r)) => r.iter().copied().max().unwrap_or(0) as i32,
+                Some(WindowShape::Mask(_)) => return,
+            };
+            crate::gui::look::window_shadow(r, radius);
+        }
+    }
+
+    /// Where a soft shadow goes around, if it has one.
+    fn casts_shadow(&self) -> Option<Rect> {
+        let none = self.frameless || self.state == WindowState::Maximized || matches!(self.shape, crate::gui::shape::WindowShape::Mask(_))
+            || (self.scripted_frame && self.fills_display()) || self.cut;
+        (!none).then_some(self.rect)
+    }
+
+    /// Everywhere it and its shadow are drawn.
+    pub fn bounds(&self) -> IRect {
+        let r = &self.rect;
+        let [left, top, right, bottom] = if self.casts_shadow().is_some() {
+            crate::gui::look::shadow_margins()
+        } else if matches!(self.shape, crate::gui::shape::WindowShape::Mask(_)) {
+            [0, 0, crate::gui::shape::SHADOW, crate::gui::shape::SHADOW]
+        } else {
+            [0; 4]
+        };
+        IRect::new(r.x - left, r.y - top, r.w as i32 + left + right, r.h as i32 + top + bottom)
     }
 
     /// How much of its own height stays on screen when it's dragged, so it
@@ -326,82 +396,37 @@ impl DesktopWindow {
     /// Tell a Windows program where its content is: `paint` does, and this is
     /// for a window left out of a frame because others hide it.
     fn place_content(&self) {
-        let c = if self.frameless || self.scripted_frame { self.rect } else {
-            let title_h = ACTIVE_THEME.lock().titlebar_height;
-            Rect::new(self.rect.x + 1, self.rect.y + title_h as i32, self.rect.w - 2, self.rect.h.saturating_sub(title_h))
-        };
+        let c = self.content_rect();
         crate::nt::user::set_content_rect(self.id, c.x, c.y, c.w, c.h);
     }
 
-    pub fn paint(&self, r: &Renderer) {
+    /// Its frame (gui::look) and background, and the content it has of its
+    /// own. `active`: it has the keyboard.
+    pub fn paint(&self, r: &Renderer, active: bool) {
         if self.state == WindowState::Minimized { return; }
-        let t = ACTIVE_THEME.lock();
-        let p = self.palette.unwrap_or(t.palette);
-        let title_h = t.titlebar_height;
-        drop(t);
-
-        if self.frameless {
-            crate::nt::user::set_content_rect(self.id, self.rect.x, self.rect.y, self.rect.w, self.rect.h);
-            if let Some(ref root) = self.root { root.paint(r); }
-            return;
-        }
-
-        // Shadow: a shaped window's is drawn in its shape, after it
-        // (gui::shape::composite, from paint_desktop).
-        let cut = crate::nt::user::has_shape(self.id);
-        let shaped = self.effective_shape().is_some() || cut;
-        if !shaped {
-            r.fill_rect(Rect::new(self.rect.x + 4, self.rect.y + 4, self.rect.w, self.rect.h),
-                Color { r: 0, g: 0, b: 0 });
-        }
-
-        // A window that draws its own frame: its content is all of it.
-        if self.scripted_frame {
-            if !cut {
-                r.fill_rect(self.rect, p.background);
+        let c = self.content_rect();
+        if !self.frameless {
+            let p = self.palette.unwrap_or_else(|| ACTIVE_THEME.lock().palette);
+            // (A region that a Windows program cut itself to is see-through
+            // around it.)
+            if !(self.scripted_frame && self.cut) {
+                r.fill_rect(c, p.background);
             }
-            crate::nt::user::set_content_rect(self.id, self.rect.x, self.rect.y, self.rect.w, self.rect.h);
-            if let Some(ref root) = self.root { root.paint(r); }
-            return;
+            if !self.scripted_frame {
+                // A program that isn't responding says so, as Windows does
+                // (nt::user::update_hung).
+                let hung = crate::nt::user::is_hung_window(self.id).then(|| alloc::format!("{} (Not responding)", self.title));
+                crate::gui::look::title_bar(self.rect, &crate::gui::look::Caption {
+                    id: self.id,
+                    title: hung.as_deref().unwrap_or(&self.title),
+                    active,
+                    maximized: self.state == WindowState::Maximized,
+                    caps: self.caption_buttons(),
+                }, &p);
+            }
         }
-
-        // Frame border
-        r.stroke_rect(self.rect, p.border);
-
-        // Title bar
-        let tb = Rect::new(self.rect.x, self.rect.y, self.rect.w, title_h);
-        r.fill_rect(tb, p.titlebar);
-        // Up to the control buttons (three of them, ~90 px). A program that
-        // isn't responding says so, as Windows does (nt::user::update_hung).
-        let hung = crate::nt::user::is_hung_window(self.id);
-        let full = if hung { alloc::format!("{} (Not responding)", self.title) } else { self.title.clone() };
-        let title = r.fit_text(&full, self.rect.w as i32 - 110);
-        r.draw_text(&title, self.rect.x + 10, self.rect.y + (title_h as i32 - 8) / 2, p.titlebar_text);
-
-        // Window control buttons
-        let btn_y   = self.rect.y + (title_h as i32 - 20) / 2;
-        let close_x = self.rect.x + self.rect.w as i32 - 28;
-        let max_x   = close_x - 26;
-        let min_x   = max_x   - 26;
-
-        // Close [×]
-        r.fill_rect(Rect::new(close_x, btn_y, 20, 20), p.danger);
-        r.draw_text("x", close_x + 6, btn_y + 5, p.text_primary);
-        // Maximize [+] or restore [↓]
-        r.fill_rect(Rect::new(max_x, btn_y, 20, 20), p.success);
-        let max_lbl = if self.state == WindowState::Maximized { "v" } else { "^" };
-        r.draw_text(max_lbl, max_x + 6, btn_y + 5, p.text_primary);
-        // Minimize [−]
-        r.fill_rect(Rect::new(min_x, btn_y, 20, 20), p.warning);
-        r.draw_text("-", min_x + 7, btn_y + 5, p.text_primary);
-
-        // Content area
-        let content_y = self.rect.y + title_h as i32;
-        let content_h = self.rect.h.saturating_sub(title_h);
-        r.fill_rect(Rect::new(self.rect.x + 1, content_y, self.rect.w - 2, content_h), p.background);
-
-        // Paint widget tree
-        crate::nt::user::set_content_rect(self.id, self.rect.x + 1, content_y, self.rect.w - 2, content_h);
+        // (`rect` as it is: `content_rect` never makes it smaller than 0.)
+        crate::nt::user::set_content_rect(self.id, c.x, c.y, c.w, c.h);
         if let Some(ref root) = self.root { root.paint(r); }
     }
 
@@ -447,20 +472,12 @@ impl DesktopWindow {
         if self.scripted_frame && !crate::nt::user::takes_mouse(self.id, x, y) {
             return WindowHit::None;
         }
-        let t = ACTIVE_THEME.lock();
-        let title_h = t.titlebar_height as i32;
-        drop(t);
-        let btn_y   = self.rect.y + (title_h - 20) / 2;
-        let close_x = self.rect.x + self.rect.w as i32 - 28;
-        let max_x   = close_x - 26;
-        let min_x   = max_x   - 26;
-
         // A window that draws its own frame has no buttons or title bar
         // from the desktop (its scripts' elements are its own).
-        if !self.scripted_frame && y >= btn_y && y < btn_y + 20 {
-            if x >= close_x && x < close_x + 20 { return WindowHit::Close; }
-            if x >= max_x   && x < max_x + 20   { return WindowHit::MaximizeRestore; }
-            if x >= min_x   && x < min_x + 20   { return WindowHit::Minimize; }
+        if !self.scripted_frame {
+            if let Some(hit) = crate::gui::look::hit(self.rect, self.caption_buttons(), self.state == WindowState::Maximized, x, y) {
+                return hit;
+            }
         }
 
         if self.resizable && self.state != WindowState::Minimized && self.state != WindowState::Maximized
@@ -485,7 +502,7 @@ impl DesktopWindow {
             if near_bottom { return WindowHit::ResizeBottom; }
         }
 
-        if !self.scripted_frame && y >= self.rect.y && y < self.rect.y + title_h { return WindowHit::TitleBar; }
+        if !self.scripted_frame && y >= self.rect.y && y < self.rect.y + crate::gui::look::title_height() { return WindowHit::TitleBar; }
         WindowHit::Content
     }
 }
@@ -1947,7 +1964,7 @@ impl DesktopBackground {
             let Rect { x, y, .. } = Self::cell(i);
             let (spacing_x, spacing_y) = (DESK_CELL_W, DESK_CELL_H);
             if self.selected.as_deref() == Some(entry.name.as_str()) {
-                r.fill_rect(Rect::new(x + 2, y - 4, spacing_x as u32 - 4, spacing_y as u32 - 8), p.selection);
+                crate::gui::look::chosen(Rect::new(x + 2, y - 4, spacing_x as u32 - 4, spacing_y as u32 - 8), &p);
             }
             // The icon, or a picture's thumbnail once it's made.
             let ix = x + (spacing_x - icon_size) / 2;
@@ -2183,20 +2200,13 @@ pub fn wrap_text(text: &str, room: i32, max_lines: usize) -> Vec<String> {
 pub enum NotifCategory { Info, Warning, Error, Success }
 
 impl NotifCategory {
-    /// The card's colour and its stripe's. The card is the theme's surface
-    /// tinted with the stripe's colour, so its text (the theme's) reads on
-    /// it with a light theme as with a dark one.
-    pub fn colours(self) -> (Color, Color) {
-        let p = ACTIVE_THEME.lock().palette;
-        let tint = |c: Color| {
-            let m = |s: u8, x: u8| ((s as u32 * 78 + x as u32 * 22) / 100) as u8;
-            Color { r: m(p.surface.r, c.r), g: m(p.surface.g, c.g), b: m(p.surface.b, c.b) }
-        };
+    /// The mark on its card.
+    pub fn colour(self, p: &ColorPalette) -> Color {
         match self {
-            NotifCategory::Info    => (p.surface, p.accent),
-            NotifCategory::Warning => (tint(p.warning), p.warning),
-            NotifCategory::Error   => (tint(p.danger), p.danger),
-            NotifCategory::Success => (tint(p.success), p.success),
+            NotifCategory::Info    => p.accent,
+            NotifCategory::Warning => p.warning,
+            NotifCategory::Error   => p.danger,
+            NotifCategory::Success => p.success,
         }
     }
 }
@@ -2366,24 +2376,18 @@ impl NotificationSystem {
 
     pub fn paint(&self) {
         let r = Renderer::new(0);
-        let (tp, ts, bd) = {
-            let t = ACTIVE_THEME.lock();
-            (t.palette.text_primary, t.palette.text_secondary, t.palette.border)
-        };
+        let p = ACTIVE_THEME.lock().palette;
+        let (tp, ts) = (p.text_primary, p.text_secondary);
         for (i, rect, lines) in self.layout() {
             let toast = &self.toasts[i];
-            let (bg, accent) = toast.category.colours();
             let (x, y) = (rect.x, rect.y);
-            // Toast background
-            r.fill_rect(rect, bg);
-            r.stroke_rect(rect, bd);
-            // Left accent stripe
-            r.fill_rect(Rect::new(x, y, 4, rect.h), accent);
+            crate::gui::look::panel(rect, &p);
+            crate::gui::notif_center::paint_mark(rect, toast.category.colour(&p));
             // Text
-            let room = TOAST_W as i32 - 20;
-            r.draw_text(&r.fit_text(&toast.title, room), x + 12, y + 10, tp);
+            let room = TOAST_W as i32 - 28;
+            r.draw_text(&r.fit_text(&toast.title, room), x + 16, y + 10, tp);
             for (i, line) in lines.iter().enumerate() {
-                r.draw_text(line, x + 12, y + 28 + i as i32 * TOAST_LINE_H as i32, ts);
+                r.draw_text(line, x + 16, y + 28 + i as i32 * TOAST_LINE_H as i32, ts);
             }
         }
     }
@@ -2515,6 +2519,9 @@ pub struct ContextMenu {
     pub history_dropdown_open: bool,
 }
 
+/// Beside an item with more to choose from.
+const MORE_ICON: &str = "M9.5 6l6 6l-6 6";
+
 impl ContextMenu {
     pub const fn new() -> Self {
         Self {
@@ -2603,22 +2610,20 @@ impl ContextMenu {
         let menu_h = padding * 2 + (self.items.len() as i32 * item_h);
 
         // Main menu
-        r.fill_rect(Rect::new(self.x, self.y, menu_w as u32, menu_h as u32), p.surface);
-        r.stroke_rect(Rect::new(self.x, self.y, menu_w as u32, menu_h as u32), p.border);
+        look::panel(Rect::new(self.x, self.y, menu_w as u32, menu_h as u32), &p);
 
         for (i, item) in self.items.iter().enumerate() {
             let item_y = self.y + padding + (i as i32 * item_h);
-            let color = if item.enabled { p.text_primary } else { p.text_secondary };
-            
+            let mut color = if item.enabled { p.text_primary } else { p.text_disabled };
             if Some(i) == self.hovered_idx && item.enabled {
-                r.fill_rect(Rect::new(self.x + 2, item_y, (menu_w - 4) as u32, item_h as u32), p.selection);
+                color = look::chosen(Rect::new(self.x + 4, item_y, (menu_w - 8) as u32, item_h as u32), &p);
             }
 
-            r.draw_text(&item.label, self.x + 12, item_y + 4, color);
+            r.draw_text(&item.label, self.x + 14, item_y + 8, color);
 
             // Draw dropdown arrow if it's the Copy, Cut, or Paste item
             if item.enabled && (item.action == ContextAction::Copy || item.action == ContextAction::Cut || item.action == ContextAction::Paste) {
-                r.draw_text(">", self.x + menu_w - 20, item_y + 4, color);
+                look::icon(MORE_ICON, self.x + menu_w - 16, item_y + item_h / 2, 14, color);
             }
         }
 
@@ -2629,18 +2634,18 @@ impl ContextMenu {
             let sub_w = 140i32;
             let sub_h = padding * 2 + (4 * item_h); // 4 channels
 
-            r.fill_rect(Rect::new(sub_x, sub_y, sub_w as u32, sub_h as u32), p.surface);
-            r.stroke_rect(Rect::new(sub_x, sub_y, sub_w as u32, sub_h as u32), p.border);
+            look::panel(Rect::new(sub_x, sub_y, sub_w as u32, sub_h as u32), &p);
 
             let channels = ["PUBLIC", "PRIVATE", "SENSITIVE", "APP_RESTRICTED"];
             let active = crate::gui::clipboard::CLIPBOARD.lock().active_channel.as_str();
 
             for (i, ch) in channels.iter().enumerate() {
                 let sy = sub_y + padding + (i as i32 * item_h);
+                let mut color = p.text_primary;
                 if *ch == active {
-                    r.fill_rect(Rect::new(sub_x + 2, sy, (sub_w - 4) as u32, item_h as u32), p.selection);
+                    color = look::chosen(Rect::new(sub_x + 4, sy, (sub_w - 8) as u32, item_h as u32), &p);
                 }
-                r.draw_text(ch, sub_x + 12, sy + 4, p.text_primary);
+                r.draw_text(ch, sub_x + 14, sy + 8, color);
             }
         }
 
@@ -2656,20 +2661,19 @@ impl ContextMenu {
             let sub_w = 200i32;
             let sub_h = padding * 2 + (history_count as i32 * item_h);
 
-            r.fill_rect(Rect::new(sub_x, sub_y, sub_w as u32, sub_h as u32), p.surface);
-            r.stroke_rect(Rect::new(sub_x, sub_y, sub_w as u32, sub_h as u32), p.border);
+            look::panel(Rect::new(sub_x, sub_y, sub_w as u32, sub_h as u32), &p);
 
             let mut drawn = 0;
             for (_i, entry) in cb.history.iter().enumerate() {
                 if entry.consumed { continue; }
                 let sy = sub_y + padding + (drawn as i32 * item_h);
                 let preview = entry.data.preview(20);
-                r.draw_text(&preview, sub_x + 12, sy + 4, p.text_primary);
+                r.draw_text(&preview, sub_x + 14, sy + 8, p.text_primary);
                 drawn += 1;
                 if drawn >= 5 { break; }
             }
             if drawn == 0 {
-                r.draw_text("(empty)", sub_x + 12, sub_y + padding + 4, p.text_secondary);
+                r.draw_text("(empty)", sub_x + 14, sub_y + padding + 8, p.text_secondary);
             }
         }
     }
@@ -2942,7 +2946,7 @@ impl PendingRoleDialog {
     pub fn paint(&self) {
         if !self.shown() { return; }
         
-        use crate::gui::ui::{draw_rect_atomic, commit_dirty_rect};
+        use crate::gui::ui::commit_dirty_rect;
         let sw = crate::gui::ui::screen_w();
         let sh = crate::gui::ui::screen_h();
         
@@ -2957,14 +2961,7 @@ impl PendingRoleDialog {
         let cx = mx.max(0) as usize + (mw as usize).saturating_sub(dlg_w) / 2;
         let cy = (mh as usize).saturating_sub(dlg_h) / 2;
 
-        // Dialog background with border
-        draw_rect_atomic(cx, cy, dlg_w, dlg_h, p.surface);
-        // Border (accent color) - top and bottom edges
-        draw_rect_atomic(cx, cy, dlg_w, 2, p.accent);
-        draw_rect_atomic(cx, cy + dlg_h - 2, dlg_w, 2, p.accent);
-        // Border - left and right edges
-        draw_rect_atomic(cx, cy + 2, 2, dlg_h - 4, p.accent);
-        draw_rect_atomic(cx + dlg_w - 2, cy + 2, 2, dlg_h - 4, p.accent);
+        crate::gui::look::panel(Rect::new(cx as i32, cy as i32, dlg_w as u32, dlg_h as u32), &p);
 
         // Title
         let type_str = match self.proposed_type {
@@ -2977,7 +2974,7 @@ impl PendingRoleDialog {
             crate::net::distributed::NodeType::Tenant => "Tenant",
             crate::net::distributed::NodeType::Unknown => "Unknown",
         };
-        ui_text("Role request", cx + 12, cy + 12, p.accent);
+        crate::gui::look::title("Role request", cx as i32 + 16, cy as i32 + 12, dlg_w as i32 - 32, &p);
         if self.proposed_type == crate::net::distributed::NodeType::Controller {
             ui_text(&alloc::format!("{} wants to be the Controller", self.requestor_name), cx + 16, cy + 32, p.text_primary);
             ui_text(&alloc::format!("(this PC would become {:?})", crate::net::mesh_config::resting_role()), cx + 16, cy + 48, p.text_secondary);
@@ -2989,20 +2986,13 @@ impl PendingRoleDialog {
         // Buttons
         let btn_w: usize = 80;
         let btn_h: usize = 24;
-        let accept_y = cy + dlg_h - 36;
-        let deny_y = cy + dlg_h - 36;
-        draw_rect_atomic(cx + dlg_w - btn_w - 30, accept_y, btn_w, btn_h, p.success);
-        draw_rect_atomic(cx + dlg_w - btn_w * 2 - 40, deny_y, btn_w, btn_h, p.danger);
-        
-        // Button borders
-        draw_rect_atomic(cx + dlg_w - btn_w - 30, accept_y, btn_w, 1, p.text_primary);
-        draw_rect_atomic(cx + dlg_w - btn_w - 30, accept_y + btn_h - 1, btn_w, 1, p.text_primary);
-        draw_rect_atomic(cx + dlg_w - btn_w * 2 - 40, deny_y, btn_w, 1, p.text_primary);
-        draw_rect_atomic(cx + dlg_w - btn_w * 2 - 40, deny_y + btn_h - 1, btn_w, 1, p.text_primary);
-        
-        ui_text_centred("Accept", cx + dlg_w - btn_w - 30 + btn_w / 2, cy + dlg_h - 30, p.text_primary);
-        ui_text_centred("Deny", cx + dlg_w - btn_w * 2 - 40 + btn_w / 2, cy + dlg_h - 30, p.text_primary);
-        
+        let y = (cy + dlg_h - 36) as i32;
+        let button = |x: usize, label: &str, kind| {
+            crate::gui::look::button(Rect::new(x as i32, y, btn_w as u32, btn_h as u32), label, kind, &p);
+        };
+        button(cx + dlg_w - btn_w - 30, "Accept", crate::gui::look::Kind::Main);
+        button(cx + dlg_w - btn_w * 2 - 40, "Deny", crate::gui::look::Kind::Plain);
+
         commit_dirty_rect(0, 0, sw, sh);
     }
 
@@ -4482,20 +4472,25 @@ pub fn paint_all(ms: u64) {
                 let wm = DESKTOP_WM.lock();
                 let mut shaped = None;
                 if let Some(win) = wm.windows.iter().find(|w| w.id == win_id) {
-                    if let Some(shape) = win.effective_shape() {
-                        // A system frame's border follows the corners.
-                        let border = (!win.scripted_frame).then(|| {
-                            win.palette.unwrap_or_else(|| ACTIVE_THEME.lock().palette).border
-                        });
+                    let shape = win.effective_shape();
+                    win.paint_shadow(shape.as_ref());
+                    // A system frame's border follows the corners.
+                    let border = (!win.scripted_frame && !win.frameless).then(|| {
+                        crate::gui::look::window_border(&win.palette.unwrap_or_else(|| ACTIVE_THEME.lock().palette))
+                    });
+                    if let Some(shape) = &shape {
                         crate::gui::shape::save(win.rect, shape);
-                        shaped = Some((win.rect, shape.clone(), border));
                     }
-                    win.paint(&wm.renderer);
+                    // A maximized window's edge is the screen's.
+                    let edge = border.filter(|_| win.state != WindowState::Maximized);
+                    shaped = Some((win.rect, shape, border, edge));
+                    win.paint(&wm.renderer, wm.focused_id == Some(win_id));
                 }
                 shaped
             };
 
             // 2. Draw app content clipped to the window's content area.
+            crate::gui::look::drawing(win_id);
             clip_to_window(win_id);
             if crate::native::ui::paint(win_id) {
                 // A native app's window, drawn from its scripts, or a
@@ -4529,13 +4524,19 @@ pub fn paint_all(ms: u64) {
                 zip.lock().paint();
             }
             crate::gui::ui::clip_reset();
-            // 3. A shaped window's edge, cut-away parts and shadow.
-            if let Some((rect, shape, border)) = shaped {
-                crate::gui::shape::composite(rect, &shape, border);
+            // 3. Its edge, and a shaped one's cut-away parts.
+            if let Some((rect, shape, border, edge)) = shaped {
+                if let Some(c) = edge {
+                    Renderer::new(0).stroke_rect(rect, c);
+                }
+                if let Some(shape) = shape {
+                    crate::gui::shape::composite(rect, &shape, border);
+                }
             }
         }
         ui::limit_set(part);
     }
+    crate::gui::look::drawing(0);
     // Everything else in the shell: above windows, below notifications/menus.
     crate::vsh::shell::paint_overlay_layer();
     // The desktop's question or Properties panel (desktop_files).
@@ -4604,13 +4605,13 @@ pub fn paint_all(ms: u64) {
                     None => what,
                 };
                 let filename = label.as_str();
-                let w = (r.text_width(filename) + 16) as u32;
-                r.fill_rect(crate::gui::gui_toolkit::Rect::new(mx + 10, my + 10, w, 24), crate::gfx::graphics::Color { r: 60, g: 100, b: 200 });
-                r.stroke_rect(crate::gui::gui_toolkit::Rect::new(mx + 10, my + 10, w, 24), crate::gfx::graphics::Color { r: 255, g: 255, b: 255 });
-                r.draw_text(filename, mx + 18, my + 16, crate::gfx::graphics::Color { r: 255, g: 255, b: 255 });
+                let w = (r.text_width(filename) + 20) as u32;
+                let p = ACTIVE_THEME.lock().palette;
+                crate::gui::look::button_as(Rect::new(mx + 10, my + 10, w, 26), filename, crate::gui::look::Kind::Main, false, &p);
             }
         }
     }
+    crate::gui::look::drawing(crate::gui::look::NOTHING);
     crate::gfx::render2d_kernel::paint_test_card_if_enabled();
     crate::sys::recovery::paint_marker();
     // NOTE: no commit or cursor here: gui_refresh_task does them after this.

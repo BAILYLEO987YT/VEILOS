@@ -111,6 +111,7 @@ unsafe extern "system" {
     pub(crate) fn SelectObject(hdc: u64, obj: u64) -> u64;
     pub(crate) fn PatBlt(hdc: u64, x: i32, y: i32, w: i32, h: i32, rop: u32) -> Bool;
     pub(crate) fn CreateSolidBrush(color: u32) -> u64;
+    pub(crate) fn SetPixelV(hdc: u64, x: i32, y: i32, color: u32) -> Bool;
     pub(crate) fn GetClipBox(hdc: u64, out: *mut [i32; 4]) -> i32;
     pub(crate) fn TextOutW(hdc: u64, x: i32, y: i32, s: *const u16, n: i32) -> Bool;
     pub(crate) fn GdiAlphaBlend(dst: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, sw: i32, sh: i32, blend: u32) -> Bool;
