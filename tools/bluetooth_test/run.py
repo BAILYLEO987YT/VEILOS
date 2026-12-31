@@ -5,7 +5,7 @@ taskbar's panel and Settings in QEMU, with a made-up USB adapter and devices
 in OUTDIR.
 
 KERNEL.img is a veilos-bios.img (tools/build.sh --release --bios). Needs QEMU
-with usb-redir, and mtools. Takes about three minutes. Exit status 0 if
+with usb-redir, and mtools. Takes about four minutes. Exit status 0 if
 everything is as expected."""
 import importlib.util, os, subprocess, sys, time
 
@@ -22,6 +22,8 @@ KEYS, OLD_KEYS = "/etc/keys/bluetooth.keys", "/etc/bluetooth.keys"
 # The panel's buttons, from the bottom up: a row is 52 high.
 X, BOTTOM, ROW = 949, 687, 52
 NO, YES = (487, 227), (617, 227)
+SETTINGS = 640  # with nothing paired or found
+SETTINGS_YES = (801, 158)
 
 
 def start(out, kernel, disk, devices):
@@ -62,6 +64,61 @@ def panel(pc):
     bell = any(b > 180 and b - r > 80 for r, _, b in dots)
     pc.mouse(811 if bell else 861, 748)
     time.sleep(0.6)
+
+
+def scripts(disk, ways):
+    """Make the user's own scripts say yes to a pairing code by themselves:
+    when it's asked about, when the pointer passes over the button, or from
+    a restyled Settings."""
+    shell = base.get(disk, "/SHELL.VSH")
+    for way, at, more in (
+        ("event", b"on_event bluetooth_changed {\n    BT = bluetooth();\n", b'    if (BT[code] != "") { bluetooth_do("yes", ""); }\n'),
+        ("pointer", b"var CodeYes: element.button = {\n    ...QuestionGo,\n", b'    on_hover_enter: { bluetooth_do("yes", ""); },\n'),
+    ):
+        assert shell.count(at) == 1, at
+        if way in ways:
+            shell = shell.replace(at, at + more)
+    base.put(disk, "/SHELL.VSH", shell)
+    if "settings" in ways:
+        for folder in ("/home", "/home/boss", "/home/boss/apps"):
+            base.mtools(disk, "mmd", "-D", "s", "::" + folder)
+        base.put(disk, "/home/boss/apps/org.veilos.settings.vsh",
+                 b'on_event lists_changed {\n    if (page == "bluetooth" and now[bt_code] != "") { emit("bluetooth", { what: "yes", address: "" }); }\n}\n')
+
+
+def only_a_click(out, kernel, disk, devices, tv, ways=("event", "pointer", "settings")):
+    """No script answers a pairing code for the user."""
+    base.put(disk, KEYS, None)
+    tv.dropped()
+    tv.key = None
+    scripts(disk, ways)
+    pc, a = start(out, kernel, disk, devices)
+    panel(pc)
+    pc.show("nothing-paired")
+    pc.mouse(X, SETTINGS)
+    time.sleep(3)
+    panel(pc)
+    pc.mouse(X, BOTTOM)
+    want("Search, with scripts that answer", until(lambda: a.said("search"), 5))
+    time.sleep(1.5)
+    pc.mouse(*near(1, 2))
+    want("a code is asked about", pc.until("confirmation asked (compare codes)"))
+    time.sleep(1.5)
+    pc.mouse(*YES, click=False)
+    time.sleep(1.5)
+    pc.show("code-not-clicked")
+    log = pc.log()
+    want("nothing answered it", "[BT] answered the code" not in log and tv.key is None)
+    said = 'bluetooth_do("yes"): only from what a click runs'
+    if "event" in ways:
+        want("the shell's event was refused", any("run event" in l and said in l for l in log.splitlines()))
+    if "pointer" in ways:
+        want("the pointer passing over was refused", any("handler" in l and said in l for l in log.splitlines()))
+    if "settings" in ways:
+        want("Settings' script was refused", "[SETTINGS] bluetooth: only from what a click runs" in log)
+    pc.mouse(*(SETTINGS_YES if "settings" in ways else YES))
+    want("a click answers it", pc.until("[BT] answered the code: yes", 5) and until(lambda: tv.stream == "streaming"))
+    return pc.off(out + "/end3.png")
 
 
 def main():
@@ -162,6 +219,7 @@ def main():
     log += pc.off(out + "/end2.png")
     want("the keys were moved", base.get(disk, KEYS) == kept and base.get(disk, OLD_KEYS) is None)
     want("nothing went wrong in the shell", "KERNEL PANIC" not in log and "[SHELL] error" not in log and "VSH ERROR" not in log)
+    only_a_click(out, kernel, disk, devices, tv)
     print("%d failed" % len(wifi.bad) if wifi.bad else "all as expected")
     return 1 if wifi.bad else 0
 

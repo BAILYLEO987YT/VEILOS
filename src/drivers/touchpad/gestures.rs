@@ -1,7 +1,8 @@
 //! What fingers on a touchpad mean: one moves the pointer, two scroll, a tap
 //! clicks (two fingers: the right button), a tap and then a touch drags, and
-//! the pad's own button clicks (with two fingers on it, or in its right
-//! corner: the right button). As Windows' touchpads do by default, the page
+//! the pad's own button clicks (with two fingers side by side, or in its right
+//! corner: the right button). While a button is down the pointer goes with
+//! whichever finger moves, so that one can press and another drag. As Windows' touchpads do by default, the page
 //! goes with the fingers: moved down, they show what's further up.
 //!
 //! Whole numbers only (micrometres and milliseconds); no hardware here, so
@@ -53,6 +54,13 @@ const STEP: i32 = 40;
 /// Nothing heard for so long: nobody's touching it any more. (A finger that
 /// stays is reported all the time.)
 const SILENCE_MS: u64 = 250;
+/// Two fingers side by side are no further apart than this, across and up;
+/// a thumb in the strip along a pad's lower edge is nearer to them than that.
+const BESIDE_UM: (i32, i32) = (40_000, 30_000);
+const THUMB_UM: i32 = 20_000;
+const STRIP_UM: i32 = 20_000;
+/// A pad less high than this has no room for a thumb below the fingers.
+const ROOM_UM: i32 = 50_000;
 /// Pointer pixels for each millimetre: slowly moved, and at most. It grows
 /// with the speed (micrometres in a millisecond, about mm in a hundredth).
 const SLOW: i32 = 6;
@@ -114,6 +122,25 @@ impl Gestures {
         self.seen.iter().flatten().count()
     }
 
+    /// The finger lowest on the pad (nearest to the user), and the one next
+    /// above it.
+    fn lowest(&self) -> Option<(Seen, Option<Seen>)> {
+        let low = *self.seen.iter().flatten().max_by_key(|s| s.y)?;
+        Some((low, self.seen.iter().flatten().filter(|s| s.id != low.id).max_by_key(|s| s.y).copied()))
+    }
+
+    /// Is the lowest a thumb, that rests or presses below the others?
+    fn thumb(&self) -> bool {
+        self.size.1 >= ROOM_UM && matches!(self.lowest(), Some((low, Some(next))) if low.y > self.size.1 - STRIP_UM && low.y - next.y > THUMB_UM)
+    }
+
+    /// Which button a press is: true, the right one.
+    fn right(&self) -> bool {
+        let Some((low, next)) = self.lowest() else { return false };
+        let beside = next.is_some_and(|s| (s.x - low.x).abs() <= BESIDE_UM.0 && low.y - s.y <= BESIDE_UM.1);
+        beside && !self.thumb() || low.x > self.size.0 / 2 && low.y > self.size.1 * 4 / 5
+    }
+
     fn said(&self) -> Said {
         Said {
             left: self.pressed == Some(false) || self.drag != Drag::No,
@@ -166,23 +193,28 @@ impl Gestures {
         // The button: which one is decided as it goes down.
         match (f.button, self.pressed) {
             (true, None) => {
-                let corner = n == 1 && self.seen[0].is_some_and(|s| s.x > self.size.0 / 2 && s.y > self.size.1 * 4 / 5);
-                self.pressed = Some(n >= 2 || corner);
+                self.pressed = Some(self.right());
                 (self.tap, self.drag) = (false, Drag::No);
             }
             (false, Some(_)) => self.pressed = None,
             _ => {}
         }
 
-        // How far the fingers that were there before went, on average. One
-        // that has just come or gone moves nothing.
-        let (mut dx, mut dy, mut same) = (0, 0, 0);
-        if n == before {
+        // How far the fingers that were there before went: on average, or
+        // while something is held (or a thumb rests) the one that went
+        // furthest. One that has just come or gone moves nothing.
+        let holds = self.pressed.is_some() || self.drag == Drag::Held;
+        let points = n == 1 || holds || n == 2 && !self.scrolling && self.thumb();
+        let (mut dx, mut dy, mut same) = (0i32, 0i32, 0);
+        if n == before || holds {
             for s in self.seen.iter().flatten() {
                 if let Some(o) = was.iter().flatten().find(|o| o.id == s.id) {
-                    dx += s.x - o.x;
-                    dy += s.y - o.y;
-                    same += 1;
+                    let (x, y) = (s.x - o.x, s.y - o.y);
+                    if !points {
+                        (dx, dy, same) = (dx + x, dy + y, same + 1);
+                    } else if same == 0 || x.abs().max(y.abs()) > dx.abs().max(dy.abs()) {
+                        (dx, dy, same) = (x, y, 1);
+                    }
                 }
             }
         }
@@ -194,8 +226,7 @@ impl Gestures {
             if self.moved > TAP_UM {
                 self.tap = false;
             }
-            // While the button's down a second finger only presses it.
-            if n == 1 || self.pressed.is_some() || self.drag == Drag::Held {
+            if points {
                 let gain = (SLOW + far / took / 4).min(FAST);
                 let one = |rest: &mut i32, d: i32| {
                     let t = *rest + d * gain;

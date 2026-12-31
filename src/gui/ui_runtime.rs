@@ -2769,8 +2769,10 @@ impl Shell {
         false
     }
 
-    /// Handlers to run for queued pointer events, with the element ref as `self`.
-    pub fn take_handlers(&mut self) -> Vec<(Handler, VValue)> {
+    /// Handlers to run for queued pointer events, with the element ref as `self`,
+    /// and whether the user clicked it (or chose it with a key), not just passed
+    /// over it or clicked elsewhere.
+    pub fn take_handlers(&mut self) -> Vec<(Handler, VValue, bool)> {
         let mut out = Vec::new();
         for i in 0..self.n_events {
             let (id, k) = self.events[i];
@@ -2783,7 +2785,7 @@ impl Shell {
                     EventKind::RightClick => &e.on_right_click,
                 };
                 if let Some(h) = h {
-                    out.push((h.clone(), VValue::Ref(id)));
+                    out.push((h.clone(), VValue::Ref(id), matches!(k, EventKind::Click | EventKind::RightClick)));
                 }
             }
         }

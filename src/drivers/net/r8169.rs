@@ -157,6 +157,45 @@ pub const DRIVER: crate::hal::Driver = crate::hal::Driver {
     }),
 };
 
+/// A card at rest (`rest_unused`): its configuration, which it forgets.
+pub struct Resting {
+    dev: crate::hal::pci::PciDevice,
+    key: u64,
+    command: u16,
+    bars: [u32; 6],
+}
+
+/// Turn the first of these cards that has no cable in off (D3hot): its PCI
+/// Express link then rests in L1, which with the chip on isn't safe. For CPU
+/// WHY; `Resting::wake` sets it up again as after S3.
+pub fn rest_unused() -> Option<Resting> {
+    let d = crate::hal::devices().into_iter().find(|d| d.driver == Some(DRIVER.name) && d.state == crate::hal::DeviceState::Bound)?;
+    let (_, key) = registers(&d.pci)?;
+    if d.pci.find_capability(crate::hal::pci::CAP_ID_POWER_MGMT).is_none() || !crate::net::network::suspend_unused_nic(key) {
+        return None;
+    }
+    let a = d.pci.address();
+    let r = Resting { key, command: a.read_u16(0x04), bars: core::array::from_fn(|i| a.read_u32(0x10 + 4 * i as u8)), dev: d.pci };
+    r.dev.set_power_state(crate::hal::pci::PowerState::D3hot);
+    Some(r)
+}
+
+impl Resting {
+    pub fn wake(self) -> Result<(), String> {
+        self.dev.set_power_state(crate::hal::pci::PowerState::D0);
+        let a = self.dev.address();
+        for (i, &v) in self.bars.iter().enumerate() {
+            let at = 0x10 + 4 * i as u8;
+            if a.read_u32(at) != v {
+                a.write_u32(at, v);
+            }
+        }
+        a.write_u16(0x04, self.command);
+        link_power_saving_off(&self.dev);
+        crate::net::network::resume_nic(self.key)
+    }
+}
+
 /// The register block: the memory BAR (BAR2 on PCIe chips, BAR1 on the PCI
 /// RTL8169); BAR0 is the same registers in I/O space.
 fn registers(dev: &crate::hal::pci::PciDevice) -> Option<(usize, u64)> {
