@@ -82,7 +82,7 @@ Most of this is checked in QEMU first, then used on two real PCs: the "test PC" 
 
 - **Graphics cards.** Web pages, games and the desktop are drawn by the CPU, except for programs that opt in on the test PC with NVIDIA's driver.
 - **Windows programs.** Many still stop at something VEILOS doesn't have yet; the Terminal says which function. 32-bit programs run as far as installers need, and larger ones are untried.
-- **Hardware.** Two PCs is a small sample. Other Wi-Fi cards and Bluetooth keyboards, mice and microphones don't work.
+- **Hardware.** Two PCs is a small sample. Other Wi-Fi cards and Bluetooth keyboards, mice and microphones might not work.
 - **Not there at all:** printing, IPv6, sound recording, a screen reader, and work or school Wi-Fi sign-in (802.1X).
 
 ## The mesh
