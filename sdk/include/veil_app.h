@@ -1,8 +1,9 @@
 /* veil_app.h: short forms of what nearly every app does, over veil.h:
- * windows, script variables, events, whole files, time, and drawing into a
- * canvas (shapes, sprites and text, for games, editors and charts).
+ * windows, script variables, events, keys, whole files, folders, the
+ * clipboard, time, sound, and drawing into a canvas (shapes, sprites and text,
+ * for games, editors and charts).
  *
- * `veilpack build` links it in (sdk/lib/veil_app.c); what an app doesn't use
+ * `veilpack build` links it in (sdk/lib/veil_app.c, veil_sound.c); what an app doesn't use
  * is left out. Everything here can be done with veil.h alone, and the two mix
  * freely: a window opened here is an ordinary VeilHandle.
  *
@@ -52,6 +53,30 @@ int va_id(const VeilUiEvent *ev, const char *id);
 /* An emitted string, or a field's text, NUL-terminated (in ev). */
 const char *va_text_of(VeilUiEvent *ev);
 
+/* ---------- keys held, let go, and with Ctrl ---------- */
+
+/* These go by the key itself, not the character it types. Its name is what it
+ * types without Shift ("a", "7", "-"), or "space", "enter", "escape",
+ * "backspace", "tab", "shift", "ctrl", "alt", "left", "f5", "delete", "pad_5"
+ * and so on (the whole list: KEY_DOWN in sdk/docs/games.md). They say nothing
+ * while a `field` has the keyboard, nor on a VEILOS older than ABI 1.15,
+ * which sends no such events. */
+
+/* Is the key down now? (As of the last event va_next took.) For moving while
+ * a key is held. */
+int va_held(const char *key);
+/* Did this event press the key? Once for each press, however long it is held. */
+int va_pressed(const VeilUiEvent *ev, const char *key);
+/* Did this event let it go? */
+int va_released(const VeilUiEvent *ev, const char *key);
+/* Did this event press the key with exactly these held: "ctrl+s",
+ * "ctrl+shift+z", "alt+enter", "shift+left"? Held down, it comes again. */
+int va_shortcut(const VeilUiEvent *ev, const char *keys);
+/* Were these held at this key or pointer event? */
+int va_shift(const VeilUiEvent *ev);
+int va_ctrl(const VeilUiEvent *ev);
+int va_alt(const VeilUiEvent *ev);
+
 /* ---------- files (files.read, files.write) ---------- */
 
 /* The whole file, with a NUL after it; free() it. 0 if it can't be read
@@ -59,8 +84,23 @@ const char *va_text_of(VeilUiEvent *ev);
 char *va_read_file(const char *path, size_t *size);
 /* Makes or replaces the file. VEIL_OK, or an error below 0. */
 VeilStatus va_write_file(const char *path, const void *data, size_t size);
+/* What is in the folder `path` ("." or "": the app's own), by name: an array
+ * of `*count`; free() it. 0 if it can't be read (veil_last_error() says why);
+ * an empty folder is an array of 0. Each has `name` (without the folder),
+ * `kind` (VEIL_FILE_KIND_FOLDER or _FILE), `length` and `modified_ms`. */
+VeilFileEntry *va_list_folder(const char *path, int *count);
 /* A status's name, "VEIL_NOT_FOUND". */
 const char *va_error(VeilStatus s);
+
+/* ---------- the clipboard (ui.clipboard) ---------- */
+
+/* Both work only while the user is in one of the app's windows. */
+
+/* The text on the clipboard, NUL-terminated, with '\n' between lines; free()
+ * it. 0 if there is none. */
+char *va_clipboard_text(void);
+/* Puts `size` bytes of text on it. VEIL_OK, or an error below 0. */
+VeilStatus va_copy_text(const char *text, size_t size);
 
 /* ---------- time ---------- */
 
@@ -68,6 +108,37 @@ const char *va_error(VeilStatus s);
 uint64_t va_now_ms(void);
 /* Sleeps. Prefer va_next's timeout in a window's loop. */
 void va_sleep_ms(uint32_t ms);
+
+/* ---------- sound (sound.play) ---------- */
+
+/* A sound, whole in memory. Any number can play at once (VEIL_VOICES_MAX),
+ * also the same one several times. 0 stands for "no sound" everywhere here,
+ * so a game needn't check whether one was loaded. */
+typedef struct VaSound VaSound;
+
+/* A WAV file: 8, 16, 24 or 32 bits or float, mono or stereo. 0 if it can't be
+ * read (why is printed). */
+VaSound *va_load_sound(const char *path);
+/* The same from memory. */
+VaSound *va_sound_from_wav(const void *data, size_t size);
+/* Your own samples: `frames` for each channel, 16 bits, left before right. */
+VaSound *va_sound_from_samples(const int16_t *samples, size_t frames, int channels, int rate);
+/* A made-up one, needing no file: a note that slides from one pitch to
+ * another and fades out. va_tone(440, 880, 120) is a pick-up, va_tone(200,
+ * 60, 300) a hit. */
+VaSound *va_tone(double from_hz, double to_hz, int ms);
+
+/* Plays it from its start, `volume` 0 to 100, and returns at once: a number
+ * for the calls below, or 0 if it didn't start. The loop goes on until it is
+ * stopped. */
+uint64_t va_play(const VaSound *s, int volume);
+uint64_t va_play_loop(const VaSound *s, int volume);
+void va_stop(uint64_t playing);
+void va_stop_all(void);
+void va_set_volume(uint64_t playing, int volume);
+int va_playing(uint64_t playing);
+/* Stops it wherever it plays, and frees it. */
+void va_free_sound(VaSound *s);
 
 /* ---------- drawing into an element.canvas ---------- */
 

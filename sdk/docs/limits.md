@@ -7,16 +7,15 @@ look for most, and what to do meanwhile. To ask for one, open an issue on
 
 | Not there yet | What to do instead |
 |---|---|
-| **Listing a folder** | Keep the names of your files in a file of your own; let the user type a path in a `field` |
 | **Deleting or renaming a file** | Write an empty file over it, and treat empty as gone |
-| **An "Open file" window** | A `field` for the path. Paths starting with `/` reach the user's files, if their permissions allow |
+| **An "Open file" window** | List the folder ([C](c-and-cpp.md#recipes), [Rust](rust.md#recipes)) and draw it, as the `editor-c` template does, or a `field` for the path. Paths starting with `/` reach the user's files, if their permissions allow |
 | **Starting another program**, a terminal command, a compiler | Nothing. An IDE can edit and colour code, but not run a compiler |
-| **Copy and paste** between apps | Ctrl+V works in a `field` by itself. A program can't read or fill the clipboard; inside your own app, keep the text yourself |
-| **Sound** | Nothing yet |
+| **Pictures and files on the clipboard** | Text alone, and only while the user is in your app's window |
+| **MP3, OGG and FLAC** sounds | WAV files ([sound](games.md#sound)), or a decoder in your app that needs only plain C or `no_std` Rust |
+| **Recording sound** | Nothing yet |
 | **Gamepads** | Keyboard and mouse |
 | **3D and the graphics processor** | Draw with the processor into a canvas ([speed](games.md#speed)) |
-| **Key releases, Shift, Ctrl, Alt** | Keys as moves or directions, F-keys as commands ([keys](games.md#keys-and-mouse)). Letters come with Shift worked out |
-| **The Tab key** | The desktop uses it to move between elements. Offer another key |
+| **The Tab key, and the Windows key's shortcuts** | The desktop uses it to move between elements, and has the others for itself. Offer another key |
 | **Mouse wheel, right button, pointer moves without a button** on a canvas | The left button: press, drag, release. A `column` with `scroll: true` scrolls by itself |
 | **A text box of many lines** | A canvas, as in the `editor-c` template |
 | **Images in elements** | A canvas, with a PNG ([pictures](games.md#pictures)); an `icon` for simple shapes |
@@ -37,6 +36,8 @@ look for most, and what to do meanwhile. To ask for one, open an issue on
 | Events waiting to be read | 256; what comes after that is lost, so keep reading |
 | Text in a `field` | 256 characters |
 | A script | 1 MB; 500,000 steps for one handler |
+| Text on the clipboard | 4 MB |
+| Sounds playing at once | 32, and 64 streams of your own |
 | The app's memory | What the computer has free |
 
 ## Newer calls on older VEILOS

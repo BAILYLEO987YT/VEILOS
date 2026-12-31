@@ -14,6 +14,7 @@ EXPORTS
     veil_file_stat
     veil_file_sync
     veil_file_scratch
+    veil_file_list
     veil_console_write
     veil_thread_start
     veil_thread_exit
@@ -33,6 +34,8 @@ EXPORTS
     veil_ui_canvas_info
     veil_ui_canvas_present
     veil_ui_field_set
+    veil_clipboard_get
+    veil_clipboard_set
     veil_mesh_submit
     veil_mesh_wait
     veil_mesh_read
@@ -71,6 +74,11 @@ EXPORTS
     veil_net_resolve
     veil_net_poll
     veil_net_info
+    veil_sound_open
+    veil_sound_write
+    veil_sound_info
+    veil_sound_control
+    veil_sound_close
     veil_crew_for_each
     veil_crew_spawn
     veil_crew_wait
@@ -79,4 +87,9 @@ EXPORTS
     veil_crew_for_each_mesh
     veil_cell_send
     veil_cell_recv
+    veil_voice_play
+    veil_voice_stop
+    veil_voice_forget
+    veil_voice_volume
+    veil_voice_playing
     __chkstk

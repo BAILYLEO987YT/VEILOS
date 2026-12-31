@@ -3,10 +3,11 @@
  * has no multi-line text element, so the program draws the text itself).
  *
  * The file is one run of bytes, `text`, with the caret as an offset into it.
- * `on_key` changes them, `draw` shows the lines that are in sight.
+ * `on_key` changes them, `draw` shows the lines that are in sight. Beside it
+ * is the folder the file is in: a click opens a file.
  *
- * What it doesn't do, and what VEILOS can't do yet (a folder's list, the
- * clipboard, running a program): sdk/docs/limits.md. */
+ * What VEILOS can't do yet (running a program, deleting a file):
+ * sdk/docs/limits.md. */
 #include "veil_app.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -14,15 +15,20 @@
 #include <string.h>
 
 static VeilHandle win;
-static VaCanvas canvas;
+static VaCanvas canvas, files_canvas;
 
 static char *text;         /* `length` bytes and a NUL */
 static size_t length, room;
 static size_t caret;       /* a byte's offset, 0 to length */
+static size_t mark;        /* the selection's other end; caret: nothing selected */
 static int wanted_column = -1; /* where up and down aim for; -1: the caret's own */
 static int top_line, left_column;
-static int changed;
-static char path[256];
+static int changed, warned; /* warned: said that it isn't saved */
+static char path[512];
+
+static char folder[512]; /* the one shown; "": the app's own */
+static VeilFileEntry *files;
+static int file_count, files_top;
 
 #define TAB 4
 #define MARGIN (5 * VA_CHAR_W + 8) /* the line numbers */
@@ -77,6 +83,9 @@ static size_t at_column(size_t start, int column) {
     return i;
 }
 
+static size_t selection_start(void) { return mark < caret ? mark : caret; }
+static size_t selection_end(void) { return mark < caret ? caret : mark; }
+
 /* Replaces the bytes from `from` to `to` with `n` others. */
 static void replace(size_t from, size_t to, const char *with, size_t n) {
     size_t new_length = length - (to - from) + n;
@@ -94,8 +103,29 @@ static void replace(size_t from, size_t to, const char *with, size_t n) {
     memcpy(text + from, with, n);
     length = new_length;
     text[length] = 0;
-    caret = from + n;
+    caret = mark = from + n;
     changed = 1;
+    warned = 0;
+}
+
+/* Types over what is selected. */
+static void type(const char *with, size_t n) { replace(selection_start(), selection_end(), with, n); }
+
+static void copy(void) {
+    size_t from = selection_start(), n = selection_end() - from;
+    if (!n) return;
+    VeilStatus s = va_copy_text(text + from, n);
+    if (s < 0) va_set_textf(win, "status", "Not copied: %s", va_error(s));
+}
+
+static void paste(void) {
+    char *more = va_clipboard_text();
+    if (!more) {
+        va_set_text(win, "status", "There is no text to paste.");
+        return;
+    }
+    type(more, strlen(more));
+    free(more);
 }
 
 /* ---------- files ---------- */
@@ -105,9 +135,44 @@ static void status(const char *what, VeilStatus s) {
     else va_set_textf(win, "status", "%s %s", what, path);
 }
 
+/* May the text be thrown away? If it isn't saved, only when asked again. */
+static int may_leave(void) {
+    if (!changed || warned) return 1;
+    warned = 1;
+    va_set_text(win, "status", "Not saved. The same again goes on without saving.");
+    return 0;
+}
+
+/* Shows what is in the folder `name`. */
+static void show_folder(const char *name) {
+    int n;
+    VeilFileEntry *list = va_list_folder(name, &n);
+    if (!list) {
+        va_set_textf(win, "status", "Couldn't list %s: %s", name, va_error(veil_last_error()));
+        return;
+    }
+    free(files);
+    files = list;
+    file_count = n;
+    if (strcmp(folder, name)) files_top = 0;
+    memmove(folder, name, strlen(name) + 1); /* may be `folder` itself */
+}
+
+/* Cuts the last name off a path: "a/b" to "a", "a" to "", "/a" to "/". */
+static void go_up(char *p) {
+    char *slash = strrchr(p, '/');
+    if (slash) slash[slash == p] = 0;
+    else p[0] = 0;
+}
+
 static void open_file(void) {
+    if (!may_leave()) return;
     size_t n;
     char *data = va_read_file(path, &n);
+    if (!data && veil_last_error() == VEIL_IS_FOLDER) {
+        show_folder(path);
+        return;
+    }
     if (!data) {
         status("Couldn't open", veil_last_error());
         return;
@@ -118,10 +183,14 @@ static void open_file(void) {
         if (data[i] != '\r') data[kept++] = data[i];
     replace(0, length, data, kept);
     free(data);
-    caret = 0;
+    caret = mark = 0;
     top_line = left_column = 0;
     changed = 0;
     status("Opened", 0);
+    char in[sizeof path];
+    strcpy(in, path);
+    go_up(in);
+    show_folder(in);
 }
 
 static void save_file(void) {
@@ -132,6 +201,65 @@ static void save_file(void) {
     VeilStatus s = va_write_file(path, text, length);
     if (s >= 0) changed = 0;
     status(s < 0 ? "Couldn't save" : "Saved", s);
+    show_folder(folder); /* it may be new there */
+}
+
+/* ---------- the folder ---------- */
+
+#define ROW_H (VA_CHAR_H + 4)
+
+/* What the rows show: "..", then the files, with a row at either end to go on
+ * when there are more than fit. */
+static int has_up(void) { return folder[0] && strcmp(folder, "/"); }
+static int row_count(void) { return has_up() + file_count; }
+static int rows_shown(void) { return files_canvas.height / ROW_H > 3 ? files_canvas.height / ROW_H : 3; }
+
+static void draw_files(void) {
+    if (!files_canvas.width || !files_canvas.height) return;
+    va_clear(&files_canvas, 0xff20242f);
+    int shown = rows_shown(), n = row_count();
+    for (int row = 0; row < shown && files_top + row < n; row++) {
+        int i = files_top + row, y = row * ROW_H + 2;
+        VeilFileEntry *f = i < has_up() ? 0 : files + i - has_up();
+        if (row == 0 && files_top) va_text(&files_canvas, 8, y, 1, 0xff7b88a1, "^ more");
+        else if (row == shown - 1 && i + 1 < n) va_text(&files_canvas, 8, y, 1, 0xff7b88a1, "v more");
+        else if (!f) va_text(&files_canvas, 8, y, 1, 0xff81a1f1, "..");
+        else if (f->kind == VEIL_FILE_KIND_FOLDER) va_textf(&files_canvas, 8, y, 1, 0xff81a1f1, "%s/", f->name);
+        else va_text(&files_canvas, 8, y, 1, 0xffd8dee9, f->name);
+    }
+    va_show(win, "files", &files_canvas);
+}
+
+static void click_file(int y) {
+    int row = y / ROW_H, i = files_top + row, shown = rows_shown(), n = row_count();
+    if (y < 0 || row >= shown || i >= n) return;
+    if (row == 0 && files_top) {
+        files_top = files_top > shown - 2 ? files_top - (shown - 2) : 0;
+        return;
+    }
+    if (row == shown - 1 && i + 1 < n) {
+        files_top += shown - 2;
+        return;
+    }
+    char to[sizeof path];
+    strcpy(to, folder);
+    if (i < has_up()) {
+        go_up(to);
+        show_folder(to);
+        return;
+    }
+    const VeilFileEntry *f = files + i - has_up();
+    size_t at = strlen(to);
+    if (at + 1 + f->name_len >= sizeof to) return;
+    if (at && to[at - 1] != '/') to[at++] = '/';
+    strcpy(to + at, f->name);
+    if (f->kind == VEIL_FILE_KIND_FOLDER) {
+        show_folder(to);
+    } else if (may_leave()) {
+        strcpy(path, to);
+        veil_ui_field_set(win, "path", 4, path, strlen(path));
+        open_file();
+    }
 }
 
 /* ---------- the picture ---------- */
@@ -213,6 +341,8 @@ static void draw(void) {
                 continue;
             }
             int x = MARGIN + (column - left_column) * VA_CHAR_W;
+            if (i >= selection_start() && i < selection_end() && line >= top_line && column >= left_column)
+                va_rect(&canvas, x, (line - top_line) * LINE_H, (next_column(column, text[i]) - column) * VA_CHAR_W, LINE_H, 0xff3d4f7a);
             if (line >= top_line && line <= last && column >= left_column && x < canvas.width && text[i] != '\t')
                 va_text_n(&canvas, x, (line - top_line) * LINE_H + 1, 1, color, text + i, after(i) - i);
             column = next_column(column, text[i]);
@@ -251,55 +381,84 @@ static void on_key(const VeilUiEvent *ev) {
     else if (va_key(ev, "page_up")) move_lines(1 - lines_shown());
     else if (va_key(ev, "page_down")) move_lines(lines_shown() - 1);
     else vertical = 0;
-    if (vertical) return;
+    /* With Shift, the selection grows; without, the caret alone moves. */
+    if (vertical) {
+        if (!va_shift(ev)) mark = caret;
+        return;
+    }
     wanted_column = -1;
 
     uint32_t c = va_char(ev);
+    int moved = 1;
     if (va_key(ev, "left")) caret = before(caret);
     else if (va_key(ev, "right")) caret = after(caret);
     else if (va_key(ev, "home")) caret = line_start(caret);
     else if (va_key(ev, "end")) caret = line_end(caret);
-    else if (va_key(ev, "f2")) save_file();
-    else if (va_key(ev, "backspace")) {
-        size_t from = before(caret);
-        if (from < caret) replace(from, caret, "", 0);
-    } else if (va_key(ev, "delete")) {
-        size_t to = after(caret), from = caret;
-        if (to > from) replace(from, to, "", 0);
+    else moved = 0;
+    if (moved) {
+        if (!va_shift(ev)) mark = caret;
+        return;
+    }
+
+    if (va_key(ev, "f2")) save_file();
+    else if (va_key(ev, "backspace") || va_key(ev, "delete")) {
+        if (mark == caret) mark = va_key(ev, "delete") ? after(caret) : before(caret);
+        if (mark != caret) type("", 0);
     } else if (c == '\n') {
         /* The new line starts where this one's text does. */
         char start[128] = "\n";
         size_t n = 1;
-        for (size_t i = line_start(caret); i < caret && (text[i] == ' ' || text[i] == '\t') && n < sizeof start; i++) start[n++] = text[i];
-        replace(caret, caret, start, n);
+        for (size_t i = line_start(selection_start()); i < selection_start() && (text[i] == ' ' || text[i] == '\t') && n < sizeof start; i++) start[n++] = text[i];
+        type(start, n);
     } else if (c >= 32) {
         /* ev->text is the character as UTF-8. */
-        replace(caret, caret, ev->text, ev->text_len);
+        type(ev->text, ev->text_len);
     }
+}
+
+/* Ctrl with a letter types nothing, so it comes as a KEY_DOWN alone. */
+static void on_shortcut(const VeilUiEvent *ev) {
+    if (va_shortcut(ev, "ctrl+s")) save_file();
+    else if (va_shortcut(ev, "ctrl+c")) copy();
+    else if (va_shortcut(ev, "ctrl+v")) paste();
+    else if (va_shortcut(ev, "ctrl+x")) {
+        copy();
+        if (mark != caret) type("", 0);
+    } else if (va_shortcut(ev, "ctrl+a")) {
+        mark = 0;
+        caret = length;
+        return; /* the view stays */
+    } else return;
+    follow_caret();
 }
 
 /* 0: the window was closed. */
 static int on_event(VeilUiEvent *ev) {
     switch (ev->kind) {
     case VEIL_UI_EVENT_CLOSE:
-        if (!changed) return 0;
-        /* Once more closes it all the same. */
-        changed = 0;
-        va_set_text(win, "status", "Not saved. Close again to leave without saving.");
-        return 1;
+        return !may_leave();
     case VEIL_UI_EVENT_CANVAS:
-        va_resize(&canvas, (int)ev->width, (int)ev->height);
+        va_resize(va_id(ev, "files") ? &files_canvas : &canvas, (int)ev->width, (int)ev->height);
         break;
     case VEIL_UI_EVENT_KEY:
         on_key(ev);
         follow_caret();
         break;
+    case VEIL_UI_EVENT_KEY_DOWN:
+        on_shortcut(ev);
+        break;
     case VEIL_UI_EVENT_POINTER: {
         if (ev->int_value == VEIL_POINTER_RELEASE) break;
+        if (va_id(ev, "files")) {
+            if (ev->int_value == VEIL_POINTER_PRESS) click_file(ev->y);
+            break;
+        }
         int line = top_line + (ev->y > 0 ? ev->y : 0) / LINE_H, x = ev->x - MARGIN + VA_CHAR_W / 2;
         size_t at = 0;
         for (; line > 0 && line_end(at) < length; line--) at = line_end(at) + 1;
         caret = at_column(at, left_column + (x > 0 ? x / VA_CHAR_W : 0));
+        /* A drag, or a click with Shift, selects. */
+        if (ev->int_value == VEIL_POINTER_PRESS && !va_shift(ev)) mark = caret;
         wanted_column = -1;
         follow_caret();
         break;
@@ -311,7 +470,7 @@ static int on_event(VeilUiEvent *ev) {
     case VEIL_UI_EVENT_EMIT:
         if (va_emitted(ev, "open")) open_file();
         else if (va_emitted(ev, "save")) save_file();
-        else if (va_emitted(ev, "new")) {
+        else if (va_emitted(ev, "new") && may_leave()) {
             replace(0, length, "", 0);
             top_line = left_column = 0;
             changed = 0;
@@ -324,18 +483,19 @@ static int on_event(VeilUiEvent *ev) {
 
 static int app_main(void) {
     static const char hello[] =
-        "// Type here. F2 or Save writes the file named above;\n"
-        "// Open, or Enter in the name, reads it.\n"
+        "// Type here. Ctrl+S or Save writes the file named above;\n"
+        "// Open, or Enter in the name, reads it. Click a file on the left.\n"
         "// A name without a folder is in this app's own folder.\n"
         "int main(void) {\n"
         "    printf(\"hello %d\\n\", 42);\n"
         "    return 0;\n"
         "}\n";
-    win = va_open(0, 760, 520);
+    win = va_open(0, 900, 560);
     if (!win) return 1;
     replace(0, 0, hello, sizeof hello - 1);
-    caret = 0;
+    caret = mark = 0;
     changed = 0;
+    show_folder("");
     snprintf(path, sizeof path, "hello.c");
     veil_ui_field_set(win, "path", 4, path, strlen(path));
 
@@ -349,6 +509,7 @@ static int app_main(void) {
                 return 0;
             }
         draw();
+        draw_files();
     }
     return 0;
 }

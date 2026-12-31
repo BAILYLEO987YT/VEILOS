@@ -1,6 +1,6 @@
 # Every call
 
-What VEILOS does for a Native app, ABI 1.14. These are the functions of
+What VEILOS does for a Native app, ABI 1.15. These are the functions of
 [`veil.h`](../include/veil.h) and of `veil::ffi` in Rust; the header has the structures
 and constants they use. Most apps need few of them directly: the short forms in
 [`veil_app.h`](../include/veil_app.h) and the [`veil` crate](rust.md) come first.
@@ -100,6 +100,29 @@ its `max_length` is cut), the caret at its end. No FIELD event comes
 of it. An empty text clears it (a secure field after its text was
 used). VEIL_NOT_FOUND if there's no such field.
 
+### `veil_clipboard_get`
+
+```c
+VeilStatus veil_clipboard_get(char *buf, uint64_t cap, uint64_t *len);
+```
+
+Copies the clipboard's text (UTF-8, a newline between lines, no NUL) to
+`buf` and its length in bytes to `*len`. VEIL_TOO_SMALL if it is more
+than `cap`: `*len` says how much, and nothing is copied (so `cap` 0
+asks for the length). VEIL_NOT_FOUND if there's no text on it. Needs
+ui.clipboard, and that one of the app's windows is the one the user
+is in (has the keyboard): VEIL_DENIED otherwise.
+
+### `veil_clipboard_set`
+
+```c
+VeilStatus veil_clipboard_set(const char *text, uint64_t len);
+```
+
+Puts `len` bytes of text (UTF-8, at most VEIL_CLIPBOARD_MAX) on the
+clipboard, for any program to paste; `len` 0 empties it. Needs what
+`veil_clipboard_get` does.
+
 ## Files
 
 ### `veil_file_open`
@@ -176,6 +199,22 @@ Marks the folder at `path` (inside the app's own folder, not the
 folder itself) as scratch until the app ends: files in it hold
 what the app can make again (caches, temporary files), so they are
 written back, not through, even in Security Mode. Needs files.write.
+
+### `veil_file_list`
+
+```c
+VeilStatus veil_file_list(const char *path, uint64_t path_len, uint64_t first, VeilFileEntry *out, uint64_t max);
+```
+
+Lists the folder at `path` (as for `veil_file_open`; "." is the app's
+own): writes up to `max` of what is in it, from entry number `first`
+on, to `out` (an array; set `out[0].size` to sizeof(VeilFileEntry)
+first), and returns how many it wrote: 0 when there are no more. The
+entries are in the order of their names, capitals or not. Each call
+reads the folder again, so a file made or deleted between two calls
+can shift the ones after it. Needs files.read. VEIL_NOT_FOUND if
+there's no such folder, VEIL_INVALID_ARGUMENT if it's a file. The
+app's vault can't be listed.
 
 ### `veil_console_write`
 
@@ -832,6 +871,110 @@ The answer is in `out->result` (VEIL_SELF_*). Program files can't be
 changed while they run, so VEIL_SELF_INTACT holds for them until
 the app ends; its other files can change after the call. Needs the
 sec.self_check grant.
+
+## Sound
+
+### `veil_sound_open`
+
+```c
+VeilStatus veil_sound_open(const VeilSoundSpec *spec, VeilHandle *out);
+```
+
+Opens a stream of sound (`spec`: its rate, channels and bits) and
+writes its handle to `*out`. It plays what `veil_sound_write` queues,
+mixed with every other sound, until it is closed. Needs the
+sound.play ability. VEIL_NOT_FOUND if the computer has nothing to
+play on; VEIL_INVALID_ARGUMENT for a format it doesn't take;
+VEIL_NO_MEMORY past VEIL_SOUND_STREAMS_MAX at once. For a sound that
+is whole in memory, `veil_voice_play` is less work.
+
+### `veil_sound_write`
+
+```c
+VeilStatus veil_sound_write(VeilHandle stream, const void *data, uint64_t len, uint64_t timeout_ms, uint64_t *done);
+```
+
+Queues samples: `len` bytes, a whole number of frames (a sample for
+each channel). Waits up to `timeout_ms` for room (0: queues what fits
+now) and writes how many bytes it queued to `*done` (may be null).
+VEIL_TIMEOUT if that isn't all of them.
+
+### `veil_sound_info`
+
+```c
+VeilStatus veil_sound_info(VeilHandle stream, VeilSoundInfo *out);
+```
+
+Describes the stream now in `*out` (set `out->size` to
+sizeof(VeilSoundInfo) first): what is queued, the room left, and how
+much has come out of the speakers.
+
+### `veil_sound_control`
+
+```c
+VeilStatus veil_sound_control(VeilHandle stream, uint32_t what, uint64_t value);
+```
+
+Changes the stream: VEIL_SOUND_PAUSE, VEIL_SOUND_RESUME,
+VEIL_SOUND_FLUSH (what is queued is dropped), VEIL_SOUND_VOLUME
+(`value`: left | right \<\< 32, each 0 to VEIL_SOUND_FULL) or
+VEIL_SOUND_RATE (`value`: frames a second, 100 to 200000: another
+speed and pitch). `value` is 0 for the first three.
+
+### `veil_sound_close`
+
+```c
+VeilStatus veil_sound_close(VeilHandle stream);
+```
+
+Closes the stream. What is still queued isn't played.
+
+### `veil_voice_play`
+
+```c
+VeilStatus veil_voice_play(const VeilSoundClip *clip, uint32_t left, uint32_t right, uint32_t flags);
+```
+
+Plays `clip` from its start, beside whatever else plays, and returns
+the voice's number (above 0). `left` and `right` are its volume, 0 to
+VEIL_SOUND_FULL. With VEIL_VOICE_LOOP it starts again at its end until
+it is stopped. The samples aren't copied: keep them as they are until
+the voice is done or `veil_voice_forget` is called. Needs sound.play.
+VEIL_NOT_FOUND if the computer has nothing to play on; VEIL_BUSY while
+VEIL_VOICES_MAX play.
+
+### `veil_voice_stop`
+
+```c
+void veil_voice_stop(uint64_t voice);
+```
+
+Stops a voice at once; 0 stops them all. One that is done is no error.
+
+### `veil_voice_forget`
+
+```c
+void veil_voice_forget(const void *samples);
+```
+
+Stops every voice that plays the clip whose `samples` these are: when
+it returns, the memory can be freed.
+
+### `veil_voice_volume`
+
+```c
+void veil_voice_volume(uint64_t voice, uint32_t left, uint32_t right);
+```
+
+Changes a voice's volume, 0 to VEIL_SOUND_FULL.
+
+### `veil_voice_playing`
+
+```c
+uint32_t veil_voice_playing(uint64_t voice);
+```
+
+Whether the voice is still playing: 1 or 0.
 
 ## Rings
 

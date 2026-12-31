@@ -13,7 +13,7 @@ reads it each time the app starts. Every key:
 | `name` | The app's name, as users see it. Required |
 | `id` | Its ID: reverse-domain, `a-z 0-9 . - _` only. Names its folder once installed and the user's window override, and the first install pins your key to it. Required; never change it for a published app |
 | `version` | Any text, shown to users and in `PKG LIST` |
-| `abi` | The oldest ABI version the app needs, `"major.minor"` (default: the newest veilpack knows). A kernel older than that refuses to start the app; every newer 1.x kernel runs it. 1.0: files, memory, console; 1.1: threads and crews; 1.2: windows and `console = false`; 1.3 mesh; 1.4 hardware placement; 1.5 modes; 1.6–1.13 the grants (the list is at the top of `win32/veil_abi/src/lib.rs`) |
+| `abi` | The oldest ABI version the app needs, `"major.minor"` (default: the newest veilpack knows). A kernel older than that refuses to start the app; every newer 1.x kernel runs it. 1.0: files, memory, console; 1.1: threads and crews; 1.2: windows and `console = false`; 1.3 mesh; 1.4 hardware placement; 1.5 modes; 1.6–1.13 the grants; 1.14 `veil_mesh_prepare`; 1.15 listing folders, the clipboard, key releases and sound (the list is at the top of `win32/veil_abi/src/lib.rs`) |
 | `abilities` | What the app may do in both modes ([below](#abilities)) |
 | `[mode.security] grants`, `[mode.performance] grants` | What it may also do in that mode only ([below](#security-and-performance-mode-and-grants)) |
 | `placement` | `default`, `performance`, `efficiency` or `balanced`: which kind of CPU core it prefers. The user's `APP_PLACEMENT` setting beats it |
@@ -35,7 +35,7 @@ starts: it can give abilities up (`sec.drop`), never gain one.
 
 | Ability | Lets the app |
 |---|---|
-| `files.read` | Open files to read, and `stat` them: **in its own folder too** |
+| `files.read` | Open files to read, `stat` them and list folders: **in its own folder too** |
 | `files.write` | Write, create and empty files: in its own folder too |
 | `net.connect` | Connect, send and look names up (`127.x.x.x` needs nothing) |
 | `net.bind` | Listen for connections |
@@ -45,10 +45,12 @@ starts: it can give abilities up (`sec.drop`), never gain one.
 | `ui.script` | Open windows its `ui` scripts define |
 | `ui.user_script` | Let the user restyle those windows with an override |
 | `ui.notify` | Show notifications (`notify(title, text)` in its scripts) |
+| `ui.clipboard` | Read the clipboard's text and put text on it, while the user is in one of its windows |
+| `sound.play` | Play sound |
 | `hw.inspect` | List the CPUs behind the logical one, with vendor and model |
 
-`proc.start`, `ui.launch` and `ui.clipboard` are reserved: they are
-accepted in a manifest but no call uses them yet.
+`proc.start` and `ui.launch` are reserved: they are accepted in a
+manifest but no call uses them yet.
 
 Files: a relative path starts at the app's folder; a path starting with `/`
 is anywhere on the disk, as far as the signed-in user's own permissions
@@ -172,8 +174,8 @@ your own.
    `veil_start` and which imports only `veil.dll`. C: `clang
    --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-stack-protector
    -fno-builtin -nostdlibinc -Isdk/include -Isdk/include/libc -Isdk/lib -c`,
-   for your files and for `sdk/lib/veil_libc.c`, `veil_app.c` and
-   `veil_text.c`, then `lld-link -nologo -Brepro -nodefaultlib
+   for your files and for `sdk/lib/veil_libc.c`, `veil_app.c`,
+   `veil_text.c` and `veil_sound.c`, then `lld-link -nologo -Brepro -nodefaultlib
    -entry:veil_start -subsystem:console *.obj sdk/lib/veil.lib`. Rust: `cargo
    build --release` with the template's `.cargo/config.toml`.
 2. `veilpack pack PROGRAM.exe --manifest veil.toml -o app/notes.exe` writes the

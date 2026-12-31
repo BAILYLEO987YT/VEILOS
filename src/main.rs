@@ -1189,6 +1189,8 @@ async fn gui_refresh_task() {
                             _ => {}
                         }
                     }
+                    // An app window that asked hears of the key itself.
+                    crate::native::ui::key_change(ev.code, ev.state);
                     // A Windows program's window gets the key itself too.
                     let program_key = crate::nt::user::key_event(ev.code, ev.state);
                     let key_name = match ev.code {

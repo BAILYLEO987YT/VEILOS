@@ -1,0 +1,7 @@
+name = "App calls test, plain"
+id = "org.veilos.tests.app_plain"
+version = "1.0"
+abi = "1.15"
+abilities = ["ui.script"]
+ui = ["ui.vsh"]
+console = false

@@ -11,7 +11,7 @@
 //!
 //! Work done in user mode lives here too, so C and Rust apps share it (§1):
 //! the crew runtime (`crew.rs`, `veil_abi::LIBRARY`), a cell's channel
-//! (`cell.rs`) and `VeilThreadStart`,
+//! (`cell.rs`), the voices (`voice.rs`) and `VeilThreadStart`,
 //! where the kernel starts every thread after the first.
 
 #![no_std]
@@ -19,6 +19,7 @@
 mod cell;
 mod crew;
 mod mesh;
+mod voice;
 
 use core::arch::naked_asm;
 use veil_abi::call;
@@ -53,6 +54,7 @@ veil_stubs! {
     veil_file_stat => FILE_STAT;
     veil_file_sync => FILE_SYNC;
     veil_file_scratch => FILE_SCRATCH;
+    veil_file_list => FILE_LIST;
     veil_console_write => CONSOLE_WRITE;
     veil_thread_start => THREAD_START;
     veil_thread_exit => THREAD_EXIT;
@@ -72,6 +74,8 @@ veil_stubs! {
     veil_ui_canvas_info => UI_CANVAS_INFO;
     veil_ui_canvas_present => UI_CANVAS_PRESENT;
     veil_ui_field_set => UI_FIELD_SET;
+    veil_clipboard_get => CLIPBOARD_GET;
+    veil_clipboard_set => CLIPBOARD_SET;
     veil_mesh_submit => MESH_SUBMIT;
     veil_mesh_wait => MESH_WAIT;
     veil_mesh_read => MESH_READ;
@@ -110,13 +114,18 @@ veil_stubs! {
     veil_net_resolve => NET_RESOLVE;
     veil_net_poll => NET_POLL;
     veil_net_info => NET_INFO;
+    veil_sound_open => SOUND_OPEN;
+    veil_sound_write => SOUND_WRITE;
+    veil_sound_info => SOUND_INFO;
+    veil_sound_control => SOUND_CONTROL;
+    veil_sound_close => SOUND_CLOSE;
 }
 
 /// The calls the runtime makes itself, through the stubs above (typed:
 /// the stubs are declared without parameters).
 mod sys {
     use core::sync::atomic::AtomicU32;
-    use veil_abi::{prot, CrewSpec, MeshJob, MeshResult, Topology};
+    use veil_abi::{prot, CrewSpec, MeshJob, MeshResult, SoundInfo, SoundSpec, Topology};
 
     macro_rules! typed {
         ($stub:path, fn($($t:ty),*) -> i64) => {
@@ -190,6 +199,37 @@ mod sys {
         unsafe { typed!(super::veil_mesh_output, fn(*const u8, u64) -> i64)(data, len) }
     }
 
+    pub fn sound_open(spec: &SoundSpec, out: &mut u64) -> i64 {
+        unsafe { typed!(super::veil_sound_open, fn(*const SoundSpec, *mut u64) -> i64)(spec, out) }
+    }
+
+    pub fn sound_write(stream: u64, data: u64, len: u64, timeout_ms: u64, done: &mut u64) -> i64 {
+        unsafe { typed!(super::veil_sound_write, fn(u64, u64, u64, u64, *mut u64) -> i64)(stream, data, len, timeout_ms, done) }
+    }
+
+    pub fn sound_info(stream: u64, out: &mut SoundInfo) -> i64 {
+        out.size = core::mem::size_of::<SoundInfo>() as u32;
+        unsafe { typed!(super::veil_sound_info, fn(u64, *mut SoundInfo) -> i64)(stream, out) }
+    }
+
+    pub fn sound_control(stream: u64, what: u32, value: u64) -> i64 {
+        unsafe { typed!(super::veil_sound_control, fn(u64, u32, u64) -> i64)(stream, what, value) }
+    }
+
+    pub fn sound_close(stream: u64) -> i64 {
+        unsafe { typed!(super::veil_sound_close, fn(u64) -> i64)(stream) }
+    }
+
+    /// Start a detached thread on any CPU.
+    pub fn thread(entry: unsafe extern "C" fn(*mut u8, u32) -> u32) -> i64 {
+        let mut h = 0u64;
+        let s = unsafe { typed!(super::veil_thread_start, fn(unsafe extern "C" fn(*mut u8, u32) -> u32, u64, u32, *mut u64) -> i64)(entry, 0, veil_abi::CPU_ANY, &mut h) };
+        if s >= 0 {
+            unsafe { typed!(super::veil_thread_detach, fn(u64) -> i64)(h) };
+        }
+        s
+    }
+
     pub fn thread_exit(code: u32) -> ! {
         unsafe { typed!(super::veil_thread_exit, fn(u32) -> i64)(code) };
         // Only a kernel without threads answers; nothing sensible is left.
@@ -254,6 +294,33 @@ pub unsafe extern "C" fn veil_cell_recv(
     timeout_ms: u64,
 ) -> i64 {
     cell::recv(channel, tag, buf, cap, len, timeout_ms)
+}
+
+// -----| the voices' (veil_abi::LIBRARY) |-----
+
+#[no_mangle]
+pub unsafe extern "C" fn veil_voice_play(clip: *const veil_abi::SoundClip, left: u32, right: u32, flags: u32) -> i64 {
+    voice::play(clip, left, right, flags)
+}
+
+#[no_mangle]
+pub extern "C" fn veil_voice_stop(voice: u64) {
+    voice::stop(voice)
+}
+
+#[no_mangle]
+pub extern "C" fn veil_voice_forget(samples: u64) {
+    voice::forget(samples)
+}
+
+#[no_mangle]
+pub extern "C" fn veil_voice_volume(voice: u64, left: u32, right: u32) {
+    voice::volume(voice, left, right)
+}
+
+#[no_mangle]
+pub extern "C" fn veil_voice_playing(voice: u64) -> u32 {
+    voice::playing(voice) as u32
 }
 
 /// The `write` of the sink a mesh kernel run for another node is given

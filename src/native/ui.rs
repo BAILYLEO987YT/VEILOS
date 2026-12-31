@@ -85,9 +85,13 @@ enum Ev {
     /// A character, or a key without one by name.
     /// With `keys_held()` when it was pressed.
     Key(Option<char>, &'static str, u8),
+    /// A key by its name (`key_name`) went down (true) or was let go; it
+    /// repeats; `keys_held()` after it. Only for a window with `keys`.
+    KeyChange(String, bool, bool, u8),
     Error(String),
     Reloaded,
-    Pointer(String, PointerAction, i32, i32),
+    /// With `keys_held()` then.
+    Pointer(String, PointerAction, i32, i32, u8),
     /// A mode switch (mode.rs), as veil_mode_next_event gives it.
     Mode(veil_abi::ModeEvent),
     /// A field's text (its `id`), wiped once it's given to the app.
@@ -239,6 +243,8 @@ pub struct AppWindow {
     window_id: AtomicU32,
     pid: u32,
     app: App,
+    /// It gets KEY_DOWN and KEY_UP events (window_flags::KEYS).
+    keys: bool,
     /// Its title (WINDOW_TITLE to its scripts).
     title: String,
     ui: Mutex<AppUi>,
@@ -823,7 +829,7 @@ fn window_of(sub: &VeilSubsystem, h: Handle) -> Result<Arc<AppWindow>, Status> {
 }
 
 /// `len` bytes of UTF-8 at `ptr`.
-fn read_text(ptr: u64, len: u64, max: usize) -> Result<String, Status> {
+pub(super) fn read_text(ptr: u64, len: u64, max: usize) -> Result<String, Status> {
     if len == 0 {
         return Ok(String::new());
     }
@@ -844,7 +850,7 @@ fn read_text(ptr: u64, len: u64, max: usize) -> Result<String, Status> {
 pub fn open(sub: &VeilSubsystem, proc: &Process, spec_ptr: u64, out: u64) -> Result<Status, Status> {
     sub.need(proc, ability::UI_SCRIPT, "a window")?;
     let spec: WindowSpec = get(spec_ptr)?;
-    if (spec.size as usize) < core::mem::size_of::<WindowSpec>() || spec.flags != 0 {
+    if (spec.size as usize) < core::mem::size_of::<WindowSpec>() || spec.flags & !veil_abi::window_flags::ALL != 0 {
         return Err(status::INVALID_ARGUMENT);
     }
     if spec.width > limits::MAX_SIDE || spec.height > limits::MAX_SIDE {
@@ -871,6 +877,7 @@ pub fn open(sub: &VeilSubsystem, proc: &Process, spec_ptr: u64, out: u64) -> Res
         window_id: AtomicU32::new(0),
         pid: proc.pid,
         app: sub.app.clone(),
+        keys: spec.flags & veil_abi::window_flags::KEYS != 0,
         title: title.clone(),
         ui: Mutex::new(AppUi::new()),
         queue: Mutex::new(Queue { q: VecDeque::new(), lost: false }),
@@ -1043,7 +1050,14 @@ fn fill(buf: &mut [u8], s: &str) -> (u32, bool) {
     (n as u32, n < s.len())
 }
 
-fn to_abi(ev: Ev, lost: bool) -> UiEvent {
+/// `keys_held()`'s bits as event flags.
+fn held_flags(held: u8) -> u32 {
+    [(1, event_flags::CTRL), (2, event_flags::SHIFT), (4, event_flags::ALT)].iter().filter(|(b, _)| held & b != 0).map(|(_, f)| f).sum()
+}
+
+/// `keys`: the window gets KEY_DOWN and KEY_UP events, and with them the
+/// Shift, Ctrl and Alt flags.
+fn to_abi(ev: Ev, lost: bool, keys: bool) -> UiEvent {
     let mut e = UiEvent::default();
     let mut cut = false;
     let name = |e: &mut UiEvent, s: &str| {
@@ -1088,8 +1102,16 @@ fn to_abi(ev: Ev, lost: bool) -> UiEvent {
             e.width = w.max(0) as u32;
             e.height = h.max(0) as u32;
         }
-        Ev::Key(ch, key_name, _) => {
+        Ev::KeyChange(n, down, repeat, held) => {
+            e.kind = if down { event_kind::KEY_DOWN } else { event_kind::KEY_UP };
+            name(&mut e, &n);
+            e.flags = held_flags(held) | if repeat { event_flags::REPEAT } else { 0 };
+        }
+        Ev::Key(ch, key_name, held) => {
             e.kind = event_kind::KEY;
+            if keys {
+                e.flags = held_flags(held);
+            }
             match ch {
                 Some(c) => {
                     e.int_value = c as i64;
@@ -1109,8 +1131,11 @@ fn to_abi(ev: Ev, lost: bool) -> UiEvent {
             cut |= c;
         }
         Ev::Reloaded => e.kind = event_kind::RELOADED,
-        Ev::Pointer(n, a, x, y) => {
+        Ev::Pointer(n, a, x, y, held) => {
             e.kind = event_kind::POINTER;
+            if keys {
+                e.flags = held_flags(held);
+            }
             cut |= name(&mut e, &n);
             e.int_value = match a {
                 PointerAction::Press => pointer_action::PRESS,
@@ -1177,7 +1202,7 @@ pub fn next_event(sub: &VeilSubsystem, h: Handle, ev_ptr: u64, timeout_ms: u64) 
     let until = super::deadline(timeout_ms);
     loop {
         if let Some((ev, lost)) = win.pop() {
-            let mut abi = to_abi(ev, lost);
+            let mut abi = to_abi(ev, lost, win.keys);
             let r = put(ev_ptr, abi).map(|()| status::OK);
             // A field's text was in it: not left on the kernel's stack.
             if abi.kind == event_kind::FIELD {
@@ -1336,6 +1361,7 @@ pub fn pump(ms: u64) {
     if wins.is_empty() {
         return;
     }
+    check_down();
     // Where each window's content is, and which has the keyboard.
     // Where each window's content is (None while minimized), whether it's
     // maximized, and which has the keyboard.
@@ -1443,7 +1469,7 @@ pub fn pump(ms: u64) {
                 canvas_events.push(Ev::Canvas(n, w, h));
             }
             for (n, a, x, y) in ui.shell.take_canvas_pointer() {
-                canvas_events.push(Ev::Pointer(n, a, x, y));
+                canvas_events.push(Ev::Pointer(n, a, x, y, keys_held()));
             }
             for (n, change, text) in ui.shell.take_field_events() {
                 canvas_events.push(Ev::Field(n, change, text));
@@ -1714,6 +1740,153 @@ pub fn nav_key(code: u16, shift: bool) -> bool {
     took
 }
 
+/// The keys whose KEY_DOWN went to an app window and that haven't been let
+/// go: the window, and each key with the name it went by.
+static DOWN: Mutex<(u32, Vec<(pc_keyboard::KeyCode, String)>)> = Mutex::new((0, Vec::new()));
+
+/// The app window KEY_DOWN events go to now: the focused one, if it asked
+/// for them and neither a field of it nor anything of the desktop's (a menu,
+/// a question, Start, Search, the lock screen) has the keyboard.
+fn keys_target() -> Option<Arc<AppWindow>> {
+    use crate::gui::desktop::{dialog_has_keys, DesktopPhase, DESKTOP_PHASE, DESKTOP_WM};
+    if DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire)) != DesktopPhase::Desktop || dialog_has_keys() || crate::gui::search::is_open() || crate::vsh::shell::has_keys() {
+        return None;
+    }
+    let id = DESKTOP_WM.lock().focused_id?;
+    let win = find(id).filter(|w| w.keys)?;
+    let in_field = win.ui.lock().shell.field_has_keys();
+    (!in_field).then_some(win)
+}
+
+/// Tell window `id` that the keys `keys` were let go.
+fn let_go(id: u32, keys: Vec<(pc_keyboard::KeyCode, String)>) {
+    let Some(win) = find(id) else { return };
+    for (_, name) in keys {
+        win.push(Ev::KeyChange(name, false, false, 0));
+    }
+}
+
+/// Keys are down for a window that no longer gets them (another window, a
+/// field or a menu has the keyboard): it hears that they were let go, as
+/// their release will go elsewhere. Each frame.
+fn check_down() {
+    if DOWN.lock().1.is_empty() {
+        return;
+    }
+    let target = keys_target().map_or(0, |w| w.id());
+    let gone = {
+        let mut d = DOWN.lock();
+        if d.0 == target {
+            return;
+        }
+        (d.0, core::mem::take(&mut d.1))
+    };
+    let_go(gone.0, gone.1);
+}
+
+/// Every key the desktop didn't take, down (its repeats too) and up (main.rs,
+/// before what it types is worked out), for windows with KEY_DOWN and KEY_UP
+/// events.
+pub fn key_change(code: pc_keyboard::KeyCode, state: pc_keyboard::KeyState) {
+    use pc_keyboard::KeyState;
+    if WINDOWS.lock().is_empty() {
+        return;
+    }
+    if state == KeyState::Up {
+        // To the window it went down in, whoever has the keyboard now.
+        let (id, name) = {
+            let mut d = DOWN.lock();
+            let Some(i) = d.1.iter().position(|k| k.0 == code) else { return };
+            let (_, name) = d.1.remove(i);
+            // The other Shift is still down: so is "shift".
+            if d.1.iter().any(|k| k.1 == name) {
+                return;
+            }
+            (d.0, name)
+        };
+        if let Some(win) = find(id) {
+            win.push(Ev::KeyChange(name, false, false, keys_held()));
+        }
+        return;
+    }
+    check_down();
+    let Some(win) = keys_target() else { return };
+    let Some(name) = key_name(code) else { return };
+    let repeat = {
+        let mut d = DOWN.lock();
+        d.0 = win.id();
+        let was = d.1.iter().any(|k| k.1 == name);
+        // A key with no release (a one-shot) isn't kept as down.
+        if state == KeyState::Down && !d.1.iter().any(|k| k.0 == code) {
+            d.1.push((code, name.clone()));
+        }
+        was
+    };
+    win.push(Ev::KeyChange(name.clone(), true, repeat, keys_held()));
+    if state != KeyState::Down {
+        win.push(Ev::KeyChange(name, false, false, keys_held()));
+    }
+}
+
+/// A key's name in KEY_DOWN and KEY_UP events (veil_abi::event_kind): what it
+/// types without Shift in the layout in use, or a word.
+fn key_name(code: pc_keyboard::KeyCode) -> Option<String> {
+    use pc_keyboard::KeyCode as K;
+    if let Some(name) = raw_key_name(code) {
+        return Some(String::from(name));
+    }
+    let name = match code {
+        // The row of digits, which types something else on some layouts.
+        K::Key0 => "0",
+        K::Key1 => "1",
+        K::Key2 => "2",
+        K::Key3 => "3",
+        K::Key4 => "4",
+        K::Key5 => "5",
+        K::Key6 => "6",
+        K::Key7 => "7",
+        K::Key8 => "8",
+        K::Key9 => "9",
+        K::Spacebar => "space",
+        K::Return | K::NumpadEnter => "enter",
+        K::Escape => "escape",
+        K::Backspace => "backspace",
+        K::Tab => "tab",
+        K::LShift | K::RShift => "shift",
+        K::LControl | K::RControl | K::RControl2 => "ctrl",
+        K::LAlt => "alt",
+        K::RAltGr | K::RAlt2 => if crate::sys::keyboard_layout::info().altgr { "altgr" } else { "alt" },
+        K::LWin | K::RWin => "win",
+        K::Apps => "menu",
+        K::CapsLock => "caps_lock",
+        K::NumpadLock => "num_lock",
+        K::ScrollLock => "scroll_lock",
+        K::PrintScreen | K::SysRq => "print_screen",
+        K::PauseBreak => "pause",
+        K::Numpad0 => "pad_0",
+        K::Numpad1 => "pad_1",
+        K::Numpad2 => "pad_2",
+        K::Numpad3 => "pad_3",
+        K::Numpad4 => "pad_4",
+        K::Numpad5 => "pad_5",
+        K::Numpad6 => "pad_6",
+        K::Numpad7 => "pad_7",
+        K::Numpad8 => "pad_8",
+        K::Numpad9 => "pad_9",
+        K::NumpadAdd => "pad_add",
+        K::NumpadSubtract => "pad_subtract",
+        K::NumpadMultiply => "pad_multiply",
+        K::NumpadDivide => "pad_divide",
+        K::NumpadPeriod => "pad_point",
+        _ => {
+            use crate::sys::keyboard_layout::{active, char_of};
+            let c = char_of(active(), code, false, false).filter(|c| !c.is_control())?;
+            return Some(c.to_lowercase().collect());
+        }
+    };
+    Some(String::from(name))
+}
+
 /// A typed character for an app window (desktop.rs dispatch_key). False if
 /// `window_id` isn't one.
 pub fn key(window_id: u32, ch: char) -> bool {
@@ -1747,7 +1920,16 @@ pub fn raw_key(window_id: u32, key: pc_keyboard::KeyCode) -> bool {
             return true;
         }
     }
-    let name = match key {
+    if let Some(name) = raw_key_name(key) {
+        win.push(Ev::Key(None, name, keys_held()));
+    }
+    true
+}
+
+/// The name of a key without a character, in KEY events.
+fn raw_key_name(key: pc_keyboard::KeyCode) -> Option<&'static str> {
+    use pc_keyboard::KeyCode as K;
+    Some(match key {
         K::ArrowLeft => "left",
         K::ArrowRight => "right",
         K::ArrowUp => "up",
@@ -1770,10 +1952,24 @@ pub fn raw_key(window_id: u32, key: pc_keyboard::KeyCode) -> bool {
         K::F10 => "f10",
         K::F11 => "f11",
         K::F12 => "f12",
-        _ => return true,
-    };
-    win.push(Ev::Key(None, name, keys_held()));
-    true
+        _ => return None,
+    })
+}
+
+/// Is the user in a window of process `pid`: is the focused one its, with the
+/// desktop there (not locked)?
+pub(super) fn has_focus(pid: u32) -> bool {
+    use crate::gui::desktop::{DesktopPhase, DESKTOP_PHASE};
+    if DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire)) != DesktopPhase::Desktop {
+        return false;
+    }
+    let id = crate::gui::desktop::DESKTOP_WM.lock().focused_id;
+    id.and_then(find).is_some_and(|w| w.pid == pid)
+}
+
+/// Does a field of app window `window_id` have the keyboard?
+pub fn field_has_keys(window_id: u32) -> bool {
+    find(window_id).is_some_and(|w| w.ui.lock().shell.field_has_keys())
 }
 
 /// Ctrl+V on an app window (clipboard.rs): the text goes into the field

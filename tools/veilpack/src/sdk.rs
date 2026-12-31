@@ -269,7 +269,7 @@ fn build_c(folder: &Path, sdk: &Path, program: &str, release: bool) -> Result<Pa
     let cxx = sources.iter().any(|s| !s.ends_with(".c"));
     // (source, a name for its object, the SDK's own?)
     let mut units: Vec<(PathBuf, String, bool)> = sources.iter().map(|s| (PathBuf::from(s), s.replace('/', "_"), false)).collect();
-    for f in ["veil_libc.c", "veil_app.c", "veil_text.c"] {
+    for f in ["veil_libc.c", "veil_app.c", "veil_text.c", "veil_sound.c"] {
         units.push((sdk.join("lib").join(f), f.into(), true));
     }
     if cxx {

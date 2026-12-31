@@ -363,6 +363,29 @@ pub fn native_stat(path: &str) -> Option<(bool, u64, i64)> {
     Some((is_dir, len, mtime))
 }
 
+/// What's in the folder at VFS path `path`, in the order of the names,
+/// capitals or not: (name, is a folder, length, last write as a FILETIME, 0
+/// if not known). Files open elsewhere are as they are now (`native_stat`).
+pub fn native_list(path: &str) -> Result<Vec<(String, bool, u64, i64)>, crate::fs::vfs::VfsError> {
+    let within = path.trim_end_matches('/');
+    let mut out: Vec<(String, bool, u64, i64)> = VFS
+        .list_dir(path)?
+        .into_iter()
+        .filter(|e| e.name != "." && e.name != "..")
+        .filter_map(|e| {
+            let is_dir = e.file_type == FileType::Directory;
+            match if is_dir { None } else { find_open(&alloc::format!("{}/{}", within, e.name)) } {
+                // Deleted, and gone once whoever has it open closes it.
+                Some(s) if s.delete_pending.load(Ordering::Acquire) => None,
+                Some(s) => Some((e.name, false, s.file.len(), s.file.mtime())),
+                None => Some((e.name, is_dir, if is_dir { 0 } else { e.size }, e.mtime)),
+            }
+        })
+        .collect();
+    out.sort_by_cached_key(|e| (e.0.to_lowercase(), e.0.clone()));
+    Ok(out)
+}
+
 /// The file is running as an image for as long as this lives: it's sealed
 /// (fs/vfs.rs), so nothing can change the bytes the program's pages are
 /// read from while it runs.

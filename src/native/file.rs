@@ -21,7 +21,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use veil_abi::{ability, file_kind, open, status, FileInfo, Handle, Status};
+use veil_abi::{ability, file_kind, open, status, FileEntry, FileInfo, Handle, Status};
 
 use super::{log, put, vault, App, Object, VeilSubsystem};
 use crate::arch::usercopy;
@@ -393,6 +393,60 @@ pub fn scratch(sub: &VeilSubsystem, proc: &Process, path: u64, path_len: u64) ->
     Ok(status::OK)
 }
 
+/// FILETIME (100 ns since 1601) to ms since 1970; 0 stays unknown.
+fn ms(mtime: i64) -> u64 {
+    const EPOCH_DIFF: i64 = 116_444_736_000_000_000;
+    if mtime > EPOCH_DIFF { ((mtime - EPOCH_DIFF) / 10_000) as u64 } else { 0 }
+}
+
+/// veil_file_list(path, path_len, first, out, max).
+pub fn list(sub: &VeilSubsystem, proc: &Process, path: u64, path_len: u64, first: u64, out: u64, max: u64) -> Result<Status, Status> {
+    let app = &sub.app;
+    let text = read_path(path, path_len)?;
+    if vault_name(&text).is_some() || max == 0 {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    let stride = super::get::<u32>(out)? as u64;
+    if stride < core::mem::size_of::<FileEntry>() as u64 {
+        return Err(status::TOO_SMALL);
+    }
+    let path = resolve(&app.folder, &text);
+    sub.need(proc, ability::FILES_READ, &path)?;
+    user_allows(proc, app, &path, false)?;
+    if !app.owns(&path) {
+        log::allowed(proc, app, ability::FILES_READ, &path);
+    }
+    match crate::nt::file::native_stat(&path) {
+        Some((true, _, _)) => {}
+        Some(_) => return Err(status::INVALID_ARGUMENT),
+        None => return Err(status::NOT_FOUND),
+    }
+    let all = crate::nt::file::native_list(&path).map_err(vfs_status)?;
+    let mut wrote = 0u64;
+    for (name, is_dir, length, mtime) in all.into_iter().skip(usize::try_from(first).unwrap_or(usize::MAX)) {
+        if wrote == max {
+            break;
+        }
+        let mut e = FileEntry {
+            kind: if is_dir { file_kind::FOLDER } else { file_kind::FILE },
+            length,
+            modified_ms: ms(mtime),
+            ..Default::default()
+        };
+        // A name on a disk always fits, with its NUL.
+        let mut n = name.len().min(veil_abi::FILE_NAME_MAX - 1);
+        while !name.is_char_boundary(n) {
+            n -= 1;
+        }
+        e.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+        e.name_len = n as u32;
+        let at = wrote.checked_mul(stride).and_then(|o| out.checked_add(o)).ok_or(status::BAD_POINTER)?;
+        put(at, e)?;
+        wrote += 1;
+    }
+    Ok(wrote as Status)
+}
+
 /// veil_file_stat(path, path_len, info).
 pub fn stat(sub: &VeilSubsystem, proc: &Process, path: u64, path_len: u64, info: u64) -> Result<Status, Status> {
     const SIZE: usize = core::mem::size_of::<FileInfo>();
@@ -408,9 +462,6 @@ pub fn stat(sub: &VeilSubsystem, proc: &Process, path: u64, path_len: u64, info:
     }
     let app = &sub.app;
     let text = read_path(path, path_len)?;
-    // FILETIME (100 ns since 1601) to ms since 1970; 0 stays unknown.
-    const EPOCH_DIFF: i64 = 116_444_736_000_000_000;
-    let ms = |mtime: i64| if mtime > EPOCH_DIFF { ((mtime - EPOCH_DIFF) / 10_000) as u64 } else { 0 };
     if let Some(name) = vault_name(&text) {
         let name = name?;
         let target = alloc::format!("{}{}", veil_abi::VAULT_PREFIX, name);

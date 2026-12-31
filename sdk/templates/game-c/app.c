@@ -16,6 +16,8 @@ typedef enum { READY, PLAYING, PAUSED, OVER } State;
 
 static VeilHandle win;
 static VaCanvas canvas;
+/* Made from notes; va_load_sound("eat.wav") plays a file instead. */
+static VaSound *eat_sound, *turn_sound, *over_sound;
 
 static State state;
 static Cell snake[COLS * ROWS]; /* snake[0] is the head */
@@ -61,6 +63,7 @@ static void new_game(void) {
 
 static void game_over(void) {
     set_state(OVER);
+    va_play(over_sound, 80);
     if (score > best) {
         best = score;
         va_set_int(win, "best", best);
@@ -88,6 +91,7 @@ static void step(void) {
     for (int i = length - 1; i > 0; i--) snake[i] = snake[i - 1];
     snake[0] = head;
     if (ate) {
+        va_play(eat_sound, 70);
         va_set_int(win, "score", ++score);
         if (length == COLS * ROWS) game_over();
         else place_food();
@@ -136,6 +140,7 @@ static void turn(int x, int y) {
     /* Not back into itself, and nothing for a key held down. */
     if ((x && last.x) || (y && last.y)) return;
     turns[turn_count++] = (Cell){ x, y };
+    va_play(turn_sound, 25);
 }
 
 /* 0: the window was closed. */
@@ -168,6 +173,9 @@ static int app_main(void) {
     win = va_open(0, 560, 440);
     if (!win) return 1;
     srand((unsigned)va_now_ms());
+    eat_sound = va_tone(520, 1040, 110);
+    turn_sound = va_tone(300, 280, 35);
+    over_sound = va_tone(400, 70, 600);
     char *text = va_read_file(BEST_FILE, 0);
     if (text) {
         best = atoi(text);
@@ -194,7 +202,7 @@ static int app_main(void) {
             step();
             next += (uint64_t)step_ms();
             if (next < now) next = now; /* it was held up: don't race to catch up */
-        } else if (got && ev.kind == VEIL_UI_EVENT_KEY) {
+        } else if (got && (ev.kind == VEIL_UI_EVENT_KEY || ev.kind == VEIL_UI_EVENT_KEY_DOWN || ev.kind == VEIL_UI_EVENT_KEY_UP)) {
             continue; /* a turn shows with the next step */
         }
         draw();

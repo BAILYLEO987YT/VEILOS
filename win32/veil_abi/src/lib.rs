@@ -58,8 +58,12 @@ pub const fn is_veil_call(id: u64) -> bool {
 /// 1.11: sec.input (the `field` element's FIELD event,
 /// `veil_ui_field_set`). 1.12: sec.vault (`vault:` paths, [`VAULT_PREFIX`];
 /// `VEIL_DAMAGED`). 1.13: sec.self_check (`veil_self_check`,
-/// `VeilSelfCheck`, `VEIL_SELF_*`).
-pub const ABI_VERSION: u32 = 1 << 16 | 14;
+/// `VeilSelfCheck`, `VEIL_SELF_*`). 1.14: `veil_mesh_prepare`. 1.15:
+/// `veil_file_list`; `veil_clipboard_get` and `veil_clipboard_set`
+/// (ui.clipboard); `VEIL_WINDOW_KEYS`, with the KEY_DOWN and KEY_UP events and
+/// the Shift, Ctrl and Alt flags; sound (sound.play: `veil_sound_*`,
+/// `veil_voice_*`).
+pub const ABI_VERSION: u32 = 1 << 16 | 15;
 
 /// The PE optional header's `Subsystem` value of a native app. Windows uses
 /// 0 to 17; this is "VE".
@@ -203,6 +207,7 @@ pub mod area {
     pub const RING: u64 = 0x0B00;
     pub const CELL: u64 = 0x0C00;
     pub const NET: u64 = 0x0D00;
+    pub const SOUND: u64 = 0x0E00;
 }
 
 /// One call, as `veil.h` and `veil.def` describe it.
@@ -309,6 +314,16 @@ veil_calls! {
     /// what the app can make again (caches, temporary files), so they are
     /// written back, not through, even in Security Mode. Needs files.write.
     FILE_SCRATCH = FILE + 0x06, "veil_file_scratch", "VeilStatus", ("const char *path, uint64_t path_len", 2);
+    /// Lists the folder at `path` (as for `veil_file_open`; "." is the app's
+    /// own): writes up to `max` of what is in it, from entry number `first`
+    /// on, to `out` (an array; set `out[0].size` to sizeof(VeilFileEntry)
+    /// first), and returns how many it wrote: 0 when there are no more. The
+    /// entries are in the order of their names, capitals or not. Each call
+    /// reads the folder again, so a file made or deleted between two calls
+    /// can shift the ones after it. Needs files.read. VEIL_NOT_FOUND if
+    /// there's no such folder, VEIL_INVALID_ARGUMENT if it's a file. The
+    /// app's vault can't be listed.
+    FILE_LIST = FILE + 0x07, "veil_file_list", "VeilStatus", ("const char *path, uint64_t path_len, uint64_t first, VeilFileEntry *out, uint64_t max", 5);
     /// Writes `len` bytes of UTF-8 text to the app's console: its terminal
     /// window, or, for an app with none (`console = false`), the kernel log
     /// as `[NATIVE <pid>] text` (DMESG in the terminal shows it).
@@ -396,6 +411,17 @@ veil_calls! {
     /// of it. An empty text clears it (a secure field after its text was
     /// used). VEIL_NOT_FOUND if there's no such field.
     UI_FIELD_SET = UI + 0x07, "veil_ui_field_set", "VeilStatus", ("VeilHandle window, const char *id, uint64_t id_len, const char *text, uint64_t text_len", 5);
+    /// Copies the clipboard's text (UTF-8, a newline between lines, no NUL) to
+    /// `buf` and its length in bytes to `*len`. VEIL_TOO_SMALL if it is more
+    /// than `cap`: `*len` says how much, and nothing is copied (so `cap` 0
+    /// asks for the length). VEIL_NOT_FOUND if there's no text on it. Needs
+    /// ui.clipboard, and that one of the app's windows is the one the user
+    /// is in (has the keyboard): VEIL_DENIED otherwise.
+    CLIPBOARD_GET = UI + 0x08, "veil_clipboard_get", "VeilStatus", ("char *buf, uint64_t cap, uint64_t *len", 3);
+    /// Puts `len` bytes of text (UTF-8, at most VEIL_CLIPBOARD_MAX) on the
+    /// clipboard, for any program to paste; `len` 0 empties it. Needs what
+    /// `veil_clipboard_get` does.
+    CLIPBOARD_SET = UI + 0x09, "veil_clipboard_set", "VeilStatus", ("const char *text, uint64_t len", 2);
 
     /// Sends one piece of work, a mesh kernel of the app's own exe, to a
     /// paired node and writes the job's handle to `*out`. The kernel is the
@@ -616,6 +642,32 @@ veil_calls! {
     /// operations were approved by a declared endpoint without the firewall,
     /// checked by the firewall, and refused.
     NET_INFO = NET + 0x0D, "veil_net_info", "VeilStatus", ("VeilNetInfo *out", 1);
+
+    /// Opens a stream of sound (`spec`: its rate, channels and bits) and
+    /// writes its handle to `*out`. It plays what `veil_sound_write` queues,
+    /// mixed with every other sound, until it is closed. Needs the
+    /// sound.play ability. VEIL_NOT_FOUND if the computer has nothing to
+    /// play on; VEIL_INVALID_ARGUMENT for a format it doesn't take;
+    /// VEIL_NO_MEMORY past VEIL_SOUND_STREAMS_MAX at once. For a sound that
+    /// is whole in memory, `veil_voice_play` is less work.
+    SOUND_OPEN = SOUND + 0x00, "veil_sound_open", "VeilStatus", ("const VeilSoundSpec *spec, VeilHandle *out", 2);
+    /// Queues samples: `len` bytes, a whole number of frames (a sample for
+    /// each channel). Waits up to `timeout_ms` for room (0: queues what fits
+    /// now) and writes how many bytes it queued to `*done` (may be null).
+    /// VEIL_TIMEOUT if that isn't all of them.
+    SOUND_WRITE = SOUND + 0x01, "veil_sound_write", "VeilStatus", ("VeilHandle stream, const void *data, uint64_t len, uint64_t timeout_ms, uint64_t *done", 5);
+    /// Describes the stream now in `*out` (set `out->size` to
+    /// sizeof(VeilSoundInfo) first): what is queued, the room left, and how
+    /// much has come out of the speakers.
+    SOUND_INFO = SOUND + 0x02, "veil_sound_info", "VeilStatus", ("VeilHandle stream, VeilSoundInfo *out", 2);
+    /// Changes the stream: VEIL_SOUND_PAUSE, VEIL_SOUND_RESUME,
+    /// VEIL_SOUND_FLUSH (what is queued is dropped), VEIL_SOUND_VOLUME
+    /// (`value`: left | right << 32, each 0 to VEIL_SOUND_FULL) or
+    /// VEIL_SOUND_RATE (`value`: frames a second, 100 to 200000: another
+    /// speed and pitch). `value` is 0 for the first three.
+    SOUND_CONTROL = SOUND + 0x03, "veil_sound_control", "VeilStatus", ("VeilHandle stream, uint32_t what, uint64_t value", 3);
+    /// Closes the stream. What is still queued isn't played.
+    SOUND_CLOSE = SOUND + 0x04, "veil_sound_close", "VeilStatus", ("VeilHandle stream", 1);
 }
 
 /// A function `veil.dll` exports that does its work in user mode, without a
@@ -628,12 +680,18 @@ pub struct LibraryFn {
     pub doc: &'static str,
 }
 
-/// The crew runtime (NATIVE_ABI_DESIGN.md §4), in `veil.dll` so C and Rust
-/// apps share it. It runs one crew per app, started on first use: a worker
-/// pinned to each CPU the app may use, each with a deque of pieces of work,
-/// taking from its own end and stealing from the others' (a core's SMT
+/// The crew runtime (NATIVE_ABI_DESIGN.md §4) and the voices, in `veil.dll` so
+/// C and Rust apps share them. The crew runtime runs one crew per app, started
+/// on first use: a worker pinned to each CPU the app may use, each with a deque
+/// of pieces of work, taking from its own end and stealing from the others' (a core's SMT
 /// sibling first) when it runs out, and sleeping in `veil_wait` when there
 /// is nothing to steal.
+///
+/// A voice (`veil_voice_*`) is a sound that is whole in memory, played by a
+/// stream ([`call::SOUND_OPEN`]) `veil.dll` fills. What fits is queued by the
+/// caller itself, so a short sound starts at once; a thread of `veil.dll`'s,
+/// which sleeps while nothing plays, queues the rest of a long one and closes
+/// the voices that are done.
 pub const LIBRARY: &[LibraryFn] = &[
     LibraryFn {
         export: "veil_crew_for_each",
@@ -682,6 +740,36 @@ pub const LIBRARY: &[LibraryFn] = &[
         ret: "VeilStatus",
         params: "VeilCellChannel *channel, uint32_t *tag, void *buf, uint64_t cap, uint64_t *len, uint64_t timeout_ms",
         doc: " Takes the next message from the other end of a cell's channel,\n waiting up to `timeout_ms` for one: its tag to `*tag`, its bytes to\n `buf` and their number to `*len`. The bytes are copied out of the\n shared memory before it returns, so the other side can't change them\n afterwards; check them as input from a stranger all the same.\n VEIL_TOO_SMALL (`*len` says how big, the message stays) if `cap` is\n too small; VEIL_TIMEOUT if none came; VEIL_GONE once the cell has ended\n and everything it sent is read; VEIL_BROKEN if the other side wrote\n something impossible. One thread at a time receives on a channel's end.\n",
+    },
+    LibraryFn {
+        export: "veil_voice_play",
+        ret: "VeilStatus",
+        params: "const VeilSoundClip *clip, uint32_t left, uint32_t right, uint32_t flags",
+        doc: " Plays `clip` from its start, beside whatever else plays, and returns\n the voice's number (above 0). `left` and `right` are its volume, 0 to\n VEIL_SOUND_FULL. With VEIL_VOICE_LOOP it starts again at its end until\n it is stopped. The samples aren't copied: keep them as they are until\n the voice is done or `veil_voice_forget` is called. Needs sound.play.\n VEIL_NOT_FOUND if the computer has nothing to play on; VEIL_BUSY while\n VEIL_VOICES_MAX play.\n",
+    },
+    LibraryFn {
+        export: "veil_voice_stop",
+        ret: "void",
+        params: "uint64_t voice",
+        doc: " Stops a voice at once; 0 stops them all. One that is done is no error.\n",
+    },
+    LibraryFn {
+        export: "veil_voice_forget",
+        ret: "void",
+        params: "const void *samples",
+        doc: " Stops every voice that plays the clip whose `samples` these are: when\n it returns, the memory can be freed.\n",
+    },
+    LibraryFn {
+        export: "veil_voice_volume",
+        ret: "void",
+        params: "uint64_t voice, uint32_t left, uint32_t right",
+        doc: " Changes a voice's volume, 0 to VEIL_SOUND_FULL.\n",
+    },
+    LibraryFn {
+        export: "veil_voice_playing",
+        ret: "uint32_t",
+        params: "uint64_t voice",
+        doc: " Whether the voice is still playing: 1 or 0.\n",
     },
 ];
 
@@ -1184,6 +1272,119 @@ pub struct FileInfo {
     pub modified_ms: u64,
 }
 
+/// Bytes of a [`FileEntry`]'s `name`: the longest name a disk holds (255
+/// UTF-16 units) and a NUL.
+pub const FILE_NAME_MAX: usize = 768;
+
+/// One thing in a folder ([`call::FILE_LIST`]).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileEntry {
+    /// `size_of::<FileEntry>()`, set by the caller in the first of the
+    /// array: how far apart they are.
+    pub size: u32,
+    /// A [`file_kind`] value.
+    pub kind: u32,
+    /// Bytes, for a file.
+    pub length: u64,
+    /// Last change, in milliseconds since 1970-01-01 UTC (0: unknown).
+    pub modified_ms: u64,
+    /// Bytes of `name` before its NUL.
+    pub name_len: u32,
+    pub reserved: u32,
+    /// UTF-8, ended by a NUL: the name alone, without the folder.
+    pub name: [u8; FILE_NAME_MAX],
+}
+
+impl Default for FileEntry {
+    fn default() -> Self {
+        FileEntry { size: core::mem::size_of::<FileEntry>() as u32, kind: 0, length: 0, modified_ms: 0, name_len: 0, reserved: 0, name: [0; FILE_NAME_MAX] }
+    }
+}
+
+/// The most text [`call::CLIPBOARD_SET`] takes, in bytes.
+pub const CLIPBOARD_MAX: usize = 4 * 1024 * 1024;
+
+// ----- sound (sound.play) -----
+
+/// What [`call::SOUND_OPEN`] opens.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SoundSpec {
+    /// `size_of::<SoundSpec>()`, set by the caller.
+    pub size: u32,
+    /// None defined yet: 0.
+    pub flags: u32,
+    /// Frames a second, 1000 to 192000.
+    pub rate: u32,
+    /// 1 or 2.
+    pub channels: u16,
+    /// 16 (signed, little-endian) or 8 (unsigned).
+    pub bits: u16,
+    /// Frames its queue holds: at most two seconds (0: a quarter of one).
+    pub room: u32,
+    pub reserved: u32,
+}
+
+/// What [`call::SOUND_INFO`] writes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SoundInfo {
+    /// `size_of::<SoundInfo>()`, set by the caller.
+    pub size: u32,
+    /// 1 while it is paused.
+    pub paused: u32,
+    /// Bytes queued and not yet mixed.
+    pub queued: u64,
+    /// Bytes the queue has room for.
+    pub room: u64,
+    /// Bytes that have come out of the speakers since it opened.
+    pub played: u64,
+}
+
+pub mod sound {
+    /// Full volume (a gain of 1).
+    pub const FULL: u32 = 0x1_0000;
+    /// Streams an app has open at once.
+    pub const STREAMS_MAX: usize = 64;
+    /// Voices `veil_voice_play` plays at once.
+    pub const VOICES_MAX: usize = 32;
+}
+
+/// What [`call::SOUND_CONTROL`] changes.
+pub mod sound_control {
+    pub const PAUSE: u32 = 1;
+    pub const RESUME: u32 = 2;
+    /// Drops what is queued.
+    pub const FLUSH: u32 = 3;
+    /// `left | right << 32`, each 0 to [`super::sound::FULL`].
+    pub const VOLUME: u32 = 4;
+    /// Frames a second, 100 to 200000.
+    pub const RATE: u32 = 5;
+}
+
+/// A sound that is whole in memory (`veil_voice_play`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SoundClip {
+    /// `size_of::<SoundClip>()`, set by the caller.
+    pub size: u32,
+    /// As in [`SoundSpec`].
+    pub rate: u32,
+    pub channels: u16,
+    pub bits: u16,
+    pub reserved: u32,
+    pub samples: u64,
+    /// Bytes of `samples`.
+    pub length: u64,
+}
+
+/// `flags` of `veil_voice_play`.
+pub mod voice_flags {
+    /// Start again at the end, until it is stopped.
+    pub const LOOP: u32 = 1;
+}
+
 // ----- rings (perf.rings, §10) -----
 
 /// The limits of a ring.
@@ -1372,7 +1573,7 @@ pub struct RingCompletion {
 pub struct WindowSpec {
     /// `size_of::<WindowSpec>()`, set by the caller.
     pub size: u32,
-    /// None defined yet: 0.
+    /// [`window_flags`] bits.
     pub flags: u32,
     /// The content's size in pixels (0: [`ui::DEFAULT_WIDTH`] x
     /// [`ui::DEFAULT_HEIGHT`]).
@@ -1447,6 +1648,22 @@ pub mod event_kind {
     /// fits: a field takes 256 characters at most). A secure field's text
     /// reaches only the app: no script can read it.
     pub const FIELD: u32 = 9;
+    /// A key went down, in a window opened with
+    /// [`super::window_flags::KEYS`]: `name` is the key, by what it types
+    /// without Shift in the user's keyboard layout ("a", "7", "-"), or
+    /// "space", "enter", "escape", "backspace", "tab", "shift", "ctrl",
+    /// "alt", "altgr", "win", "menu", "caps_lock", "num_lock",
+    /// "scroll_lock", "print_screen", "pause", a KEY event's name ("left",
+    /// "f5") or a number pad's ("pad_0" .. "pad_9", "pad_add",
+    /// "pad_subtract", "pad_multiply", "pad_divide", "pad_point"). Held
+    /// down, it comes again, with [`super::event_flags::REPEAT`]. The KEY
+    /// event for what it types follows, if there is one (Ctrl with a letter
+    /// has none). Not sent while a `field` has the keyboard, nor for keys
+    /// the desktop takes (Tab, a Windows-key shortcut).
+    pub const KEY_DOWN: u32 = 10;
+    /// A key that went down was let go, or can no longer be followed (the
+    /// keyboard went to another window or a field): `name` as for KEY_DOWN.
+    pub const KEY_UP: u32 = 11;
 }
 
 /// `int_value` of a FIELD [`UiEvent`].
@@ -1474,6 +1691,13 @@ pub mod event_flags {
     pub const TRUNCATED: u32 = 1;
     /// The queue was full and events were dropped before this one.
     pub const LOST: u32 = 2;
+    /// KEY_DOWN: the key was down already (it repeats while held).
+    pub const REPEAT: u32 = 4;
+    /// KEY, KEY_DOWN, KEY_UP and POINTER, in a window opened with
+    /// [`super::window_flags::KEYS`]: held at that moment.
+    pub const SHIFT: u32 = 8;
+    pub const CTRL: u32 = 16;
+    pub const ALT: u32 = 32;
 }
 
 /// What [`call::UI_NEXT_EVENT`] writes.
@@ -1522,6 +1746,15 @@ impl Default for UiEvent {
             text: [0; ui::TEXT_MAX],
         }
     }
+}
+
+/// `flags` of a [`WindowSpec`].
+pub mod window_flags {
+    /// The window also gets KEY_DOWN and KEY_UP events, for every key; its
+    /// key and pointer events say which of Shift, Ctrl and Alt are held
+    /// ([`event_flags`]).
+    pub const KEYS: u32 = 1;
+    pub const ALL: u32 = KEYS;
 }
 
 /// What [`call::UI_CANVAS_INFO`] writes.
@@ -2209,6 +2442,50 @@ typedef struct VeilFileInfo {
     uint64_t modified_ms; /* last change, ms since 1970-01-01 UTC (0: unknown) */
 } VeilFileInfo;
 
+/* One thing in a folder (veil_file_list). Set `size` of the first of the
+ * array to sizeof(VeilFileEntry). */
+typedef struct VeilFileEntry {
+    uint32_t size;
+    uint32_t kind;        /* VEIL_FILE_KIND_* */
+    uint64_t length;      /* bytes, for a file */
+    uint64_t modified_ms; /* last change, ms since 1970-01-01 UTC (0: unknown) */
+    uint32_t name_len;
+    uint32_t reserved;
+    char name[VEIL_FILE_NAME_MAX]; /* UTF-8, without the folder, NUL-terminated */
+} VeilFileEntry;
+
+/* What veil_sound_open opens. Set `size` to sizeof(VeilSoundSpec). */
+typedef struct VeilSoundSpec {
+    uint32_t size;
+    uint32_t flags;      /* 0 */
+    uint32_t rate;       /* frames a second, 1000 to 192000 */
+    uint16_t channels;   /* 1 or 2 */
+    uint16_t bits;       /* 16 (signed) or 8 (unsigned) */
+    uint32_t room;       /* frames its queue holds, two seconds at most; 0: a quarter second */
+    uint32_t reserved;   /* 0 */
+} VeilSoundSpec;
+
+/* What veil_sound_info writes. Set `size` to sizeof(VeilSoundInfo) first. */
+typedef struct VeilSoundInfo {
+    uint32_t size;
+    uint32_t paused;     /* 0 or 1 */
+    uint64_t queued;     /* bytes not yet mixed */
+    uint64_t room;       /* bytes the queue has room for */
+    uint64_t played;     /* bytes that have come out of the speakers */
+} VeilSoundInfo;
+
+/* A sound that is whole in memory (veil_voice_play). Set `size` to
+ * sizeof(VeilSoundClip). */
+typedef struct VeilSoundClip {
+    uint32_t size;
+    uint32_t rate;       /* as in VeilSoundSpec */
+    uint16_t channels;
+    uint16_t bits;
+    uint32_t reserved;   /* 0 */
+    const void *samples;
+    uint64_t length;     /* bytes of `samples` */
+} VeilSoundClip;
+
 /* A thread's code: `worker` is its number in a crew, 0 for a thread. What it
  * returns is the thread's exit code. */
 typedef uint32_t (*VeilThreadFn)(void *arg, uint32_t worker);
@@ -2494,7 +2771,7 @@ typedef struct VeilCrewGroup {
 /* What veil_ui_open opens. Set `size` to sizeof(VeilWindowSpec). */
 typedef struct VeilWindowSpec {
     uint32_t size;
-    uint32_t flags;      /* 0 */
+    uint32_t flags;      /* 0, or VEIL_WINDOW_KEYS */
     uint32_t width;      /* content size in pixels; 0: 480 x 360 */
     uint32_t height;
     const char *title;   /* UTF-8, at most VEIL_UI_TITLE_MAX bytes; title_len 0: the app's name */
@@ -2516,7 +2793,7 @@ typedef struct VeilValue {
 typedef struct VeilUiEvent {
     uint32_t size;
     uint32_t kind;        /* VEIL_UI_EVENT_* */
-    uint32_t flags;       /* VEIL_UI_EVENT_TRUNCATED, VEIL_UI_EVENT_LOST */
+    uint32_t flags;       /* VEIL_UI_EVENT_TRUNCATED, _LOST, _REPEAT, _SHIFT, _CTRL, _ALT */
     uint32_t value_kind;  /* EMIT: VEIL_VALUE_* */
     int64_t int_value;    /* EMIT: BOOL, INT; KEY: the code point; POINTER: VEIL_POINTER_* */
     double float_value;   /* EMIT: FLOAT */
@@ -2631,6 +2908,18 @@ const _: () = {
     assert!(offset_of!(UiEvent, name) == 56);
     assert!(offset_of!(UiEvent, text) == 56 + ui::NAME_MAX);
     assert!(size_of::<CanvasInfo>() == 16);
+    assert!(size_of::<FileEntry>() == 32 + FILE_NAME_MAX);
+    assert!(offset_of!(FileEntry, length) == 8);
+    assert!(offset_of!(FileEntry, name_len) == 24);
+    assert!(offset_of!(FileEntry, name) == 32);
+    assert!(size_of::<SoundSpec>() == 24);
+    assert!(offset_of!(SoundSpec, channels) == 12);
+    assert!(offset_of!(SoundSpec, room) == 16);
+    assert!(size_of::<SoundInfo>() == 32);
+    assert!(offset_of!(SoundInfo, queued) == 8);
+    assert!(size_of::<SoundClip>() == 32);
+    assert!(offset_of!(SoundClip, channels) == 8);
+    assert!(offset_of!(SoundClip, samples) == 16);
     assert!(size_of::<Image>() == 32);
     assert!(offset_of!(Image, stride) == 16);
     assert!(offset_of!(Image, pixels) == 24);
@@ -2750,6 +3039,7 @@ pub const C_CONSTANTS: &[(&str, u64)] = &[
     ("VEIL_OPEN_EXCLUSIVE", open::EXCLUSIVE as u64),
     ("VEIL_FILE_KIND_FILE", file_kind::FILE as u64),
     ("VEIL_FILE_KIND_FOLDER", file_kind::FOLDER as u64),
+    ("VEIL_FILE_NAME_MAX", FILE_NAME_MAX as u64),
     ("VEIL_VAULT_NAME_MAX", VAULT_NAME_MAX as u64),
     ("VEIL_VAULT_FILE_MAX", VAULT_FILE_MAX),
     ("VEIL_CPU_ANY", CPU_ANY as u64),
@@ -2771,6 +3061,9 @@ pub const C_CONSTANTS: &[(&str, u64)] = &[
     ("VEIL_UI_EVENT_POINTER", event_kind::POINTER as u64),
     ("VEIL_UI_EVENT_MODE", event_kind::MODE as u64),
     ("VEIL_UI_EVENT_FIELD", event_kind::FIELD as u64),
+    ("VEIL_UI_EVENT_KEY_DOWN", event_kind::KEY_DOWN as u64),
+    ("VEIL_UI_EVENT_KEY_UP", event_kind::KEY_UP as u64),
+    ("VEIL_WINDOW_KEYS", window_flags::KEYS as u64),
     ("VEIL_FIELD_CHANGED", field_change::CHANGED as u64),
     ("VEIL_FIELD_SUBMITTED", field_change::SUBMITTED as u64),
     ("VEIL_POINTER_PRESS", pointer_action::PRESS as u64),
@@ -2778,6 +3071,20 @@ pub const C_CONSTANTS: &[(&str, u64)] = &[
     ("VEIL_POINTER_DRAG", pointer_action::DRAG as u64),
     ("VEIL_UI_EVENT_TRUNCATED", event_flags::TRUNCATED as u64),
     ("VEIL_UI_EVENT_LOST", event_flags::LOST as u64),
+    ("VEIL_UI_EVENT_REPEAT", event_flags::REPEAT as u64),
+    ("VEIL_UI_EVENT_SHIFT", event_flags::SHIFT as u64),
+    ("VEIL_UI_EVENT_CTRL", event_flags::CTRL as u64),
+    ("VEIL_UI_EVENT_ALT", event_flags::ALT as u64),
+    ("VEIL_CLIPBOARD_MAX", CLIPBOARD_MAX as u64),
+    ("VEIL_SOUND_FULL", sound::FULL as u64),
+    ("VEIL_SOUND_STREAMS_MAX", sound::STREAMS_MAX as u64),
+    ("VEIL_VOICES_MAX", sound::VOICES_MAX as u64),
+    ("VEIL_SOUND_PAUSE", sound_control::PAUSE as u64),
+    ("VEIL_SOUND_RESUME", sound_control::RESUME as u64),
+    ("VEIL_SOUND_FLUSH", sound_control::FLUSH as u64),
+    ("VEIL_SOUND_VOLUME", sound_control::VOLUME as u64),
+    ("VEIL_SOUND_RATE", sound_control::RATE as u64),
+    ("VEIL_VOICE_LOOP", voice_flags::LOOP as u64),
     ("VEIL_PIXEL_BGRA8", pixel_format::BGRA8 as u64),
     ("VEIL_UI_NAME_MAX", ui::NAME_MAX as u64),
     ("VEIL_UI_TEXT_MAX", ui::TEXT_MAX as u64),
@@ -2929,6 +3236,7 @@ pub mod ability {
     pub const UI_LAUNCH: u64 = 1 << 11;
     pub const UI_CLIPBOARD: u64 = 1 << 12;
     pub const HW_INSPECT: u64 = 1 << 13;
+    pub const SOUND_PLAY: u64 = 1 << 14;
     // ----- Performance grants (§10) -----
     pub const PERF_RINGS: u64 = 1 << 32;
     pub const PERF_CORES: u64 = 1 << 33;
@@ -2964,6 +3272,7 @@ pub mod ability {
         (UI_LAUNCH, "ui.launch"),
         (UI_CLIPBOARD, "ui.clipboard"),
         (HW_INSPECT, "hw.inspect"),
+        (SOUND_PLAY, "sound.play"),
         (PERF_RINGS, "perf.rings"),
         (PERF_CORES, "perf.cores"),
         (PERF_SLICE, "perf.slice"),
