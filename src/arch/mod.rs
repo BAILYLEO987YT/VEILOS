@@ -6,6 +6,7 @@ pub mod cpupower;
 pub mod gdt;
 pub mod interrupts;
 pub mod ioapic;
+pub mod ltr;
 pub mod meter;
 pub mod powermode;
 pub mod rest;

@@ -16,3 +16,5 @@ pub mod bss;
 pub mod pmf;
 #[path = "../../../src/drivers/net/sae.rs"]
 pub mod sae;
+#[path = "../../../src/drivers/net/unused.rs"]
+pub mod unused;

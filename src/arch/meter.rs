@@ -103,7 +103,7 @@ fn made_up(msr: u32) -> Option<u64> {
 }
 
 /// Family 6's model number; 0 for others and other makers.
-fn intel_model() -> u32 {
+pub(super) fn intel_model() -> u32 {
     if cfg!(feature = "power-test") {
         return 0x5E;
     }

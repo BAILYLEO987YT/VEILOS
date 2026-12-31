@@ -8,8 +8,10 @@
 // It keeps to 60 where it can't be told that something is due:
 //
 //   * a program runs: its windows, messages and sockets
-//   * the mesh has peers, or a frame came or went for this PC only: network
-//     cards are looked at, they don't interrupt
+//   * a frame came or went for this PC only, or the mesh has peers and there
+//     was work for it lately: network cards are looked at, they don't
+//     interrupt. (Peers alone don't count: two idle PCs on one network kept
+//     each other at 60. The first thing one asks waits up to 0.1 s.)
 //   * a Windows driver has started
 //   * a key is held on a USB keyboard (hid::repeat), or a mouse button
 
@@ -27,6 +29,8 @@ const CALM_MS: u64 = 100;
 /// went on the network: an answer is mostly there within this.
 const AFTER_INPUT_MS: u64 = 1_000;
 const AFTER_FRAME_MS: u64 = 250;
+/// How long after the mesh last had work here (mesh_sleep::touch).
+const AFTER_WORK_MS: u64 = 10_000;
 /// It draws, and did this long ago or less: something moves, so it keeps its
 /// pace as long again. A blinking cursor or a clock is slower than that.
 const MOVING_MS: u64 = 250;
@@ -67,7 +71,8 @@ fn busy(now: u64) -> bool {
         || crate::sys::debugger::profiling()
         || crate::gui::session_end::in_progress()
         || crate::sched::process::PROCESSOR.try_lock().is_none_or(|p| p.programs_run())
-        || crate::net::distributed::NODE_MESH.try_lock().is_none_or(|m| m.peer_count() > 0)
+        || (now.saturating_sub(crate::net::mesh_sleep::touched()) < AFTER_WORK_MS || crate::net::mesh_kernel::working())
+            && crate::net::distributed::NODE_MESH.try_lock().is_none_or(|m| m.peer_count() > 0)
 }
 
 /// Until the loop's next pass. `drew`: this one drew something other than

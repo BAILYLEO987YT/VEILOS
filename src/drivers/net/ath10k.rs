@@ -306,11 +306,9 @@ fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
     dev.enable_for_driver();
     dev.set_command_bits(1 << 10); // no INTx: polled
     let addr = dev.address();
-    // The card drops off the bus when the link sleeps during its reset.
     if let Some(cap) = dev.find_capability(0x10) {
-        let ctl = addr.read_u16(cap + 0x10);
-        LINK_REST.store(ctl & 3, Ordering::Relaxed);
-        addr.write_u16(cap + 0x10, ctl & !3);
+        *LINK.lock() = Some((addr, cap + 0x10, addr.read_u16(cap + 0x10) & 3));
+        let_link_rest(false);
     }
     super::iwlwifi::map_mmio(base, bar.size);
     let subsystem = (addr.read_u16(0x2C), addr.read_u16(0x2E));
@@ -326,23 +324,18 @@ fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
     Ok(())
 }
 
-/// How the firmware had the card's link rest (Link Control's ASPM bits).
-static LINK_REST: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+/// The card's Link Control register, and how the PC's firmware had the link
+/// rest (its ASPM bits).
+static LINK: Mutex<Option<(crate::hal::pci::PciAddress, u8, u16)>> = Mutex::new(None);
 
-/// For CPU WHY: let the card's link rest as the firmware had it, or not.
-/// Linux does so from when the card's firmware runs; VEILOS hasn't yet.
-/// False: no card that runs, or its link wasn't to rest.
-pub fn let_link_rest(on: bool) -> bool {
-    let rest = LINK_REST.load(Ordering::Relaxed);
-    if rest & 2 == 0 || on && !WIFI.lock().as_ref().is_some_and(|a| a.running) {
-        return false;
+/// The link may rest (L1) as the PC's firmware had it, or not at all: the card
+/// drops off the bus when it does during a reset. As Linux, which lets it from
+/// when the card's own firmware runs. On the laptop it saved 0.5 W of 1.8
+/// (`CPU WHY`, 2026-12-31).
+fn let_link_rest(on: bool) {
+    if let Some((addr, at, rest)) = *LINK.lock() {
+        addr.write_u16(at, addr.read_u16(at) & !3 | if on { rest } else { 0 });
     }
-    let Some(d) = crate::hal::devices().into_iter().find(|d| d.driver == Some(DRIVER.name) && d.state == crate::hal::DeviceState::Bound) else { return false };
-    let Some(cap) = d.pci.find_capability(0x10) else { return false };
-    let addr = d.pci.address();
-    let ctl = addr.read_u16(cap + 0x10);
-    addr.write_u16(cap + 0x10, ctl & !3 | if on { rest } else { 0 });
-    true
 }
 
 /// Before S3: leave the network, which wifi.rs remembers, and quiet the card.
@@ -370,11 +363,7 @@ fn suspend(dev: &crate::hal::pci::PciDevice) {
 fn resume(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
     dev.enable_for_driver();
     dev.set_command_bits(1 << 10);
-    if let Some(cap) = dev.find_capability(0x10) {
-        let addr = dev.address();
-        let ctl = addr.read_u16(cap + 0x10);
-        addr.write_u16(cap + 0x10, ctl & !3);
-    }
+    let_link_rest(false);
     if let Some(ath) = WIFI.lock().as_mut() {
         ath.state = String::from("starting again after sleep");
     }
@@ -683,7 +672,7 @@ impl Ath {
     }
 
     fn reset(&mut self) -> Result<(), String> {
-        let_link_rest(false); // CPU WHY may have it on
+        let_link_rest(false);
         self.wake()?;
         self.interrupts_off();
         // Cold: everything, the PCIe side included.
@@ -1435,6 +1424,7 @@ impl Ath {
             Ok(()) => {
                 self.running = true;
                 self.state = String::from("ready");
+                let_link_rest(true);
             }
             Err(e) => {
                 self.crash_check();
