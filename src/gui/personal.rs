@@ -23,6 +23,7 @@ use alloc::vec::Vec;
 use spin::Mutex;
 
 use crate::fs::vfs::VFS;
+use crate::task::pointer::{self, Choices};
 use crate::vsh::vsh_lang::{Rgba, VValue};
 
 const FILE: &str = "personal.cfg";
@@ -73,11 +74,13 @@ pub struct Personal {
     pub position: Option<usize>,
     /// Text size (accessibility), in percent: one of TEXT_SIZES.
     pub text_size: u32,
+    /// The mouse and the touchpad (task/pointer.rs).
+    pub pointer: Choices,
 }
 
 impl Personal {
     const fn default() -> Personal {
-        Personal { theme: String::new(), accent: 0, wallpaper: Wall::System, position: None, text_size: 100 }
+        Personal { theme: String::new(), accent: 0, wallpaper: Wall::System, position: None, text_size: 100, pointer: Choices::default() }
     }
 }
 
@@ -177,7 +180,7 @@ struct ThemeHost;
 
 impl crate::vsh::vsh_lang::Host for ThemeHost {
     fn set_system(&mut self, name: &str, _value: &VValue) -> Result<(), String> {
-        Err(format!("a theme file can't set {}", name))
+        Err(format!("a file of values can't set {}", name))
     }
     fn call(&mut self, _name: &str, _args: &[crate::vsh::vsh_lang::CallArg]) -> Option<Result<VValue, String>> {
         None
@@ -186,11 +189,16 @@ impl crate::vsh::vsh_lang::Host for ThemeHost {
 
 /// /THEMES/NAME.VSH's NAME object.
 pub fn theme_object(name: &str) -> Result<BTreeMap<String, VValue>, String> {
-    let path = format!("{}/{}.VSH", THEMES_DIR, name);
-    let text = VFS.read_file(&path).ok().and_then(|b| String::from_utf8(b).ok())
+    object_in(&format!("{}/{}.VSH", THEMES_DIR, name), name)
+}
+
+/// The object `name` that the script at `path` defines, which can't do
+/// anything else.
+pub fn object_in(path: &str, name: &str) -> Result<BTreeMap<String, VValue>, String> {
+    let text = VFS.read_file(path).ok().and_then(|b| String::from_utf8(b).ok())
         .ok_or_else(|| format!("{} can't be read", path))?;
     let mut interp = crate::vsh::vsh_lang::Interp::new();
-    let errs = interp.load(&path, &text, &mut ThemeHost);
+    let errs = interp.load(path, &text, &mut ThemeHost);
     if let Some(e) = errs.first() {
         return Err(format!("{}: {}", path, e));
     }
@@ -358,7 +366,8 @@ fn parse(text: &str) -> Personal {
                     }
                 }
             }
-            _ => {}
+            Some((key, v)) => p.pointer.read(key, v.trim()),
+            None => {}
         }
     }
     p
@@ -381,6 +390,7 @@ fn save(home: &str, p: &Personal) -> bool {
     if p.text_size != 100 {
         text.push_str(&format!("text_size={}\n", p.text_size));
     }
+    text.push_str(&p.pointer.lines());
     VFS.write_file(&crate::userland::apps::join_in(home, FILE), text.as_bytes()).is_ok()
 }
 
@@ -396,13 +406,15 @@ pub fn start_session(home: Option<String>) {
         .map(|t| parse(&t))
         .unwrap_or_else(Personal::default);
     apply_wallpaper(Some(&p));
+    pointer::apply(&p.pointer);
     *SESSION.lock() = Some(Session { home, p });
 }
 
 /// At sign-out: the system's wallpaper again (the shell is rebuilt with
-/// its own theme).
+/// its own theme), and the mouse as it comes.
 pub fn end_session() {
     *SESSION.lock() = None;
+    pointer::apply(&Choices::default());
     apply_wallpaper(None);
 }
 
@@ -410,17 +422,27 @@ pub fn current() -> Option<Personal> {
     SESSION.lock().as_ref().map(|s| s.p.clone())
 }
 
-/// Change the signed-in user's look with `f`, keep it, and put its
-/// wallpaper on the desktop.
-fn change(f: impl FnOnce(&mut Personal)) -> Result<(), &'static str> {
+/// Change the signed-in user's choices with `f`, put them in force with
+/// `apply`, and keep them.
+fn change_with(f: impl FnOnce(&mut Personal), apply: impl FnOnce(&Personal)) -> Result<(), &'static str> {
     let (home, p) = {
         let mut g = SESSION.lock();
         let Some(s) = g.as_mut() else { return Err("nobody is signed in") };
         f(&mut s.p);
         (s.home.clone(), s.p.clone())
     };
-    apply_wallpaper(Some(&p));
+    apply(&p);
     if save(&home, &p) { Ok(()) } else { Err("changed, but couldn't be kept") }
+}
+
+/// Their look: its wallpaper goes on the desktop.
+fn change(f: impl FnOnce(&mut Personal)) -> Result<(), &'static str> {
+    change_with(f, |p| apply_wallpaper(Some(p)))
+}
+
+/// Their mouse and touchpad.
+pub fn change_pointer(f: impl FnOnce(&mut Choices)) -> Result<(), &'static str> {
+    change_with(|p| f(&mut p.pointer), |p| pointer::apply(&p.pointer))
 }
 
 fn step(i: usize, n: usize, d: i64) -> usize {

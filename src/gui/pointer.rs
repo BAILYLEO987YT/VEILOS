@@ -180,7 +180,9 @@ pub fn draw(x: usize, y: usize) {
 /// Work out the shape for the pointer at (x, y). True if it changed (it
 /// is to be drawn again even if the pointer didn't move).
 pub fn update(x: i32, y: i32) -> bool {
-    let Some(new) = look_at(x, y) else { return false };
+    let mut on = None;
+    let Some(new) = look_at(x, y, &mut on) else { return false };
+    crate::gui::look::pointer_at(x, y, on);
     let mut look = LOOK.lock();
     let changed = !look.same(&new);
     *look = new;
@@ -188,7 +190,8 @@ pub fn update(x: i32, y: i32) -> bool {
 }
 
 /// None: something it depends on is busy right now (the shape stays).
-fn look_at(x: i32, y: i32) -> Option<Look> {
+/// `on`: the window there with nothing above it, and which part of it.
+fn look_at(x: i32, y: i32, on: &mut Option<(u32, WindowHit)>) -> Option<Look> {
     use crate::gui::desktop::{DesktopPhase, DESKTOP_PHASE, DESKTOP_WM, NOTIF_SYS, CONTEXT_MENU};
     if DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire)) != DesktopPhase::Desktop {
         return Some(ARROW);
@@ -237,6 +240,7 @@ fn look_at(x: i32, y: i32) -> Option<Look> {
         };
         (id, rect, hit)
     };
+    *on = Some((id, hit));
     if let Some(s) = for_hit(hit) {
         return Some(s);
     }

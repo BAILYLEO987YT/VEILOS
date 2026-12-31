@@ -938,16 +938,18 @@ stay out of reach.
 - *Shapes* (`src/gui/shape.rs`): `DesktopWindow::shape` is a rectangle,
   rounded corners (a radius each, at most 256 and half the shorter side) or
   a mask (one alpha byte a pixel). A maximized window is a rectangle,
-  whatever its shape (`effective_shape`).
+  whatever its shape (`effective_shape`). One without a shape of its own has
+  `/LOOK.VSH`'s corners, unless its app draws its whole window.
 - *Painting*: the window is drawn as any other, chrome then content. Before
   that, the pixels under the parts the shape covers only partly are kept:
   the four corner squares of a rounded window, or all of a masked one.
   After it, those parts are blended with them by coverage, so the edge is
   smooth and the cut-away parts show what is behind.
   - Coverage of a rounded corner is 4×4 samples a pixel, in integers.
-  - The shadow is the shape itself, offset 4 px right and down as the
-    rectangle's is, so it follows the corners and shows inside a mask's
-    holes.
+  - A mask's shadow is the shape itself, offset 4 px right and down, so it
+    shows inside its holes. Any other window's is soft and falls round it
+    (since 2026-12-31: `window` in `/LOOK.VSH`, `gui/look.rs`), as far as
+    `look::shadow_margins` says.
   - With the desktop's frame, the 1 px border is drawn along the curve:
     the ring between the shape and the shape 1 px in.
 - *Damage*: every frame the desktop is redrawn from the wallpaper up and
@@ -955,7 +957,8 @@ stay out of reach.
   pixels kept under a window are always the current frame's. A shaped
   window moved, resized or closed leaves nothing behind, with no damage
   rectangles to keep. If the compositor ever redraws only damaged areas, a
-  shaped window's damage is its rectangle plus the shadow's 4 px.
+  shaped window's damage is its rectangle plus the shadow's 4 px. (It does
+  now: `DesktopWindow::bounds` is the window with its shadow.)
 - *Hit-testing*: a point inside the rectangle that the shape covers less
   than half of isn't the window's. `hit_test` says None, and the click,
   the hover and the drop go to what is under it. The resize edges outside

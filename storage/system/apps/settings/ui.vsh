@@ -198,6 +198,9 @@ var Piece: element.button = {
     on_click:      handle_act,
 };
 
+// A speed, `key` in `now`: as the volume.
+var SpeedPiece: element.button = { ...Piece, background: if(now[key] >= level, THEME[accent], THEME[border]) };
+
 var Field: element.field = {
     ...Words,
     size:             (196, 30),
@@ -517,6 +520,40 @@ function page_sound() {
     add element.label(HelpOf, parent: body, key: "output_now", padding: (0, 2));
 }
 
+// How fast the pointer goes, 1 to 10: a click on a piece sets it.
+function speed(c, key) {
+    var v = valued(c, "Pointer speed", key + "_text");
+    add element.button(BtnStep, parent: v, label: "−", act: key + "_by", arg: -1);
+    var bar: element_ref = add element.row(Row, parent: v, size: (118, 24), flow: { axis: "horizontal", justify: "start", align: "center", gap: 2 });
+    for n in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] {
+        add element.button(SpeedPiece, parent: bar, key: key, level: n, act: key, arg: n);
+    }
+    add element.button(BtnStep, parent: v, label: "+", act: key + "_by", arg: 1);
+}
+
+function page_mouse() {
+    var c = card(if(now[touchpad], "Mouse", ""));
+    speed(c, "mouse_speed");
+    var w = setting(c, "Reverse the wheel", "Turning it towards you then shows what's further up");
+    switch(w, "wheel_reversed", "wheel_reversed", "");
+
+    if (now[touchpad]) {
+        c = card("Touchpad");
+        speed(c, "touchpad_speed");
+        var f = setting(c, "The page follows your fingers", "Two fingers moved up show what's further down. Off, they scroll the other way.");
+        switch(f, "touchpad_page_follows", "touchpad_page_follows", "");
+        var t = setting(c, "Tap to click", "A tap clicks, and one with two fingers right-clicks. Off, only a press does.");
+        switch(t, "touchpad_tap", "touchpad_tap", "");
+        if (not now[touchpad_works]) {
+            note("Right now the touchpad works as a plain mouse, so the mouse's settings count for it.");
+        }
+    }
+    if (now[laptop] and not now[touchpad]) {
+        note("This laptop's touchpad works as a plain mouse, so these count for it too.");
+    }
+    note("These are your own: everyone who signs in has theirs.");
+}
+
 function page_personalise() {
     var c = card("Theme");
     var p: element_ref = add element.column(Pad, parent: c);
@@ -599,6 +636,10 @@ function page_time() {
     add element.label(Value, parent: n, key: "clock", font_size: THEME[font_size] + 8);
     var z = valued(c, "Time zone", "zone");
     button(z, "Change...", "pick", "zone");
+    var i = valued(c, "Set the clock from the internet", "time_auto_text");
+    if (now[admin]) {
+        switch(i, "time_auto", "time_auto", "");
+    }
 
     c = card("Keyboard");
     var k = valued(c, "Layout", "keyboard");
@@ -609,13 +650,15 @@ function page_time() {
         var s = valued(c, "On the sign-in screen", "keyboard_signin");
         button(s, "Use mine", "keyboard_signin", "");
 
-        c = card("Set the clock");
-        var d = setting(c, "Date", "Year-month-day");
-        add element.field(Field, parent: d, id: "date", text: "2026-12-31");
-        var t = setting(c, "Time", "24 hours");
-        add element.field(Field, parent: t, id: "time", text: "18:30");
-        var b = setting(c, "", "");
-        button(b, "Set the clock", "set_time", "");
+        c = card("The clock");
+        if (not now[time_auto]) {
+            var d = setting(c, "Date", "Year-month-day");
+            add element.field(Field, parent: d, id: "date", text: "2026-12-31");
+            var t = setting(c, "Time", "24 hours");
+            add element.field(Field, parent: t, id: "time", text: "18:30");
+            var b = setting(c, "", "");
+            button(b, "Set the clock", "set_time", "");
+        }
         var r = setting(c, "The PC's own clock keeps local time", "Turn it on if Windows is on this PC too, or its clock will be wrong");
         switch(r, "rtc_local", "rtc_local", "");
     }
@@ -840,7 +883,7 @@ function page_pick() {
 }
 
 var titles = {
-    network: "Network", bluetooth: "Bluetooth", display: "Display", sound: "Sound", personalise: "Personalise",
+    network: "Network", bluetooth: "Bluetooth", display: "Display", sound: "Sound", mouse: "Mouse and touchpad", personalise: "Personalise",
     accessibility: "Accessibility", account: "My account", time: "Time and keyboard",
     apps: "Apps", storage: "Storage", admin: "Accounts", power: "Power", system: "System",
 };
@@ -857,6 +900,7 @@ function fill() {
     if (page == "bluetooth")     { page_bluetooth(); }
     if (page == "display")       { page_display(); }
     if (page == "sound")         { page_sound(); }
+    if (page == "mouse")         { page_mouse(); }
     if (page == "personalise")   { page_personalise(); }
     if (page == "accessibility") { page_accessibility(); }
     if (page == "account")       { page_account(); }
@@ -899,6 +943,7 @@ function show_all() {
     entry("Bluetooth", "bluetooth");
     entry("Display", "display");
     entry("Sound", "sound");
+    entry("Mouse", "mouse");
     entry("Personalise", "personalise");
     entry("Accessibility", "accessibility");
     entry("My account", "account");

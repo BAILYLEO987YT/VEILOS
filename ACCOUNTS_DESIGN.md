@@ -485,7 +485,8 @@ user's things.
 
 ### 6. First boot, upgrade and first sign-in
 
-**First-boot wizard** (no `users.vdb`): username, display name, password or
+**First-boot wizard** (no `users.vdb`): the keyboard layout, Wi-Fi (with a card
+and no cable) and time zone (`src/gui/login/setup_steps.rs`), then username, display name, password or
 PIN (strongly recommended, skippable), auto-login if none, key choices
 (admin slot, recovery key), guest on or off. The account becomes an Admin.
 No other accounts are created besides the built-in guest.

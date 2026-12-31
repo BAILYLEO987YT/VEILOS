@@ -28,12 +28,20 @@ const TRIES: u32 = 3;
 const STILL_PS2: u32 = 20;
 
 static PRESENT: AtomicBool = AtomicBool::new(false);
+/// It's driven as a touchpad now, not left as a PS/2 mouse.
+static WORKS: AtomicBool = AtomicBool::new(false);
 static WOKEN: AtomicBool = AtomicBool::new(false);
 
 /// Does this PC have a touchpad this driver would use? (For recovery's list
-/// of drivers that can be turned off.)
+/// of drivers that can be turned off, and Settings. A power-test build says
+/// so without one, for tools/pointer_test.)
 pub fn present() -> bool {
-    PRESENT.load(Ordering::Relaxed)
+    PRESENT.load(Ordering::Relaxed) || cfg!(feature = "power-test")
+}
+
+/// Is it used as one? If not it's a PS/2 mouse, if anything.
+pub fn works() -> bool {
+    WORKS.load(Ordering::Relaxed)
 }
 
 /// After waking from sleep: the controller and the touchpad lost their setup.
@@ -231,6 +239,7 @@ fn run(mut d: Device<Master<Registers>>) -> ! {
     let mut rest = REST_MS.0;
     let (mut ps2, mut told) = (crate::task::mouse::packets(), 0);
     let mut since = SinceWake::default();
+    WORKS.store(true, Ordering::Relaxed);
     loop {
         let now = ticks();
         let mut failed = core::mem::take(&mut again).then_some("once more");
@@ -246,8 +255,10 @@ fn run(mut d: Device<Master<Registers>>) -> ! {
             let (said, end) = d.look(now);
             let silent = since.looked(now, said.len() as u32, end.is_err(), d.answer);
             let nothing = said.is_empty();
+            g.settings = crate::task::pointer::touchpad();
             for s in said {
                 (errors, tries) = (0, 0);
+                WORKS.store(true, Ordering::Relaxed);
                 match s {
                     Said::Fingers(f) => {
                         if !heard {
@@ -305,6 +316,7 @@ fn run(mut d: Device<Master<Registers>>) -> ! {
             match r {
                 Ok(()) => crate::serial_println!("[TOUCHPAD] ready again"),
                 Err(e) if tries >= TRIES => {
+                    WORKS.store(false, Ordering::Relaxed);
                     to.say(gestures::Said::default());
                     g = Gestures::new(d.size());
                     crate::serial_println!("[TOUCHPAD] {}: a PS/2 mouse again, if it can be; next try in {} s", e, rest / 1000);
@@ -426,12 +438,12 @@ impl Pointer {
         // As a USB mouse's report, which comes in an interrupt.
         x86_64::instructions::interrupts::without_interrupts(|| {
             if crate::nt::raw_input::mouse(s.dx, s.dy, buttons, -notches) {
-                crate::task::mouse::add_motion(0, 0, false, false, 0);
+                crate::task::mouse::add_motion(0, 0, 0, false, false, 0);
                 return;
             }
             let b = crate::nt::raw_input::visible_buttons(buttons);
             crate::task::mouse::add_scroll(s.scroll);
-            crate::task::mouse::add_motion(s.dx, s.dy, b & 1 != 0, b & 2 != 0, 0);
+            crate::task::mouse::add_motion(s.dx, s.dy, crate::task::pointer::ONE, b & 1 != 0, b & 2 != 0, 0);
         });
     }
 }

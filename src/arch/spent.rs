@@ -7,13 +7,12 @@
 // it returns goes; a part inside another, or an interrupt in it, counts only
 // as itself.
 //
-// CPU WHY measures an idle PC as it is, with a cable network card that has no
-// cable in turned off (its link can't rest while it's on, net/r8169.rs), with
-// the Wi-Fi card's link let rest (net/ath10k.rs), and with the sound card's
-// stream stopped too (it plays silence all the time, and reads memory for it).
+// CPU WHY measures an idle PC as it is, and with the sound card's stream
+// stopped (it plays silence all the time, and reads memory for it).
 // And it says what else is known to keep the whole processor out of its
-// deeper sleeps: the firmware's limit, and PCI Express links that don't rest.
-// It changes nothing but those three, for as long as it measures.
+// deeper sleeps: the firmware's limit, PCI Express links that don't rest, what
+// the chipset's parts ask for (ltr.rs), and how the screen reads memory.
+// It changes nothing but the sound, for as long as it measures.
 
 use alloc::format;
 use alloc::string::String;
@@ -156,7 +155,7 @@ fn limits() -> Vec<String> {
     let mut out = Vec::new();
     out.extend(meter::firmware_limit());
     let links = crate::hal::pci::links();
-    let awake: Vec<&crate::hal::pci::Link> = links.iter().filter(|l| l.up && !l.rests).collect();
+    let awake: Vec<&crate::hal::pci::Link> = links.iter().filter(|l| l.up && !l.rests && !l.off).collect();
     if links.is_empty() {
         out.push(String::from("Links: no PCI Express device tells"));
     } else if awake.is_empty() {
@@ -166,6 +165,8 @@ fn limits() -> Vec<String> {
         out.extend(awake.iter().map(|l| format!("  {} {}{}", l.location, l.name, if l.could { ", though it can" } else { ", and it can't" })));
     }
     out.extend(crate::drivers::storage::ahci::link_rest());
+    out.extend(super::ltr::report());
+    out.extend(crate::gfx::intel_wake::memory_waits());
     out
 }
 
@@ -186,27 +187,11 @@ pub fn why() -> String {
         SleepFuture::new(MEASURE_MS).await;
         let b = read();
         let mut out = describe("As it is", &a, &b, true);
-        // Each on top of the one before: with two of them in the way, neither
-        // alone makes a difference.
-        let card = crate::drivers::net::r8169::rest_unused();
-        if card.is_some() {
-            out.extend(measure("Unused cable network card asleep").await);
-        }
-        let wifi = crate::drivers::net::ath10k::let_link_rest(true);
-        if wifi {
-            out.extend(measure(if card.is_some() { "And the Wi-Fi card's link may rest" } else { "Wi-Fi card's link may rest" }).await);
-        }
         if crate::drivers::audio::pause_silence() {
-            out.extend(measure(if card.is_some() || wifi { "And the sound card stopped" } else { "Sound card stopped" }).await);
+            out.extend(measure("Sound card stopped").await);
             crate::drivers::audio::resume_silence();
         } else {
             out.push(String::from("Sound card: there is none, or it plays something, so not tried without"));
-        }
-        if wifi {
-            crate::drivers::net::ath10k::let_link_rest(false);
-        }
-        if let Some(Err(e)) = card.map(|c| c.wake()) {
-            out.push(format!("The network card didn't come back ({}): restart the PC to use it", e));
         }
         out.extend(limits());
         for l in &out {
@@ -216,5 +201,5 @@ pub fn why() -> String {
         crate::gui::pace::stir();
         RUNNING.store(false, Relaxed);
     }));
-    format!("CPU WHY: measuring for up to {} seconds. Leave the mouse and keyboard alone.", (SETTLE_MS + 4 * MEASURE_MS) / 1000)
+    format!("CPU WHY: measuring for up to {} seconds. Leave the mouse and keyboard alone.", (SETTLE_MS + 2 * MEASURE_MS) / 1000)
 }

@@ -15,6 +15,7 @@ pub mod archive_ops;
 pub mod thumbs;
 pub mod gui_toolkit;
 pub mod login;
+pub mod look;
 pub mod open_with;
 pub mod browser_dialog;
 pub mod install_dialog;

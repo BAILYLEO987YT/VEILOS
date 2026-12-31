@@ -8,8 +8,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::gui::desktop::main_display;
 use crate::gui::gui_toolkit::{Rect, ACTIVE_THEME};
-use crate::gui::install_dialog::{button, fit, text, PAD};
-use crate::gui::ui::{commit_dirty_rect, draw_rect_atomic};
+use crate::gui::install_dialog::{bar, button, fit, text, PAD};
+use crate::gui::look::{self, Kind};
 use crate::sys::browser;
 use crate::vsh::system_api::lines_of;
 
@@ -50,12 +50,9 @@ pub fn paint() {
     let v = browser::view();
     let p = ACTIVE_THEME.lock().palette;
     let (x, y) = origin();
-    let (ux, uy) = (x.max(0) as usize, y.max(0) as usize);
-    draw_rect_atomic(ux, uy, W as usize, H as usize, p.border);
-    draw_rect_atomic(ux + 1, uy + 1, W as usize - 2, H as usize - 2, p.surface);
-    draw_rect_atomic(ux, uy, W as usize, 2, p.accent);
+    look::panel(Rect::new(x, y, W as u32, H as u32), &p);
     let (tx, tw) = (x + PAD, W - 2 * PAD);
-    text(v.title, tx, y + 12, p.accent);
+    look::title(v.title, tx, y + 14, tw, &p);
     text(&fit(&v.head, tw), tx, y + 36, p.text_primary);
     let mut ty = y + 64;
     for (i, (warn, t)) in v.text.iter().enumerate() {
@@ -67,22 +64,17 @@ pub fn paint() {
         }
         ty += 6;
         if let (0, Some(part)) = (i, v.part) {
-            draw_rect_atomic(tx.max(0) as usize, ty.max(0) as usize, tw as usize, 10, p.background);
-            let filled = (tw as u64 * part.min(100) / 100) as usize;
-            if filled > 0 {
-                draw_rect_atomic(tx.max(0) as usize, ty.max(0) as usize, filled, 10, p.accent);
-            }
+            bar(tx, ty, tw, part.min(100) as u64, 100);
             ty += 22;
         }
     }
     let (left, right) = buttons();
     if let Some((label, _)) = v.left {
-        button(&left, label, p.background, p.text_primary);
+        button(&left, label, Kind::Plain);
     }
     if let Some((label, _)) = v.right {
-        button(&right, label, p.accent, p.titlebar_text);
+        button(&right, label, Kind::Main);
     }
-    commit_dirty_rect(ux, uy, W as usize, H as usize);
 }
 
 /// A press at (mx, my): true if the dialog took it.

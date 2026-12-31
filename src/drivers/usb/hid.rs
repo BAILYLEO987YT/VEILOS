@@ -158,6 +158,7 @@ pub fn keyboard_report(report: &[u8], last: &mut [u8; 8]) {
 /// A mouse's report, in the format `layout` says; None: the boot protocol's
 /// buttons, dx, dy, and a wheel from a mouse that adds it.
 pub fn mouse_report(report: &[u8], layout: Option<&Mouse>) {
+    use crate::task::pointer;
     let moved = match layout {
         Some(l) => l.read(report),
         None if report.len() < 3 => None,
@@ -169,6 +170,7 @@ pub fn mouse_report(report: &[u8], layout: Option<&Mouse>) {
         }),
     };
     let Some(Moved { mut buttons, mut dx, mut dy, mut wheel }) = moved else { return };
+    wheel = pointer::wheel(wheel);
     // As for the PS/2 mouse (task::mouse::add_byte_and_process).
     if crate::nt::raw_input::mouse(dx, dy, buttons, wheel) {
         (dx, dy, wheel, buttons) = (0, 0, 0, 0);
@@ -176,5 +178,5 @@ pub fn mouse_report(report: &[u8], layout: Option<&Mouse>) {
         buttons = crate::nt::raw_input::visible_buttons(buttons);
     }
     // MouseState's wheel counts notches towards the user (scrolling down).
-    crate::task::mouse::add_motion(dx, dy, buttons & 1 != 0, buttons & 2 != 0, -wheel);
+    crate::task::mouse::add_motion(dx, dy, pointer::mouse_speed(), buttons & 1 != 0, buttons & 2 != 0, -wheel);
 }

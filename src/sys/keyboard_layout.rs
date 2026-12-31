@@ -555,6 +555,19 @@ pub fn set_list(list: &[usize]) -> Result<(), &'static str> {
     if ok { Ok(()) } else { Err("in use, but couldn't be kept") }
 }
 
+/// The first-time setup's choice, before there is any account: the sign-in
+/// screen's, which the first user starts with too. In use at once.
+pub fn choose_in_setup(i: usize) -> Result<(), &'static str> {
+    if crate::security::users::USER_DB.lock().setup != crate::security::users::Setup::Wizard || i >= LAYOUTS.len() {
+        return Err("only while VEILOS is being set up");
+    }
+    let list = alloc::vec![i as u8];
+    let _ = crate::fs::vfs::VFS.create_dir("/etc");
+    let kept = read(SIGNIN_CFG).as_ref() == Some(&list) || write(SIGNIN_CFG, &list);
+    put(list, None);
+    if kept { Ok(()) } else { Err("in use, but couldn't be kept (/etc can't be written)") }
+}
+
 /// An administrator's layouts for the sign-in screen too.
 pub fn copy_to_signin() -> Result<(), &'static str> {
     crate::security::users::authorize(crate::security::users::Action::AdminTask)?;

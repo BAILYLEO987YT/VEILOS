@@ -14,6 +14,9 @@
 //   (HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation), which
 //   kernel32's GetTimeZoneInformation, GetLocalTime and the rest read.
 //
+// The clock sets itself from the internet (sys::clock_sync) unless turned
+// off (`auto`).
+//
 // The rules (when daylight saving time starts and ends) are in
 // nt_abi::tz, shared with kernel32. The choice is kept in
 // /etc/timezone.cfg; anyone may change the time zone (Windows lets every
@@ -114,6 +117,11 @@ pub static ZONES: &[Zone] = &[
 static ZONE: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// The clock chip keeps local time (as Windows does), not UTC.
 static RTC_LOCAL: AtomicBool = AtomicBool::new(false);
+/// The clock sets itself from the internet.
+static AUTO: AtomicBool = AtomicBool::new(true);
+/// Somebody, or the internet, has set the clock or said what the chip
+/// keeps: `notice_local` has nothing to find out any more.
+static SET: AtomicBool = AtomicBool::new(false);
 
 fn utc_index() -> usize {
     ZONES.iter().position(|z| z.key == "UTC").unwrap_or(0)
@@ -130,6 +138,14 @@ pub fn zone_index() -> usize {
 
 pub fn rtc_local() -> bool {
     RTC_LOCAL.load(Ordering::Relaxed)
+}
+
+pub fn auto() -> bool {
+    AUTO.load(Ordering::Relaxed)
+}
+
+pub fn was_set() -> bool {
+    SET.load(Ordering::Relaxed)
 }
 
 // -----| converting |-----
@@ -192,6 +208,8 @@ pub fn load() {
                         }
                     }
                     Some(("rtc", v)) => RTC_LOCAL.store(v == "local", Ordering::Relaxed),
+                    Some(("auto", v)) => AUTO.store(v != "off", Ordering::Relaxed),
+                    Some(("set", v)) => SET.store(v == "yes", Ordering::Relaxed),
                     _ => {}
                 }
             }
@@ -203,7 +221,8 @@ pub fn load() {
 }
 
 fn save() -> bool {
-    let text = format!("VTZ1\nzone={}\nrtc={}\n", zone().key, if rtc_local() { "local" } else { "utc" });
+    let text = format!("VTZ1\nzone={}\nrtc={}\nauto={}\nset={}\n", zone().key, if rtc_local() { "local" } else { "utc" },
+        if auto() { "on" } else { "off" }, if was_set() { "yes" } else { "no" });
     let _ = crate::fs::vfs::VFS.create_dir("/etc");
     crate::fs::vfs::VFS.write_file(CFG, text.as_bytes()).is_ok()
 }
@@ -254,12 +273,50 @@ pub fn set_zone(i: usize) -> Result<(), &'static str> {
 pub fn set_rtc_local(local: bool) -> Result<(), &'static str> {
     crate::security::users::authorize(crate::security::users::Action::AdminTask)?;
     RTC_LOCAL.store(local, Ordering::Relaxed);
+    SET.store(true, Ordering::Relaxed);
     publish();
     crate::security::access::seclog(if local { "set the clock chip to keep local time" } else { "set the clock chip to keep UTC" });
     if save() { Ok(()) } else { Err("changed, but couldn't be kept (/etc can't be written)") }
 }
 
-/// Set the clock to `local` (local time; an administrator).
+/// Whether the clock sets itself (an administrator).
+pub fn set_auto(on: bool) -> Result<(), &'static str> {
+    crate::security::users::authorize(crate::security::users::Action::AdminTask)?;
+    AUTO.store(on, Ordering::Relaxed);
+    crate::security::access::seclog(if on { "the clock sets itself from the internet" } else { "the clock no longer sets itself" });
+    if save() { Ok(()) } else { Err("changed, but couldn't be kept (/etc can't be written)") }
+}
+
+/// Set the clock chip to `utc` (seconds since 1601), in what it keeps.
+pub fn put_right(utc: i64) {
+    crate::vsh::shell::write_rtc(&date_of(if rtc_local() { utc_to_local(utc) } else { utc }));
+    crate::nt::kusd::resync();
+}
+
+/// The clock has been put right once: kept, so that `notice_local` is only
+/// asked about a clock nobody has set yet.
+pub fn set_done() -> bool {
+    SET.swap(true, Ordering::Relaxed) || save()
+}
+
+/// The clock chip said `off` seconds more than the right time (`utc`) before
+/// anybody set it. If that is just what this time zone is ahead of UTC, it
+/// keeps local time, as Windows left it: say so, rather than put UTC in it,
+/// which would make the clock wrong in a Windows beside VEILOS. True if so.
+pub fn notice_local(off: i64, utc: i64) -> bool {
+    let ahead = utc_to_local(utc) - utc;
+    if rtc_local() || ahead == 0 || (off - ahead).abs() > 120 {
+        return false;
+    }
+    RTC_LOCAL.store(true, Ordering::Relaxed);
+    publish();
+    save();
+    crate::serial_println!("[TIME] the clock chip keeps local time (it was {} s ahead)", off);
+    true
+}
+
+/// Set the clock to `local` (local time; an administrator). It stays as it
+/// is set: it no longer sets itself.
 pub fn set_clock(local: &DateTime) -> Result<(), &'static str> {
     crate::security::users::authorize(crate::security::users::Action::AdminTask)?;
     if !(2000..=2099).contains(&local.year) || !(1..=12).contains(&local.month) || local.day < 1
@@ -276,6 +333,9 @@ pub fn set_clock(local: &DateTime) -> Result<(), &'static str> {
     let chip = if rtc_local() { local.clone() } else { date_of(utc) };
     crate::vsh::shell::write_rtc(&chip);
     crate::nt::kusd::resync();
+    AUTO.store(false, Ordering::Relaxed);
+    SET.store(true, Ordering::Relaxed);
+    save();
     crate::security::access::seclog(&format!("set the clock to {:04}-{:02}-{:02} {:02}:{:02}:{:02}",
         local.year, local.month, local.day, local.hour, local.minute, local.second));
     Ok(())

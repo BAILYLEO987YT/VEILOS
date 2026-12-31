@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use spin::Mutex;
 
+use crate::gui::look;
 use crate::gui::archive_ops::{self, Extract, Into, Only, ZipFile};
 use crate::gui::desktop::{notify, NotifCategory, WindowState, DESKTOP_WM};
 use crate::gui::gui_toolkit::{Rect, Renderer, ACTIVE_THEME};
@@ -463,12 +464,7 @@ impl ZipViewer {
         let l = layout(win);
         let c = Rect::new(win.x + 1, win.y + 36, win.w.saturating_sub(2), win.h.saturating_sub(38));
         r.fill_rect(c, p.background);
-        let button = |b: Rect, label: &str, main: bool, on: bool| {
-            r.fill_rect(b, if main && on { p.accent } else { p.surface });
-            r.stroke_rect(b, p.border);
-            let colour = if !on { p.text_secondary } else if main { p.titlebar_text } else { p.text_primary };
-            r.draw_text(label, b.x + (b.w as i32 - r.text_width(label)) / 2, b.y + (b.h as i32 - 8) / 2, colour);
-        };
+        let button = |b: Rect, label: &str, main: bool, on: bool| look::button(b, label, look::Kind::main(main).when(on), &p);
 
         // Where we are.
         button(l.up, "Up", false, !self.folder.is_empty());
@@ -526,7 +522,7 @@ impl ZipViewer {
         for (i, row) in self.rows.iter().enumerate().skip(start).take(a.rows) {
             let y = a.y + (i - start) as i32 * ROW_H;
             if self.picked.contains(&i) {
-                r.fill_rect(Rect::new(c.x, y, c.w - BAR_W as u32, ROW_H as u32), p.selection);
+                look::chosen(Rect::new(c.x + 3, y, c.w - BAR_W as u32 - 6, ROW_H as u32), &p);
             }
             crate::gui::file_icons::draw(&r, crate::gui::file_icons::kind_of(&row.name, row.is_dir), c.x + 8, y + 3, 16, p);
             r.draw_text(&r.fit_text(&row.name, name_w), name_x, y + 6, p.text_primary);
@@ -560,8 +556,7 @@ impl ZipViewer {
                 // (Resets the clip: nothing is drawn after it.)
                 apps::paint_edit_box(&r, d, l.dest, p);
             } else {
-                r.fill_rect(l.dest, p.background);
-                r.stroke_rect(l.dest, p.border);
+                look::field(l.dest, false, &p);
                 r.draw_text(&r.fit_text(&d.text(), l.dest.w as i32 - 8), l.dest.x + 4, l.dest.y + 5, p.text_primary);
             }
         }

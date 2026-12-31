@@ -24,6 +24,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
+use crate::gui::look;
 use crate::drivers::audio as mixer;
 use crate::fs::vfs::{FileType, VfsFile, VFS};
 use crate::gfx::graphics::Color;
@@ -737,6 +738,12 @@ fn along(track: Rect, x: i32, of: u64) -> u64 {
 }
 
 /// A slider's track is thin: what of the window takes a press on it.
+// The buttons' icons (gfx::vecicon's text, as in /ICONS.VSH).
+const PLAY: &str = "M8 5.5v13l11-6.5z";
+const PAUSE: &str = "M7 5.5h3.6v13H7zM13.4 5.5H17v13h-3.6z";
+const PREVIOUS: &str = "M18 6v12l-9.5-6zM6 6h2v12H6z";
+const NEXT: &str = "M6 6v12l9.5-6zM16 6h2v12h-2z";
+
 fn press_area(track: Rect) -> Rect {
     Rect::new(track.x - 6, track.y - 8, track.w + 12, track.h + 16)
 }
@@ -941,46 +948,17 @@ impl Music {
             r.draw_text(&total, l.place.x + l.place.w as i32 + 10, l.place.y - 2, p.text_secondary);
         }
         let slider = |track: Rect, at: u64, of: u64, on: bool| {
-            let x = (at.min(of) as u128 * track.w as u128 / of.max(1) as u128) as i32;
-            r.fill_rect(track, p.border);
-            if on {
-                r.fill_rect(Rect::new(track.x, track.y, x as u32, track.h), p.accent);
-                r.fill_rect(Rect::new(track.x + x - 4, track.y - 4, 8, 12), p.accent);
-            }
+            let part = (at.min(of) as u128 * 1000 / of.max(1) as u128) as i32;
+            look::bar(track, if on { part } else { 0 }, on, p.accent, &p);
         };
         slider(l.place, ms, s.total_ms.unwrap_or(0), s.loaded && s.total_ms.is_some());
 
-        // The buttons: their signs are made of rectangles, as the icons are.
-        let button = |b: Rect, fill: Color| {
-            r.fill_rect(b, fill);
-            r.stroke_rect(b, p.border);
-        };
-        // A triangle 7 wide and 13 tall, pointing right (or left).
-        let triangle = |x: i32, y: i32, right: bool, colour: Color| {
-            for i in 0..7 {
-                let col = if right { x + i } else { x + 6 - i };
-                r.fill_rect(Rect::new(col, y + i, 1, (13 - 2 * i) as u32), colour);
-            }
-        };
+        // The buttons.
         let any = !s.list.is_empty();
-        let sign = if any { p.text_primary } else { p.text_disabled };
-        button(l.previous, p.surface);
-        r.fill_rect(Rect::new(l.previous.x + 11, l.previous.y + 7, 2, 13), sign);
-        triangle(l.previous.x + 15, l.previous.y + 7, false, sign);
         let can_next = s.current.map_or(any, |i| i + 1 < s.list.len());
-        let next_sign = if can_next { p.text_primary } else { p.text_disabled };
-        button(l.next, p.surface);
-        triangle(l.next.x + 12, l.next.y + 7, true, next_sign);
-        r.fill_rect(Rect::new(l.next.x + 21, l.next.y + 7, 2, 13), next_sign);
-        button(l.play, if any { p.accent } else { p.surface });
-        let (px, py) = (l.play.x + l.play.w as i32 / 2, l.play.y + 7);
-        let sign = if any { p.titlebar_text } else { p.text_disabled };
-        if s.playing {
-            r.fill_rect(Rect::new(px - 5, py, 4, 13), sign);
-            r.fill_rect(Rect::new(px + 2, py, 4, 13), sign);
-        } else {
-            triangle(px - 3, py, true, sign);
-        }
+        look::sign_button(l.previous, PREVIOUS, 20, look::Kind::Plain.when(any), &p);
+        look::sign_button(l.next, NEXT, 20, look::Kind::Plain.when(can_next), &p);
+        look::sign_button(l.play, if s.playing { PAUSE } else { PLAY }, 20, look::Kind::Main.when(any), &p);
 
         let label = format!("Volume {}%", s.volume);
         r.draw_text(&label, l.volume.x - 14 - r.text_width("Volume 100%"), l.volume.y - 2, p.text_secondary);
@@ -1000,11 +978,11 @@ impl Music {
         for (k, t) in s.list.iter().enumerate().skip(self.top).take(area.rows) {
             let y = area.y + (k - self.top) as i32 * ROW_H;
             if self.picked == k {
-                r.fill_rect(Rect::new(c.x, y, (right - c.x) as u32, ROW_H as u32), p.selection);
+                look::chosen(Rect::new(c.x + 3, y, (right - c.x - 3) as u32, ROW_H as u32), &p);
             }
             let here = s.current == Some(k);
             if here {
-                triangle(c.x + 8, y + 3, true, p.accent);
+                look::icon_of(PLAY, c.x + 14, y + ROW_H / 2, 14, 0, p.accent);
             }
             let (note, colour) = if t.bad { ("Can't be played", p.warning) } else { ("", if here && self.picked != k { p.accent } else { p.text_primary }) };
             let note_w = if note.is_empty() { 0 } else { r.text_width(note) + 12 };

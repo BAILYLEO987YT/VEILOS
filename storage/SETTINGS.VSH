@@ -55,6 +55,7 @@ var S_STEPS_ADMIN: string = "";
 var S_STEPS_STD:   string = "";
 var S_TZ:          string = "";
 var S_RTC:         string = "";
+var S_TIME_AUTO:   string = "";
 var S_KBD:         string = "";
 var S_KBD_ALSO:    string = "";
 var S_KBD_SIGNIN:  string = "";
@@ -234,6 +235,7 @@ var LengthsText:  element.label = { ...SettingsText, text: "Shortest: {S_LENGTHS
 var StepsAdmText: element.label = { ...SettingsText, text: "Admins need a password: {S_STEPS_ADMIN}" };
 var StepsStdText: element.label = { ...SettingsText, text: "Standard users need a password: {S_STEPS_STD}" };
 var TzText:       element.label = { ...SettingsText, text: "Time zone: {S_TZ}" };
+var TimeAutoText: element.label = { ...SettingsText, text: "The clock sets itself from the internet: {S_TIME_AUTO}" };
 var RtcText:      element.label = { ...SettingsText, text: "The PC's clock keeps {S_RTC}" };
 var KbdText:      element.label = { ...SettingsText, text: "Keyboard: {S_KBD}" };
 var KbdAlsoText:  element.label = { ...SettingsText, text: "  also: {S_KBD_ALSO}" };
@@ -354,6 +356,7 @@ var AccountToggleBtn: element.button = { ...SettingsButton, on_click: settings_t
 var AccountRoleBtn:   element.button = { ...SettingsButton, on_click: settings_toggle_role };
 var MethodBtn:        element.button = { ...SettingsButton, on_click: settings_method_click };
 var TzBtn:            element.button = { ...SettingsSmall, on_click: settings_tz_click };
+var TimeAutoBtn:      element.button = { ...SettingsButton, label: "Change", on_click: settings_time_auto };
 var RtcBtn:           element.button = { ...SettingsButton, label: "Change", on_click: settings_rtc_toggle };
 var KbdBtn:           element.button = { ...SettingsSmall, on_click: settings_kbd_click };
 var KbdSigninBtn:     element.button = { ...SettingsButton, label: "Use mine", on_click: settings_kbd_signin };
@@ -438,6 +441,7 @@ function settings_refresh() {
     S_STEPS_STD   = yes_no(p.MIN_STEPS_STANDARD > 0);
     var z = time_zone();
     S_TZ          = z.name;
+    S_TIME_AUTO   = yes_no(z.auto);
     S_RTC         = if(z.rtc_local, "local time (as Windows)", "UTC");
     var k = keyboard();
     S_KBD         = k.first;
@@ -759,6 +763,11 @@ function settings_kbd_signin() {
     settings_refresh();
 }
 
+function settings_time_auto() {
+    time_auto(not time_zone().auto);
+    settings_refresh();
+}
+
 function settings_rtc_toggle() {
     time_rtc_local(not time_zone().rtc_local);
     settings_refresh();
@@ -935,6 +944,9 @@ function settings_build_panel(parent) {
     add element.label(TzText, parent: tzr);
     add element.button(TzBtn, parent: tzr, label: "<", delta: -1);
     add element.button(TzBtn, parent: tzr, label: ">", delta: 1);
+    var tau: element_ref = add element.row(SettingsRow, parent: tim);
+    add element.label(TimeAutoText, parent: tau);
+    add element.button(TimeAutoBtn, parent: tau);
     var rtc: element_ref = add element.row(SettingsRow, parent: tim);
     add element.label(RtcText, parent: rtc);
     add element.button(RtcBtn, parent: rtc);

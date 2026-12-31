@@ -26,6 +26,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
 use crate::gui::gui_toolkit::{Rect, Renderer, ACTIVE_THEME};
+use crate::gui::look;
 
 #[derive(Clone)]
 enum Action {
@@ -111,6 +112,7 @@ const SETTINGS: &[(Setting, &str, &str, &str)] = &[
     (Setting::Panel("bluetooth"), "Bluetooth", "Pair and connect headphones and speakers", "bluetooth wireless headphones earbuds headset speaker pair pairing connect device"),
     (Setting::Panel("display"), "Display", "Resolution, scale, several displays", "display screen monitor resolution scale size dpi main"),
     (Setting::Panel("sound"), "Sound settings", "Volume, what it plays on", "sound settings audio output speakers headphones hdmi"),
+    (Setting::Panel("mouse"), "Mouse and touchpad", "Pointer speed, scrolling, tap to click", "mouse touchpad trackpad pointer cursor speed sensitivity dpi fast slow scroll scrolling direction natural reverse wheel tap click"),
     (Setting::Panel("system"), "Updates", "Look for a newer VEILOS", "update updates upgrade new version"),
     (Setting::Panel("power"), "Screen and sleep", "When the screen goes off and the PC sleeps, and the lid", "sleep screen off timeout idle lid close battery power standby suspend display turn away"),
     (Setting::Panel("power"), "Power mode", "Efficient, Balanced or Performance", "power mode battery saver efficient balanced performance speed heat fan energy"),
@@ -120,7 +122,7 @@ const SETTINGS: &[(Setting, &str, &str, &str)] = &[
     (Setting::Panel("admin"), "Accounts and policies", "Other accounts, guest, sign-in rules (admins)", "accounts users policy guest backoff"),
     (Setting::Password, "Change your password", "In the Terminal (PASSWD)", "password passwd change sign-in security"),
     (Setting::Volume, "Volume", "Sound level and mute", "volume sound audio mute speakers"),
-    (Setting::Panel("time"), "Date and time", "Time zone, the clock", "date time clock time zone timezone rtc"),
+    (Setting::Panel("time"), "Date and time", "Time zone, the clock, and setting it from the internet", "date time clock time zone timezone rtc internet automatic ntp set"),
     (Setting::Panel("time"), "Keyboard layout", "Settings: your layouts (Win+Space switches)", "keyboard layout language input azerty qwertz dvorak colemak german french uk japanese"),
     (Setting::Network, "Wi-Fi and network", "Join a Wi-Fi network, see how you're connected", "network internet wifi wi-fi ethernet ip address"),
     (Setting::Notifications, "Notifications", "History and Do not disturb", "notifications do not disturb dnd calendar date"),
@@ -510,15 +512,13 @@ pub fn paint() {
     let r = Renderer::new(0);
     let p = ACTIVE_THEME.lock().palette;
     let (panel, rows) = layout(&s.hits);
-    r.fill_rect(panel, p.background);
-    r.stroke_rect(panel, p.accent);
+    look::panel(panel, &p);
 
     // The box.
     let b = Rect::new(panel.x + 10, panel.y + 10, panel.w - 20, BOX_H as u32 - 8);
-    r.fill_rect(b, p.surface);
-    r.stroke_rect(b, p.border);
+    look::field(b, true, &p);
     if s.query.is_empty() {
-        r.draw_text("Search apps, settings, files and commands", b.x + 10, b.y + 12, p.text_disabled);
+        r.draw_text("Search apps, settings, files and commands", b.x + 10, b.y + 12, p.text_secondary);
         r.fill_rect(Rect::new(b.x + 8, b.y + 7, 1, b.h - 14), p.cursor);
     } else {
         let shown = r.fit_text(&s.query, b.w as i32 - 24);
@@ -534,12 +534,10 @@ pub fn paint() {
         if *head {
             r.draw_text(h.group.name(), row.x + 4, row.y - HEAD_H + 6, p.text_secondary);
         }
-        if i == s.pick {
-            r.fill_rect(*row, p.selection);
-        }
+        let ink = if i == s.pick { look::chosen(*row, &p) } else { p.text_primary };
         let title_w = r.text_width(&h.title).min(row.w as i32 / 2);
-        r.draw_text(&r.fit_text(&h.title, row.w as i32 / 2), row.x + 10, row.y + 11, p.text_primary);
+        r.draw_text(&r.fit_text(&h.title, row.w as i32 / 2), row.x + 10, row.y + 11, ink);
         let dx = row.x + 10 + title_w + 16;
-        r.draw_text(&r.fit_text(&h.detail, row.x + row.w as i32 - 10 - dx), dx, row.y + 11, p.text_secondary);
+        r.draw_text(&r.fit_text(&h.detail, row.x + row.w as i32 - 10 - dx), dx, row.y + 11, if ink == p.text_primary { p.text_secondary } else { ink });
     }
 }

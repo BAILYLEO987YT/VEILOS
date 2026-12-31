@@ -41,6 +41,9 @@ class Pc:
     def __init__(self, out, kernel, disk, i):
         self.i, self.name = i, PCS[i][0]
         self.log_path, sock = f"{out}/{self.name}.log", f"{out}/{self.name}.qmp"
+        # One left from an earlier run would say its desktop is there already.
+        if os.path.exists(self.log_path):
+            os.remove(self.log_path)
         self.p = subprocess.Popen(
             ["qemu-system-x86_64", "-cpu", "qemu64", "-smp", "1", "-m", "640M", "-accel", "tcg,thread=multi", "-vga", "std", "-display", "none",
              "-drive", "format=raw,snapshot=on,file=" + kernel, "-drive", "id=disk,if=none,format=raw,file=" + disk,

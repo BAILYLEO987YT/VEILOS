@@ -18,6 +18,7 @@ use alloc::vec::Vec;
 use spin::Mutex;
 
 use crate::gui::desktop::{WindowState, DESKTOP_WM};
+use crate::gui::look;
 use crate::gui::gui_toolkit::{Rect, Renderer, ACTIVE_THEME};
 
 struct Switcher {
@@ -137,8 +138,7 @@ pub fn paint() {
     let w = (widest + 48).clamp(260, (sw - 80).max(260));
     let h = 44 + rows as i32 * ROW_H + 12;
     let panel = Rect::new(mx + (sw - w) / 2, (sh - h) / 2, w as u32, h as u32);
-    r.fill_rect(panel, p.surface);
-    r.stroke_rect(panel, p.accent);
+    look::panel(panel, &p);
     r.draw_text("Switch to", panel.x + 16, panel.y + 16, p.text_secondary);
 
     // The rows shown: a page around the pick.
@@ -146,11 +146,9 @@ pub fn paint() {
     for (k, (_, title)) in s.windows.iter().enumerate().skip(top).take(rows) {
         let y = panel.y + 40 + (k - top) as i32 * ROW_H;
         let row = Rect::new(panel.x + 8, y, panel.w - 16, ROW_H as u32 - 2);
-        if k == s.pick {
-            r.fill_rect(row, p.selection);
-        }
+        let ink = if k == s.pick { look::chosen(row, &p) } else { p.text_primary };
         let label = if title.is_empty() { String::from("(untitled)") } else { title.clone() };
-        r.draw_text(&r.fit_text(&label, row.w as i32 - 16), row.x + 8, y + 7, p.text_primary);
+        r.draw_text(&r.fit_text(&label, row.w as i32 - 16), row.x + 8, y + 7, ink);
     }
     // More than fit: a bar on the right.
     if s.windows.len() > rows {

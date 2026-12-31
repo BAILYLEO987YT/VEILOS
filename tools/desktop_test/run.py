@@ -76,7 +76,8 @@ def main():
 
     # The first start: an account with a password, so the next one asks for it.
     pc = Pc(OUT, kernel, disk)
-    for keys in (["ret"], "boss", ["ret"], ["ret"], WORD, ["tab"], WORD, ["ret"], ["ret"], ["ret"], ["ret"]):
+    # (Past the keyboard and the time zone; without a card, Wi-Fi isn't asked.)
+    for keys in (["ret"], ["ret"], ["ret"], "boss", ["ret"], ["ret"], WORD, ["tab"], WORD, ["ret"], ["ret"], ["ret"], ["ret"]):
         for k in keys:
             pc.key(k)
         time.sleep(1)

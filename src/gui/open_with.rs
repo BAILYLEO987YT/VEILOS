@@ -29,6 +29,7 @@ use spin::Mutex;
 
 use crate::fs::vfs::VFS;
 use crate::gui::desktop::{notify, work_area, NotifCategory};
+use crate::gui::look::{self, Kind};
 use crate::gui::gui_toolkit::{Rect, Renderer, ACTIVE_THEME};
 use crate::userland::apps::{self, NameEdit};
 
@@ -787,9 +788,8 @@ pub fn paint() {
     let p = ACTIVE_THEME.lock().palette;
     let l = a.layout();
     let inner = l.panel.w as i32 - 32;
-    r.fill_rect(l.panel, p.surface);
-    r.stroke_rect(l.panel, p.accent);
-    r.draw_text(&r.fit_text(&format!("How do you want to open {}?", a.name), inner), l.panel.x + 16, l.panel.y + 16, p.text_primary);
+    look::panel(l.panel, &p);
+    look::title(&format!("How do you want to open {}?", a.name), l.panel.x + 16, l.panel.y + 16, inner, &p);
     let sub = if a.current.is_some() {
         String::from("Choose what opens it")
     } else if a.ext.is_empty() {
@@ -803,11 +803,9 @@ pub fn paint() {
     for (k, h) in a.choices.iter().enumerate().skip(a.top).take(a.shown()) {
         let y = l.rows.y + (k - a.top) as i32 * ROW_H;
         let row = Rect::new(l.rows.x, y, l.rows.w, ROW_H as u32 - 2);
-        if k == a.pick {
-            r.fill_rect(row, p.selection);
-        }
+        let ink = if k == a.pick { look::chosen(row, &p) } else { p.text_primary };
         let label = handler_label(h);
-        r.draw_text(&label, row.x + 8, y + 7, p.text_primary);
+        r.draw_text(&label, row.x + 8, y + 7, ink);
         let detail = match h {
             _ if a.current.as_ref() == Some(h) => String::from("opens it now"),
             Handler::Program { exe, .. } => dos_path(exe),
@@ -835,24 +833,16 @@ pub fn paint() {
     if a.in_box() {
         apps::paint_edit_box(&r, &a.other, l.field, p);
     } else {
-        r.fill_rect(l.field, p.background);
-        r.stroke_rect(l.field, p.border);
+        look::field(l.field, false, &p);
         let t = a.other.text();
         let (t, c) = if t.is_empty() { (String::from("C:\\Program Files\\..."), p.text_secondary) } else { (t, p.text_primary) };
         r.draw_text(&r.fit_text(&t, l.field.w as i32 - 8), l.field.x + 4, l.field.y + 5, c);
     }
 
     // The buttons. "Always" needs an extension to remember it by.
-    let button = |b: Rect, label: &str, fill, text| {
-        r.fill_rect(b, fill);
-        r.stroke_rect(b, p.border);
-        let w = r.text_width(label);
-        r.draw_text(label, b.x + (b.w as i32 - w) / 2, b.y + 9, text);
-    };
-    let always_text = if a.ext.is_empty() { p.text_secondary } else { p.text_primary };
-    button(l.always, "Always", p.background, always_text);
-    button(l.once, "Just once", p.accent, p.titlebar_text);
-    button(l.cancel, "Cancel", p.background, p.text_primary);
+    look::button(l.always, "Always", Kind::Plain.when(!a.ext.is_empty()), &p);
+    look::button(l.once, "Just once", Kind::Main, &p);
+    look::button(l.cancel, "Cancel", Kind::Plain, &p);
 }
 
 /// Open the file with what was picked; with `always`, remember it for the

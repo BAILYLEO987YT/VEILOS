@@ -126,20 +126,20 @@ fn now() -> u64 {
 }
 
 /// Let the network move, and everyone else run.
-fn pause() {
+pub(crate) fn pause() {
     network::poll();
     kthread::prepare_block();
     kthread::block(Some(crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed) + 1));
 }
 
-fn with<T>(f: impl FnOnce(&mut NetworkStack) -> T) -> Res<T> {
+pub(crate) fn with<T>(f: impl FnOnce(&mut NetworkStack) -> T) -> Res<T> {
     match NETWORK.lock().as_mut() {
         Some(n) => Ok(f(n)),
         None => net("VEILOS isn't connected to a network"),
     }
 }
 
-fn resolve(host: &str) -> Res<Vec<Ipv4Address>> {
+pub(crate) fn resolve(host: &str) -> Res<Vec<Ipv4Address>> {
     if let Some(ip) = crate::net::netconfig::parse_ip(host) {
         return Ok(vec![ip]);
     }

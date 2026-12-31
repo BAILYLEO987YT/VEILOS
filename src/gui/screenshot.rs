@@ -18,6 +18,7 @@ use alloc::vec::Vec;
 
 use crate::fs::vfs::VFS;
 use crate::gui::desktop::{notify, NotifCategory, WindowState, DESKTOP_WM};
+use crate::gui::shape::WindowShape;
 use crate::userland::apps::join_in;
 
 /// Print Screen (`window`: Alt+Print Screen, the active window only).
@@ -85,8 +86,8 @@ const COVER: u32 = 0x0080_8080;
 
 /// Cover the native apps' private elements (sec.input) in `pixels`, the
 /// screen's `area`: where each is seen, inside its window's content and not
-/// under a window in front (a shaped window in front may show it through
-/// its clear parts, so only a rectangular one hides it).
+/// under a window in front (one with a mask may show it through its
+/// clear parts, so it doesn't count).
 fn cover_private(pixels: &mut [u32], (ax, ay, aw, ah): (usize, usize, usize, usize)) {
     // A window's lock before DESKTOP_WM (native/ui.rs).
     let private = crate::native::ui::private_rects();
@@ -103,12 +104,13 @@ fn cover_private(pixels: &mut [u32], (ax, ay, aw, ah): (usize, usize, usize, usi
         }
         let c = win.content_rect();
         let content = (c.x, c.y, c.x + c.w as i32, c.y + c.h as i32);
-        // The rectangular windows in front of it.
-        let front: Vec<(i32, i32, i32, i32)> = wm
+        // The windows in front of it, less their round corners.
+        let front: Vec<(crate::gui::gui_toolkit::Rect, WindowShape)> = wm
             .windows
             .iter()
-            .filter(|w| w.z_order > win.z_order && w.state != WindowState::Minimized && w.effective_shape().is_none())
-            .map(|w| (w.rect.x, w.rect.y, w.rect.x + w.rect.w as i32, w.rect.y + w.rect.h as i32))
+            .filter(|w| w.z_order > win.z_order && w.state != WindowState::Minimized)
+            .map(|w| (w.rect, w.effective_shape().unwrap_or(WindowShape::Rect)))
+            .filter(|(_, s)| !matches!(s, WindowShape::Mask(_)))
             .collect();
         for r in rects {
             let x0 = r.x.max(content.0).max(area.0);
@@ -117,7 +119,7 @@ fn cover_private(pixels: &mut [u32], (ax, ay, aw, ah): (usize, usize, usize, usi
             let y1 = (r.y + r.h).min(content.3).min(area.3);
             for y in y0..y1 {
                 for x in x0..x1 {
-                    if front.iter().any(|f| x >= f.0 && x < f.2 && y >= f.1 && y < f.3) {
+                    if front.iter().any(|(f, s)| f.contains(x, y) && s.coverage(x - f.x, y - f.y, f.w, f.h) == 255) {
                         continue;
                     }
                     pixels[(y - area.1) as usize * aw + (x - area.0) as usize] = COVER;

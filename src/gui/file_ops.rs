@@ -42,6 +42,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use spin::Mutex;
 
+use crate::gui::look;
 use crate::fs::vfs::{VfsError, VFS};
 use crate::gui::clipboard::Clash;
 use crate::gui::gui_toolkit::{Rect, Renderer};
@@ -1034,9 +1035,7 @@ pub fn paint() {
     let p = crate::gui::gui_toolkit::ACTIVE_THEME.lock().palette;
     let now = now_ms();
     for (job, c) in shown {
-        r.fill_rect(c, p.surface);
-        r.stroke_rect(c, p.border);
-        r.fill_rect(Rect::new(c.x, c.y, 4, c.h), p.accent);
+        look::panel(c, &p);
         let doing = if job.is_cut { "Moving" } else { "Copying" };
         let n = job.paths.len();
         let what = if let [one] = &job.paths[..] { String::from(name_of(one)) } else { format!("{} items", n) };
@@ -1055,20 +1054,9 @@ pub fn paint() {
         let pw = r.text_width(&pct_text);
         r.draw_text(&pct_text, cancel_rect(c).x - 8 - pw, c.y + 10, p.text_secondary);
 
-        // Cancel: an X.
-        let b = cancel_rect(c);
-        r.fill_rect(b, p.background);
-        r.stroke_rect(b, p.border);
-        let xw = r.text_width("x");
-        r.draw_text("x", b.x + (b.w as i32 - xw) / 2, b.y + 4, p.text_primary);
-
-        // The bar.
-        let bar = Rect::new(c.x + 14, c.y + 34, c.w - 28, 8);
-        r.fill_rect(bar, p.background);
-        r.stroke_rect(bar, p.border);
-        if phase == Phase::Copying && pct > 0 {
-            r.fill_rect(Rect::new(bar.x + 1, bar.y + 1, (bar.w - 2) * pct / 100, bar.h - 2), p.accent);
-        }
+        crate::gui::notif_center::paint_close(cancel_rect(c), &p);
+        let done_part = if phase == Phase::Copying { pct as i32 * 10 } else { 0 };
+        look::bar(Rect::new(c.x + 14, c.y + 35, c.w - 28, 6), done_part, false, p.accent, &p);
 
         let (line1, line2) = if job.cancelled() {
             (String::from("Cancelling..."), String::new())

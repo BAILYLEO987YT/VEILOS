@@ -39,6 +39,11 @@
 // PME (as Linux's __rtl8169_set_wol and rtl_prepare_power_down); `resume`
 // starts everything again as at boot, but for waiting for the link.
 //
+// With no cable in for 10 s the card is turned off (D3hot) until there is one
+// (unused.rs, `watch_cables`), as Linux does. Its PCI Express link rests then,
+// which it mustn't while the card is on; on two real PCs that saved 1.3 W and
+// 0.1 W (`CPU WHY`, 2026-12-31).
+//
 // Under load (found with two real PCs sending each other 8 MiB at once):
 //   * a "frames to send" request (TPPOLL) made while the chip finishes the
 //     last ones can be lost, so it's made again for as long as frames wait;
@@ -52,6 +57,7 @@
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use smoltcp::wire::EthernetAddress;
 
+use crate::drivers::net::unused::{Do, Phase, Watch};
 use crate::drivers::net::virtio_net::PacketBuf;
 
 const IDR0: u64 = 0x00; // MAC address, 6 bytes
@@ -147,42 +153,111 @@ pub const DRIVER: crate::hal::Driver = crate::hal::Driver {
     probe,
     remove: None,
     suspend: Some(|d| {
+        with_card(d, Card::turn_on);
         if registers(d).is_some_and(|(_, base)| crate::net::network::suspend_nic(base)) {
             crate::hal::wake::arm(d);
         }
     }),
     resume: Some(|d| {
         link_power_saving_off(d);
+        with_card(d, |c| c.watch.turned_on(crate::arch::time::now_ms()));
         crate::net::network::resume_nic(registers(d).map_or(0, |r| r.1))
     }),
 };
 
-/// A card at rest (`rest_unused`): its configuration, which it forgets.
-pub struct Resting {
+/// These cards, and when each is off for having no cable (unused.rs).
+struct Card {
     dev: crate::hal::pci::PciDevice,
     key: u64,
+    watch: Watch,
+    /// Its configuration, which it forgets while it's off.
     command: u16,
     bars: [u32; 6],
+    /// Looking: its registers can be read again.
+    ready: bool,
 }
 
-/// Turn the first of these cards that has no cable in off (D3hot): its PCI
-/// Express link then rests in L1, which with the chip on isn't safe. For CPU
-/// WHY; `Resting::wake` sets it up again as after S3.
-pub fn rest_unused() -> Option<Resting> {
-    let d = crate::hal::devices().into_iter().find(|d| d.driver == Some(DRIVER.name) && d.state == crate::hal::DeviceState::Bound)?;
-    let (_, key) = registers(&d.pci)?;
-    if d.pci.find_capability(crate::hal::pci::CAP_ID_POWER_MGMT).is_none() || !crate::net::network::suspend_unused_nic(key) {
-        return None;
+/// Lock order: before NETWORK.
+static CARDS: spin::Mutex<Vec<Card>> = spin::Mutex::new(Vec::new());
+
+const PM_CSR: u8 = 4;
+const PM_STATE: u16 = 3;
+const PM_D3HOT: u16 = 3;
+const PM_PME_STATUS: u16 = 1 << 15;
+const BUS_MASTER: u16 = 1 << 2;
+
+/// Each second, or more often while one looks for a link.
+async fn watch_cables() {
+    loop {
+        let looking = CARDS.lock().iter().any(|c| c.watch.phase() == Phase::Looking);
+        crate::arch::interrupts::SleepFuture::new(if looking { 100 } else { 1_000 }).await;
+        let now = crate::arch::time::now_ms();
+        for c in CARDS.lock().iter_mut() {
+            c.step(now);
+        }
     }
-    let a = d.pci.address();
-    let r = Resting { key, command: a.read_u16(0x04), bars: core::array::from_fn(|i| a.read_u32(0x10 + 4 * i as u8)), dev: d.pci };
-    r.dev.set_power_state(crate::hal::pci::PowerState::D3hot);
-    Some(r)
 }
 
-impl Resting {
-    pub fn wake(self) -> Result<(), String> {
-        self.dev.set_power_state(crate::hal::pci::PowerState::D0);
+impl Card {
+    fn power(&self) -> Option<(crate::hal::pci::PciAddress, u8)> {
+        self.dev.find_capability(crate::hal::pci::CAP_ID_POWER_MGMT).map(|c| (self.dev.address(), c + PM_CSR))
+    }
+
+    fn step(&mut self, now: u64) {
+        let Some((a, csr)) = self.power() else { return };
+        let sign = match self.watch.phase() {
+            Phase::On => !crate::net::network::nic_unused(self.key),
+            Phase::Off => {
+                let v = a.read_u16(csr);
+                if v == u16::MAX {
+                    return; // it isn't there
+                }
+                v & PM_PME_STATUS != 0
+            }
+            Phase::Looking => {
+                if !self.ready {
+                    // The 10 ms it needs after being turned on have passed.
+                    self.restore();
+                    self.ready = true;
+                }
+                // SAFETY: the registers `probe` mapped.
+                let s = unsafe { ((self.key + PHY_STATUS) as *const u8).read_volatile() };
+                s != 0xFF && s & 0x02 != 0
+            }
+        };
+        let first = self.watch.phase() == Phase::On;
+        match self.watch.step(now, sign) {
+            Do::Nothing => {}
+            Do::TurnOff => {
+                if !crate::net::network::rest_nic(self.key) {
+                    self.watch.turned_on(now);
+                    return;
+                }
+                if first {
+                    self.command = a.read_u16(0x04);
+                    self.bars = core::array::from_fn(|i| a.read_u32(0x10 + 4 * i as u8));
+                    crate::serial_println!("[RTL] {:02x}:{:02x}.{} no cable: off until there is one", a.bus, a.device, a.function);
+                }
+                a.write_u16(0x04, self.command & !BUS_MASTER);
+                // (Clears what it said about a link before.)
+                a.write_u16(csr, a.read_u16(csr) & !PM_STATE | PM_D3HOT | PM_PME_STATUS);
+            }
+            Do::Look => {
+                a.write_u16(csr, a.read_u16(csr) & !PM_STATE | PM_PME_STATUS);
+                self.ready = false;
+            }
+            Do::Use => {
+                crate::serial_println!("[RTL] {:02x}:{:02x}.{} a cable{}: on again", a.bus, a.device, a.function,
+                    if self.watch.said() { ", the card says" } else { ", found by looking" });
+                a.write_u16(0x04, self.command);
+                if let Err(e) = crate::net::network::resume_nic(self.key) {
+                    crate::serial_println!("[RTL] {}", e);
+                }
+            }
+        }
+    }
+
+    fn restore(&self) {
         let a = self.dev.address();
         for (i, &v) in self.bars.iter().enumerate() {
             let at = 0x10 + 4 * i as u8;
@@ -190,9 +265,30 @@ impl Resting {
                 a.write_u32(at, v);
             }
         }
-        a.write_u16(0x04, self.command);
+        a.write_u16(0x04, self.command & !BUS_MASTER);
         link_power_saving_off(&self.dev);
-        crate::net::network::resume_nic(self.key)
+    }
+
+    /// Before S3 or turning the PC off: on again, for what is done then.
+    fn turn_on(&mut self) {
+        if self.watch.phase() != Phase::On {
+            self.dev.set_power_state(crate::hal::pci::PowerState::D0);
+            crate::arch::time::delay_ms(10);
+            self.restore();
+            self.dev.address().write_u16(0x04, self.command);
+            if let Err(e) = crate::net::network::resume_nic(self.key) {
+                crate::serial_println!("[RTL] {}", e);
+            }
+        }
+        self.watch.turned_on(crate::arch::time::now_ms());
+    }
+}
+
+/// `f` with the card `d` is, if it's one of these.
+fn with_card(d: &crate::hal::pci::PciDevice, f: impl FnOnce(&mut Card)) {
+    let mut cards = CARDS.lock();
+    if let Some(c) = cards.iter_mut().find(|c| (c.dev.bus, c.dev.device, c.dev.function) == (d.bus, d.device, d.function)) {
+        f(c);
     }
 }
 
@@ -224,6 +320,11 @@ fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
         dev.bus, dev.device, dev.function, dev.vendor_id, dev.device_id, base, bar);
     let nic = Rtl::new(base)?;
     crate::net::network::attach_nic(Box::new(nic));
+    let mut cards = CARDS.lock();
+    if cards.is_empty() {
+        crate::task::PENDING_SPAWNS.lock().push(crate::task::Task::new(watch_cables()));
+    }
+    cards.push(Card { dev: dev.clone(), key: base, watch: Watch::new(crate::arch::time::now_ms()), command: 0, bars: [0; 6], ready: false });
     Ok(())
 }
 
@@ -390,18 +491,19 @@ impl Rtl {
         Ok(())
     }
 
-    /// What wakes the PC, in the chip: a magic packet, or nothing.
-    fn set_wake(&self, on: bool) {
+    /// What the chip signals (PME): a magic packet, a link, or nothing.
+    fn set_wake(&self, magic: bool, link: bool) {
+        let on = magic || link;
         self.w8(CFG9346, 0xC0); // unlock the config registers
         let set = |reg: u64, bit: u8, on: bool| self.w8(reg, if on { self.r8(reg) | bit } else { self.r8(reg) & !bit });
         if magic_in_eri(self.xid) {
             let v = self.eri_read(0xDC);
-            self.eri_write(0xDC, 0xF, if on { v | 1 << 16 } else { v & !(1 << 16) });
+            self.eri_write(0xDC, 0xF, if magic { v | 1 << 16 } else { v & !(1 << 16) });
         } else {
-            set(CONFIG3, 1 << 5, on);
+            set(CONFIG3, 1 << 5, magic);
         }
-        // Not on the link coming up, nor on ordinary frames.
-        set(CONFIG3, 1 << 4, false);
+        // Not on ordinary frames.
+        set(CONFIG3, 1 << 4, link);
         self.w8(CONFIG5, self.r8(CONFIG5) & !(7 << 4));
         set(CONFIG5, 1 << 1, on);
         let x = self.xid & 0x7C8;
@@ -411,6 +513,21 @@ impl Rtl {
             set(CONFIG1, 1, on);
         }
         self.w8(CFG9346, 0x00); // lock
+    }
+
+    /// Nothing more in, what's inside drained, then stopped by a reset.
+    fn stop(&self) {
+        self.w16(IMR, 0);
+        self.w16(ISR, 0xFFFF);
+        if is_8168g_or_later(self.xid) {
+            self.w32(MISC, self.r32(MISC) | MISC_RXDV_GATED_EN);
+            crate::arch::time::delay_ms(2);
+            crate::arch::time::spin_until(4_000, || self.r8(MCU) & MCU_RXTX_EMPTY == MCU_RXTX_EMPTY);
+        } else {
+            crate::arch::time::delay_ms(1);
+        }
+        self.w8(CHIP_CMD, CMD_RESET);
+        crate::arch::time::spin_until(100_000, || self.r8(CHIP_CMD) & CMD_RESET == 0);
     }
 
     /// Reset the chip and start it with empty rings. The PHY, and so the
@@ -822,19 +939,8 @@ impl crate::net::network::Nic for Rtl {
 
     fn suspend(&mut self, wake: bool) -> bool {
         let newer = is_8168g_or_later(self.xid);
-        self.w16(IMR, 0);
-        self.w16(ISR, 0xFFFF);
-        // Nothing more in, what's inside drained, then stopped by a reset.
-        if newer {
-            self.w32(MISC, self.r32(MISC) | MISC_RXDV_GATED_EN);
-            crate::arch::time::delay_ms(2);
-            crate::arch::time::spin_until(4_000, || self.r8(MCU) & MCU_RXTX_EMPTY == MCU_RXTX_EMPTY);
-        } else {
-            crate::arch::time::delay_ms(1);
-        }
-        self.w8(CHIP_CMD, CMD_RESET);
-        crate::arch::time::spin_until(100_000, || self.r8(CHIP_CMD) & CMD_RESET == 0);
-        self.set_wake(wake);
+        self.stop();
+        self.set_wake(wake, false);
         if wake {
             // The PHY's PLL stays on, and frames reach the wake filter.
             self.w8(PMCH, self.r8(PMCH) | 0xC0);
@@ -857,11 +963,20 @@ impl crate::net::network::Nic for Rtl {
         wake
     }
 
+    /// Stopped, but its PHY powered (its PLL stays on) and looking for a
+    /// link, on which it signals: as Linux with WAKE_PHY.
+    fn rest(&mut self) -> bool {
+        self.stop();
+        self.set_wake(false, true);
+        self.w8(PMCH, self.r8(PMCH) | 0xC0);
+        true
+    }
+
     fn resume(&mut self) -> Result<(), String> {
         if self.r32(TX_CONFIG) == u32::MAX {
             return Err(String::from("its registers don't answer after waking"));
         }
-        self.set_wake(false);
+        self.set_wake(false, false);
         self.link_was_up = false;
         self.said_rx = false;
         self.bring_up()

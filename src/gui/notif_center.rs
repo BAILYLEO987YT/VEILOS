@@ -17,8 +17,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use crate::gfx::graphics::Color;
 use crate::gui::desktop::{wrap_text, work_area, NOTIF_SYS};
-use crate::gui::gui_toolkit::{Rect, Renderer, ACTIVE_THEME};
+use crate::gui::look::{self, Kind};
+use crate::gui::gui_toolkit::{ColorPalette, Rect, Renderer, ACTIVE_THEME};
 
 static OPEN: AtomicBool = AtomicBool::new(false);
 /// Notifications scrolled past (the wheel), from the newest.
@@ -236,22 +238,16 @@ pub fn paint() {
     let r = Renderer::new(0);
     let p = ACTIVE_THEME.lock().palette;
     let panel = l.panel;
-    r.fill_rect(panel, p.background);
-    r.stroke_rect(panel, p.border);
+    look::panel(panel, &p);
 
     // The date and time, as the clock's flyout shows them on Windows.
     let now = crate::vsh::shell::wall_clock();
     let (px, top) = (panel.x, panel.y);
-    r.draw_text(&crate::vsh::shell::long_date(&now), px + 14, top + 12, p.text_primary);
-    r.draw_text(&format!("{:02}:{:02}", now.hour, now.minute), px + 14, top + 28, p.text_secondary);
+    look::title(&crate::vsh::shell::long_date(&now), px + 14, top + 13, PANEL_W as i32 - 28, &p);
+    r.draw_text(&format!("{:02}:{:02}", now.hour, now.minute), px + 14, top + 32, p.text_secondary);
 
     r.draw_text("Notifications", px + 14, top + 57, p.text_primary);
-    let button = |rect: Rect, label: &str, on: bool| {
-        r.fill_rect(rect, if on { p.accent } else { p.surface });
-        r.stroke_rect(rect, p.border);
-        let w = r.text_width(label);
-        r.draw_text(label, rect.x + (rect.w as i32 - w) / 2, rect.y + 7, p.text_primary);
-    };
+    let button = |rect: Rect, label: &str, on: bool| look::button(rect, label, Kind::main(on), &p);
     button(l.clear, "Clear all", false);
     let dnd = NOTIF_SYS.lock().dnd;
     r.draw_text("Do not disturb", px + 14, top + 87, p.text_secondary);
@@ -274,10 +270,8 @@ pub fn paint() {
             .map_or(crate::gui::desktop::NotifCategory::Info, |e| e.category)).collect()
     };
     for ((_, card, x, title, body, when), cat) in l.cards.iter().zip(cats) {
-        let (bg, accent) = cat.colours();
-        r.fill_rect(*card, bg);
-        r.stroke_rect(*card, p.border);
-        r.fill_rect(Rect::new(card.x, card.y, 4, card.h), accent);
+        let accent = cat.colour(&p);
+        paint_card(*card, accent, &p);
         // The time, then the X, at the right of the title.
         let tw = r.text_width(when);
         let time_x = x.x - 8 - tw;
@@ -287,8 +281,7 @@ pub fn paint() {
         for (i, line) in body.iter().enumerate() {
             r.draw_text(line, card.x + CARD_PAD + 2, card.y + CARD_PAD + 18 + i as i32 * LINE_H, p.text_secondary);
         }
-        r.stroke_rect(*x, p.border);
-        r.draw_text("x", x.x + (X_SIZE - r.text_width("x")) / 2, x.y + 5, p.text_secondary);
+        paint_close(*x, &p);
     }
     // More than fit: say which way.
     if l.more_above {
@@ -301,6 +294,24 @@ pub fn paint() {
         let y = l.cal.map_or(panel.y + panel.h as i32, |(c, _, _)| c.y) - 18;
         r.draw_text(hint, px + (PANEL_W as i32 - w) / 2, y, p.text_secondary);
     }
+}
+
+/// A notification's box, `mark` saying which kind it is.
+fn paint_card(r: Rect, mark: Color, p: &ColorPalette) {
+    look::card(r, p.background, p);
+    paint_mark(r, mark);
+}
+
+/// The mark down a notification's left edge.
+pub fn paint_mark(r: Rect, mark: Color) {
+    look::round(Rect::new(r.x + 5, r.y + 8, 3, r.h.saturating_sub(16)), look::corner(1), mark);
+}
+
+/// The cross that takes one away.
+pub fn paint_close(r: Rect, p: &ColorPalette) {
+    let on = look::hovered(r);
+    look::button_box(r, Kind::Bare, on, p);
+    look::close_icon(r.x + r.w as i32 / 2, r.y + r.h as i32 / 2, if on { p.text_primary } else { p.text_secondary });
 }
 
 fn leap(y: i32) -> bool {
@@ -332,12 +343,10 @@ fn paint_calendar(r: &Renderer, c: Rect, prev: Rect, next: Rect, p: crate::gui::
     let index = today.year as i32 * 12 + today.month.clamp(1, 12) as i32 - 1 + MONTH_SHIFT.load(Ordering::Relaxed);
     let (y, m) = (index.div_euclid(12), index.rem_euclid(12) + 1);
 
-    r.fill_rect(c, p.surface);
-    r.stroke_rect(c, p.border);
+    look::card(c, p.background, &p);
     r.draw_text(&format!("{} {}", MONTHS[(m - 1) as usize], y), c.x + 12, c.y + 15, p.text_primary);
-    for (b, label) in [(prev, "<"), (next, ">")] {
-        r.stroke_rect(b, p.border);
-        r.draw_text(label, b.x + (b.w as i32 - r.text_width(label)) / 2, b.y + 7, p.text_primary);
+    for (b, icon) in [(prev, "M14 7l-5 5l5 5"), (next, "M10 7l5 5l-5 5")] {
+        look::icon_button(b, icon, 16, Kind::Bare, &p);
     }
     let cell_w = c.w as i32 / 7;
     let cell_h = 26;
@@ -367,10 +376,10 @@ fn paint_calendar(r: &Renderer, c: Rect, prev: Rect, next: Rect, p: crate::gui::
         let by = head_y + 18 + row * cell_h;
         let is_today = this_month && y == today.year as i32 && m == today.month as i32 && day == today.day as i32;
         if is_today {
-            r.fill_rect(Rect::new(bx + 4, by - 2, (cell_w - 8) as u32, (cell_h - 4) as u32), p.accent);
+            look::round(Rect::new(bx + 4, by - 2, (cell_w - 8) as u32, (cell_h - 4) as u32), look::corner(6), p.accent);
         }
         let t = format!("{}", day);
-        let colour = if is_today { p.text_primary } else if this_month { p.text_primary } else { p.text_disabled };
+        let colour = if is_today { p.on_accent } else if this_month { p.text_primary } else { p.text_disabled };
         r.draw_text(&t, bx + (cell_w - r.text_width(&t)) / 2, by + 5, colour);
     }
 }
