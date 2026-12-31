@@ -94,7 +94,11 @@ be tried there against a PC's saved tables. `sys/acpi.rs` is the kernel's side, 
 
 `gfx/backlight.rs` sets the panel's light through the Intel graphics card's PWM registers (Cannon
 Point chipsets, 8th to 10th generation Core), if the firmware left it on. Elsewhere the brightness
-slider still dims the picture.
+slider still dims the picture. The firmware lights the panel its own way at every start, so the
+brightness is kept in `/etc/brightness.cfg` (one for the PC, a second after it last changed, and
+before a power-off or sleep) and set as soon as the volume can be read, before the first picture;
+not in safe mode. After sleep, `intel_wake.rs` sets the level before it turns the panel's light on.
+`tools/power_test/brightness.py` tests what is kept, in QEMU with a made-up backlight.
 
 The tray shows the charge (a click: time left, charger, brightness), `BATTERY` and `BRIGHTNESS`
 work in the terminal, 10% left gives a warning, and `GetSystemPowerStatus` tells Windows programs.

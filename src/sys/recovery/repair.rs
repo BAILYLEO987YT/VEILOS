@@ -281,7 +281,7 @@ const SHIPPED: &[(&str, &[u8])] = &[
 /// protect something (accounts, the policy, owners, the firewall): going
 /// back to a default there could take a protection away.
 const NO_FILE: &[&str] = &[
-    "/etc/display.cfg", "/etc/sound.cfg", "/etc/network.cfg", "/etc/keyboard.cfg", "/etc/timezone.cfg", "/etc/power.cfg", "/etc/greeter.vsh",
+    "/etc/display.cfg", "/etc/sound.cfg", "/etc/network.cfg", "/etc/keyboard.cfg", "/etc/timezone.cfg", "/etc/power.cfg", "/etc/brightness.cfg", "/etc/greeter.vsh",
 ];
 
 /// Where the files replaced are kept: a folder for each time.
@@ -311,6 +311,7 @@ pub fn settings_files() -> Vec<SettingsFile> {
         "/etc/keyboard.cfg" => "sign-in keyboard layouts",
         "/etc/timezone.cfg" => "time zone",
         "/etc/power.cfg" => "power mode",
+        "/etc/brightness.cfg" => "screen brightness",
         "/etc/greeter.vsh" => "the sign-in screen's look",
         _ => "theme",
     };

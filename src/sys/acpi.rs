@@ -616,7 +616,6 @@ pub fn start() {
 
 /// Everything the thread does. Returns why it ended.
 fn run() -> String {
-    crate::gfx::backlight::init();
     let Some(fadt) = crate::arch::smp::acpi_table(b"FACP").map(table) else { return String::from("no ACPI") };
     let dsdt = match u64_at(fadt, 140) {
         0 => u32_at(fadt, 40) as u64,
