@@ -23,6 +23,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use spin::Mutex;
 
+use crate::gui::look;
 use crate::fs::vfs::VFS;
 use crate::gui::desktop::DESKTOP_WM;
 use crate::gui::gui_toolkit::{Rect, Renderer, ACTIVE_THEME};
@@ -514,7 +515,7 @@ impl LogViewer {
         for (i, (s, name)) in SOURCES.iter().enumerate() {
             let row = Self::sidebar_row(win, i);
             if *s == self.source {
-                r.fill_rect(row, p.selection);
+                look::chosen(row, &p);
             }
             r.draw_text(name, row.x + 8, row.y + 8, p.text_primary);
         }
@@ -523,15 +524,12 @@ impl LogViewer {
         let mx = Self::main_x(win);
         r.draw_text("Filter", mx + 8, c.y + 13, p.text_secondary);
         let fb = Self::filter_box(win);
-        r.fill_rect(fb, p.surface);
-        r.stroke_rect(fb, p.border);
+        look::field(fb, true, &p);
         let shown = r.fit_text(&self.filter, fb.w as i32 - 12);
-        r.draw_text(&shown, fb.x + 4, fb.y + 7, p.text_primary);
-        r.fill_rect(Rect::new(fb.x + 4 + r.text_width(&shown), fb.y + 4, 1, fb.h - 8), p.cursor);
+        r.draw_text(&shown, fb.x + 6, fb.y + 7, p.text_primary);
+        r.fill_rect(Rect::new(fb.x + 6 + r.text_width(&shown), fb.y + 4, 1, fb.h - 8), p.cursor);
         let rb = Self::refresh_button(win);
-        r.fill_rect(rb, p.surface);
-        r.stroke_rect(rb, p.border);
-        r.draw_text("Refresh", rb.x + (rb.w as i32 - r.text_width("Refresh")) / 2, rb.y + 7, p.text_primary);
+        look::button(rb, "Refresh", look::Kind::Plain, &p);
 
         // Column headings. The time takes what a date and time need; who,
         // a fifth of what's left (60 to 110); the event, the rest.
@@ -563,7 +561,7 @@ impl LogViewer {
             let e = &self.entries[i];
             let y = a.y + (k - self.top) as i32 * ROW_H;
             if self.picked == Some(k) {
-                r.fill_rect(Rect::new(mx, y, (text_right - mx) as u32, ROW_H as u32), p.selection);
+                look::chosen(Rect::new(mx + 3, y, (text_right - mx - 3) as u32, ROW_H as u32), &p);
             }
             let colour = if e.bad { p.warning } else { p.text_primary };
             r.draw_text(&r.fit_text(&e.time, time_w - 8), mx + 8, y + 5, p.text_secondary);

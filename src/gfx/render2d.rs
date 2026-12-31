@@ -1764,6 +1764,24 @@ impl<'a> Canvas<'a> {
         self.mark_dirty(dst);
     }
 
+    /// Darken a row of pixels from (x, y) by `dark` (of 256 each): a shadow, for
+    /// half of what blending black through a mask takes.
+    pub fn darken_row(&mut self, x: i32, y: i32, dark: &[u8]) {
+        self.sync();
+        let dst = IRect::new(x, y, dark.len() as i32, 1).intersect(&self.clip);
+        if dst.is_empty() {
+            return;
+        }
+        let amask = self.amask;
+        let from = (dst.x - x) as usize;
+        let row = self.row_mut(dst.y, dst.x, dst.w as usize);
+        for (px, d) in row.iter_mut().zip(&dark[from..]) {
+            let k = 256 - *d as u32;
+            *px = ((((*px & RB) * k) >> 8) & RB | ((*px >> 8 & RB) * k) & AG) & amask;
+        }
+        self.mark_dirty(dst);
+    }
+
     /// Draw a blurred drop shadow for `shape`. Masks are cached, so repeated
     /// draws of the same shadow cost one blit.
     pub fn draw_shadow(&mut self, shape: &Shape, sh: &Shadow, opacity: u8, cache: &mut Cache) {

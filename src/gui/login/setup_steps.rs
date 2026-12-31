@@ -9,7 +9,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use alloc::{format, vec};
 
-use super::{lighter, rect, rgb, text, Btn, Face, Field, Ui, Wizard};
+use super::{at, look, rect, text, Btn, Face, Field, Ui, Wizard};
+use crate::gfx::graphics::Color;
 use crate::drivers::net::wifi::{self, Busy, Network, Security, View};
 use crate::sys::{clock_sync, keyboard_layout, timezone};
 use nt_abi::kbd::LAYOUTS;
@@ -367,17 +368,24 @@ pub fn look_again() {
 
 // -----| drawing |-----
 
-/// A row of a list, its name `indent` in.
-fn row(ui: &mut Ui, x: i32, y: i32, w: i32, indent: i32, name: &str, right: &str, on: bool, b: Btn) {
-    let look = ui.look.clone();
-    let fill = if on { look.accent } else if ui.hover == Some(b) { lighter(look.field, 24) } else { look.field };
-    rect(x, y, w, ROW_H - 2, fill);
+/// A row of a list, its name `indent` in. Gives the colour of its words.
+fn row(ui: &mut Ui, x: i32, y: i32, w: i32, indent: i32, name: &str, right: &str, on: bool, b: Btn) -> Color {
+    let (p, r) = (ui.look.palette(), at(x, y, w, ROW_H - 2));
+    let words = if on {
+        look::chosen(r, &p)
+    } else {
+        if ui.hover == Some(b) {
+            look::row_hover(r, &p);
+        }
+        ui.look.text
+    };
     let rw = if right.is_empty() { 0 } else { text::measure(Face::Ui, right) + 10 };
-    text::draw(Face::Ui, &text::fit(Face::Ui, name, w - 20 - indent - rw), x + 10 + indent, y + 8, look.text);
+    text::draw(Face::Ui, &text::fit(Face::Ui, name, w - 20 - indent - rw), x + 10 + indent, y + 8, words);
     if rw > 0 {
-        text::draw(Face::Ui, right, x + w - rw, y + 8, if on { look.text } else { look.dim });
+        text::draw(Face::Ui, right, x + w - rw, y + 8, if on { words } else { ui.look.dim });
     }
     ui.buttons.push((x, y, w, ROW_H - 2, b));
+    words
 }
 
 /// How far down a list is, beside it.
@@ -461,7 +469,7 @@ fn paint_wifi(ui: &mut Ui, x: i32, mut y: i32, w: i32, ms: u64) -> (i32, &'stati
     let picked = s.picked.as_ref().map(|p| {
         (if p.typed { String::from("A hidden network") } else { wifi::name(&p.net.ssid) }, p.net.security, p.typed, p.sent)
     });
-    let bad = rgb(255, 95, 95);
+    let bad = look.trouble();
     // What it is doing, or what went wrong.
     let (line, colour) = match (&v.busy, &v.problem) {
         (Busy::Starting, _) => (String::from("Starting Wi-Fi..."), look.dim),
@@ -492,12 +500,12 @@ fn paint_wifi(ui: &mut Ui, x: i32, mut y: i32, w: i32, ms: u64) -> (i32, &'stati
                 None => (String::from("A hidden network"), "Type its name"),
             };
             let ry = y + r as i32 * ROW_H;
-            row(ui, x, ry, w - 10, 28, &name, right, sel == Some(i), Btn::Pick(i));
+            let words = row(ui, x, ry, w - 10, 28, &name, right, sel == Some(i), Btn::Pick(i));
             if let Some(net) = v.networks.get(i) {
                 let lit = crate::drivers::net::signal::bars(net.signal) as i32;
                 for b in 0..4 {
                     let h = 4 + 3 * b;
-                    rect(x + 10 + b * 5, ry + 18 - h, 3, h, if b < lit { look.text } else { lighter(look.field, 40) });
+                    rect(x + 10 + b * 5, ry + 18 - h, 3, h, if b < lit { words } else { look::mix(look.card, look.text, 35) });
                 }
             }
         }

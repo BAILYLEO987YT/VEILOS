@@ -25,7 +25,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::gui::desktop::{notify, NotifCategory, DESKTOP_WM};
 use crate::gui::gui_toolkit::{Rect, Renderer, ACTIVE_THEME};
-use crate::userland::apps::{buttons_layout_with, panel_button_paint, ScrollArea, Scrollable, BAR_W};
+use crate::gui::look::{self, Kind as Button};
+use crate::userland::apps::{buttons_layout_with, ScrollArea, Scrollable, BAR_W};
 use crate::userland::text_buffer::TextBuffer;
 
 const ROW_H: i32 = 16;
@@ -1193,7 +1194,7 @@ impl TextEditorState {
 
         // Header: the path, Save.
         r.fill_rect(Rect::new(cx, cy, cw, HEADER_H as u32), p.surface);
-        r.stroke_rect(Rect::new(cx, cy, cw, HEADER_H as u32), p.border);
+        r.fill_rect(Rect::new(cx, cy + HEADER_H - 1, cw, 1), p.border);
         let save = Self::save_rect(rect);
         // draw_text centres capitals 4 below its y.
         let text_y = save.y + save.h as i32 / 2 - 4;
@@ -1204,8 +1205,7 @@ impl TextEditorState {
             None if self.path.is_empty() => r.draw_text(&r.fit_text("  Path: (not saved yet: click here or Save)", room), cx + 4, text_y, p.text_secondary),
             None => r.draw_text(&r.fit_text(&alloc::format!("  Path: {}", self.path), room), cx + 4, text_y, p.text_secondary),
         }
-        r.fill_rect(save, p.accent);
-        r.draw_text("Save", save.x + (save.w as i32 - r.text_width("Save")) / 2, text_y, p.text_primary);
+        look::button(save, "Save", Button::Main, &p);
 
         // The find bar.
         let count = if self.find.is_some() { self.find_count() } else { None };
@@ -1216,8 +1216,7 @@ impl TextEditorState {
             r.fill_rect(Rect::new(cx, bar.y + bar.h as i32 - 1, cw, 1), p.border);
             let field = |b: Rect, label: &str, text: &str, active: bool, selected: bool| {
                 r.draw_text(label, cx + 10, b.y + 6, p.text_secondary);
-                r.fill_rect(b, p.background);
-                r.stroke_rect(b, if active { p.accent } else { p.border });
+                look::field(b, active, &p);
                 let shown = r.fit_text(text, b.w as i32 - 10);
                 if selected && !shown.is_empty() {
                     r.fill_rect(Rect::new(b.x + 3, b.y + 3, r.text_width(&shown) as u32 + 2, b.h - 6), p.selection);
@@ -1237,15 +1236,13 @@ impl TextEditorState {
                 None => String::new(),
             };
             r.draw_text(&count_text, l[0].x + l[0].w as i32 + 8, l[0].y + 6, p.text_secondary);
-            let button = |b: Rect, label: &str, on: bool| {
-                r.fill_rect(b, if on { p.accent } else { p.background });
-                r.stroke_rect(b, p.border);
-                r.draw_text(label, b.x + (b.w as i32 - r.text_width(label)) / 2, b.y + 6, p.text_primary);
-            };
+            let button = |b: Rect, label: &str, on: bool| look::button(b, label, Button::main(on), &p);
             button(l[1], "Prev", false);
             button(l[2], "Next", false);
             button(l[3], "Aa", f.case);
-            button(l[4], "x", false);
+            let on = look::hovered(l[4]);
+            let c = look::button_box(l[4], Button::Bare, on, &p);
+            look::close_icon(l[4].x + l[4].w as i32 / 2, l[4].y + l[4].h as i32 / 2, c);
             if f.replacing {
                 field(l[5], "Replace", &f.replace, f.focus && f.in_replace, false);
                 button(l[6], "Replace", false);
@@ -1337,24 +1334,20 @@ impl TextEditorState {
         let labels = [self.encoding.name(), eol, "Wrap", "Numbers"];
         let on = [false, false, self.wrap, self.numbers];
         for i in 0..4 {
-            r.fill_rect(b[i], if on[i] { p.selection } else { p.surface });
-            r.stroke_rect(b[i], p.border);
-            let label = r.fit_text(labels[i], b[i].w as i32 - 8);
-            r.draw_text(&label, b[i].x + (b[i].w as i32 - r.text_width(&label)) / 2, b[i].y + 5, if on[i] { p.text_primary } else { p.text_secondary });
+            look::button(b[i], labels[i], Button::main(on[i]), &p);
         }
 
         if self.ask_close {
             let (panel, b) = self.ask_layout(rect);
-            r.fill_rect(panel, p.surface);
-            r.stroke_rect(panel, p.accent);
+            look::panel(panel, &p);
             let inner = panel.w as i32 - 32;
             let name = Self::title_of(&self.path, false);
             let name = name.trim_end_matches(" - Text Editor");
-            r.draw_text(&r.fit_text(&alloc::format!("Save changes to {}?", name), inner), panel.x + 16, panel.y + 16, p.text_primary);
+            look::title(&alloc::format!("Save changes to {}?", name), panel.x + 16, panel.y + 14, inner, &p);
             r.draw_text(&r.fit_text("Changes you don't save are lost.", inner), panel.x + 16, panel.y + 40, p.text_secondary);
-            panel_button_paint(&r, b[0], "Save", p.accent, p.titlebar_text, p);
-            panel_button_paint(&r, b[1], "Don't save", p.background, p.text_primary, p);
-            panel_button_paint(&r, b[2], "Cancel", p.background, p.text_primary, p);
+            look::button(b[0], "Save", Button::Main, &p);
+            look::button(b[1], "Don't save", Button::Plain, &p);
+            look::button(b[2], "Cancel", Button::Plain, &p);
         }
     }
 

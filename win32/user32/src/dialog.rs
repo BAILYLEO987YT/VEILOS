@@ -924,11 +924,13 @@ fn mb_template(text: &[u16], caption: &[u16], kind: u32) -> Vec<u8> {
         0x40 => 32516,
         _ => 0,
     };
-    // Lay out in dialog units of an 8-point "MS Shell Dlg": measure the
-    // text with that font, wrapping at about 2/3 of the screen.
+    // Lay out in dialog units of the font for messages, 9-point Segoe UI at
+    // the text size: measure the text with it, wrapping at about 2/3 of the
+    // screen.
+    let points = (9 * crate::paint::text_size() + 50) / 100;
     let font = unsafe {
-        let f: Vec<u16> = "MS Shell Dlg\0".encode_utf16().collect();
-        crate::CreateFontW(-11, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, f.as_ptr())
+        let f: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+        crate::CreateFontW(-(points * 96 + 36) / 72, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, f.as_ptr())
     };
     let base = base_units(font);
     let hdc = unsafe { crate::CreateCompatibleDC(0) };
@@ -949,7 +951,7 @@ fn mb_template(text: &[u16], caption: &[u16], kind: u32) -> Vec<u8> {
     }
     let to_dx = |px: i32| (px * 4 + base.0 - 1) / base.0;
     let to_dy = |px: i32| (px * 8 + base.1 - 1) / base.1;
-    let (text_w, text_h) = (to_dx(r[2]).max(40), to_dy(r[3]).max(10));
+    let (text_w, text_h) = (to_dx(r[2]).max(40), to_dy(r[3]).max(8));
     let icon_w = if icon != 0 { 32 } else { 0 };
     let bw = 50;
     let buttons_w = buttons.len() as i32 * (bw + 4);
@@ -976,8 +978,8 @@ fn mb_template(text: &[u16], caption: &[u16], kind: u32) -> Vec<u8> {
     w16(&mut d, 0);
     w16(&mut d, 0);
     wstr(&mut d, caption);
-    w16(&mut d, 8);
-    wstr(&mut d, &"MS Shell Dlg".encode_utf16().collect::<Vec<u16>>());
+    w16(&mut d, points as u16);
+    wstr(&mut d, &"Segoe UI".encode_utf16().collect::<Vec<u16>>());
     let item = |d: &mut Vec<u8>, style: u32, x: i32, y: i32, cx: i32, cy: i32, id: u16, class: u16, title: &[u16], ord_title: Option<u16>| {
         while d.len() % 4 != 0 {
             d.push(0);
@@ -1002,7 +1004,8 @@ fn mb_template(text: &[u16], caption: &[u16], kind: u32) -> Vec<u8> {
     if icon != 0 {
         item(&mut d, 0x3, 14, 14, 21, 20, 20, 0x82, &[], Some(icon)); // SS_ICON
     }
-    item(&mut d, 0x0080, 14 + icon_w, 14, text_w, text_h, 0xFFFF, 0x82, text, None); // SS_NOPREFIX
+    // (A line or two is level with the icon's middle.)
+    item(&mut d, 0x0080, 14 + icon_w, 14 + (body - text_h) / 2, text_w, text_h, 0xFFFF, 0x82, text, None); // SS_NOPREFIX
     let default = ((kind >> 8) & 0xF) as usize;
     let mut x = width - 7 - buttons_w + 4;
     for (i, (id, label)) in buttons.iter().enumerate() {
@@ -1014,11 +1017,68 @@ fn mb_template(text: &[u16], caption: &[u16], kind: u32) -> Vec<u8> {
     d
 }
 
+/// How message boxes look: VEILOS's own questions' colours, asked for when
+/// one opens (theme changes come with the next).
+#[derive(Clone, Copy)]
+pub struct Look {
+    pub back: u32,
+    text: u32,
+    /// The box, the line round it and the words of a button: a plain one's,
+    /// the one Enter presses, and both pushed.
+    buttons: [(u32, u32, u32); 4],
+    pub radius: i32,
+}
+
+impl Look {
+    fn now() -> Option<Look> {
+        use nt_abi::colour_query as q;
+        let l = crate::paint::look;
+        let (plain, edge, words) = (l(q::LOOK_BUTTON)?, l(q::LOOK_BUTTON_EDGE)?, l(q::LOOK_BUTTON_TEXT)?);
+        let (main, main_words) = (l(q::LOOK_MAIN)?, l(q::LOOK_MAIN_TEXT)?);
+        let main_pushed = l(q::LOOK_MAIN_PUSHED)?;
+        // In a theme of few colours, pushed is the main one's colours.
+        let pushed = if crate::paint::high_contrast() { (main, edge, main_words) } else { (l(q::LOOK_PUSHED)?, edge, words) };
+        Some(Look {
+            back: l(q::LOOK_BACK)?,
+            text: l(q::LOOK_TEXT)?,
+            buttons: [(plain, edge, words), (main, main, main_words), pushed, (main_pushed, main_pushed, main_words)],
+            radius: l(q::LOOK_RADIUS)?.min(16) as i32,
+        })
+    }
+
+    /// A button's box, the line round it and its words.
+    pub fn button(&self, main: bool, pushed: bool) -> (u32, u32, u32) {
+        self.buttons[main as usize | (pushed as usize) << 1]
+    }
+}
+
+/// The message boxes open: how each looks, and the brush of its background.
+static MB_LOOKS: crate::dllrt::Lock<Vec<(Hwnd, Look, u64)>> = crate::dllrt::Lock::new(Vec::new());
+
+/// How the message box `hwnd` looks; None if it isn't one.
+pub fn look_of(hwnd: Hwnd) -> Option<Look> {
+    MB_LOOKS.lock().iter().find(|e| e.0 == hwnd).map(|e| e.1)
+}
+
 static MB_CANCEL: crate::dllrt::Lock<Vec<(Hwnd, u32)>> = crate::dllrt::Lock::new(Vec::new());
 
 unsafe extern "system" fn mb_proc(hwnd: Hwnd, msg: u32, wp: u64, _lp: i64) -> i64 {
     match msg {
+        // WM_CTLCOLORBTN..WM_CTLCOLORSTATIC: its background and words.
+        0x0135..=0x0138 => {
+            let found = MB_LOOKS.lock().iter().find(|e| e.0 == hwnd).map(|e| (e.1, e.2));
+            let Some((look, brush)) = found else { return 0 };
+            unsafe {
+                crate::SetTextColor(wp, look.text);
+                crate::SetBkColor(wp, look.back);
+            }
+            brush as i64
+        }
         WM_INITDIALOG => {
+            if let Some(look) = Look::now() {
+                let brush = unsafe { crate::CreateSolidBrush(look.back) };
+                MB_LOOKS.lock().push((hwnd, look, brush));
+            }
             // The default button gets the focus.
             let d = send(hwnd, DM_GETDEFID, 0, 0);
             let id = if d >> 16 == DC_HASDEFID { d as i32 & 0xFFFF } else { 1 };
@@ -1053,6 +1113,13 @@ fn message_box(owner: Hwnd, text: &[u16], caption: &[u16], kind: u32) -> i32 {
     MB_CANCEL.lock().push((dlg, kind & 0xF));
     let r = modal(dlg, owner);
     MB_CANCEL.lock().retain(|e| e.0 != dlg);
+    let gone = {
+        let mut looks = MB_LOOKS.lock();
+        looks.iter().position(|e| e.0 == dlg).map(|i| looks.remove(i).2)
+    };
+    if let Some(brush) = gone {
+        unsafe { crate::DeleteObject(brush) };
+    }
     r as i32
 }
 

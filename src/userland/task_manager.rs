@@ -25,6 +25,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
+use crate::gui::look;
 use crate::gui::desktop::DESKTOP_WM;
 use crate::gui::gui_toolkit::{Rect, Renderer, ACTIVE_THEME};
 use crate::userland::apps::{ScrollArea, Scrollable, BAR_W};
@@ -457,11 +458,7 @@ impl TaskManager {
         let eb = Self::end_button(win);
         r.draw_text(&r.fit_text(&summary, eb.x - c.x - 20), c.x + 10, c.y + 14, p.text_primary);
         let can_end = self.picked.is_some_and(|p| p != SYSTEM);
-        r.fill_rect(eb, if can_end { p.accent } else { p.surface });
-        r.stroke_rect(eb, p.border);
-        let label = "End task";
-        r.draw_text(label, eb.x + (eb.w as i32 - r.text_width(label)) / 2, eb.y + 8,
-            if can_end { p.titlebar_text } else { p.text_disabled });
+        look::button(eb, "End task", look::Kind::Main.when(can_end), &p);
 
         // Column headings: the one sorted by has an arrow.
         let hy = c.y + TOOLBAR_H;
@@ -478,7 +475,7 @@ impl TaskManager {
         for (k, row) in self.rows.iter().enumerate().skip(self.top).take(a.rows) {
             let y = a.y + (k - self.top) as i32 * ROW_H;
             if self.picked == Some(row.pid) {
-                r.fill_rect(Rect::new(c.x, y, (right - c.x) as u32, ROW_H as u32), p.selection);
+                look::chosen(Rect::new(c.x + 3, y, (right - c.x - 3) as u32, ROW_H as u32), &p);
             }
             let name = if row.window.is_empty() { row.name.clone() } else { format!("{}  ({})", row.name, row.window) };
             let pid = if row.pid == SYSTEM { String::from("-") } else { format!("{}", row.pid) };
@@ -562,17 +559,11 @@ pub fn paint_question() {
     let r = Renderer::new(0);
     let p = ACTIVE_THEME.lock().palette;
     let (panel, end, wait) = ask_rects();
-    r.fill_rect(Rect::new(panel.x + 6, panel.y + 6, panel.w, panel.h), crate::gfx::graphics::Color { r: 0, g: 0, b: 0 });
-    r.fill_rect(panel, p.surface);
-    r.stroke_rect(panel, p.border);
-    r.fill_rect(Rect::new(panel.x, panel.y, panel.w, 2), p.warning);
-    r.draw_text(&r.fit_text(&format!("{} isn't responding", title), ASK_W - 32), panel.x + 16, panel.y + 18, p.text_primary);
+    look::panel(panel, &p);
+    look::title(&format!("{} isn't responding", title), panel.x + 16, panel.y + 16, ASK_W - 32, &p);
     r.draw_text("End it now? Anything not saved in it is lost.", panel.x + 16, panel.y + 42, p.text_secondary);
-    r.fill_rect(end, p.danger);
-    r.draw_text("End now", end.x + (end.w as i32 - r.text_width("End now")) / 2, end.y + 10, p.titlebar_text);
-    r.fill_rect(wait, p.background);
-    r.stroke_rect(wait, p.border);
-    r.draw_text("Wait", wait.x + (wait.w as i32 - r.text_width("Wait")) / 2, wait.y + 10, p.text_primary);
+    look::button(end, "End now", look::Kind::Danger, &p);
+    look::button(wait, "Wait", look::Kind::Main, &p);
 }
 
 /// A press: true if the question took it (any press while it's up).

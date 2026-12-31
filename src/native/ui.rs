@@ -164,6 +164,8 @@ impl Look {
         use crate::gui::desktop::WindowState;
         dw.scripted_frame = self.no_frame();
         dw.shape = self.shape.clone();
+        // One that draws its own frame, and no shape, is square: its choice.
+        dw.rounded = !self.scripted;
         match &self.shape {
             WindowShape::Mask(m) => {
                 if dw.state == WindowState::Maximized {

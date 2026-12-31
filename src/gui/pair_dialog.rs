@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use crate::gfx::graphics::Color;
 use crate::gui::desktop::{main_display, notify, NotifCategory};
 use crate::gui::gui_toolkit::{Rect, ACTIVE_THEME};
-use crate::gui::ui::{commit_dirty_rect, draw_rect_atomic};
+use crate::gui::look::{self, Kind};
 use crate::net::mesh_pair::{self, format_code, Phase, View};
 
 const W: i32 = 380;
@@ -70,25 +70,18 @@ fn text(s: &str, x: i32, y: i32, c: Color) {
     crate::gui::text::draw(crate::gui::text::Face::Ui, s, x, y, c);
 }
 
-fn button(r: &Rect, label: &str, fill: Color, fg: Color) {
-    draw_rect_atomic(r.x as usize, r.y as usize, r.w as usize, r.h as usize, fill);
-    let tw = crate::gui::text::measure(crate::gui::text::Face::Ui, label).max(0);
-    text(label, r.x + (r.w as i32 - tw) / 2, r.y + 6, fg);
+fn button(r: &Rect, label: &str, kind: Kind) {
+    look::button(*r, label, kind, &ACTIVE_THEME.lock().palette);
 }
 
 pub fn paint() {
     let Some(v) = current() else { return };
     let p = ACTIVE_THEME.lock().palette;
     let (x, y) = origin();
-    let (ux, uy) = (x.max(0) as usize, y.max(0) as usize);
-    draw_rect_atomic(ux, uy, W as usize, H as usize, p.surface);
-    draw_rect_atomic(ux, uy, W as usize, 2, p.accent);
-    draw_rect_atomic(ux, uy + H as usize - 1, W as usize, 1, p.border);
-    draw_rect_atomic(ux, uy, 1, H as usize, p.border);
-    draw_rect_atomic(ux + W as usize - 1, uy, 1, H as usize, p.border);
+    look::panel(Rect::new(x, y, W as u32, H as u32), &p);
 
     let tx = x + 16;
-    text("Pair with another machine", tx, y + 12, p.accent);
+    look::title("Pair with another machine", tx, y + 14, W - 32, &p);
     let who = v.peer.as_ref().map(|q| alloc::format!("{}  {}", q.name, q.id.fingerprint()))
         .unwrap_or_else(|| alloc::format!("{}", v.ip));
     match v.phase {
@@ -118,12 +111,11 @@ pub fn paint() {
     }
     let (cancel, confirm) = buttons(&v);
     if let Some(r) = cancel {
-        button(&r, "Cancel", p.background, p.text_primary);
+        button(&r, "Cancel", Kind::Plain);
     }
     if let Some(r) = confirm {
-        button(&r, "Codes match", p.accent, p.titlebar_text);
+        button(&r, "Codes match", Kind::Main);
     }
-    commit_dirty_rect(ux, uy, W as usize, H as usize);
 }
 
 /// A press at (mx, my): true if the dialog took it.

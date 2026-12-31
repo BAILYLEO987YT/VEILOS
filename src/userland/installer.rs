@@ -24,6 +24,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
+use crate::gui::look;
 use crate::gui::desktop::{NotifCategory, DESKTOP_WM};
 use crate::gui::gui_toolkit::{Rect, Renderer, ACTIVE_THEME};
 use crate::sys::install::{self, Job, Progress, Target};
@@ -478,12 +479,10 @@ impl Installer {
                             Job::Update => format!("Updating the VEILOS on {}", disk),
                         }, p.text_primary);
                         let by = say(&format!("{}...", job.step), p.text_secondary) + 8;
-                        let bar = Rect::new(x, by, width as u32, 14);
-                        r.fill_rect(bar, p.surface);
+                        let bar = Rect::new(x, by + 3, width as u32, 8);
                         // The total is known once the files are counted.
                         let share = if job.total == 0 { 0 } else { (job.done.min(job.total) as u128 * 1000 / job.total as u128) as i32 };
-                        r.fill_rect(Rect::new(x, by, (width * share / 1000) as u32, 14), p.accent);
-                        r.stroke_rect(bar, p.border);
+                        look::bar(bar, share, false, p.accent, &p);
                         r.draw_text(&format!("{}%", share / 10), x, by + 24, p.text_primary);
                         let note = "Keep the PC on and both disks connected. You can close this window or use VEILOS meanwhile: \
                                     a notification says when it is done.";
@@ -513,8 +512,7 @@ impl Installer {
                     }
                     for (k, t) in self.targets.iter().enumerate().skip(self.top(a.rows)).take(a.rows) {
                         let row = Rect::new(x, a.y + (k - self.top(a.rows)) as i32 * ROW_H, (a.right - BAR_W - 4 - x) as u32, ROW_H as u32 - 4);
-                        r.fill_rect(row, if self.picked == Some(k) { p.selection } else { p.surface });
-                        r.stroke_rect(row, p.border);
+                        look::card(row, if self.picked == Some(k) { p.selection } else { p.surface }, &p);
                         let w = row.w as i32 - 20;
                         r.draw_text(&r.fit_text(&describe(t), w), row.x + 10, row.y + 6, p.text_primary);
                         r.draw_text(&r.fit_text(&format!("On it: {}", t.contents.join("; ")), w), row.x + 10, row.y + 24, p.text_secondary);
@@ -579,19 +577,12 @@ impl Installer {
 
         for (i, b) in self.buttons(win).iter().enumerate() {
             if b.button == Button::Tick {
-                let bx = Rect::new(b.rect.x, b.rect.y + 4, 16, 16);
-                r.fill_rect(bx, p.surface);
-                r.stroke_rect(bx, p.border);
-                if self.ticked {
-                    r.fill_rect(bx.inset(4), p.accent);
-                }
+                look::check(b.rect.x, b.rect.y + (b.rect.h as i32 - look::check_size()) / 2, self.ticked, look::hovered(b.rect), &p);
                 r.draw_text(&r.fit_text(&b.label, b.rect.w as i32 - 26), b.rect.x + 26, b.rect.y + 5, p.text_primary);
             } else {
                 let erases = b.button == Button::Go && self.page == Page::Confirm(Job::Install);
-                r.fill_rect(b.rect, if erases && b.enabled { p.danger } else { p.surface });
-                r.stroke_rect(b.rect, p.border);
-                let colour = if b.enabled { p.text_primary } else { p.text_disabled };
-                r.draw_text(&b.label, b.rect.x + (b.rect.w as i32 - r.text_width(&b.label)) / 2, b.rect.y + 7, colour);
+                let kind = if erases { look::Kind::Danger } else { look::Kind::main(b.button == Button::Go) };
+                look::button(b.rect, &b.label, kind.when(b.enabled), &p);
             }
             if i == self.focus {
                 r.draw_focus_ring(b.rect);

@@ -16,6 +16,7 @@ use crate::println;
 use crate::fs::vfs::VFS;
 use crate::gfx::graphics::Color;
 use crate::gui::desktop::{DESKTOP_WM, notify, NotifCategory};
+use crate::gui::look::{self, Kind};
 use crate::gui::gui_toolkit::{Renderer, Rect, ACTIVE_THEME};
 use crate::task::command_line;
 
@@ -1017,8 +1018,7 @@ pub fn paint_edit_box(r: &Renderer, edit: &NameEdit, f: Rect, p: crate::gui::gui
 
 /// The same; without `focused`, as a box typing doesn't go to.
 fn paint_text_box(r: &Renderer, edit: &NameEdit, f: Rect, focused: bool, p: crate::gui::gui_toolkit::ColorPalette) {
-    r.fill_rect(f, p.background);
-    r.stroke_rect(f, if focused { p.accent } else { p.border });
+    look::field(f, focused, &p);
     let x0 = f.x + 4 - edit.scroll(f.w as i32);
     let text_y = f.y + ((f.h as i32 - 9) / 2).max(0);
     let width_to = |i: usize| r.text_width(&edit.chars[..i].iter().collect::<String>());
@@ -1096,11 +1096,8 @@ pub fn buttons_layout_with<const N: usize>(place: impl Fn(u32) -> Rect) -> (Rect
     (panel, b)
 }
 
-pub(crate) fn panel_button_paint(r: &Renderer, b: Rect, label: &str, fill: crate::gfx::graphics::Color, text: crate::gfx::graphics::Color, p: crate::gui::gui_toolkit::ColorPalette) {
-    r.fill_rect(b, fill);
-    r.stroke_rect(b, p.border);
-    let w = r.text_width(label);
-    r.draw_text(label, b.x + (b.w as i32 - w) / 2, b.y + 9, text);
+pub(crate) fn panel_button_paint(b: Rect, label: &str, kind: Kind, p: crate::gui::gui_toolkit::ColorPalette) {
+    look::button(b, label, kind, &p);
 }
 
 /// Can't `paths` be deleted at all (a folder holding a disk, or on a
@@ -1241,11 +1238,10 @@ impl DeleteAsk {
 
 /// "Delete X?" (or "Move X to the Recycle Bin?") with Delete and Cancel.
 pub fn paint_delete_panel(r: &Renderer, panel: Rect, ask: &DeleteAsk, p: crate::gui::gui_toolkit::ColorPalette) {
-    r.fill_rect(panel, p.surface);
-    r.stroke_rect(panel, p.danger);
+    look::panel(panel, &p);
     let inner = panel.w as i32 - 32;
     let (question, detail) = ask.text();
-    r.draw_text(&r.fit_text(&question, inner), panel.x + 16, panel.y + 16, p.text_primary);
+    look::title(&question, panel.x + 16, panel.y + 16, inner, &p);
     // The detail on two lines if it needs them (there's room above the
     // buttons), broken between words.
     let mut first = String::new();
@@ -1261,14 +1257,13 @@ pub fn paint_delete_panel(r: &Renderer, panel: Rect, ask: &DeleteAsk, p: crate::
         r.draw_text(&r.fit_text(rest, inner), panel.x + 16, panel.y + 58, p.text_secondary);
     }
     let label = if ask.how == DeleteHow::EmptyBin { "Empty" } else { "Delete" };
-    panel_button_paint(r, panel_button(panel, 1), label, p.danger, p.titlebar_text, p);
-    panel_button_paint(r, panel_button(panel, 0), "Cancel", p.background, p.text_primary, p);
+    panel_button_paint(panel_button(panel, 1), label, Kind::Danger, p);
+    panel_button_paint(panel_button(panel, 0), "Cancel", Kind::Plain, p);
 }
 
 /// "X is already in FOLDER": Replace, Keep both, Skip, Cancel (at `b`).
 pub fn paint_replace_panel(r: &Renderer, panel: Rect, b: &[Rect; 4], t: &Transfer, p: crate::gui::gui_toolkit::ColorPalette) {
-    r.fill_rect(panel, p.surface);
-    r.stroke_rect(panel, p.warning);
+    look::panel(panel, &p);
     let inner = panel.w as i32 - 32;
     let folder = t.dest.rsplit('/').find(|s| !s.is_empty()).unwrap_or("/");
     let question = if t.clashes.len() == 1 {
@@ -1276,28 +1271,19 @@ pub fn paint_replace_panel(r: &Renderer, panel: Rect, b: &[Rect; 4], t: &Transfe
     } else {
         alloc::format!("{} files with these names are already in {}", t.clashes.len(), folder)
     };
-    r.draw_text(&r.fit_text(&question, inner), panel.x + 16, panel.y + 16, p.text_primary);
+    look::title(&question, panel.x + 16, panel.y + 16, inner, &p);
     let ask = if t.clashes.len() == 1 { "Replace it, keep both, or skip it?" } else { "Replace them, keep both, or skip them?" };
     r.draw_text(&r.fit_text(ask, inner), panel.x + 16, panel.y + 40, p.text_secondary);
-    // Black or white, whichever reads on the warning colour (a light
-    // yellow in every theme today).
-    let w = p.warning;
-    let on_warning = if (w.r as u32 * 299 + w.g as u32 * 587 + w.b as u32 * 114) / 1000 > 140 {
-        crate::gfx::graphics::Color { r: 0, g: 0, b: 0 }
-    } else {
-        crate::gfx::graphics::Color { r: 255, g: 255, b: 255 }
-    };
-    panel_button_paint(r, b[0], "Replace", p.warning, on_warning, p);
-    panel_button_paint(r, b[1], "Keep both", p.accent, p.titlebar_text, p);
-    panel_button_paint(r, b[2], "Skip", p.background, p.text_primary, p);
-    panel_button_paint(r, b[3], "Cancel", p.background, p.text_primary, p);
+    panel_button_paint(b[0], "Replace", Kind::Danger, p);
+    panel_button_paint(b[1], "Keep both", Kind::Main, p);
+    panel_button_paint(b[2], "Skip", Kind::Plain, p);
+    panel_button_paint(b[3], "Cancel", Kind::Plain, p);
 }
 
 /// The Properties panel: its title, (label, value) rows, and OK.
 pub fn paint_properties_panel(r: &Renderer, panel: Rect, title: &str, rows: &[(String, String)], p: crate::gui::gui_toolkit::ColorPalette) {
-    r.fill_rect(panel, p.surface);
-    r.stroke_rect(panel, p.accent);
-    r.draw_text(&r.fit_text(title, panel.w as i32 - 32), panel.x + 16, panel.y + 16, p.text_primary);
+    look::panel(panel, &p);
+    look::title(title, panel.x + 16, panel.y + 16, panel.w as i32 - 32, &p);
     let value_x = panel.x + 110;
     let value_w = panel.x + panel.w as i32 - 16 - value_x;
     let bottom = panel.y + panel.h as i32 - 46;
@@ -1307,7 +1293,7 @@ pub fn paint_properties_panel(r: &Renderer, panel: Rect, title: &str, rows: &[(S
         r.draw_text(k, panel.x + 16, y, p.text_secondary);
         r.draw_text(&r.fit_text(v, value_w), value_x, y, p.text_primary);
     }
-    panel_button_paint(r, panel_button(panel, 0), "OK", p.accent, p.titlebar_text, p);
+    panel_button_paint(panel_button(panel, 0), "OK", Kind::Main, p);
 }
 
 /// Bytes for people: "512 bytes", "12.3 KB".
