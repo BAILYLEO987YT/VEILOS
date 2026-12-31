@@ -41,7 +41,8 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   Wi-Fi panel (`gui/wifi_panel.rs`, `drivers/net/wifi.rs`), on a `wifi-test`
   build: `python3 tools/wifi_test/run.py KERNEL.img OUTDIR`. After changing the
   power modes or meter (`arch/powermode.rs`, `cpupower.rs`, `meter.rs`), on a
-  `power-test` build: `python3 tools/power_test/run.py KERNEL.img OUTDIR`.
+  `power-test` build: `python3 tools/power_test/run.py KERNEL.img OUTDIR`; the
+  brightness (`gfx/backlight.rs`): `tools/power_test/brightness.py`, the same way.
   After changing when the screen goes off, sleep or the lid (`sys/idle`,
   `sys/awake.rs`, `net/mesh_sleep.rs`): `python3 tools/idle_test/run.py --boot
   KERNEL.img` (about 4 minutes).

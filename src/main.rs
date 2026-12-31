@@ -536,6 +536,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Counts this start, and shows the recovery screen if the last ones
     // failed or F8 was pressed. Before anything is read from the volume.
     crate::sys::recovery::started();
+    // The screen's brightness kept: before anything bright is drawn, and
+    // after the count, in case the display's registers stop this start.
+    crate::gfx::backlight::start();
     crate::fs::vfs::ensure_standard_dirs();
     crate::sched::scheduler::load_profiles();
     crate::sys::crash::prepare();
@@ -663,7 +666,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     
     crate::mm::address_space::log_kernel_layout();
 
-    // A laptop's battery, lid and embedded controller, and its backlight.
+    // A laptop's battery, lid and embedded controller, and its brightness keys.
     // It runs the firmware's own code: not in safe mode.
     crate::sys::recovery::step("the firmware's ACPI code");
     if !crate::sys::recovery::safe_mode() {
@@ -1509,6 +1512,8 @@ async fn gui_refresh_task() {
         // Sound: headphones plugged in or out, the test tone, the settings
         // kept.
         crate::drivers::audio::poll(ms);
+        // The brightness kept.
+        crate::gfx::backlight::poll(ms);
 
         // Repaint if anything changed. Plain pointer motion only moves the hardware cursor:
         // it must NOT force a full clear + paint_desktop + flush, otherwise the cursor can only
