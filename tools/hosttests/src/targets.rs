@@ -1151,9 +1151,11 @@ pub fn touchpad(d: &[u8]) {
         if said.is_empty() {
             said.push(g.quiet(now));
         }
-        // No more than across the pad at its fastest, and no more scrolling
+        // No more than across the largest pad (400 mm) at its fastest, 30
+        // pixels a millimetre at the usual speed (32); and no more scrolling
         // than its height.
-        assert!(said.iter().all(|s| s.dx.abs() <= 12_000 && s.dy.abs() <= 12_000 && s.scroll.abs() <= 6_000), "{said:?}");
+        let most = 400 * 30 * g.settings.speed / 32 + 1;
+        assert!(said.iter().all(|s| s.dx.abs() <= most && s.dy.abs() <= most && s.scroll.abs() <= 6_000), "speed {}: {said:?}", g.settings.speed);
     }
     // Left alone, nothing stays pressed.
     for _ in 0..3 {
