@@ -599,6 +599,10 @@ function page_time() {
     add element.label(Value, parent: n, key: "clock", font_size: THEME[font_size] + 8);
     var z = valued(c, "Time zone", "zone");
     button(z, "Change...", "pick", "zone");
+    var i = valued(c, "Set the clock from the internet", "time_auto_text");
+    if (now[admin]) {
+        switch(i, "time_auto", "time_auto", "");
+    }
 
     c = card("Keyboard");
     var k = valued(c, "Layout", "keyboard");
@@ -609,13 +613,15 @@ function page_time() {
         var s = valued(c, "On the sign-in screen", "keyboard_signin");
         button(s, "Use mine", "keyboard_signin", "");
 
-        c = card("Set the clock");
-        var d = setting(c, "Date", "Year-month-day");
-        add element.field(Field, parent: d, id: "date", text: "2026-12-31");
-        var t = setting(c, "Time", "24 hours");
-        add element.field(Field, parent: t, id: "time", text: "18:30");
-        var b = setting(c, "", "");
-        button(b, "Set the clock", "set_time", "");
+        c = card("The clock");
+        if (not now[time_auto]) {
+            var d = setting(c, "Date", "Year-month-day");
+            add element.field(Field, parent: d, id: "date", text: "2026-12-31");
+            var t = setting(c, "Time", "24 hours");
+            add element.field(Field, parent: t, id: "time", text: "18:30");
+            var b = setting(c, "", "");
+            button(b, "Set the clock", "set_time", "");
+        }
         var r = setting(c, "The PC's own clock keeps local time", "Turn it on if Windows is on this PC too, or its clock will be wrong");
         switch(r, "rtc_local", "rtc_local", "");
     }

@@ -1355,3 +1355,52 @@ fn idle_times() {
     assert_eq!(due(&p, 500_000, 0, 0, 0, 400_000), (true, false));
     assert_eq!(due(&Plan { screen: 0, sleep: 0, ..p }, u64::MAX, 0, 0, 0, 0), (false, false));
 }
+
+#[test]
+fn a_time_servers_answer() {
+    use hosttests::ntp::*;
+    let nonce = *b"question";
+    let asked = question(&nonce);
+    assert_eq!((asked[0], &asked[40..]), (0x23, &nonce[..]));
+    // Came at 2026-12-31 12:00:00.250 UTC and left 100 ms later; 1900 is
+    // 2208988800 s before 1970.
+    let secs = (1_798_718_400u64 + 2_208_988_800) as u32;
+    let mut p = [0u8; 48];
+    (p[0], p[1]) = (4 << 3 | 4, 3);
+    p[24..32].copy_from_slice(&nonce);
+    p[32..36].copy_from_slice(&secs.to_be_bytes());
+    p[36..40].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    p[40..44].copy_from_slice(&secs.to_be_bytes());
+    p[44..48].copy_from_slice(&0x5999_999Au32.to_be_bytes());
+    let noon = (11_644_473_600i64 + 1_798_718_400) * 1000;
+    // 140 ms in all: 20 of them the way back.
+    assert_eq!(answer(&p, &nonce, 140), Some(noon + 370));
+    // Past 2036, when the seconds start again.
+    let mut later = p;
+    later[32..48].fill(0);
+    later[43] = 1;
+    assert_eq!(answer(&later, &nonce, 0), Some((9_435_484_800 + (1i64 << 32) + 1) * 1000));
+    // Somebody else's, a clock not set, "don't ask me", cut short.
+    assert_eq!(answer(&p, b"somebody", 140), None);
+    for (at, v) in [(0, 0xE4), (0, 0x23), (1, 0), (1, 16)] {
+        let mut q = p;
+        q[at] = v;
+        assert_eq!(answer(&q, &nonce, 140), None);
+    }
+    assert_eq!(answer(&p[..47], &nonce, 140), None);
+}
+
+#[test]
+fn a_clock_chip_that_keeps_local_time_is_noticed() {
+    use hosttests::sys::timezone::*;
+    // One test at a time has the zone (the other here only looks at ZONES).
+    let zone = |key: &str| ZONES.iter().position(|z| z.key == key).unwrap();
+    let july = secs_of(&hosttests::gui::ui_runtime::DateTime { year: 2026, month: 7, day: 1, hour: 12, minute: 0, second: 0 });
+    let _ = set_zone(zone("UTC"));
+    assert!(!notice_local(0, july) && !notice_local(3600, july));
+    let _ = set_zone(zone("GMT Standard Time"));
+    assert!(!notice_local(0, july) && !notice_local(-3600, july) && !notice_local(4000, july));
+    assert!(notice_local(3605, july) && rtc_local());
+    // It says so once.
+    assert!(!notice_local(3605, july));
+}

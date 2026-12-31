@@ -120,7 +120,7 @@ const SETTINGS: &[(Setting, &str, &str, &str)] = &[
     (Setting::Panel("admin"), "Accounts and policies", "Other accounts, guest, sign-in rules (admins)", "accounts users policy guest backoff"),
     (Setting::Password, "Change your password", "In the Terminal (PASSWD)", "password passwd change sign-in security"),
     (Setting::Volume, "Volume", "Sound level and mute", "volume sound audio mute speakers"),
-    (Setting::Panel("time"), "Date and time", "Time zone, the clock", "date time clock time zone timezone rtc"),
+    (Setting::Panel("time"), "Date and time", "Time zone, the clock, and setting it from the internet", "date time clock time zone timezone rtc internet automatic ntp set"),
     (Setting::Panel("time"), "Keyboard layout", "Settings: your layouts (Win+Space switches)", "keyboard layout language input azerty qwertz dvorak colemak german french uk japanese"),
     (Setting::Network, "Wi-Fi and network", "Join a Wi-Fi network, see how you're connected", "network internet wifi wi-fi ethernet ip address"),
     (Setting::Notifications, "Notifications", "History and Do not disturb", "notifications do not disturb dnd calendar date"),

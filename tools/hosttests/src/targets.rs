@@ -29,7 +29,8 @@ pub static TARGETS: &[Target] = &[
     Target { name: "vsh", files: &["src/vsh/vsh_lang.rs"], run: vsh, seeds: vsh_seeds, words: VSH_WORDS, max_len: 1 << 16, fixed: false },
     Target { name: "compress", files: &["src/sys/compression.rs"], run: compress, seeds: compress_seeds, words: &["false", "\u{0}", "MZ"], max_len: 1 << 14, fixed: false },
     Target { name: "text", files: &["src/userland/text_encoding.rs", "src/userland/text_buffer.rs"], run: text, seeds: text_seeds, words: &["\r\n", "\n", "\u{FEFF}", "é"], max_len: 1 << 13, fixed: false },
-    Target { name: "timezone", files: &["src/sys/timezone.rs", "win32/nt_abi/src/tz.rs"], run: timezone, seeds: timezone_seeds, words: &["VTZ1\n", "zone=", "UTC", "rtc=local"], max_len: 1 << 10, fixed: false },
+    Target { name: "timezone", files: &["src/sys/timezone.rs", "win32/nt_abi/src/tz.rs"], run: timezone, seeds: timezone_seeds, words: &["VTZ1\n", "zone=", "UTC", "rtc=local", "auto=off", "set=yes"], max_len: 1 << 10, fixed: false },
+    Target { name: "ntp", files: &["src/net/ntp.rs"], run: ntp, seeds: ntp_seeds, words: &[], max_len: 1 << 7, fixed: false },
     Target { name: "kept", files: &["src/security/kept.rs"], run: kept, seeds: || vec![sys_kept_seed()], words: &["@crc=", "\n"], max_len: 1 << 11, fixed: false },
     Target { name: "browser", files: &["src/sys/browser/pgp.rs", "src/sys/browser/release.rs"], run: browser, seeds: browser_seeds, words: &["-----BEGIN PGP SIGNATURE-----\n\n", "=", "tag/v", "VEILOS browser 1\n"], max_len: 1 << 11, fixed: false },
     Target { name: "wifi_frames", files: &["src/drivers/net/bss.rs", "src/drivers/net/pmf.rs", "src/drivers/net/sae.rs"], run: wifi_frames, seeds: wifi_frames_seeds, words: &[], max_len: 1 << 10, fixed: false },
@@ -737,6 +738,31 @@ pub fn timezone(d: &[u8]) {
     // Only in the hour daylight time repeats can it be the other one.
     assert!((back - utc).abs() <= 3600, "{raw:?}: {utc} is {local} is {back}");
     let _ = set_clock(&raw);
+    notice_local(utc - secs_of(&raw), utc);
+    if (2000..=2099).contains(&date_of(utc).year) {
+        put_right(utc);
+    }
+}
+
+fn ntp_seeds() -> Vec<Vec<u8>> {
+    let mut p = [0u8; 48];
+    (p[0], p[1]) = (0x24, 3);
+    (p[24], p[32], p[40]) = (0, 0xEE, 0xEE);
+    vec![p.to_vec()]
+}
+
+/// A time server's answer: nonsense may give a wrong time, never a crash.
+fn ntp(d: &[u8]) {
+    let mut nonce = [0u8; 8];
+    if let Some(n) = d.get(24..32) {
+        nonce.copy_from_slice(n);
+    }
+    let took = d.first().copied().unwrap_or(0) as i64;
+    if let Some(utc) = crate::ntp::answer(d, &nonce, took) {
+        // 1968 to 2104, in milliseconds since 1601.
+        assert!((11_580_000_000_000..15_900_000_000_000).contains(&utc), "{utc}");
+    }
+    assert_eq!(crate::ntp::answer(d, &nonce.map(|b| !b), took), None);
 }
 
 fn sys_kept_seed() -> Vec<u8> {

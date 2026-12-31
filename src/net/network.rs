@@ -27,11 +27,6 @@
 //         Drives smoltcp's DnsSocket to resolve A/AAAA records.
 //         Default server: 10.0.2.3 (QEMU's built-in DNS forwarder).
 //
-//   [x] NTP client  (UDP stub)
-//         send_ntp_query() fires a standard NTPv3 request to pool.ntp.org's
-//         IP and updates NET_CLOCK_OFFSET when the response arrives.
-//         Full async follow-up is a one-liner once DNS resolves the server.
-//
 //   [x] Firewall subsystem
 //         Per-process firewall rules: allow/deny by (pid, direction,
 //         protocol, port). Rules are installed by capability-holding processes
@@ -67,7 +62,7 @@ use alloc::vec;
 use alloc::collections::BTreeMap;
 use spin::Mutex;
 use lazy_static::lazy_static;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use smoltcp::iface::{Config, Interface, SocketSet, SocketHandle};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -97,13 +92,6 @@ pub const VIRTIO_NET_DEV: u16 = 0x1000;
 /// QEMU user-mode network defaults.
 pub const QEMU_GATEWAY:    Ipv4Address = Ipv4Address::new(10, 0, 2, 2);
 pub const QEMU_DNS:        Ipv4Address = Ipv4Address::new(10, 0, 2, 3);
-pub const NTP_SERVER_IP:   Ipv4Address = Ipv4Address::new(193, 0, 0, 229); // pool.ntp.org
-
-/// Offset between NTP epoch (1900) and Unix epoch (1970) in seconds.
-const NTP_UNIX_OFFSET: u64 = 2_208_988_800;
-
-/// Clock offset in milliseconds from NTP (updated on each NTP response).
-static NET_CLOCK_OFFSET: AtomicI64 = AtomicI64::new(0);
 
 /// True once the NIC has been found and the stack is live.
 static NETWORK_READY: AtomicBool = AtomicBool::new(false);
@@ -1174,7 +1162,7 @@ impl NetworkStack {
     pub fn close_socket(&mut self, handle: SocketHandle) {
         // A UDP send only queues the datagram; it goes out on a later poll
         // (after ARP, the first time). Removing the socket now would drop it,
-        // which is why one-shot senders (PING, NTP, mesh broadcasts) never
+        // which is why one-shot senders (PING, mesh broadcasts) never
         // got anything out. Let it drain first.
         let is_udp = matches!(self.socket_meta.get(&handle), Some(m) if m.proto == SocketProto::Udp);
         if is_udp && self.sockets.get::<udp::Socket>(handle).send_queue() > 0 {
@@ -1310,57 +1298,6 @@ impl NetworkStack {
             .map(|(len, meta)| (len, meta.endpoint))
             .map_err(|_| NetError::RecvFailed)
     }
-}
-
-// =====================================================================
-// -----| Part 5 — NTP Client |-----
-// =====================================================================
-//
-// NTPv3 client: fires a 48-byte NTP request to NTP_SERVER_IP:123 and
-// parses the transmit timestamp from the response.
-
-const NTP_PORT: u16 = 123;
-/// NTPv3 request packet (48 bytes): LI=0, VN=3, Mode=3 (client)
-const NTP_REQUEST: [u8; 48] = {
-    let mut pkt = [0u8; 48];
-    pkt[0] = 0x1B; // LI=0, VN=3, Mode=3
-    pkt
-};
-
-/// Send an NTP query using an existing UDP socket handle.
-/// On the next net_poll() after the response arrives, parse_ntp_response()
-/// should be called with the received bytes.
-pub fn send_ntp_query(stack: &mut NetworkStack, udp_handle: SocketHandle) -> NetResult<()> {
-    stack.udp_bind(udp_handle, 0)?; // ephemeral port
-    let remote = IpEndpoint::new(IpAddress::Ipv4(NTP_SERVER_IP), NTP_PORT);
-    stack.udp_send(udp_handle, &NTP_REQUEST, remote)?;
-    println!("[NET] NTP request sent to {}", NTP_SERVER_IP);
-    Ok(())
-}
-
-/// Parse an NTP response and update NET_CLOCK_OFFSET.
-pub fn parse_ntp_response(pkt: &[u8]) -> Option<i64> {
-    if pkt.len() < 48 { return None; }
-    // Transmit timestamp is at bytes 40-47 (NTP seconds + fraction).
-    let ntp_secs = u32::from_be_bytes(pkt[40..44].try_into().ok()?) as u64;
-    let unix_secs = ntp_secs.saturating_sub(NTP_UNIX_OFFSET) as i64;
-    let offset_ms = unix_secs * 1000;
-    NET_CLOCK_OFFSET.store(offset_ms, Ordering::Release);
-    println!("[NET] NTP sync: unix time = {}s", unix_secs);
-    Some(offset_ms)
-}
-
-/// Wall-clock time in microseconds since the Unix epoch, from the TSC
-/// rather than the 1 ms tick count (which lags when ticks arrive late), for
-/// callers that measure short intervals with it.
-pub fn wall_clock_us() -> i64 {
-    NET_CLOCK_OFFSET.load(Ordering::Acquire) * 1000 + crate::arch::time::now_us() as i64
-}
-
-/// Current wall-clock time in milliseconds since Unix epoch (best estimate).
-pub fn wall_clock_ms() -> i64 {
-    let ticks = crate::arch::interrupts::TICKS.load(Ordering::Relaxed) as i64;
-    NET_CLOCK_OFFSET.load(Ordering::Acquire) + ticks
 }
 
 // =====================================================================
@@ -1787,7 +1724,7 @@ pub fn attach_nic(nic: alloc::boxed::Box<dyn Nic>) {
     println!("[NET] Network stack online. Awaiting DHCP...");
     crate::serial_println!("[NET] Network stack online. Awaiting DHCP...");
     println!("[NET]   IPv4 + IPv6, TCP, UDP, ICMP via smoltcp 0.13");
-    println!("[NET]   DHCP client, DNS resolver, NTP client, Firewall");
+    println!("[NET]   DHCP client, DNS resolver, Firewall");
 }
 
 /// The MACs a magic packet could wake this PC by, if it slept now.

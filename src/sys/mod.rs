@@ -12,6 +12,7 @@ pub mod cooling;
 pub mod counters;
 pub mod crash;
 pub mod timezone;
+pub mod clock_sync;
 pub mod keyboard_layout;
 pub mod debugger;
 pub mod heat;

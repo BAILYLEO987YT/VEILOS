@@ -77,7 +77,7 @@ const NARROW: i32 = 620;
 /// What a page is laid out by, besides its lists: when one changes the page
 /// is made again. (Not what changes by itself while something is typed.)
 const LAID_OUT_BY: &[&str] = &[
-    "admin", "confirmed", "wifi", "dhcp", "dns_auto", "many_displays", "scales", "sound", "text_sizes", "my_lock_own", "update_next",
+    "admin", "confirmed", "time_auto", "wifi", "dhcp", "dns_auto", "many_displays", "scales", "sound", "text_sizes", "my_lock_own", "update_next",
     "update_back", "laptop", "lid", "power", "bt_present", "bt_ready", "bt_searching", "bt_busy", "bt_trouble", "bt_code",
 ];
 const SECOND: u64 = 1000;
@@ -437,6 +437,8 @@ impl Settings {
         self.say("clock", format!("{:02}:{:02}", t.hour, t.minute));
         let z = crate::sys::timezone::zone();
         self.say("zone", z.display);
+        self.put("time_auto", VValue::Boolean(crate::sys::timezone::auto()));
+        self.say("time_auto_text", crate::sys::clock_sync::status());
         self.put("rtc_local", VValue::Boolean(crate::sys::timezone::rtc_local()));
         let k = call("keyboard", &[]);
         self.say("keyboard", string(&field(&k, "first")));
@@ -827,6 +829,7 @@ impl Settings {
 
             // Time and keyboard.
             "set_time" => self.set_time(),
+            "time_auto" => { call("time_auto", &[VValue::Boolean(!crate::sys::timezone::auto())]); }
             "rtc_local" => { call("time_rtc_local", &[VValue::Boolean(!crate::sys::timezone::rtc_local())]); }
             "keyboard_signin" => { call("keyboard_signin", &[]); }
 
