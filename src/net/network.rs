@@ -1747,6 +1747,18 @@ pub fn suspend_nic(key: u64) -> bool {
     NETWORK.lock().as_mut().is_some_and(|s| s.device.suspend_member(key))
 }
 
+/// Stop the card whose BAR0 is `key`, if nothing is at the other end of its
+/// cable. `resume_nic` starts it again.
+pub fn suspend_unused_nic(key: u64) -> bool {
+    NETWORK.lock().as_mut().is_some_and(|s| {
+        if !s.device.members.iter().any(|m| m.nic.key() == key && !m.asleep && !m.up && !m.nic.link_up()) {
+            return false;
+        }
+        s.device.suspend_member(key);
+        true
+    })
+}
+
 /// A NIC driver's `resume`: the card set up again, and its address asked for.
 pub fn resume_nic(key: u64) -> Result<(), alloc::string::String> {
     match NETWORK.lock().as_mut() {

@@ -130,6 +130,16 @@ fn object(items: Vec<(&str, VValue)>) -> VValue {
     VValue::Object(items.into_iter().map(|(k, v)| (String::from(k), v)).collect())
 }
 
+/// Is this what the user alone may say (as shell::user_clicked, for the shell's
+/// scripts): who goes online, and yes to a pairing code?
+fn users_alone(what: &str, value: &VValue) -> bool {
+    match what {
+        "online_asks" | "online_allow" | "online_block" | "online_forget" => true,
+        "bluetooth" => string(&field(value, "what")) == "yes",
+        _ => false,
+    }
+}
+
 /// One of the functions the shell's scripts have, called as they call it.
 /// False if it said no (and told the user why).
 fn call(name: &str, args: &[VValue]) -> VValue {
@@ -792,7 +802,7 @@ impl Settings {
             "dns_save" => self.save_dns(),
 
             // Bluetooth: { what, address }.
-            "bluetooth" => { call("bluetooth_do", &[field(&value, "what"), field(&value, "address")]); }
+            "bluetooth" => { system_api::bluetooth_act(&string(&field(&value, "what")), &string(&field(&value, "address"))); }
 
             // Displays: undone in 15 s unless kept (the shell asks).
             "display_main" => { call("display_main", &[value]); }
@@ -991,7 +1001,11 @@ impl Program for Settings {
 
     fn event(&mut self, win: &Win, ev: Event) {
         match ev {
-            Event::Emit(what, value) => self.act(win, &what, value),
+            // The user's own script for this window mustn't answer for them.
+            Event::Emit(what, value, false) if users_alone(&what, &value) => {
+                crate::serial_println!("[SETTINGS] {}: only from what a click runs", what);
+            }
+            Event::Emit(what, value, _) => self.act(win, &what, value),
             Event::Field { name, text, submitted } => {
                 if name == "find" {
                     if let Some(p) = &mut self.pick {

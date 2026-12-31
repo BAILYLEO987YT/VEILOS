@@ -461,7 +461,7 @@ impl Program for MeshMap {
     fn event(&mut self, win: &Win, ev: Event) {
         let area = Self::size(win).unwrap_or((1, 1));
         match ev {
-            Event::Emit(name, value) => {
+            Event::Emit(name, value, _) => {
                 let text = if let VValue::String(s) = &value { s.as_str() } else { "" };
                 match name.as_str() {
                     "find" => self.press(win, MeshButton::Scan),
