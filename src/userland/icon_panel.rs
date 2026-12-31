@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use crate::fs::vfs::VFS;
 use crate::gfx::graphics::Color;
 use crate::gui::file_icons::{self, Kind};
+use crate::gui::look::{self, Kind as Button};
 use crate::gui::gui_toolkit::{ColorPalette, Rect, Renderer};
 use crate::gui::icon_rules::{self, Icon, Look, What, ICONS};
 use crate::userland::{apps, file_prefs, recycle};
@@ -165,20 +166,17 @@ impl IconPanel {
 
     pub fn paint(&self, r: &Renderer, panel: Rect, p: ColorPalette) {
         let l = self.layout(panel.h as i32);
-        r.fill_rect(panel, p.surface);
-        r.stroke_rect(panel, p.accent);
+        look::panel(panel, &p);
         r.draw_text(&r.fit_text(&self.title, panel.w as i32 - 32), panel.x + 16, panel.y + l.title_y, p.text_primary);
         for (i, s) in self.scopes.iter().enumerate() {
             let row = Self::scope_row(panel, &l, i);
             let b = Rect::new(row.x + 4, row.y + (l.scope_h - 13) / 2, 13, 13);
-            r.stroke_rect(b, if i == self.scope { p.accent } else { p.border });
-            if i == self.scope { r.fill_rect(Rect::new(b.x + 3, b.y + 3, 7, 7), p.accent); }
+            look::round_line(b, 7, if i == self.scope { 4 } else { 1 }, if i == self.scope { p.accent } else { p.text_secondary });
             r.draw_text(&r.fit_text(&s.label, row.w as i32 - 30), row.x + 26, row.y + (l.scope_h - 9) / 2, p.text_primary);
         }
         let cell = |c: Rect, on: bool| {
             if on {
-                r.fill_rect(c, p.selection);
-                r.stroke_rect(c, p.accent);
+                look::chosen(c, &p);
             }
             (c.x + (c.w as i32 - l.icon) / 2, c.y + (c.h as i32 - l.icon) / 2)
         };
@@ -212,9 +210,9 @@ impl IconPanel {
             r.stroke_rect(b, if on { p.text_primary } else { p.border });
             if on { r.stroke_rect(Rect::new(b.x - 2, b.y - 2, b.w + 4, b.h + 4), p.accent); }
         }
-        apps::panel_button_paint(r, apps::panel_button(panel, 2), "Usual icon", p.background, p.text_primary, p);
-        apps::panel_button_paint(r, apps::panel_button(panel, 1), "Use", p.accent, p.titlebar_text, p);
-        apps::panel_button_paint(r, apps::panel_button(panel, 0), "Cancel", p.background, p.text_primary, p);
+        apps::panel_button_paint(apps::panel_button(panel, 2), "Usual icon", Button::Plain, p);
+        apps::panel_button_paint(apps::panel_button(panel, 1), "Use", Button::Main, p);
+        apps::panel_button_paint(apps::panel_button(panel, 0), "Cancel", Button::Plain, p);
     }
 
     /// A click at (x, y). True: the panel is done with.

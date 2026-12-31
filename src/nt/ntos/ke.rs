@@ -567,14 +567,10 @@ pub extern "win64" fn KeDelayExecutionThread(_mode: u8, _alertable: u8, interval
 
 /// Windows system time: 100 ns units since 1601-01-01 UTC: the shared
 /// page's (the clock chip's, in UTC: sys::timezone), as programs see it.
-/// (The network's clock offset, which only an NTP answer sets and nothing
-/// asks for yet, gave drivers 1970.)
+/// Before there is one, the clock chip's own.
 pub fn system_time() -> i64 {
     match crate::nt::kusd::system_time() {
-        0 => {
-            const UNIX_TO_1601_US: i64 = 11_644_473_600_000_000;
-            (crate::net::network::wall_clock_us() + UNIX_TO_1601_US) * 10
-        }
+        0 => crate::sys::timezone::utc_from_rtc(&crate::vsh::shell::rtc_now()) * 10_000_000,
         t => t as i64,
     }
 }

@@ -46,8 +46,14 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   After changing when the screen goes off, sleep or the lid (`sys/idle`,
   `sys/awake.rs`, `net/mesh_sleep.rs`): `python3 tools/idle_test/run.py --boot
   KERNEL.img` (about 4 minutes).
+  After changing the mouse (`task/mouse.rs`, `task/pointer.rs`, its page in
+  Settings), on a `power-test` build: `python3 tools/pointer_test/run.py KERNEL.img OUTDIR`.
   After changing Start, Search, the tray's panels or signing in:
   `python3 tools/desktop_test/run.py KERNEL.img OUTDIR` (about a minute).
+  After changing the first-time setup (`gui/login/setup_steps.rs`) or how the
+  clock is set (`sys/clock_sync.rs`, `timezone.rs`), with a second image built
+  with `wifi-test`: `python3 tools/setup_test/run.py KERNEL.img OUTDIR WIFI.img`
+  (about a minute).
   After changing Bluetooth (`drivers/usb/bt.rs`, `a2dp.rs`, its page or panel),
   on a normal release build:
   `python3 tools/bluetooth_test/run.py KERNEL.img OUTDIR`.
@@ -69,6 +75,11 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   something shown must say so there. After changing that, build with
   `sh tools/build.sh --features damage-check`, use what you changed in QEMU, and
   look in the serial log for `[DAMAGE] STALE` (a part that wasn't redrawn).
+- What is drawn in Rust (title bars, questions, panels, the older apps) takes
+  its boxes from `src/gui/look.rs`: `panel`, `button`, `field`, `check`, `chosen`,
+  `bar`. Their looks are in `storage/LOOK.VSH` and the theme, so don't draw
+  buttons and boxes with `fill_rect` and fixed colours. `Style::builtin` has the
+  same values, for when the file can't be used: change both.
 - After changing the question about programs going online (`src/net/online.rs`,
   its card in `SHELL.VSH`) or how sockets wait for it:
   `python3 tools/test_rig.py online chrome-sandbox-online`. Other targets

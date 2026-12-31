@@ -7,11 +7,10 @@
 use alloc::format;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::gfx::graphics::Color;
 use crate::gui::desktop::main_display;
 use crate::gui::gui_toolkit::{Rect, ACTIVE_THEME};
 use crate::gui::install_dialog::{button, fit, text, PAD};
-use crate::gui::ui::{commit_dirty_rect, draw_rect_atomic};
+use crate::gui::look::{self, Kind};
 use crate::net::online::{self, View};
 
 const W: i32 = 420;
@@ -58,21 +57,14 @@ pub fn paint() {
     let Some(q) = current() else { return };
     let p = ACTIVE_THEME.lock().palette;
     let (x, y) = origin();
-    let (ux, uy) = (x.max(0) as usize, y as usize);
-    draw_rect_atomic(ux, uy, W as usize, H as usize, p.surface);
-    draw_rect_atomic(ux, uy, W as usize, 2, p.accent);
-    draw_rect_atomic(ux, uy + H as usize - 1, W as usize, 1, p.border);
-    draw_rect_atomic(ux, uy, 1, H as usize, p.border);
-    draw_rect_atomic(ux + W as usize - 1, uy, 1, H as usize, p.border);
+    look::panel(Rect::new(x, y, W as u32, H as u32), &p);
     let (tx, tw) = (x + PAD, W - 2 * PAD);
-    text(&fit(&format!("Let {} go online?", q.name), tw), tx, y + 12, p.accent);
+    look::title(&format!("Let {} go online?", q.name), tx, y + 14, tw, &p);
     text(&fit(&format!("It wants to reach {}.", q.place), tw), tx, y + 38, p.text_primary);
     text(&fit(&q.path, tw), tx, y + 60, p.text_secondary);
     let (block, allow) = buttons();
-    button(&block, "Block", p.background, p.text_primary);
-    let (r, g, b) = crate::gui::personal::text_on((p.accent.r, p.accent.g, p.accent.b));
-    button(&allow, "Allow", p.accent, Color { r, g, b });
-    commit_dirty_rect(ux, uy, W as usize, H as usize);
+    button(&block, "Block", Kind::Plain);
+    button(&allow, "Allow", Kind::Main);
 }
 
 /// A press at (mx, my): true if the dialog took it.

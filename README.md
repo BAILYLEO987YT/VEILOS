@@ -38,7 +38,7 @@ You don't need Rust. Every push to `main` is built and boot-tested in CI, then p
 3. Run it:
    - **Windows:** double-click `run-windows.bat`
    - **macOS / Linux:** `sh run.sh`
-4. On the first boot, a setup wizard creates your account: a username, a password or PIN (recommended, but you can skip it and turn on auto-login), a recovery key for your saved keys, and whether to keep the guest account. After that you sign in from the account tiles. A disk from an older VEILOS keeps its accounts and asks which one becomes the first admin.
+4. On the first boot, a setup wizard asks for your keyboard layout, Wi-Fi network (without a cable) and time zone, then creates your account: a username, a password or PIN (recommended, but you can skip it and turn on auto-login), a recovery key for your saved keys, and whether to keep the guest account. After that you sign in from the account tiles. A disk from an older VEILOS keeps its accounts and asks which one becomes the first admin.
 
 The first boot can take a minute or two, because VEILOS runs emulated. VirtualBox and VMware aren't supported yet. Everything you do is kept in `veilos.img`, and the boot messages go to `serial.log`.
 
@@ -188,7 +188,7 @@ The build scripts run on Linux and in Git Bash on Windows (C needs LLVM; Rust li
 | [goal.md](goal.md), [ideas.txt](ideas.txt) | The original goals and the idea backlog | Reference |
 | [AGENTS.md](AGENTS.md) | Checking a change, reading the repository and its conventions, written for AI coding agents | Kept current |
 
-To customise VEILOS, start from the commented scripts it ships with: [SHELL.VSH](storage/SHELL.VSH) (the shell), [ICONS.VSH](storage/ICONS.VSH) (its icons), [config.vsh](storage/config.vsh) (settings) and [DARK.VSH](storage/THEMES/DARK.VSH) (a theme).
+To customise VEILOS, start from the commented scripts it ships with: [SHELL.VSH](storage/SHELL.VSH) (the shell), [ICONS.VSH](storage/ICONS.VSH) (its icons), [LOOK.VSH](storage/LOOK.VSH) (title bars, buttons and boxes), [config.vsh](storage/config.vsh) (settings) and [DARK.VSH](storage/THEMES/DARK.VSH) (a theme).
 
 ## Roadmap
 

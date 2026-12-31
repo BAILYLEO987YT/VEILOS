@@ -233,10 +233,33 @@ pub fn draw_px(s: &str, x: i32, centre_y: i32, size_px: u32, color: Color) -> i3
     }
 }
 
+/// The UI font's size, in pixels.
+pub fn ui_px() -> u32 {
+    UI_SIZE_PX.load(Ordering::Relaxed)
+}
+
+/// `s` shortened with an ellipsis to fit in `max_w` pixels at `size_px`.
+pub fn fit_px(s: &str, size_px: u32, max_w: i32) -> String {
+    if measure_px(s, size_px) <= max_w {
+        return String::from(s);
+    }
+    FONTS.try_lock().and_then(|lib| {
+        let f = ui_font(&lib)?;
+        Some(font::fit_with_ellipsis_with(f, &lib.fallbacks(), s, &TextStyle::px(size_px), max_w * 64))
+    }).unwrap_or_else(|| fit(Face::Ui, s, max_w))
+}
+
 /// The width `draw_px` gives `s`.
 pub fn measure_px(s: &str, size_px: u32) -> i32 {
     FONTS.try_lock().and_then(|lib| {
         let f = ui_font(&lib)?;
         Some((font::measure_with(f, &lib.fallbacks(), s, &TextStyle::px(size_px)) + 63) / 64)
     }).unwrap_or(s.chars().count() as i32 * BITMAP_PITCH)
+}
+
+/// Whether words in `c` can be read on `back`: their lightness is far enough
+/// apart.
+pub fn reads(c: Color, back: Color) -> bool {
+    let luma = |c: Color| (c.r as i32 * 299 + c.g as i32 * 587 + c.b as i32 * 114) / 1000;
+    (luma(c) - luma(back)).abs() >= 90
 }

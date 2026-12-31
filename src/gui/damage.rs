@@ -31,9 +31,8 @@ use spin::Mutex;
 use crate::gfx::render2d::IRect;
 use crate::gui::desktop::{DesktopWindow, DesktopWindowManager, WindowState, DESKTOP_WM};
 use crate::gui::gui_toolkit::{ColorPalette, Rect};
+use crate::gui::shape::WindowShape;
 
-/// How far a window's shadow goes past its right and bottom edges.
-const SHADOW: i32 = crate::gui::shape::SHADOW;
 /// `Item::win` of a part of the screen, whatever is there.
 const SCREEN: u32 = 0;
 /// `Item::win` of the wallpaper.
@@ -124,11 +123,6 @@ pub struct Layer {
     pub solid: IRect,
 }
 
-fn bounds(w: &DesktopWindow) -> IRect {
-    let r = irect(w.rect);
-    if w.frameless { r } else { IRect::new(r.x, r.y, r.w + SHADOW, r.h + SHADOW) }
-}
-
 /// The windows shown, back to front.
 pub fn layers(wm: &DesktopWindowManager) -> Vec<Layer> {
     let mut shown: Vec<&DesktopWindow> = wm.windows.iter().filter(|w| w.state != WindowState::Minimized).collect();
@@ -137,8 +131,18 @@ pub fn layers(wm: &DesktopWindowManager) -> Vec<Layer> {
         // A window with a frame fills its rectangle with its background
         // before its content, unless it has a shape. One without may be
         // see-through anywhere (a menu, a layered window).
-        let solid = !w.frameless && w.effective_shape().is_none() && !crate::nt::user::may_have_shape(w.id);
-        Layer { id: w.id, bounds: bounds(w), solid: if solid { irect(w.rect) } else { IRect::EMPTY } }
+        let r = irect(w.rect);
+        let solid = match w.effective_shape() {
+            _ if w.frameless || w.cut => IRect::EMPTY,
+            None => r,
+            // All of it but the rows its round corners are in.
+            Some(WindowShape::Rounded([a, b, c, d])) => {
+                let (top, bottom) = (a.max(b) as i32, c.max(d) as i32);
+                IRect::new(r.x, r.y + top, r.w, r.h - top - bottom)
+            }
+            Some(_) => IRect::EMPTY,
+        };
+        Layer { id: w.id, bounds: w.bounds(), solid }
     }).collect()
 }
 
@@ -324,13 +328,13 @@ static OVERLAY: AtomicBool = AtomicBool::new(false);
 /// The window with the keyboard at the last `watch` (0: none).
 static FOCUSED: AtomicU32 = AtomicU32::new(0);
 
-fn window_look(w: &DesktopWindow) -> u64 {
-    use crate::gui::shape::WindowShape;
+fn window_look(w: &DesktopWindow, active: bool) -> u64 {
     let mut h = Hash::new();
     h.rect(irect(w.rect));
     h.text(&w.title);
     h.num((w.state == WindowState::Maximized) as u64 | (w.frameless as u64) << 1 | (w.scripted_frame as u64) << 2
-        | (crate::nt::user::is_hung_window(w.id) as u64) << 3);
+        | (crate::nt::user::is_hung_window(w.id) as u64) << 3 | (active as u64) << 4 | (w.resizable as u64) << 5
+        | (w.caps.minimize as u64) << 6 | (w.caps.maximize as u64) << 7 | (w.cut as u64) << 8);
     if let Some(p) = &w.palette {
         h.palette(p);
     }
@@ -350,8 +354,8 @@ fn watch_windows() {
     wm.restack();
     let mut shown: Vec<&DesktopWindow> = wm.windows.iter().filter(|w| w.state != WindowState::Minimized).collect();
     shown.sort_by_key(|w| w.z_order);
-    let now: Vec<Seen> = shown.iter().map(|w| Seen { id: w.id, bounds: bounds(w), look: window_look(w) }).collect();
     let focused = wm.focused_id.unwrap_or(0);
+    let now: Vec<Seen> = shown.iter().map(|w| Seen { id: w.id, bounds: w.bounds(), look: window_look(w, w.id == focused && !w.frameless) }).collect();
     drop(shown);
     drop(wm);
     FOCUSED.store(focused, Ordering::Relaxed);

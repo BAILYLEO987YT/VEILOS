@@ -7,8 +7,8 @@
 //   then the pixels it only partly covers are blended with what was under it
 //   (`save` before it is drawn, `composite` after), so its edge is smooth and
 //   whatever is behind shows through its cut-away parts;
-// - the shadow: the shape itself, offset as the rectangle's shadow is, so a
-//   rounded window's shadow is rounded too;
+// - the shadow: a mask's is the shape itself, a little right and down; other
+//   windows have the soft one of the system's look (gui::look);
 // - hit-testing: a point the shape doesn't cover is not the window's, and
 //   the click falls through to what is under it (DesktopWindow::hit_test).
 //
@@ -29,7 +29,7 @@ use crate::gfx::graphics::Color;
 use crate::gfx::render2d::IRect;
 use crate::gui::gui_toolkit::Rect;
 
-/// How far the shadow is offset right and down (as DesktopWindow::paint's).
+/// How far a masked window's shadow is offset right and down.
 pub const SHADOW: i32 = 4;
 /// The largest corner radius.
 pub const MAX_RADIUS: u16 = 256;
@@ -216,14 +216,16 @@ pub fn save(rect: Rect, shape: &WindowShape) {
 }
 
 /// Finish a window at `rect` drawn since `save`: blend its partly covered
-/// pixels with what was under them, draw `border` along a rounded edge (a
-/// system frame), and draw its shadow in the shape.
+/// pixels with what was under them and draw `border` along a rounded edge (a
+/// system frame). A mask's shadow is drawn in its shape; a rounded window's is
+/// already there (look::window_shadow, before `save`).
 pub fn composite(rect: Rect, shape: &WindowShape, border: Option<Color>) {
     let Some((ptr, sw)) = back_buffer() else { return };
     let saved = SAVED.lock();
     let (w, h) = (rect.w, rect.h);
     let border = border.map(|c| (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32);
-    let shadow = |lx: i32, ly: i32| shape.coverage(lx - SHADOW, ly - SHADOW, w, h) as u32;
+    let masked = matches!(shape, WindowShape::Mask(_));
+    let shadow = |lx: i32, ly: i32| if masked { shape.coverage(lx - SHADOW, ly - SHADOW, w, h) as u32 } else { 0 };
     let mut k = 0;
     for_partial(rect, shape, sw, |lx, ly, i| {
         let under = saved.get(k).copied().unwrap_or(0);
@@ -245,6 +247,9 @@ pub fn composite(rect: Rect, shape: &WindowShape, border: Option<Color>) {
         let under = lerp(under, 0, shadow(lx, ly));
         *px = lerp(under, drawn, a);
     });
+    if !masked {
+        return;
+    }
     // The shadow beyond the window's right and bottom edges, where nothing
     // of the window was drawn.
     let strips = [

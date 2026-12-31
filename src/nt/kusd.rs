@@ -113,6 +113,14 @@ pub fn resync() {
     tick(ms);
 }
 
+/// The time is `utc` (as a FILETIME) now: finer than the clock chip's.
+pub fn set_time(utc: u64) {
+    let ms = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+    BOOT_FILETIME.store(utc.saturating_sub(ms * 10_000), Ordering::Release);
+    LAST_BIAS_SEC.store(u64::MAX, Ordering::Relaxed);
+    tick(ms);
+}
+
 /// When the bias was last worked out (seconds of kernel time).
 static LAST_BIAS_SEC: AtomicU64 = AtomicU64::new(u64::MAX);
 

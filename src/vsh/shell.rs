@@ -81,8 +81,7 @@ static LOOK_CHANGED: AtomicBool = AtomicBool::new(false);
 /// Windows the shell has been told about: (id, title).
 static KNOWN_WINDOWS: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
 static NOW: Mutex<DateTime> = Mutex::new(DateTime { year: 2000, month: 1, day: 1, hour: 0, minute: 0, second: 0 });
-/// Where time() comes from: the CMOS RTC, unless replaced (host tests, or an
-/// NTP-corrected clock later).
+/// Where time() comes from: the CMOS RTC, unless replaced (host tests).
 static CLOCK: Mutex<fn() -> DateTime> = Mutex::new(read_rtc);
 
 /// The local time as the shell last read it (each quarter second, from the GUI
@@ -612,6 +611,8 @@ fn log_errors(errs: &[String]) {
 pub fn start(path: &str) -> Result<String, String> {
     crate::gfx::render2d_kernel::ensure_fonts();
     let text = read_text(path)?;
+    // What the kernel draws itself looks like (a changed /LOOK.VSH).
+    crate::gui::look::load();
     // A different file replaces the old shell completely.
     let old = SOURCE.lock().clone();
     {
@@ -820,6 +821,7 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             o.insert(String::from("name"), VValue::String(short));
             o.insert(String::from("key"), VValue::String(String::from(z.key)));
             o.insert(String::from("rtc_local"), VValue::Boolean(tz::rtc_local()));
+            o.insert(String::from("auto"), VValue::Boolean(tz::auto()));
             Ok(VValue::Object(o))
         }
         "time_zone_step" => match one(name) {
@@ -836,6 +838,21 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
                 }
             }
             Ok(other) => Err(format!("time_zone_step(n): expected a number, got {}", other.to_display())),
+            Err(e) => Err(e),
+        },
+        // The clock sets itself from the internet (sys::clock_sync).
+        "time_auto" => match one(name) {
+            Ok(VValue::Boolean(on)) => match crate::sys::timezone::set_auto(*on) {
+                Ok(()) => {
+                    crate::sys::clock_sync::ask_now();
+                    Ok(VValue::Boolean(true))
+                }
+                Err(e) => {
+                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Clock", e);
+                    Ok(VValue::Boolean(false))
+                }
+            },
+            Ok(other) => Err(format!("time_auto(on): expected true or false, got {}", other.to_display())),
             Err(e) => Err(e),
         },
         "time_rtc_local" => match one(name) {
@@ -1055,6 +1072,11 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
 // -----| real-time clock (CMOS) |-----
 // =====================================================================
 
+/// The chip answers for the register last named on port 0x70, whoever named
+/// it: one CPU at a time, or a reading goes wrong, and a writing goes to the
+/// wrong register. (Going to sleep, sys/sleep.rs uses it alone.)
+static CMOS: Mutex<()> = Mutex::new(());
+
 fn cmos(reg: u8) -> u8 {
     use x86_64::instructions::port::Port;
     let mut addr: Port<u8> = Port::new(0x70);
@@ -1068,6 +1090,14 @@ fn cmos(reg: u8) -> u8 {
 
 pub(crate) fn read_rtc() -> DateTime {
     x86_64::instructions::interrupts::without_interrupts(|| {
+        // The crash screen dates itself too, and may have stopped the CPU that
+        // holds this: it isn't waited for past the longest it is held.
+        let mut _alone = CMOS.try_lock();
+        let end = crate::arch::time::Deadline::after_us(50_000);
+        while _alone.is_none() && !end.expired() {
+            core::hint::spin_loop();
+            _alone = CMOS.try_lock();
+        }
         let raw = || {
             let mut guard = 0;
             while cmos(0x0A) & 0x80 != 0 && guard < 100_000 {
@@ -1123,6 +1153,7 @@ fn cmos_write(reg: u8, v: u8) {
 /// with its updates held off while it's written. Years 2000-2099.
 pub fn write_rtc(t: &DateTime) {
     x86_64::instructions::interrupts::without_interrupts(|| {
+        let _alone = CMOS.lock();
         let reg_b = cmos(0x0B);
         let bcd = reg_b & 0x04 == 0;
         let h24 = reg_b & 0x02 != 0;

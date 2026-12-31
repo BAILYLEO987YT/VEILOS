@@ -27,4 +27,4 @@ pub trait Bus {
 #[cfg(target_os = "none")]
 mod run;
 #[cfg(target_os = "none")]
-pub use run::{after_wake, present, start};
+pub use run::{after_wake, present, start, works};

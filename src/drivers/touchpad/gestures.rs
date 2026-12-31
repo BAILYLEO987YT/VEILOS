@@ -2,8 +2,10 @@
 //! clicks (two fingers: the right button), a tap and then a touch drags, and
 //! the pad's own button clicks (with two fingers side by side, or in its right
 //! corner: the right button). While a button is down the pointer goes with
-//! whichever finger moves, so that one can press and another drag. As Windows' touchpads do by default, the page
-//! goes with the fingers: moved down, they show what's further up.
+//! whichever finger moves, so that one can press and another drag. As Windows'
+//! touchpads do by default, the page goes with the fingers: moved down, they
+//! show what's further up. That, the speed and tapping are the user's choice
+//! (`Settings`).
 //!
 //! Whole numbers only (micrometres and milliseconds); no hardware here, so
 //! that the host tests can move fingers.
@@ -38,6 +40,25 @@ pub struct Said {
     pub scroll: i32,
     pub left: bool,
     pub right: bool,
+}
+
+/// What the user chose (task/pointer.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    /// How fast the pointer goes, in parts of SPEED_ONE.
+    pub speed: i32,
+    /// The page goes with two fingers; false: against them, as with a wheel.
+    pub page_follows: bool,
+    /// A tap clicks, and a tap and then a touch drags.
+    pub tap: bool,
+}
+
+const SPEED_ONE: i64 = crate::task::pointer::ONE as i64;
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { speed: SPEED_ONE as i32, page_follows: true, tap: true }
+    }
 }
 
 /// A tap is no longer than this (ms), and moves no further (micrometres).
@@ -83,6 +104,7 @@ struct Seen {
 }
 
 pub struct Gestures {
+    pub settings: Settings,
     seen: [Option<Seen>; FINGERS],
     heard: u64,
     /// This touch: since when, the most fingers, how far in all, and whether
@@ -108,7 +130,7 @@ impl Gestures {
     /// For a pad so wide and high (micrometres).
     pub fn new(size: (i32, i32)) -> Self {
         Gestures {
-            seen: [None; FINGERS], heard: 0, since: 0, most: 0, moved: 0, tap: false, scrolling: false, rest: (0, 0), rest_scroll: 0,
+            settings: Settings::default(), seen: [None; FINGERS], heard: 0, since: 0, most: 0, moved: 0, tap: false, scrolling: false, rest: (0, 0), rest_scroll: 0,
             pressed: None, drag: Drag::No, right_until: None, size,
         }
     }
@@ -227,11 +249,11 @@ impl Gestures {
                 self.tap = false;
             }
             if points {
-                let gain = (SLOW + far / took / 4).min(FAST);
+                let gain = (SLOW + far / took / 4).min(FAST) as i64 * self.settings.speed as i64;
                 let one = |rest: &mut i32, d: i32| {
-                    let t = *rest + d * gain;
-                    *rest = t % 1000;
-                    t / 1000
+                    let t = *rest as i64 + d as i64 * gain;
+                    *rest = (t % (1000 * SPEED_ONE)) as i32;
+                    (t / (1000 * SPEED_ONE)) as i32
                 };
                 (out.dx, out.dy) = (one(&mut self.rest.0, dx), one(&mut self.rest.1, dy));
             } else if n == 2 {
@@ -239,7 +261,7 @@ impl Gestures {
                     self.scrolling = true;
                     self.tap = false;
                 } else if self.scrolling {
-                    let t = self.rest_scroll - dy;
+                    let t = self.rest_scroll + if self.settings.page_follows { -dy } else { dy };
                     self.rest_scroll = t % STEP_UM;
                     out.scroll = t / STEP_UM * STEP;
                 }
@@ -247,7 +269,7 @@ impl Gestures {
         }
 
         if n == 0 && before > 0 {
-            let tapped = self.tap && f.now.saturating_sub(self.since) <= TAP_MS;
+            let tapped = self.settings.tap && self.tap && f.now.saturating_sub(self.since) <= TAP_MS;
             self.drag = match (tapped, self.most) {
                 // After a tap and a drag that was none, this is the second of
                 // two: up for a moment, or it'd be one long press.

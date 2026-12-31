@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::gui::desktop::{main_display, notify, NotifCategory};
 use crate::gui::gui_toolkit::{Rect, ACTIVE_THEME};
-use crate::gui::ui::{commit_dirty_rect, draw_rect_atomic};
+use crate::gui::look::{self, Kind};
 use crate::gfx::graphics::Color;
 use crate::native::mode::{self, Popup};
 use crate::security::policy::mode_name;
@@ -70,10 +70,8 @@ fn text(s: &str, x: i32, y: i32, c: Color) {
     crate::gui::text::draw(crate::gui::text::Face::Ui, s, x, y, c);
 }
 
-fn button(r: &Rect, label: &str, fill: Color, fg: Color) {
-    draw_rect_atomic(r.x.max(0) as usize, r.y.max(0) as usize, r.w as usize, r.h as usize, fill);
-    let tw = crate::gui::text::measure(crate::gui::text::Face::Ui, label).max(0);
-    text(label, r.x + (r.w as i32 - tw) / 2, r.y + 4, fg);
+fn button(r: &Rect, label: &str, kind: Kind) {
+    look::button(*r, label, kind, &ACTIVE_THEME.lock().palette);
 }
 
 /// `s` cut to fit `px` pixels.
@@ -99,35 +97,28 @@ pub fn paint() {
     let p = ACTIVE_THEME.lock().palette;
     let (x, y) = origin(&pop);
     let h = height(&pop);
-    let (ux, uy) = (x.max(0) as usize, y.max(0) as usize);
-    draw_rect_atomic(ux, uy, W as usize, h as usize, p.surface);
-    draw_rect_atomic(ux, uy, W as usize, 2, p.accent);
-    draw_rect_atomic(ux, uy + h as usize - 1, W as usize, 1, p.border);
-    draw_rect_atomic(ux, uy, 1, h as usize, p.border);
-    draw_rect_atomic(ux + W as usize - 1, uy, 1, h as usize, p.border);
+    look::panel(Rect::new(x, y, W as u32, h as u32), &p);
 
     let tx = x + 16;
-    text(&alloc::format!("The system is now in {} Mode", mode_name(pop.to)), tx, y + 12, p.accent);
+    look::title(&alloc::format!("The system is now in {} Mode", mode_name(pop.to)), tx, y + 14, W - 60, &p);
     text("Should these programs follow it, or stay where they are?", tx, y + 36, p.text_secondary);
     let cb = close_box(&pop);
-    text("x", cb.x + 5, cb.y + 1, p.text_secondary);
+    let sign = look::button_box(cb, Kind::Bare, look::hovered(cb), &p);
+    look::close_icon(cb.x + cb.w as i32 / 2, cb.y + cb.h as i32 / 2, sign);
 
     for (i, r) in pop.rows.iter().take(ROWS_MAX).enumerate() {
         let (follow, stay) = row_buttons(&pop, i);
         let line = alloc::format!("{}  ({} Mode)", r.name, mode_name(r.from));
         text(&fit(&line, follow.x - tx - 8), tx, follow.y + 4, p.text_primary);
-        let (on, off) = ((p.accent, p.titlebar_text), (p.background, p.text_primary));
-        let (f, s) = if r.stay { (off, on) } else { (on, off) };
-        button(&follow, "Follow", f.0, f.1);
-        button(&stay, "Stay", s.0, s.1);
+        button(&follow, "Follow", Kind::main(!r.stay));
+        button(&stay, "Stay", Kind::main(r.stay));
     }
     if pop.rows.len() > ROWS_MAX {
         let more = pop.rows.len() - ROWS_MAX;
         text(&alloc::format!("and {} more (as preselected; MODE in the terminal)", more), tx, y + 64 + ROWS_MAX as i32 * ROW_H, p.text_secondary);
     }
     let done = done_button(&pop);
-    button(&done, "Done", p.accent, p.titlebar_text);
-    commit_dirty_rect(ux, uy, W as usize, h as usize);
+    button(&done, "Done", Kind::Main);
 }
 
 fn finish() {

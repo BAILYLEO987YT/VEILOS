@@ -112,32 +112,38 @@ pub struct ColorPalette {
     pub titlebar_text: Color,   // Title text on bar
     pub selection:     Color,   // Text/item selection highlight
     pub cursor:        Color,   // Text cursor
+    pub sunken:        Color,   // Inputs and wells, one shade down
+    pub on_accent:     Color,   // Text on the accent colour
 }
 
 impl ColorPalette {
-    /// Every colour, to compare or hash.
-    pub fn all(&self) -> [Color; 16] {
+    /// Every colour, to compare or hash (and by number: look::Ink).
+    pub fn all(&self) -> [Color; 18] {
         [self.background, self.surface, self.border, self.accent, self.accent_hover, self.accent_press, self.danger, self.warning,
-            self.success, self.text_primary, self.text_secondary, self.text_disabled, self.titlebar, self.titlebar_text, self.selection, self.cursor]
+            self.success, self.text_primary, self.text_secondary, self.text_disabled, self.titlebar, self.titlebar_text, self.selection, self.cursor,
+            self.sunken, self.on_accent]
     }
+    /// As /THEMES/DARK.VSH has it: what is used until a theme is set.
     pub const fn dark() -> Self {
         Self {
-            background:     Color { r: 18,  g: 18,  b: 28  },
-            surface:        Color { r: 30,  g: 30,  b: 45  },
-            border:         Color { r: 70,  g: 70,  b: 105 },
-            accent:         Color { r: 88,  g: 130, b: 220 },
+            background:     Color { r: 30, g: 30, b: 46 },
+            surface:        Color { r: 42, g: 42, b: 64 },
+            border:         Color { r: 70, g: 70, b: 106 },
+            accent:         Color { r: 88, g: 130, b: 220 },
             accent_hover:   Color { r: 110, g: 155, b: 240 },
-            accent_press:   Color { r: 66,  g: 100, b: 180 },
-            danger:         Color { r: 210, g: 55,  b: 55  },
-            warning:        Color { r: 220, g: 170, b: 40  },
-            success:        Color { r: 55,  g: 185, b: 95  },
-            text_primary:   Color { r: 235, g: 235, b: 245 },
+            accent_press:   Color { r: 70, g: 104, b: 180 },
+            danger:         Color { r: 210, g: 55, b: 55 },
+            warning:        Color { r: 220, g: 170, b: 40 },
+            success:        Color { r: 55, g: 185, b: 95 },
+            text_primary:   Color { r: 234, g: 234, b: 245 },
             text_secondary: Color { r: 150, g: 150, b: 170 },
-            text_disabled:  Color { r: 90,  g: 90,  b: 110 },
-            titlebar:       Color { r: 40,  g: 40,  b: 65  },
-            titlebar_text:  Color { r: 220, g: 220, b: 235 },
-            selection:      Color { r: 55,  g: 95,  b: 185 },
+            text_disabled:  Color { r: 98, g: 98, b: 122 },
+            titlebar:       Color { r: 42, g: 42, b: 64 },
+            titlebar_text:  Color { r: 234, g: 234, b: 245 },
+            selection:      Color { r: 58, g: 85, b: 150 },
             cursor:         Color { r: 200, g: 210, b: 255 },
+            sunken:         Color { r: 20, g: 20, b: 32 },
+            on_accent:      Color { r: 255, g: 255, b: 255 },
         }
     }
 
@@ -159,6 +165,8 @@ impl ColorPalette {
             titlebar_text:  Color { r: 30,  g: 30,  b: 50  },
             selection:      Color { r: 180, g: 205, b: 255 },
             cursor:         Color { r: 40,  g: 40,  b: 200 },
+            sunken:         Color { r: 228, g: 228, b: 238 },
+            on_accent:      Color { r: 255, g: 255, b: 255 },
         }
     }
 
@@ -180,6 +188,8 @@ impl ColorPalette {
             titlebar_text:  Color { r: 255, g: 255, b: 255 },
             selection:      Color { r: 0,   g: 0,   b: 255 },
             cursor:         Color { r: 255, g: 0,   b: 0   },
+            sunken:         Color { r: 0, g: 0, b: 0 },
+            on_accent:      Color { r: 0, g: 0, b: 0 },
         }
     }
 
@@ -202,6 +212,8 @@ impl ColorPalette {
             titlebar_text:  Color { r: 140, g: 220, b: 230 },
             selection:      Color { r: 30,  g: 90,  b: 160 },
             cursor:         Color { r: 90,  g: 210, b: 220 },
+            sunken:         Color { r: 5, g: 5, b: 16 },
+            on_accent:      Color { r: 255, g: 255, b: 255 },
         }
     }
 }
@@ -209,7 +221,7 @@ impl ColorPalette {
 pub struct Theme {
     pub kind:    ThemeKind,
     pub palette: ColorPalette,
-    /// Radius of rounded corners in pixels (software-approximated).
+    /// Radius of rounded corners in pixels.
     pub corner_radius: u32,
     /// Width of focus ring in pixels.
     pub focus_ring_width: u32,
@@ -240,9 +252,9 @@ impl Theme {
 }
 
 pub static ACTIVE_THEME: Mutex<Theme> = Mutex::new(Theme {
-    kind:             ThemeKind::Veil,
-    palette:          ColorPalette::veil(),
-    corner_radius:    4,
+    kind:             ThemeKind::Dark,
+    palette:          ColorPalette::dark(),
+    corner_radius:    6,
     focus_ring_width: 2,
     titlebar_height:  32,
     window_padding:   EdgeInsets::all(8),
@@ -260,7 +272,7 @@ fn colorref(c: Color) -> u32 {
 }
 
 /// Black or white, whichever reads on `c`.
-fn text_on(c: Color) -> Color {
+pub fn text_on(c: Color) -> Color {
     let luma = (c.r as u32 * 299 + c.g as u32 * 587 + c.b as u32 * 114) / 1000;
     if luma > 140 { Color { r: 0, g: 0, b: 0 } } else { Color { r: 255, g: 255, b: 255 } }
 }
@@ -466,15 +478,9 @@ impl Renderer {
         self.stroke_rect(Rect::new(r.x - w, r.y - w, r.w + (w*2) as u32, r.h + (w*2) as u32), color);
     }
 
-    /// Draw a rounded rectangle (software-approximated — clips corners by 2px).
+    /// A rectangle with smooth, rounded corners.
     pub fn fill_rounded(&self, r: Rect, color: Color, radius: u32) {
-        if radius == 0 { self.fill_rect(r, color); return; }
-        let rr = radius.min(r.w / 2).min(r.h / 2) as i32;
-        // Center rect
-        self.fill_rect(Rect::new(r.x, r.y + rr, r.w, r.h.saturating_sub(rr as u32 * 2)), color);
-        // Top and bottom strips (inset by rr)
-        self.fill_rect(Rect::new(r.x + rr, r.y, r.w.saturating_sub(rr as u32 * 2), rr as u32), color);
-        self.fill_rect(Rect::new(r.x + rr, r.y + r.h as i32 - rr, r.w.saturating_sub(rr as u32 * 2), rr as u32), color);
+        crate::gui::look::round(r, radius as i32, color);
     }
 
     /// Draw a bitmap image (24-bit or 32-bit BMP).

@@ -29,9 +29,13 @@ pub mod gfx;
 pub mod fs;
 pub mod exec;
 pub mod sys;
+pub mod task;
 pub mod userland;
 pub mod hal;
 pub mod msi;
+/// What a time server answers.
+#[path = "../../../src/net/ntp.rs"]
+pub mod ntp;
 /// The text of RTF documents, for rich edit controls.
 #[path = "../../../win32/riched20/src/rtf.rs"]
 pub mod rtf;

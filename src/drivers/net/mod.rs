@@ -11,6 +11,7 @@ pub mod sae;
 pub mod signal;
 pub mod iwlwifi;
 pub mod r8169;
+pub mod unused;
 pub mod virtio_net;
 pub mod wifi;
 pub mod wifi_saved;

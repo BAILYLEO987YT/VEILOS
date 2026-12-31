@@ -42,6 +42,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use spin::Mutex;
 
+use crate::gui::look;
 use crate::gui::gui_toolkit::{Rect, Renderer};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -533,8 +534,7 @@ pub fn paint() {
     let p = crate::gui::gui_toolkit::ACTIVE_THEME.lock().palette;
     let r = Renderer::new(0);
     let b = bar_rect();
-    r.fill_rect(b, p.surface);
-    r.stroke_rect(b, p.accent);
+    look::panel(b, &p);
     r.draw_text(&alloc::format!("{}...", e.action.doing()), b.x + 14, b.y + 10, p.text_primary);
     let line = match (&e.stage, &e.waiting_for) {
         (Stage::Query, Some(who)) => alloc::format!("Waiting for {}", who),
@@ -545,15 +545,8 @@ pub fn paint() {
     r.draw_text(&line, b.x + 14, b.y + 30, p.text_secondary);
     if e.stage == Stage::Query && e.waiting_for.is_some() {
         let (anyway, cancel) = button_rects();
-        r.fill_rect(anyway, p.danger);
-        r.stroke_rect(anyway, p.border);
-        let label = alloc::format!("{} anyway", e.action.verb());
-        let tw = r.text_width(&label);
-        r.draw_text(&label, anyway.x + (anyway.w as i32 - tw) / 2, anyway.y + 8, p.text_primary);
-        r.fill_rect(cancel, p.background);
-        r.stroke_rect(cancel, p.border);
-        let tw = r.text_width("Cancel");
-        r.draw_text("Cancel", cancel.x + (cancel.w as i32 - tw) / 2, cancel.y + 8, p.text_primary);
+        look::button(anyway, &alloc::format!("{} anyway", e.action.verb()), look::Kind::Danger, &p);
+        look::button(cancel, "Cancel", look::Kind::Plain, &p);
     }
 }
 

@@ -2,7 +2,8 @@
 // -----| Login and lock screens (ACCOUNTS_DESIGN.md, sections 6 and 7) |-----
 // =====================================================================
 //
-// Everything before the desktop: the first-boot wizard, the upgrade step,
+// Everything before the desktop: the first-boot wizard (its steps before the
+// account are in login/setup_steps.rs), the upgrade step,
 // account tiles, signing in (one field per sign-in step), the first-sign-in
 // setup, and the lock screen. Behaviour is kernel code, always; only the
 // look (colours, welcome message, clock, layout) comes from a script, and
@@ -24,7 +25,12 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 
+mod setup_steps;
+
+use setup_steps::{Page, Steps};
 use crate::gfx::graphics::Color;
+use crate::gui::gui_toolkit::{text_on, ColorPalette, Rect, ACTIVE_THEME};
+use crate::gui::look::{self, Kind};
 use crate::gui::text::{self, Face};
 use crate::gui::ui::{commit_dirty_rect, draw_rect_atomic, screen_h, screen_w};
 use crate::security::users::{self, AuthError, KeyProof, Method, Setup, Step, User, UserRole};
@@ -61,18 +67,44 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
 }
 
 impl Look {
+    /// The theme's: the locked session's own, or the system's.
     fn builtin() -> Look {
+        let p = ACTIVE_THEME.lock().palette;
         Look {
-            bg: rgb(8, 12, 28),
-            card: rgb(18, 24, 48),
-            accent: rgb(70, 120, 230),
-            text: rgb(225, 232, 250),
-            dim: rgb(120, 140, 185),
-            field: rgb(12, 18, 38),
+            bg: p.sunken,
+            card: p.surface,
+            accent: p.accent,
+            text: p.text_primary,
+            dim: p.text_secondary,
+            field: p.background,
             welcome: String::new(),
             clock: ClockMode::H24,
             left: false,
         }
+    }
+
+    /// The theme with this look's colours in it, for what gui::look draws.
+    fn palette(&self) -> ColorPalette {
+        let mut p = ACTIVE_THEME.lock().palette;
+        if self.accent != p.accent {
+            p.accent = self.accent;
+            p.accent_hover = look::mix(self.accent, self.text, 20);
+            p.on_accent = text_on(self.accent);
+        }
+        if self.card != p.surface || self.text != p.text_primary {
+            p.border = look::mix(self.card, self.text, 20);
+        }
+        p.sunken = self.bg;
+        p.surface = self.card;
+        p.background = self.field;
+        p.text_primary = self.text;
+        p.text_secondary = self.dim;
+        p
+    }
+
+    /// Words about something that went wrong, readable on the card.
+    fn trouble(&self) -> Color {
+        look::mix(self.palette().danger, self.text, 35)
     }
 }
 
@@ -273,7 +305,8 @@ enum Screen {
 }
 
 struct Wizard {
-    page: u8,
+    page: Page,
+    steps: Steps,
     name: Field,
     display: Field,
     pw: Field,
@@ -291,7 +324,8 @@ struct Wizard {
 impl Wizard {
     fn new(upgrade: bool) -> Self {
         Wizard {
-            page: if upgrade { 1 } else { 0 },
+            page: if upgrade { Page::Account } else { Page::Welcome },
+            steps: Steps::new(),
             name: Field::new("Username (a-z, 0-9, . _ -)", false),
             display: Field::new("Your name (optional)", false),
             pw: Field::new("Password or PIN (strongly recommended)", true),
@@ -337,6 +371,9 @@ enum Btn {
     Back,
     Primary,
     Toggle(u8),
+    /// A row of a setup step's list.
+    Pick(usize),
+    LookAgain,
     SignOut,
     Restart,
     Shutdown,
@@ -703,8 +740,22 @@ fn wizard_next(ui: &mut Ui) {
     let Screen::Wizard(w) = &mut ui.screen else { return };
     ui.error.clear();
     match w.page {
-        0 => w.page = 1,
-        1 => {
+        Page::Welcome => {
+            w.page = w.page.next();
+            setup_steps::entered(w);
+        }
+        Page::Keyboard | Page::Wifi | Page::Zone => {
+            match setup_steps::next(w) {
+                Ok(true) => {
+                    w.page = w.page.next();
+                    setup_steps::entered(w);
+                }
+                Ok(false) => {}
+                Err(e) => ui.error = e,
+            }
+            ui.focus = 0;
+        }
+        Page::Account => {
             let name = w.name.text().to_ascii_lowercase();
             if let Err(e) = users::validate_username(&name) {
                 ui.error = format!("Username: {}", e);
@@ -714,10 +765,10 @@ fn wizard_next(ui: &mut Ui) {
                 ui.error = String::from("That username is taken");
                 return;
             }
-            w.page = 2;
+            w.page = Page::Password;
             ui.focus = 0;
         }
-        2 => {
+        Page::Password => {
             let pw = w.pw.text();
             if pw != w.pw2.text() {
                 ui.error = String::from("The two don't match");
@@ -735,11 +786,11 @@ fn wizard_next(ui: &mut Ui) {
             } else {
                 w.auto = false;
             }
-            w.page = 3;
+            w.page = Page::Keys;
         }
-        3 => w.page = 4,
-        4 => wizard_finish(ui),
-        _ => PENDING_DESKTOP.store(true, Ordering::Release),
+        Page::Keys => w.page = Page::Guest,
+        Page::Guest => wizard_finish(ui),
+        Page::Done => PENDING_DESKTOP.store(true, Ordering::Release),
     }
 }
 
@@ -759,7 +810,7 @@ fn wizard_finish(ui: &mut Ui) {
     }
     let added = users::USER_DB.lock().add(user);
     if let Err(e) = added {
-        w.page = 1;
+        w.page = Page::Account;
         ui.error = e;
         return;
     }
@@ -786,7 +837,7 @@ fn wizard_finish(ui: &mut Ui) {
     w.code = code;
     w.pw.wipe();
     w.pw2.wipe();
-    w.page = 5;
+    w.page = Page::Done;
     if let Some(e) = error {
         ui.error = e;
     }
@@ -894,9 +945,9 @@ fn setup_next(ui: &mut Ui) {
 fn fields_mut(s: &mut Screen) -> Vec<&mut Field> {
     match s {
         Screen::Wizard(w) => match w.page {
-            1 => alloc::vec![&mut w.name, &mut w.display],
-            2 => alloc::vec![&mut w.pw, &mut w.pw2],
-            _ => Vec::new(),
+            Page::Account => alloc::vec![&mut w.name, &mut w.display],
+            Page::Password => alloc::vec![&mut w.pw, &mut w.pw2],
+            page => w.steps.fields(page),
         },
         Screen::Credentials { fields, .. } | Screen::Locked { fields } => fields.iter_mut().collect(),
         Screen::Other { name, steps } => core::iter::once(name).chain(steps.iter_mut()).collect(),
@@ -952,11 +1003,12 @@ fn back(ui: &mut Ui) {
             ui.look_key = None;
         }
         Screen::Other { .. } => ui.screen = Screen::Tiles { sel: 0 },
-        Screen::Wizard(w) if w.page > 0 && w.page < 5 => {
-            if w.page == 1 && w.upgrade {
+        Screen::Wizard(w) if !matches!(w.page, Page::Welcome | Page::Done) => {
+            if w.page == Page::Account && w.upgrade {
                 ui.screen = Screen::Upgrade { sel: 0 };
-            } else {
-                w.page -= 1;
+            } else if !setup_steps::back(w) {
+                w.page = w.page.before();
+                setup_steps::entered(w);
             }
         }
         _ => return,
@@ -1036,9 +1088,19 @@ pub fn on_char(ch: char) {
         }
         _ => {}
     }
+    if let Screen::Wizard(w) = &mut ui.screen {
+        setup_steps::typed(w);
+    }
     DIRTY.store(true, Ordering::Release);
     drop(g);
     after_input();
+}
+
+fn step_arrow(s: &mut Screen, key: pc_keyboard::KeyCode) -> bool {
+    match s {
+        Screen::Wizard(w) => setup_steps::arrow(w, key),
+        _ => false,
+    }
 }
 
 /// A key without a character (desktop::dispatch_raw_key).
@@ -1059,6 +1121,8 @@ pub fn on_raw(key: pc_keyboard::KeyCode) {
                 }
             }
         }
+        // An arrow in a setup step's list.
+        _ if step_arrow(&mut ui.screen, key) => {}
         _ => {
             let f = ui.focus;
             if let Some(field) = fields_mut(&mut ui.screen).into_iter().nth(f) {
@@ -1121,6 +1185,12 @@ pub fn pointer(mx: i32, my: i32, down_edge: bool) -> bool {
                 Btn::Back => back(ui),
                 Btn::Primary => primary(ui),
                 Btn::Toggle(t) => toggle(ui, t),
+                Btn::Pick(i) => if let Screen::Wizard(w) = &mut ui.screen {
+                    setup_steps::pick(w, i);
+                    ui.focus = 0;
+                    ui.error.clear();
+                },
+                Btn::LookAgain => setup_steps::look_again(),
                 // Programs are asked first (session_end); from here nobody
                 // can answer their prompts, so they can't stop it.
                 Btn::SignOut => {
@@ -1149,6 +1219,14 @@ pub fn pointer(mx: i32, my: i32, down_edge: bool) -> bool {
     changed
 }
 
+/// The wheel (positive: down).
+pub fn wheel(by: i32) {
+    if let Some(Ui { screen: Screen::Wizard(w), .. }) = UI.lock().as_mut() {
+        setup_steps::wheel(w, by);
+        DIRTY.store(true, Ordering::Release);
+    }
+}
+
 /// A screen finished: the desktop (outside the Ui lock).
 fn after_input() {
     if PENDING_DESKTOP.swap(false, Ordering::AcqRel) {
@@ -1175,38 +1253,26 @@ fn rect(x: i32, y: i32, w: i32, h: i32, c: Color) {
     }
 }
 
-fn frame(x: i32, y: i32, w: i32, h: i32, c: Color) {
-    rect(x, y, w, 1, c);
-    rect(x, y + h - 1, w, 1, c);
-    rect(x, y, 1, h, c);
-    rect(x + w - 1, y, 1, h, c);
-}
-
-fn lighter(c: Color, by: u8) -> Color {
-    rgb(c.r.saturating_add(by), c.g.saturating_add(by), c.b.saturating_add(by))
+fn at(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect::new(x, y, w.max(0) as u32, h.max(0) as u32)
 }
 
 impl Ui {
     fn button(&mut self, x: i32, y: i32, w: i32, h: i32, label: &str, primary: bool, b: Btn) {
-        let base = if primary { self.look.accent } else { self.look.field };
-        let col = if self.hover == Some(b) { lighter(base, 24) } else { base };
-        rect(x, y, w, h, col);
-        frame(x, y, w, h, lighter(self.look.field, 40));
-        let tw = text::measure(Face::Ui, label);
-        text::draw(Face::Ui, label, x + (w - tw) / 2, y + h / 2 - 4, self.look.text);
+        self.button_of(x, y, w, h, label, Kind::main(primary), b);
+    }
+
+    fn button_of(&mut self, x: i32, y: i32, w: i32, h: i32, label: &str, kind: Kind, b: Btn) {
+        look::button_as(at(x, y, w, h), label, kind, self.hover == Some(b), &self.look.palette());
         self.buttons.push((x, y, w, h, b));
     }
 
     fn checkbox(&mut self, x: i32, y: i32, on: bool, label: &str, t: u8) {
-        let box_c = if self.hover == Some(Btn::Toggle(t)) { lighter(self.look.field, 30) } else { self.look.field };
-        rect(x, y, 16, 16, box_c);
-        frame(x, y, 16, 16, self.look.dim);
-        if on {
-            rect(x + 4, y + 4, 8, 8, self.look.accent);
-        }
+        let size = look::check_size();
+        look::check(x, y + 8 - size / 2, on, self.hover == Some(Btn::Toggle(t)), &self.look.palette());
         let w = text::measure(Face::Ui, label);
-        text::draw(Face::Ui, label, x + 24, y + 4, self.look.text);
-        self.buttons.push((x, y - 2, 24 + w, 20, Btn::Toggle(t)));
+        text::draw(Face::Ui, label, x + size + 8, y + 4, self.look.text);
+        self.buttons.push((x, y - 2, size + 8 + w, 20, Btn::Toggle(t)));
     }
 
     /// A field: label, box, text, caret, Show/Hide. Returns the height used.
@@ -1221,16 +1287,15 @@ impl Ui {
         let masked = f.masked;
         let reveal = f.reveal;
         let caret_px = text::measure(Face::Ui, &shown.chars().take(f.caret).collect::<String>());
-        rect(x, by, w, 30, look.field);
-        rect(x, by + 29, w, 1, if focus { look.accent } else { lighter(look.field, 40) });
+        look::field(at(x, by, w, 30), focus, &look.palette());
         let room = w - 16 - reveal_w;
         text::draw(Face::Ui, &shown, x + 8, by + 11, look.text);
         if focus && (ms / 500) % 2 == 0 && caret_px <= room {
-            rect(x + 8 + caret_px, by + 7, 2, 16, look.accent);
+            rect(x + 8 + caret_px, by + 7, 1, 16, look.text);
         }
         self.buttons.push((x, by, w - reveal_w, 30, Btn::Field(i, x + 8)));
         if masked {
-            self.button(x + w - reveal_w, by + 3, reveal_w - 4, 24, if reveal { "Hide" } else { "Show" }, false, Btn::Reveal(i));
+            self.button_of(x + w - reveal_w, by + 3, reveal_w - 3, 24, if reveal { "Hide" } else { "Show" }, Kind::Bare, Btn::Reveal(i));
         }
         54
     }
@@ -1250,6 +1315,7 @@ pub fn paint(ms: u64) {
     ui.painted_tick = ms;
     let (full_w, full_h) = (screen_w() as i32, screen_h() as i32);
     let look = ui.look.clone();
+    let palette = look.palette();
 
     // The background on every display; the rest on the main one.
     rect(0, 0, full_w, full_h, look.bg);
@@ -1284,7 +1350,7 @@ pub fn paint(ms: u64) {
     }
     if !look.welcome.is_empty() {
         let w = text::measure(Face::Ui, &look.welcome).min(CARD_W);
-        frame(cx - w / 2 - 10, top, w + 20, 26, look.dim);
+        look::round_line(at(cx - w / 2 - 10, top, w + 20, 26), look::corner(6), 1, look.dim);
         let shown = text::fit(Face::Ui, &look.welcome, CARD_W);
         text::draw(Face::Ui, &shown, cx - w / 2, top + 9, look.text);
         top += 34;
@@ -1294,9 +1360,7 @@ pub fn paint(ms: u64) {
     let card_x = cx - CARD_W / 2;
     let card_y = top + 14;
     let card_h = 360;
-    rect(card_x + 6, card_y + 6, CARD_W, card_h, rgb(0, 0, 0));
-    rect(card_x, card_y, CARD_W, card_h, look.card);
-    rect(card_x, card_y, CARD_W, 2, look.accent);
+    look::panel(at(card_x, card_y, CARD_W, card_h), &palette);
     let x = card_x + 24;
     let w = CARD_W - 48;
     let mut y = card_y + 22;
@@ -1329,16 +1393,21 @@ pub fn paint(ms: u64) {
             let page = wz.page;
             let upgrade = wz.upgrade;
             match page {
-                0 => {
+                Page::Welcome => {
                     title("Welcome to VEILOS", y);
                     y += 36;
-                    for line in ["Let's set up the first account on this", "computer. It will look after the others."] {
+                    for line in ["A few questions first: your keyboard, where you", "are, and an account for you. It will look after", "any others on this computer."] {
                         text::draw(Face::Ui, line, x, y, look.dim);
                         y += 20;
                     }
                     primary_label = "Get started";
                 }
-                1 => {
+                Page::Keyboard | Page::Wifi | Page::Zone => {
+                    title(setup_steps::title(page), y);
+                    (y, primary_label) = setup_steps::paint(ui, page, x, y + 40, w, ms);
+                    show_back = true;
+                }
+                Page::Account => {
                     title(if upgrade { "A new admin account" } else { "Your account" }, y);
                     y += 36;
                     y += ui.field(x, y, w, 0, ms);
@@ -1346,7 +1415,7 @@ pub fn paint(ms: u64) {
                     primary_label = "Next";
                     show_back = true;
                 }
-                2 => {
+                Page::Password => {
                     title("Keep it safe", y);
                     y += 36;
                     y += ui.field(x, y, w, 0, ms);
@@ -1362,7 +1431,7 @@ pub fn paint(ms: u64) {
                     primary_label = "Next";
                     show_back = true;
                 }
-                3 => {
+                Page::Keys => {
                     title("Your saved keys", y);
                     y += 36;
                     let (rec, slot, empty) = match &ui.screen { Screen::Wizard(wz) => (wz.recovery, wz.admin_slot, wz.pw.chars.is_empty()), _ => (true, false, false) };
@@ -1376,7 +1445,7 @@ pub fn paint(ms: u64) {
                     primary_label = "Next";
                     show_back = true;
                 }
-                4 => {
+                Page::Guest => {
                     title("Guest account", y);
                     y += 36;
                     let guest = match &ui.screen { Screen::Wizard(wz) => wz.guest, _ => true };
@@ -1386,7 +1455,7 @@ pub fn paint(ms: u64) {
                     primary_label = "Finish";
                     show_back = true;
                 }
-                _ => {
+                Page::Done => {
                     title("All set", y);
                     y += 36;
                     let code = match &ui.screen { Screen::Wizard(wz) => wz.code.clone(), _ => String::new() };
@@ -1417,13 +1486,10 @@ pub fn paint(ms: u64) {
             let cands = upgrade_candidates();
             for (i, name) in cands.iter().enumerate().take(5) {
                 let selected = i == sel;
-                if selected {
-                    rect(x - 4, y - 4, w + 8, 30, lighter(look.card, 18));
-                }
-                ui.button(x, y, w, 24, name, selected, Btn::Tile(i));
+                ui.button(x, y, w, 26, name, selected, Btn::Tile(i));
                 y += 30;
             }
-            ui.button(x, y, w, 24, "Create a new admin account", sel >= cands.len(), Btn::Tile(cands.len()));
+            ui.button(x, y, w, 26, "Create a new admin account", sel >= cands.len(), Btn::Tile(cands.len()));
             primary_label = "Continue";
             account_on_strip = Some(String::from("Upgrade"));
         }
@@ -1443,14 +1509,14 @@ pub fn paint(ms: u64) {
                 };
                 let selected = i == sel;
                 let hov = ui.hover == Some(Btn::Tile(i));
-                rect(tx, ty, tw, 86, if selected || hov { lighter(look.card, 22) } else { look.field });
+                look::card(at(tx, ty, tw, 86), if hov { palette.border } else { look.field }, &palette);
                 if selected {
-                    frame(tx, ty, tw, 86, look.accent);
+                    look::round_line(at(tx, ty, tw, 86), look::corner(8), 2, look.accent);
                 }
                 let initial: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-                rect(tx + tw / 2 - 16, ty + 10, 32, 32, look.accent);
+                look::round(at(tx + tw / 2 - 16, ty + 10, 32, 32), 16, look.accent);
                 let iw = text::measure_px(&initial, 18);
-                text::draw_px(&initial, tx + tw / 2 - iw / 2, ty + 26, 18, look.text);
+                text::draw_px(&initial, tx + tw / 2 - iw / 2, ty + 26, 18, palette.on_accent);
                 let nm = text::fit(Face::Ui, &name, tw - 8);
                 let nw = text::measure(Face::Ui, &nm);
                 text::draw(Face::Ui, &nm, tx + (tw - nw) / 2, ty + 52, look.text);
@@ -1577,11 +1643,11 @@ pub fn paint(ms: u64) {
         }
     }
     if CAPS_LOCK.load(Ordering::Relaxed) && !fields_mut(&mut ui.screen).is_empty() {
-        text::draw(Face::Ui, "Caps Lock is on", x, y, rgb(230, 170, 60));
+        text::draw(Face::Ui, "Caps Lock is on", x, y, palette.warning);
         y += 20;
     }
     if !error.is_empty() {
-        text::draw(Face::Ui, &text::fit(Face::Ui, &error, w), x, y, rgb(255, 95, 95));
+        text::draw(Face::Ui, &text::fit(Face::Ui, &error, w), x, y, look.trouble());
     }
 
     // Buttons along the card's foot.

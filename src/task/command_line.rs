@@ -245,7 +245,7 @@ pub const HELP: &[(&str, &[&str])] = &[
     ("Util", &[
         "ECHO",
         "DATE [SET]",
-        "TZ [LIST|SET|RTC]",
+        "TZ [LIST|SET|AUTO|RTC]",
         "KEYBOARD [LIST|SET|NEXT|SIGNIN]",
         "UPTIME",
         "CPU",

@@ -23,6 +23,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use crate::arch::powermode::{self, mode, MODES};
 use crate::gfx::graphics::Color;
 use crate::gui::desktop::work_area;
+use crate::gui::look::{self, Kind};
 use crate::gui::gui_toolkit::{Rect, Renderer, ACTIVE_THEME};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -286,14 +287,19 @@ pub fn paint() {
     let r = Renderer::new(0);
     let p = ACTIVE_THEME.lock().palette;
     let b = rect(f);
-    r.fill_rect(b, p.background);
-    r.stroke_rect(b, p.border);
+    look::panel(b, &p);
     match f {
         Flyout::Volume => paint_volume(&r, b, p),
         Flyout::Network if crate::drivers::net::wifi::present() => crate::gui::wifi_panel::paint(&r, b, p),
         Flyout::Network => paint_network(&r, b, p),
         Flyout::Battery => paint_battery(&r, b, p),
     }
+}
+
+/// A slider at `v` of 100: its track is as `volume_parts` and
+/// `brightness_track` say, drawn thinner.
+fn slider(track: Rect, v: i32, on: Color, p: &crate::gui::gui_toolkit::ColorPalette) {
+    look::bar(Rect::new(track.x, track.y + track.h as i32 / 2 - 3, track.w, 6), v * 10, true, on, p);
 }
 
 fn paint_battery(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette) {
@@ -313,13 +319,11 @@ fn paint_battery(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette
         }
         None => (String::from("Battery"), [String::from("No battery fitted"), String::new()]),
     };
-    r.draw_text(&title, b.x + 14, b.y + 14, p.text_primary);
+    look::title(&title, b.x + 14, b.y + 14, b.w as i32 - 28, &p);
     if let Some(bat) = &s.battery {
         let bar = Rect::new(b.x + 14, b.y + 36, b.w - 28, 8);
-        r.fill_rect(bar, p.surface);
-        r.stroke_rect(bar, p.border);
         let colour = if bat.percent <= 10 && !bat.charging { p.warning } else { p.success };
-        r.fill_rect(Rect::new(bar.x, bar.y, bar.w * bat.percent as u32 / 100, bar.h), colour);
+        look::bar(bar, bat.percent as i32 * 10, false, colour, &p);
     }
     for (i, l) in lines.iter().enumerate() {
         r.draw_text(&r.fit_text(l, b.w as i32 - 28), b.x + 14, b.y + 54 + i as i32 * 20, p.text_secondary);
@@ -327,25 +331,18 @@ fn paint_battery(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette
     let track = brightness_track(b);
     let v = crate::gui::desktop::BRIGHTNESS.load(Ordering::Relaxed).clamp(0, 100);
     r.draw_text("Brightness", b.x + 14, track.y + 2, p.text_primary);
-    let filled = (track.w as i32 * v / 100) as u32;
-    r.fill_rect(track, p.surface);
-    r.stroke_rect(track, p.border);
-    r.fill_rect(Rect::new(track.x, track.y, filled, track.h), p.accent);
-    r.fill_rect(Rect::new(track.x + filled as i32 - 5, track.y - 5, 10, track.h + 10), p.text_primary);
+    slider(track, v, p.accent, &p);
     r.draw_text(&format!("{}", v), track.x + track.w as i32 + 14, track.y + 2, p.text_primary);
     if crate::arch::cpupower::takes_hints() {
         for (b, m) in power_buttons(b).into_iter().zip(MODES) {
-            let on = m == mode();
-            r.fill_rect(b, if on { p.accent } else { p.surface });
-            r.stroke_rect(b, p.border);
-            r.draw_text(m.name(), b.x + (b.w as i32 - r.text_width(m.name())) / 2, b.y + 10, p.text_primary);
+            look::button(b, m.name(), Kind::main(m == mode()), &p);
         }
     }
 }
 
 fn paint_volume(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette) {
     use crate::drivers::audio;
-    r.draw_text("Volume", b.x + 14, b.y + 14, p.text_primary);
+    look::title("Volume", b.x + 14, b.y + 14, b.w as i32 - 28, &p);
     // What it plays on now (or that there's nothing to play on).
     let on: Vec<String> = audio::outputs().into_iter().filter(|o| o.1).map(|o| o.0).collect();
     let device = if let Some(name) = crate::drivers::usb::bt::playing_on() {
@@ -362,18 +359,10 @@ fn paint_volume(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette)
 
     let (mute, track) = volume_parts(b);
     let muted = audio::muted();
-    r.fill_rect(mute, if muted { p.accent } else { p.surface });
-    r.stroke_rect(mute, p.border);
-    let label = if muted { "Muted" } else { "Mute" };
-    r.draw_text(label, mute.x + (mute.w as i32 - r.text_width(label)) / 2, mute.y + 9, p.text_primary);
+    look::button(mute, if muted { "Muted" } else { "Mute" }, Kind::main(muted), &p);
 
     let v = audio::get_volume() as i32;
-    let filled = (track.w as i32 * v / 100) as u32;
-    r.fill_rect(track, p.surface);
-    r.stroke_rect(track, p.border);
-    r.fill_rect(Rect::new(track.x, track.y, filled, track.h), if muted { p.text_disabled } else { p.accent });
-    let tx = track.x + filled as i32 - 5;
-    r.fill_rect(Rect::new(tx, track.y - 5, 10, track.h + 10), p.text_primary);
+    slider(track, v, if muted { p.text_disabled } else { p.accent }, &p);
     let value = if muted { String::from("-") } else { format!("{}", v) };
     r.draw_text(&value, track.x + track.w as i32 + 14, track.y + 2, p.text_primary);
 
@@ -382,18 +371,15 @@ fn paint_volume(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette)
     if audio::present() {
         let (output, test) = output_parts(b);
         r.draw_text("Output", b.x + 14, output.y + 9, p.text_secondary);
-        r.fill_rect(output, p.surface);
-        r.stroke_rect(output, p.border);
-        let name = format!("{}  >", audio::output_choice_name());
-        r.draw_text(&r.fit_text(&name, output.w as i32 - 12), output.x + 8, output.y + 9, p.text_primary);
-        r.fill_rect(test, p.surface);
-        r.stroke_rect(test, p.border);
-        r.draw_text("Test", test.x + (test.w as i32 - r.text_width("Test")) / 2, test.y + 9, p.text_primary);
+        let ink = look::button_box(output, Kind::Plain, look::hovered(output), &p);
+        r.draw_text(&r.fit_text(audio::output_choice_name().as_ref(), output.w as i32 - 32), output.x + 8, output.y + 9, ink);
+        look::icon("M10 7l5 5l-5 5", output.x + output.w as i32 - 13, output.y + output.h as i32 / 2, 16, ink);
+        look::button(test, "Test", Kind::Plain, &p);
     }
 }
 
 fn paint_network(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette) {
-    r.draw_text("Network", b.x + 14, b.y + 14, p.text_primary);
+    look::title("Network", b.x + 14, b.y + 14, b.w as i32 - 28, &p);
     let mut lines: Vec<(String, Color)> = Vec::new();
     if crate::net::network::is_ready() {
         lines.push((String::from("Wired: connected"), p.success));
@@ -419,5 +405,5 @@ fn paint_network(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette
     for (i, (text, colour)) in lines.iter().take(max_lines).enumerate() {
         r.draw_text(&r.fit_text(text, room), b.x + 14, b.y + 40 + i as i32 * 20, *colour);
     }
-    r.draw_text(&r.fit_text("Change it in Settings (Network)", room), b.x + 14, b.y + b.h as i32 - 22, p.text_disabled);
+    r.draw_text(&r.fit_text("Change it in Settings (Network)", room), b.x + 14, b.y + b.h as i32 - 22, p.text_secondary);
 }

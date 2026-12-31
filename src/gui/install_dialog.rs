@@ -20,7 +20,7 @@ use alloc::string::String;
 use crate::gfx::graphics::Color;
 use crate::gui::desktop::{main_display, notify, NotifCategory};
 use crate::gui::gui_toolkit::{Rect, ACTIVE_THEME};
-use crate::gui::ui::{commit_dirty_rect, draw_rect_atomic};
+use crate::gui::look::{self, Kind as Button};
 use crate::native::package::{self, Kind, Offer};
 
 const W: i32 = 480;
@@ -82,10 +82,15 @@ pub(super) fn fit(s: &str, w: i32) -> String {
     format!("{}...", out)
 }
 
-pub(super) fn button(r: &Rect, label: &str, fill: Color, fg: Color) {
-    draw_rect_atomic(r.x as usize, r.y as usize, r.w as usize, r.h as usize, fill);
-    let tw = crate::gui::text::measure(crate::gui::text::Face::Ui, label).max(0);
-    text(label, r.x + (r.w as i32 - tw) / 2, r.y + 6, fg);
+pub(super) fn button(r: &Rect, label: &str, kind: Button) {
+    look::button(*r, label, kind, &ACTIVE_THEME.lock().palette);
+}
+
+/// A bar filled to `done` of `all`.
+pub(super) fn bar(x: i32, y: i32, w: i32, done: u64, all: u64) {
+    let p = ACTIVE_THEME.lock().palette;
+    let part = if all == 0 { 0 } else { (done.min(all) * 1000 / all) as i32 };
+    look::bar(Rect::new(x, y, w as u32, 8), part, false, p.accent, &p);
 }
 
 fn verb(o: &Offer) -> &'static str {
@@ -97,12 +102,7 @@ fn verb(o: &Offer) -> &'static str {
 
 fn frame(p: &crate::gui::gui_toolkit::ColorPalette) -> (i32, i32) {
     let (x, y) = origin();
-    let (ux, uy) = (x.max(0) as usize, y.max(0) as usize);
-    draw_rect_atomic(ux, uy, W as usize, H as usize, p.surface);
-    draw_rect_atomic(ux, uy, W as usize, 2, p.accent);
-    draw_rect_atomic(ux, uy + H as usize - 1, W as usize, 1, p.border);
-    draw_rect_atomic(ux, uy, 1, H as usize, p.border);
-    draw_rect_atomic(ux + W as usize - 1, uy, 1, H as usize, p.border);
+    look::panel(Rect::new(x, y, W as u32, H as u32), p);
     (x, y)
 }
 
@@ -113,7 +113,7 @@ fn paint_progress(g: &package::Progress) {
     let tx = x + PAD;
     let tw = W - 2 * PAD;
     let title = if g.installing { "Installing" } else { "Checking the package" };
-    text(title, tx, y + 12, p.accent);
+    look::title(title, tx, y + 14, tw, &p);
     text(&fit(&g.label, tw), tx, y + 36, p.text_primary);
     let line = if g.installing {
         String::from("Putting its files in place.")
@@ -125,17 +125,12 @@ fn paint_progress(g: &package::Progress) {
     text(&fit(&line, tw), tx, y + 60, p.text_secondary);
     // The bar: how much of the package has been checked.
     let (bx, by, bw) = (tx, y + 90, tw);
-    draw_rect_atomic(bx.max(0) as usize, by.max(0) as usize, bw as usize, 10, p.background);
-    let filled = if g.installing { bw } else if g.total == 0 { 0 } else { (bw as u64 * g.done.min(g.total) / g.total) as i32 };
-    if filled > 0 {
-        draw_rect_atomic(bx.max(0) as usize, by.max(0) as usize, filled as usize, 10, p.accent);
-    }
+    if g.installing { bar(bx, by, bw, 1, 1) } else { bar(bx, by, bw, g.done, g.total) }
     text(&fit("You can keep using the desktop meanwhile.", tw), tx, y + 116, p.text_secondary);
     if !g.installing {
         let (cancel, _) = buttons();
-        button(&cancel, "Cancel", p.background, p.text_primary);
+        button(&cancel, "Cancel", Button::Plain);
     }
-    commit_dirty_rect(x.max(0) as usize, y.max(0) as usize, W as usize, H as usize);
 }
 
 pub fn paint() {
@@ -145,7 +140,6 @@ pub fn paint() {
     let Some(o) = package::pending() else { return };
     let p = ACTIVE_THEME.lock().palette;
     let (x, y) = frame(&p);
-    let (ux, uy) = (x.max(0) as usize, y.max(0) as usize);
 
     let tx = x + PAD;
     let tw = W - 2 * PAD;
@@ -153,7 +147,7 @@ pub fn paint() {
         Kind::Update { .. } => "Update an app",
         _ => "Install an app",
     };
-    text(title, tx, y + 12, p.accent);
+    look::title(title, tx, y + 14, tw, &p);
     text(&fit(&format!("{}  {}", o.name, o.version), tw), tx, y + 36, p.text_primary);
     text(&fit(&format!("{}, {} file(s), {} KiB", o.id, o.files(), o.bytes.div_ceil(1024)), tw), tx, y + 56, p.text_secondary);
     text(&format!("Developer key  {}", o.fingerprint), tx, y + 80, p.text_primary);
@@ -180,9 +174,8 @@ pub fn paint() {
     text(&fit(&grants, tw), tx, y + 146, p.text_secondary);
 
     let (cancel, install) = buttons();
-    button(&cancel, "Cancel", p.background, p.text_primary);
-    button(&install, verb(&o), p.accent, p.titlebar_text);
-    commit_dirty_rect(ux, uy, W as usize, H as usize);
+    button(&cancel, "Cancel", Button::Plain);
+    button(&install, verb(&o), Button::Main);
 }
 
 /// A press at (mx, my): true if the dialog took it.

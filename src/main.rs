@@ -834,6 +834,9 @@ async fn gui_refresh_task() {
         crate::gui::ui::BACK_BUFFER.lock().is_some());
     // ---- end diagnostics ----
 
+    // What windows, buttons and boxes look like, the sign-in screen's too.
+    crate::gui::look::load();
+
     let mut last_mb = false;
     let mut last_mx = 512;
     let mut last_my = 384;
@@ -1359,6 +1362,8 @@ async fn gui_refresh_task() {
         // The user's APP_PLACEMENT, copied for the loader and veil_hw_place.
         crate::native::hw::poll_policy();
         crate::native::mode::poll(crate::arch::time::now_ms());
+        // The clock, set from the internet.
+        crate::sys::clock_sync::tick();
         
         // Drive the distributed mesh layer — sends LAN announcements,
         // polls the discovery UDP socket, and processes incoming packets.
@@ -1427,6 +1432,10 @@ async fn gui_refresh_task() {
         if phase != crate::gui::desktop::DesktopPhase::Desktop {
             // Presses here are this screen's (not replayed on the desktop).
             let pressed = crate::gui::desktop::take_press(true) | (mb && !last_mb);
+            let wheel = core::mem::take(&mut crate::task::mouse::MOUSE_STATE.lock().wheel);
+            if wheel != 0 {
+                crate::gui::login::wheel(wheel);
+            }
             if crate::gui::login::pointer(mx as i32, my as i32, pressed) {
                 // The login and lock screens use the mouse (gui::login).
                 ui_dirty = true;

@@ -2242,7 +2242,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     hour: t[0] as u8, minute: t[1] as u8, second: t.get(2).copied().unwrap_or(0) as u8,
                 };
                 match tz::set_clock(&want) {
-                    Ok(()) => history.push(String::from("  The clock is set.")),
+                    Ok(()) => history.push(String::from("  The clock is set, and stays as you set it (TZ AUTO ON: it sets itself again).")),
                     Err(e) => { history.push(alloc::format!("  Not set: {}", e)); return; }
                 }
             }
@@ -2257,7 +2257,8 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         "TZ" => {
             // TZ: the time zone; TZ LIST; TZ SET <number or name>; TZ RTC
             // UTC|LOCAL (what the PC's clock chip keeps: LOCAL if it has
-            // Windows too).
+            // Windows too). TZ AUTO ON|OFF: the clock sets itself from the
+            // internet.
             use crate::sys::timezone as tz;
             match parts.get(1).copied() {
                 Some("LIST") => {
@@ -2279,6 +2280,20 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                         None => history.push(String::from("  No such time zone: TZ LIST shows them")),
                     }
                 }
+                Some("AUTO") => {
+                    let on = match parts.get(2).copied() {
+                        Some("ON") => true,
+                        Some("OFF") => false,
+                        _ => { history.push(String::from("Usage: TZ AUTO ON|OFF")); return; }
+                    };
+                    match tz::set_auto(on) {
+                        Ok(()) => {
+                            crate::sys::clock_sync::ask_now();
+                            history.push(String::from(if on { "  The clock sets itself from the internet." } else { "  The clock no longer sets itself." }));
+                        }
+                        Err(e) => history.push(alloc::format!("  Not changed: {}", e)),
+                    }
+                }
                 Some("RTC") => {
                     let local = match parts.get(2).copied() {
                         Some("LOCAL") => true,
@@ -2294,6 +2309,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     history.push(alloc::format!("  {}", tz::zone().display));
                     history.push(alloc::format!("  The clock chip keeps {}. TZ LIST, TZ SET <n>, TZ RTC UTC|LOCAL",
                         if tz::rtc_local() { "local time" } else { "UTC" }));
+                    history.push(alloc::format!("  Set from the internet: {}. TZ AUTO ON|OFF", crate::sys::clock_sync::status()));
                 }
             }
         }

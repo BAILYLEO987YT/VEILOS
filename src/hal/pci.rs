@@ -813,6 +813,8 @@ pub struct Link {
     /// It may go to L1 by itself when nothing goes over it (ASPM), and
     /// whether the device can.
     pub rests: bool,
+    /// The device is off (D3hot), so its link rests whatever that says.
+    pub off: bool,
     pub could: bool,
 }
 
@@ -844,6 +846,7 @@ pub fn links() -> Vec<Link> {
             },
             up: status >> 4 & 0x3F != 0,
             rests: control & 2 != 0,
+            off: d.power_state() == Some(PowerState::D3hot),
             could: can >> 10 & 2 != 0,
         })
     }).collect()

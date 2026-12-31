@@ -42,6 +42,22 @@ pub mod colour_query {
     /// [the text size in percent (Settings, accessibility: 100 to 200), 0]:
     /// the fonts SystemParametersInfo gives are this much bigger.
     pub const TEXT_SIZE: u32 = 12;
+    /// `| what << 8` (`LOOK_*`): [1, how a message box looks, from the theme
+    /// and /LOOK.VSH: a colour (COLORREF) or a number of pixels].
+    pub const LOOK: u32 = 14;
+    pub const LOOK_BACK: u32 = 0;
+    pub const LOOK_TEXT: u32 = 1;
+    pub const LOOK_BUTTON: u32 = 2;
+    pub const LOOK_BUTTON_TEXT: u32 = 3;
+    pub const LOOK_BUTTON_EDGE: u32 = 4;
+    /// The button Enter presses.
+    pub const LOOK_MAIN: u32 = 5;
+    pub const LOOK_MAIN_TEXT: u32 = 6;
+    /// Pushed: the plain ones, and the main one.
+    pub const LOOK_PUSHED: u32 = 7;
+    pub const LOOK_MAIN_PUSHED: u32 = 8;
+    /// How round a button's corners are.
+    pub const LOOK_RADIUS: u32 = 9;
 }
 
 /// The network adapter (VEIL_SYSINFO op 7).
@@ -378,7 +394,7 @@ pub mod sys {
     pub const VEIL_USER_TIMER: u32 = BASE + 45;
     /// VEIL_USER_QUERY(what: 0 screen size, 1 cursor position, 2 | vk << 8 key
     /// state [down, toggled], 3-6 the keyboard layout (kbd::query), 7-9 the
-    /// displays (display_query), 10-12 the colours and text size (colour_query), out:
+    /// displays (display_query), 10-12 and 14 the colours, text size and look (colour_query), out:
     /// *mut [i32; 2]).
     pub const VEIL_USER_QUERY: u32 = BASE + 46;
     /// NtCreateSemaphore(handle_out*, access, attributes*, initial, maximum).
@@ -1352,6 +1368,11 @@ pub struct WindowPlace {
     pub w: u32,
     pub h: u32,
 }
+
+/// Styles that say what a window's frame is like (WindowLook::style).
+pub const WS_THICKFRAME: u32 = 0x0004_0000;
+pub const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+pub const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
 
 /// What user32 knows of a top-level window and the kernel doesn't.
 #[repr(C)]
